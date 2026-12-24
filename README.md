@@ -2,7 +2,7 @@
 
 <img width="960" height="540" alt="image" src="https://github.com/user-attachments/assets/ce1aa8bb-4f84-4167-aacf-ce65a3e0c44c" />
 
-# Peebify Launcher Lite
+# Peebify Launcher
 
 **One launcher for all your favorite gacha games.**<br>
 Install, update, repair, mod and pre-compile shaders, without ever opening an official launcher.
@@ -21,9 +21,9 @@ Install, update, repair, mod and pre-compile shaders, without ever opening an of
 
 ## What it is
 
-Peebify Launcher Lite is a native Windows launcher, written entirely in Rust, that manages and looks after your gacha games in one place. There is no browser engine inside it like most launchers now a days, so it starts fast and stays light while you play.
+Peebify Launcher is a native Windows launcher, written entirely in Rust, that manages and looks after your gacha games in one place. There is no browser engine inside it like most launchers now a days, so it starts fast and stays light while you play.
 
-Lite is the open-source edition of [Peebify](https://peebify.net/): the same launcher core, with no account and nothing that needs one.
+This is the Lite Edition which is the open-source edition of [Peebify](https://peebify.net/): the same launcher core, with no account and nothing that needs one.
 
 ## Supported games
 
