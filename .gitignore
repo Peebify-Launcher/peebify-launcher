@@ -1,24 +1,23 @@
-# Cargo (workspace: target + lockfile live at the root now)
-/target
-/launcher/target
-
-# Build outputs (cargo build-exe)
-/dist
-
-# Stray local build/compiler logs
-/build.log
-
-# Editors / OS
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
-
 # Local secrets
-*.key
-*.key.*.bak
+.env*
+*.key*
 *.pem
 *.p12
 *.pfx
-.env
-.env.*
+
+# Databases, logs and crash dumps
+*.db*
+*.sqlite*
+*.log
+*.dmp
+
+# Build output
+target/
+/dist/
+
+# Editors, tools and OS
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 type Decoder = lzma_rust2::XzReader<BufReader<CountingReader<SectionReader>>>;
 
 pub const FOOTER_MAGIC: &[u8; 8] = b"PBFYINST";
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 pub const FOOTER_LEN: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,11 +74,9 @@ impl Payload {
         if total < FOOTER_LEN as u64 {
             return Ok(None);
         }
-        f.seek(SeekFrom::End(-(FOOTER_LEN as i64)))
-            .map_err(|e| format!("seek: {e}"))?;
+        f.seek(SeekFrom::End(-(FOOTER_LEN as i64))).map_err(|e| format!("seek: {e}"))?;
         let mut buf = [0u8; FOOTER_LEN];
-        f.read_exact(&mut buf)
-            .map_err(|e| format!("read footer: {e}"))?;
+        f.read_exact(&mut buf).map_err(|e| format!("read footer: {e}"))?;
         let Some(footer) = Footer::from_bytes(&buf) else {
             return Ok(None);
         };
@@ -92,23 +90,17 @@ impl Payload {
             .manifest_offset
             .checked_add(footer.manifest_len)
             .ok_or("corrupt footer: manifest range overflows")?;
-        let payload_end = footer
-            .payload_offset
-            .checked_add(footer.payload_len)
-            .ok_or("corrupt footer: payload range overflows")?;
-        if footer.manifest_offset != payload_end
-            || manifest_end != total - FOOTER_LEN as u64
-        {
+        let payload_end =
+            footer.payload_offset.checked_add(footer.payload_len).ok_or("corrupt footer: payload range overflows")?;
+        if footer.manifest_offset != payload_end || manifest_end != total - FOOTER_LEN as u64 {
             return Err("corrupt footer: section offsets are inconsistent".into());
         }
 
-        f.seek(SeekFrom::Start(footer.manifest_offset))
-            .map_err(|e| format!("seek manifest: {e}"))?;
+        f.seek(SeekFrom::Start(footer.manifest_offset)).map_err(|e| format!("seek manifest: {e}"))?;
         let mut manifest_bytes = vec![0u8; footer.manifest_len as usize];
-        f.read_exact(&mut manifest_bytes)
-            .map_err(|e| format!("read manifest: {e}"))?;
-        let manifest: PayloadManifest = serde_json::from_slice(&manifest_bytes)
-            .map_err(|e| format!("parse payload manifest: {e}"))?;
+        f.read_exact(&mut manifest_bytes).map_err(|e| format!("read manifest: {e}"))?;
+        let manifest: PayloadManifest =
+            serde_json::from_slice(&manifest_bytes).map_err(|e| format!("parse payload manifest: {e}"))?;
         if !is_plain_file_name(&manifest.main_binary) {
             return Err(format!(
                 "payload manifest names {:?} as the launcher, which is not a plain file name",
@@ -116,11 +108,7 @@ impl Payload {
             ));
         }
 
-        Ok(Some(Payload {
-            exe_path: exe.to_path_buf(),
-            footer,
-            manifest,
-        }))
+        Ok(Some(Payload { exe_path: exe.to_path_buf(), footer, manifest }))
     }
 
     // Opens the payload attached to the running setup exe.
@@ -137,16 +125,14 @@ impl Payload {
     // Checks the payload against its checksum while reporting how far it got.
     pub fn verify_with_progress(&self, mut progress: impl FnMut(f32)) -> Result<(), String> {
         let mut f = File::open(&self.exe_path).map_err(|e| format!("open: {e}"))?;
-        f.seek(SeekFrom::Start(self.footer.payload_offset))
-            .map_err(|e| format!("seek: {e}"))?;
+        f.seek(SeekFrom::Start(self.footer.payload_offset)).map_err(|e| format!("seek: {e}"))?;
         let total = (self.footer.payload_len + self.footer.manifest_len).max(1);
         let mut remaining = self.footer.payload_len + self.footer.manifest_len;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 1 << 20];
         while remaining > 0 {
             let want = remaining.min(buf.len() as u64) as usize;
-            f.read_exact(&mut buf[..want])
-                .map_err(|e| format!("read payload: {e}"))?;
+            f.read_exact(&mut buf[..want]).map_err(|e| format!("read payload: {e}"))?;
             hasher.update(&buf[..want]);
             remaining -= want as u64;
             progress((total - remaining) as f32 / total as f32);
@@ -175,18 +161,13 @@ impl Payload {
         let mut files = Vec::new();
         for entry in archive.entries().map_err(|e| format!("tar entries: {e}"))? {
             let mut entry = entry.map_err(|e| format!("tar entry: {e}"))?;
-            let rel = entry
-                .path()
-                .map_err(|e| format!("tar path: {e}"))?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = entry.path().map_err(|e| format!("tar path: {e}"))?.to_string_lossy().replace('\\', "/");
             std::io::copy(&mut entry, &mut std::io::sink()).map_err(|e| format!("read {rel}: {e}"))?;
             if entry.header().entry_type().is_file() {
                 files.push(rel);
             }
         }
-        std::io::copy(&mut archive.into_inner(), &mut std::io::sink())
-            .map_err(|e| format!("payload end: {e}"))?;
+        std::io::copy(&mut archive.into_inner(), &mut std::io::sink()).map_err(|e| format!("payload end: {e}"))?;
         Ok(files)
     }
 
@@ -206,28 +187,18 @@ impl Payload {
         for entry in archive.entries().map_err(|e| format!("tar entries: {e}"))? {
             cancel.check()?;
             let mut entry = entry.map_err(|e| format!("tar entry: {e}"))?;
-            let rel = entry
-                .path()
-                .map_err(|e| format!("tar path: {e}"))?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = entry.path().map_err(|e| format!("tar path: {e}"))?.to_string_lossy().replace('\\', "/");
             let kind = entry.header().entry_type();
             if !kind.is_file() && !kind.is_dir() {
                 return Err(format!("refused to extract {rel}: it is not a plain file or folder").into());
             }
-            if !entry
-                .unpack_in(dest)
-                .map_err(|e| format!("extract {rel}: {e}"))?
-            {
+            if !entry.unpack_in(dest).map_err(|e| format!("extract {rel}: {e}"))? {
                 return Err(format!("refused to extract unsafe path: {rel}").into());
             }
             if entry.header().entry_type().is_file() {
                 written.push(rel);
             }
-            progress(
-                (counter.load(std::sync::atomic::Ordering::Relaxed) as f32 / payload_len as f32)
-                    .min(1.0),
-            );
+            progress((counter.load(std::sync::atomic::Ordering::Relaxed) as f32 / payload_len as f32).min(1.0));
         }
         progress(1.0);
         Ok(written)
@@ -241,10 +212,8 @@ impl Payload {
         let mut buf = vec![0u8; 1 << 20];
         while remaining > 0 {
             let want = remaining.min(buf.len() as u64) as usize;
-            src.read_exact(&mut buf[..want])
-                .map_err(|e| format!("read stub: {e}"))?;
-            out.write_all(&buf[..want])
-                .map_err(|e| format!("write stub: {e}"))?;
+            src.read_exact(&mut buf[..want]).map_err(|e| format!("read stub: {e}"))?;
+            out.write_all(&buf[..want]).map_err(|e| format!("write stub: {e}"))?;
             remaining -= want as u64;
         }
         Ok(())
@@ -268,10 +237,7 @@ impl SectionReader {
     // Opens a reader over one section of the file, starting at its offset.
     fn new(mut file: File, offset: u64, len: u64) -> std::io::Result<Self> {
         file.seek(SeekFrom::Start(offset))?;
-        Ok(Self {
-            file,
-            remaining: len,
-        })
+        Ok(Self { file, remaining: len })
     }
 }
 
@@ -296,10 +262,7 @@ struct CountingReader<R> {
 impl<R> CountingReader<R> {
     // Wraps a reader so the bytes passing through it are counted.
     fn new(inner: R) -> Self {
-        Self {
-            inner,
-            count: Default::default(),
-        }
+        Self { inner, count: Default::default() }
     }
     // Returns a shared handle to the running byte count, readable from elsewhere.
     fn counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
@@ -311,8 +274,7 @@ impl<R: Read> Read for CountingReader<R> {
     // Reads from the wrapped reader and adds what came through to the count.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.count
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        self.count.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(n)
     }
 }
@@ -343,7 +305,9 @@ mod tests {
         let mut footer = [0u8; FOOTER_LEN];
         footer[0..8].copy_from_slice(FOOTER_MAGIC);
         footer[8..12].copy_from_slice(&format_version.to_le_bytes());
-        for (at, value) in [(16, stub.len()), (24, payload.len()), (32, stub.len() + payload.len()), (40, manifest.len())] {
+        for (at, value) in
+            [(16, stub.len()), (24, payload.len()), (32, stub.len() + payload.len()), (40, manifest.len())]
+        {
             footer[at..at + 8].copy_from_slice(&(value as u64).to_le_bytes());
         }
         let path = std::env::temp_dir().join(format!("peebify-payload-test-{tag}-{}.exe", std::process::id()));

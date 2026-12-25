@@ -2,8 +2,8 @@
 // Counts bytes and files for a running job and works out the percentage, smoothed speed and time left.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -174,10 +174,7 @@ impl ProgressTracker {
             return counter;
         }
         let mut map = self.file_counters.write();
-        Arc::clone(
-            map.entry(file_id.to_string())
-                .or_insert_with(|| Arc::new(AtomicI64::new(0))),
-        )
+        Arc::clone(map.entry(file_id.to_string()).or_insert_with(|| Arc::new(AtomicI64::new(0))))
     }
 
     // Returns a handle to a file's counter so hot loops can skip the name lookup.
@@ -186,13 +183,7 @@ impl ProgressTracker {
     }
 
     // Resets the tracker and starts a new phase with its totals and optional file sizes.
-    pub fn begin(
-        &self,
-        phase: &str,
-        total_bytes: f64,
-        total_files: usize,
-        file_sizes: Option<HashMap<String, f64>>,
-    ) {
+    pub fn begin(&self, phase: &str, total_bytes: f64, total_files: usize, file_sizes: Option<HashMap<String, f64>>) {
         self.reset();
         self.set_totals(total_bytes, total_files);
         if let Some(sizes) = file_sizes {
@@ -278,13 +269,7 @@ impl ProgressTracker {
 
     // Settles a finished file at its expected size, correcting any over or under count.
     pub fn file_done(&self, file_id: &str) {
-        let expected = self
-            .state
-            .lock()
-            .file_sizes
-            .get(file_id)
-            .copied()
-            .unwrap_or(0.0) as i64;
+        let expected = self.state.lock().file_sizes.get(file_id).copied().unwrap_or(0.0) as i64;
         self.settle(&self.counter_for(file_id), expected);
     }
 
@@ -338,16 +323,6 @@ impl ProgressTracker {
         self.rebase_rates(&mut s);
     }
 
-    // Sets the counts to the total so the job shows as fully done.
-    pub fn force_completion(&self) {
-        let mut s = self.state.lock();
-        let total = s.total_bytes.max(0.0) as i64;
-        self.downloaded.store(total, Ordering::SeqCst);
-        self.processed.store(total, Ordering::SeqCst);
-        s.last_bytes = s.total_bytes;
-        log::info!("Progress forced to completion state.");
-    }
-
     // Updates the smoothed overall, network and disk speeds when enough time has passed.
     fn update_speed_metrics(&self, s: &mut TrackerState) {
         let now = Instant::now();
@@ -374,17 +349,9 @@ impl ProgressTracker {
         self.update_speed_metrics(&mut s);
 
         let current_bytes = self.current_bytes(&s);
-        let percentage = if s.total_bytes > 0.0 {
-            ((current_bytes / s.total_bytes) * 100.0).min(100.0)
-        } else {
-            0.0
-        };
+        let percentage = if s.total_bytes > 0.0 { ((current_bytes / s.total_bytes) * 100.0).min(100.0) } else { 0.0 };
         let remaining = s.total_bytes - current_bytes;
-        let eta = if s.average_speed > 0.0 {
-            remaining / s.average_speed
-        } else {
-            0.0
-        };
+        let eta = if s.average_speed > 0.0 { remaining / s.average_speed } else { 0.0 };
         json!({
             "percentage": percentage,
             "speed": s.average_speed,
@@ -411,9 +378,7 @@ impl ProgressTracker {
         }
         let last = self.last_ui_ms.load(Ordering::Relaxed);
         if now.saturating_sub(last) >= ui_interval_ms(background) {
-            self.last_ui_ms
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
+            self.last_ui_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
         } else {
             false
         }
@@ -561,18 +526,6 @@ mod tests {
         assert_eq!(processed(&tracker), 150.0);
         tracker.file_done("a");
         assert_eq!(processed(&tracker), 300.0);
-    }
-
-    #[test]
-    fn force_completion_reads_full() {
-        let tracker = ProgressTracker::new();
-        tracker.begin("downloading", 1000.0, 1, None);
-        downloaded(&tracker, 10);
-        tracker.force_completion();
-        assert_eq!(
-            tracker.calculate_metrics()["percentage"].as_f64(),
-            Some(100.0)
-        );
     }
 
     #[test]

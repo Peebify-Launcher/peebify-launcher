@@ -7,36 +7,29 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use windows::core::{Error, IUnknown, IUnknown_Vtbl, Interface, BOOL, GUID, HRESULT, HSTRING};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteFontCollection, IDWriteInlineObject, IDWriteInlineObject_Vtbl, IDWriteTextFormat,
-    IDWriteTextLayout, IDWriteTextLayout1, IDWriteTextLayout4, IDWriteTextRenderer, IDWriteTypography,
-    DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_CLUSTER_METRICS, DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE,
-    DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FEATURE,
-    DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_LIGATURES,
-    DWRITE_FONT_FEATURE_TAG_GLYPH_COMPOSITION_DECOMPOSITION, DWRITE_FONT_FEATURE_TAG_KERNING,
-    DWRITE_FONT_FEATURE_TAG_LOCALIZED_FORMS, DWRITE_FONT_FEATURE_TAG_MARK_POSITIONING,
+    IDWriteFactory, IDWriteInlineObject, IDWriteInlineObject_Vtbl, IDWriteTextFormat, IDWriteTextLayout,
+    IDWriteTextLayout1, IDWriteTextRenderer, IDWriteTypography, DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL,
+    DWRITE_CLUSTER_METRICS, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES,
+    DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_LIGATURES, DWRITE_FONT_FEATURE_TAG_GLYPH_COMPOSITION_DECOMPOSITION,
+    DWRITE_FONT_FEATURE_TAG_KERNING, DWRITE_FONT_FEATURE_TAG_LOCALIZED_FORMS, DWRITE_FONT_FEATURE_TAG_MARK_POSITIONING,
     DWRITE_FONT_FEATURE_TAG_MARK_TO_MARK_POSITIONING, DWRITE_FONT_FEATURE_TAG_REQUIRED_LIGATURES,
     DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STYLE_ITALIC,
     DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS, DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
     DWRITE_OVERHANG_METRICS, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
-use windows::core::{Error, IUnknown, IUnknown_Vtbl, Interface, BOOL, GUID, HRESULT, HSTRING};
 
-use crate::Color;
 use crate::text::{hits, TextLook, OPEN_ROOM};
+use crate::Color;
 
 pub(crate) const MONO: &[&str] = &["Cascadia Mono", "Consolas", "monospace"];
 pub(crate) const CODE: &[&str] = &["Consolas", "Cascadia Mono", "monospace"];
-pub(crate) const VARIABLE: &str = "Segoe UI Variable";
-const DISPLAY: &str = "Segoe UI Variable Display";
 const WORD_JOINER: u16 = 0x2060;
-const TEXT_OPSZ: f32 = 10.5;
-const DISPLAY_OPSZ: f32 = 36.0;
-const MEDIUM: u16 = 500;
 const CODE_SIZE: f32 = 0.9;
 const CODE_PAD: (f32, f32) = (4.0, 1.0);
 const CODE_FILL: Color = Color { r: 255, g: 255, b: 255, a: 0.08 };
@@ -135,48 +128,15 @@ fn code(error: Error) -> HRESULT {
     error.code()
 }
 
-// ------------ Weights ------------
-// Whether a text needs the font's weight axis (a weight 500 on a Segoe UI Variable family, when the axis route is
-// chosen), the optical size of its family, and the axis values for one weight.
-
-pub(crate) struct Axis {
-    pub fonts: IDWriteFontCollection,
-    pub opsz: f32,
-}
-
-// Tells whether the text or any plain run asks for weight 500, which needs the weight axis.
-pub(crate) fn medium(look: &TextLook) -> bool {
-    look.font.weight == MEDIUM
-        || look.runs.iter().any(|run| run.weight == Some(MEDIUM) && !run.mono && !run.code && !run.hidden)
-}
-
-// Returns the optical size for a font family, larger for the Display family.
-pub(crate) fn optical(family: &str) -> f32 {
-    if family == DISPLAY {
-        DISPLAY_OPSZ
-    } else {
-        TEXT_OPSZ
-    }
-}
-
-// Builds the weight and optical size axis values for one weight.
-fn axes(weight: u16, opsz: f32) -> [DWRITE_FONT_AXIS_VALUE; 2] {
-    [
-        DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT, value: f32::from(weight) },
-        DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, value: opsz },
-    ]
-}
-
 // ------------ Dressing A Layout ------------
-// Each run put on the layout: its language, font, size, weight (by classic matching or by the weight axis), style,
-// strike, the padding of a code chip and the inline object of a key-cap chip or timer; then trimming and clamping.
+// Each run put on the layout: its language, font, size, weight, style, strike, the padding of a code chip and the
+// inline object of a key-cap chip or timer; then trimming and clamping.
 
 pub(crate) struct Faces {
     pub mono: String,
     pub code: String,
     pub code_metrics: (f32, f32),
     pub mono_format: Option<IDWriteTextFormat>,
-    pub axis: Option<Axis>,
 }
 
 pub(crate) struct Chipped {
@@ -214,14 +174,6 @@ pub(crate) fn dress(
     if look.tabular {
         unsafe { layout.SetTypography(&tabular(factory)?, whole) }.map_err(code)?;
     }
-    let axial = faces.axis.as_ref().and_then(|axis| Some((axis, layout.cast::<IDWriteTextLayout4>().ok()?)));
-    if let Some((axis, along)) = &axial {
-        unsafe {
-            layout.SetFontCollection(&axis.fonts, whole).map_err(code)?;
-            layout.SetFontFamilyName(&HSTRING::from(VARIABLE), whole).map_err(code)?;
-            along.SetFontAxisValues(&axes(look.font.weight, axis.opsz), whole).map_err(code)?;
-        }
-    }
     let mut chips = Vec::new();
     for (range, index) in &shaped.spans {
         let Some(run) = look.runs.get(*index) else {
@@ -241,9 +193,6 @@ pub(crate) fn dress(
             }
             if let Some(weight) = run.weight {
                 layout.SetFontWeight(DWRITE_FONT_WEIGHT(i32::from(weight)), at).map_err(code)?;
-                if let Some((axis, along)) = &axial {
-                    along.SetFontAxisValues(&axes(weight, axis.opsz), at).map_err(code)?;
-                }
             }
             if run.italic {
                 layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, at).map_err(code)?;
@@ -932,22 +881,6 @@ pub(crate) mod tests {
         assert_eq!(past.spans[0].0, 1..2);
     }
 
-    #[test]
-    fn the_weight_axis_is_asked_only_for_a_medium_weight_outside_mono_and_code() {
-        let mut text = look("Play", Vec::new(), false);
-        assert!(!medium(&text));
-        text.runs.push(Run { range: 0..2, weight: Some(500), mono: true, ..Run::default() });
-        assert!(!medium(&text));
-        text.runs.push(Run { range: 2..4, weight: Some(500), ..Run::default() });
-        assert!(medium(&text));
-        text.runs.clear();
-        text.font.weight = 500;
-        assert!(medium(&text));
-        assert_eq!((optical("Segoe UI Variable Display"), optical("Segoe UI Variable Text")), (36.0, 10.5));
-        let [weight, size] = axes(500, 10.5);
-        assert_eq!((weight.axisTag, weight.value, size.value), (DWRITE_FONT_AXIS_TAG_WEIGHT, 500.0, 10.5));
-    }
-
     fn family_at(laid: &IDWriteTextLayout, position: u32) -> String {
         let mut length = 0u32;
         unsafe { laid.GetFontFamilyNameLength(position, &mut length, None) }.unwrap();
@@ -1016,8 +949,8 @@ pub(crate) mod tests {
             assert_eq!(whole.inline.get(), 1, "{words}");
             let plain = look(words, Vec::new(), false);
             let natural = hits(&layout(&plain, 1.5, 600.0).unwrap(), start, range.len() as u32).unwrap()[0].width;
-            let measured = crate::text::Text::default().measure(&text, 1.5);
-            let bare = crate::text::Text::default().measure(&plain, 1.5);
+            let measured = crate::text::Text::default().measure(&text, 1.5, false);
+            let bare = crate::text::Text::default().measure(&plain, 1.5, false);
             assert_eq!(measured.lines, 1);
             let expected = bare.width - natural / 1.5 + chip.0;
             assert!((measured.width - expected).abs() < 0.5, "{measured:?} {bare:?} {natural}");

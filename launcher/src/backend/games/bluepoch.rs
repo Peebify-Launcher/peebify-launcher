@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use peebify_transfer::Sealed;
 use serde_json::{json, Value};
@@ -19,7 +19,8 @@ use crate::backend::downloads::manifest::{
     origin_of, Before, Container, Cx, Entry, Hash, Leftover, Leftovers, Manifest, Policy, Publisher,
 };
 use crate::backend::downloads::queue::Phase;
-use crate::backend::library::game_profiles;
+use crate::backend::downloads::validator::LOCAL_INDEX_FILE;
+use crate::backend::library::game_profiles::{self, EndpointList, GameProfile, Install};
 use crate::backend::library::launch::local_game_version_at;
 use crate::backend::system::fs_util::{manifest_key, md5_hex, safe_join, same_version};
 use crate::backend::system::{host, http};
@@ -31,9 +32,11 @@ const API_TIMEOUT: Duration = Duration::from_secs(30);
 
 const PAIR_KEY: u8 = 0xED;
 
+static LATEST_CACHE: http::TtlCache<String> = http::TtlCache::new(Duration::from_secs(60), 4);
+
 // Unscrambles a response body in place, two bytes at a time.
 fn deobfuscate(buf: &mut [u8]) {
-    for pair in buf.chunks_exact_mut(2) {
+    for pair in buf.as_chunks_mut::<2>().0 {
         let key = (pair[0] ^ pair[1]) ^ PAIR_KEY;
         pair[0] ^= key;
         pair[1] ^= key;
@@ -46,9 +49,7 @@ fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::new();
-    let read = flate2::read::GzDecoder::new(bytes)
-        .take(http::MAX_IN_MEMORY_RESPONSE + 1)
-        .read_to_end(&mut out);
+    let read = flate2::read::GzDecoder::new(bytes).take(http::MAX_IN_MEMORY_RESPONSE + 1).read_to_end(&mut out);
     if out.len() as u64 > http::MAX_IN_MEMORY_RESPONSE {
         return None;
     }
@@ -80,9 +81,7 @@ fn decode_payload(bytes: &[u8]) -> Result<Value, String> {
                 parse_json(&decoded)
             })
         })
-        .ok_or_else(|| {
-            "Bluepoch API returned a body that is not JSON in any known encoding.".to_string()
-        })
+        .ok_or_else(|| "Bluepoch API returned a body that is not JSON in any known encoding.".to_string())
 }
 
 pub struct ApiConfig {
@@ -96,42 +95,25 @@ pub struct ApiConfig {
     lang: String,
 }
 
-// Reads the API hosts and request settings from the profile, erroring when hosts or id are missing.
-pub fn api_config(profile: &Value) -> Result<ApiConfig, String> {
-    let hot_update = game_profiles::endpoint_list(profile, "bpHotUpdateUrls");
+// Reads the API hosts and request settings from the profile, erroring when it is not a Bluepoch game or has no hosts.
+pub fn api_config(profile: &GameProfile) -> Result<ApiConfig, String> {
+    let Install::Bluepoch(api) = profile.install else {
+        return Err(format!("{} has no Bluepoch API settings.", game_profiles::display_name(profile)));
+    };
+    let hot_update = game_profiles::endpoint_list(profile, EndpointList::BpHotUpdateUrls);
     if hot_update.is_empty() {
         return Err("profile is missing 'bpHotUpdateUrls' for the Bluepoch API".to_string());
     }
-    let game_id = profile
-        .get("bpGameId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or("profile is missing 'bpGameId' for the Bluepoch API")?
-        .to_string();
-
     Ok(ApiConfig {
         hot_update,
-        activity: game_profiles::endpoint_list(profile, "bpActivityUrls"),
-        game_id,
-        channel_id: setting(profile, "bpChannelId", Value::as_i64)?,
-        sub_channel_id: setting(profile, "bpSubChannelId", Value::as_str)?.to_string(),
-        os_type: setting(profile, "bpOsType", Value::as_i64)?,
-        env_type: setting(profile, "bpEnvType", Value::as_i64)?,
-        lang: setting(profile, "bpLang", Value::as_str)?.to_string(),
+        activity: game_profiles::endpoint_list(profile, EndpointList::BpActivityUrls),
+        game_id: api.game_id.to_string(),
+        channel_id: api.channel_id,
+        sub_channel_id: api.sub_channel_id.to_string(),
+        os_type: api.os_type,
+        env_type: api.env_type,
+        lang: api.lang.to_string(),
     })
-}
-
-// Reads a request setting from the profile, falling back to the built-in profile for the game.
-fn setting<'a, T>(
-    profile: &'a Value,
-    key: &str,
-    read: impl Fn(&'a Value) -> Option<T>,
-) -> Result<T, String> {
-    profile
-        .get(key)
-        .and_then(&read)
-        .or_else(|| crate::backend::library::game_profiles::known_profile("re1999")?.get(key).and_then(&read))
-        .ok_or_else(|| format!("profile is missing '{key}' for the Bluepoch API"))
 }
 
 impl ApiConfig {
@@ -140,12 +122,7 @@ impl ApiConfig {
         md5_hex(
             format!(
                 "{}_{}_{}_{}_{}_{}",
-                self.game_id,
-                self.os_type,
-                self.env_type,
-                self.channel_id,
-                self.sub_channel_id,
-                current_version
+                self.game_id, self.os_type, self.env_type, self.channel_id, self.sub_channel_id, current_version
             )
             .as_bytes(),
         )
@@ -243,10 +220,7 @@ async fn post(hosts: &[String], path: &str, body: &Value, lang: &str) -> Result<
 fn payload(response: &Value, what: &str) -> Result<Value, String> {
     let code = response.get("code").and_then(Value::as_i64).unwrap_or(-1);
     if code != 200 {
-        let msg = response
-            .get("msg")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown error");
+        let msg = response.get("msg").and_then(Value::as_str).unwrap_or("unknown error");
         return Err(format!("Bluepoch {what} returned code {code}: {msg}"));
     }
     response
@@ -256,18 +230,25 @@ fn payload(response: &Value, what: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("Bluepoch {what} response had no data"))
 }
 
-// Asks the update API for the latest game version.
-pub async fn latest_version(profile: &Value) -> Result<String, String> {
+// Asks the update API for the latest game version, reusing an answer under a minute old unless asked fresh.
+pub async fn latest_version(profile: &GameProfile, fresh: bool) -> Result<String, String> {
     let cfg = api_config(profile)?;
     let body = cfg.update_body("", None);
+    let key = format!("{}\n{}\n{body}", host_list_key(&cfg.hot_update), cfg.lang);
+    if let Some(latest) = LATEST_CACHE.get(&key).filter(|_| !fresh) {
+        return Ok(latest);
+    }
     let response = post(&cfg.hot_update, "/diff-update/version", &body, &cfg.lang).await?;
     let data = payload(&response, "diff-update/version")?;
 
-    data.get("latestVersion")
+    let latest = data
+        .get("latestVersion")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| "Bluepoch diff-update/version had no latestVersion".to_string())
+        .ok_or_else(|| "Bluepoch diff-update/version had no latestVersion".to_string())?;
+    LATEST_CACHE.set(&key, latest.clone());
+    Ok(latest)
 }
 
 pub struct Package {
@@ -285,21 +266,13 @@ fn parse_package(url: &str) -> Option<(Entry, u64)> {
     }
     let stem = name.strip_suffix(".7z").unwrap_or(name);
     let parts: Vec<&str> = stem.split('_').map(str::trim).collect();
-    let field = |key: &str| -> Option<&str> {
-        parts
-            .iter()
-            .position(|p| *p == key)
-            .and_then(|i| parts.get(i + 1))
-            .copied()
-    };
+    let field =
+        |key: &str| -> Option<&str> { parts.iter().position(|p| *p == key).and_then(|i| parts.get(i + 1)).copied() };
 
     let size: u64 = field("size")?.parse().ok()?;
-    let md5 = field("md5")?;
-    if md5.len() != 32 || !md5.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
+    let hash = Hash::md5(field("md5")?)?;
     let origin = field("origin").and_then(|v| v.parse().ok()).unwrap_or(0);
-    Some((Entry::new(name, size, Hash::parse(md5), url.replace(' ', "%20")), origin))
+    Some((Entry::new(name, size, hash, url.replace(' ', "%20")), origin))
 }
 
 // Builds the package from a reply's package URLs, or None when none can be read.
@@ -325,47 +298,27 @@ fn package_from(node: &Value, version: &str) -> Option<Package> {
         return None;
     }
 
-    if let Some(real) = node
-        .get("packageRealSize")
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-    {
+    if let Some(real) = node.get("packageRealSize").and_then(Value::as_u64).filter(|n| *n > 0) {
         install_bytes = real;
     }
 
-    Some(Package {
-        version: version.to_string(),
-        parts,
-        download_bytes,
-        install_bytes,
-    })
+    Some(Package { version: version.to_string(), parts, download_bytes, install_bytes })
 }
 
 // Asks for the update to the latest version, preferring the diff package and else the full one.
-pub async fn fetch_package(profile: &Value, current_version: &str) -> Result<Package, String> {
+pub async fn fetch_package(profile: &GameProfile, current_version: &str) -> Result<Package, String> {
     let cfg = api_config(profile)?;
-    let latest = latest_version(profile).await?;
+    let latest = latest_version(profile, false).await?;
 
     let body = cfg.update_body(current_version, Some(&latest));
     let response = post(&cfg.hot_update, "/diff-update/resource", &body, &cfg.lang).await?;
     let data = payload(&response, "diff-update/resource")?;
 
-    let target = data
-        .get("targetVersion")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&latest)
-        .to_string();
+    let target =
+        data.get("targetVersion").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&latest).to_string();
 
-    if let Some(delta) = data
-        .get("diffPackage")
-        .filter(|v| !v.is_null())
-        .and_then(|node| package_from(node, &target))
-    {
-        log::info!(
-            "Bluepoch: delta package for {current_version} -> {target} ({} parts).",
-            delta.parts.len()
-        );
+    if let Some(delta) = data.get("diffPackage").filter(|v| !v.is_null()).and_then(|node| package_from(node, &target)) {
+        log::info!("Bluepoch: delta package for {current_version} -> {target} ({} parts).", delta.parts.len());
         return Ok(delta);
     }
 
@@ -384,9 +337,7 @@ pub async fn fetch_package(profile: &Value, current_version: &str) -> Result<Pac
 
 // Returns the hot update's temporary staging folders inside the game's data folder.
 pub fn staging_dirs(install_path: &Path, executable_name: &str) -> Vec<PathBuf> {
-    let root = game_profiles::data_dir(install_path, executable_name)
-        .join("StreamingAssets")
-        .join("PersistentRoot");
+    let root = game_profiles::data_dir(install_path, executable_name).join("StreamingAssets").join("PersistentRoot");
     let Ok(entries) = std::fs::read_dir(&root) else {
         return Vec::new();
     };
@@ -411,11 +362,7 @@ pub fn record_version(_sealed: &peebify_transfer::Sealed, install_path: &Path, v
 }
 
 // Posts a news or activity request to the activity hosts and returns its data.
-pub(crate) async fn activity_post(
-    profile: &Value,
-    path: &str,
-    body: Value,
-) -> Result<Value, String> {
+pub(crate) async fn activity_post(profile: &GameProfile, path: &str, body: Value) -> Result<Value, String> {
     let cfg = api_config(profile)?;
     if cfg.activity.is_empty() {
         return Err("profile is missing 'bpActivityUrls'".to_string());
@@ -428,7 +375,7 @@ pub(crate) async fn activity_post(
 // The size of the game package.
 
 // Returns the install preview with the full package's version, sizes and archive count.
-pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
+pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
     let package = fetch_package(profile, "").await?;
     let parts = package.parts.len() as u64;
     Ok(package_preview(package.version.clone(), package.download_bytes, package.install_bytes, parts))
@@ -462,12 +409,16 @@ impl Publisher for Bluepoch {
     }
 
     // Returns the latest version the update API names.
-    fn latest<'a>(&'a self, profile: &'a Value, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async move { Ok(json!({ "version": latest_version(profile).await? })) })
+    fn latest<'a>(&'a self, profile: &'a GameProfile, fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { Ok(json!({ "version": latest_version(profile, fresh).await? })) })
     }
 
-    // Sizes the Arknights download and install for the preview.
-    fn preview<'a>(&'a self, profile: &'a Value, _quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+    // Sizes the game's download and install for the preview.
+    fn preview<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        _quality: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Preview, String>> {
         Box::pin(preview(profile))
     }
 
@@ -487,7 +438,12 @@ impl Publisher for Bluepoch {
     }
 
     // Hands repair to this game's own repair, which clears the update staging.
-    fn repair<'a>(&'a self, job: &'a Arc<JobCore>, dir: &'a Path, start_ms: i64) -> Option<BoxFuture<'a, Result<(), String>>> {
+    fn repair<'a>(
+        &'a self,
+        job: &'a Arc<JobCore>,
+        dir: &'a Path,
+        start_ms: i64,
+    ) -> Option<BoxFuture<'a, Result<(), String>>> {
         Some(Box::pin(repair(job, dir, start_ms)))
     }
 
@@ -518,13 +474,18 @@ impl Publisher for Bluepoch {
             let exe = game_profiles::executable_name(cx.profile).to_string();
             let process = game_profiles::client_process_name(cx.profile).to_string();
             let (from, to) = (before.version.clone(), manifest.version.clone());
-            let archives: Vec<PathBuf> =
-                manifest.containers.iter().flat_map(|c| &c.parts).filter_map(|part| safe_join(&dir, &part.path).ok()).collect();
+            let archives: Vec<PathBuf> = manifest
+                .containers
+                .iter()
+                .flat_map(|c| &c.parts)
+                .filter_map(|part| safe_join(&dir, &part.path).ok())
+                .collect();
             let unpacked = !archives.is_empty();
             let written =
                 if unpacked { crate::backend::downloads::extract::archive_members(&archives).await } else { None };
             host::spawn_blocking(move || {
-                let files = if unpacked { diff_leftovers(&dir, from.as_deref(), &to, written.as_ref()) } else { Vec::new() };
+                let files =
+                    if unpacked { diff_leftovers(&dir, from.as_deref(), &to, written.as_ref()) } else { Vec::new() };
                 let dirs = if game_running(&process) { Vec::new() } else { staging_leftovers(&dir, &exe) };
                 Leftovers { files, dirs, ..Leftovers::default() }
             })
@@ -533,9 +494,9 @@ impl Publisher for Bluepoch {
         })
     }
 
-    // Tells the engine to keep the local index of installed files for Arknights.
-    fn keeps_local_index(&self) -> bool {
-        true
+    // Tells the engine to keep the game's local index of installed files.
+    fn local_indexes(&self) -> &'static [&'static str] {
+        &[LOCAL_INDEX_FILE]
     }
 }
 
@@ -604,12 +565,19 @@ fn read_note(dir: &Path, name: &str) -> Option<(String, u64)> {
 }
 
 // Returns the files a diff from this version drops, with its two notes, keeping ones the diff wrote.
-pub(super) fn diff_leftovers(dir: &Path, from: Option<&str>, to: &str, written: Option<&HashSet<String>>) -> Vec<Leftover> {
+pub(super) fn diff_leftovers(
+    dir: &Path,
+    from: Option<&str>,
+    to: &str,
+    written: Option<&HashSet<String>>,
+) -> Vec<Leftover> {
     let (Some(from), Some((metadata, metadata_len))) = (from, read_note(dir, DIFF_METADATA)) else {
         return Vec::new();
     };
     if !parse_json(metadata.as_bytes()).is_some_and(|m| diff_moves(&m, from, to)) {
-        log::info!("Bluepoch: {DIFF_METADATA} in the game folder does not describe the update {from} -> {to}, so it is kept.");
+        log::info!(
+            "Bluepoch: {DIFF_METADATA} in the game folder does not describe the update {from} -> {to}, so it is kept."
+        );
         return Vec::new();
     }
     let mut files = vec![Leftover::sized(DIFF_METADATA, metadata_len)];
@@ -620,7 +588,10 @@ pub(super) fn diff_leftovers(dir: &Path, from: Option<&str>, to: &str, written: 
     match read_note(dir, DIFF_DELETIONS).and_then(|(text, len)| Some((deletions_from(&text)?, len))) {
         Some((deletions, len)) => {
             if deletions.refused > 0 {
-                log::warn!("Bluepoch: {} path(s) in {DIFF_DELETIONS} are not plain files inside the game folder and are kept.", deletions.refused);
+                log::warn!(
+                    "Bluepoch: {} path(s) in {DIFF_DELETIONS} are not plain files inside the game folder and are kept.",
+                    deletions.refused
+                );
             }
             let (shipped, dropped): (Vec<String>, Vec<String>) =
                 deletions.files.into_iter().partition(|path| written.contains(&manifest_key(path)));
@@ -680,11 +651,9 @@ async fn repair(job: &Arc<JobCore>, game_path: &Path, start_ms: i64) -> Result<(
 
     let root = game_path.to_path_buf();
     let exe_name = exe.to_string();
-    let cleared = host::spawn_blocking(move || clear_staging(&root, &exe_name))
-        .await
-        .unwrap_or(0);
+    let cleared = host::spawn_blocking(move || clear_staging(&root, &exe_name)).await.unwrap_or(0);
 
-    let duration = (chrono::Utc::now().timestamp_millis() - start_ms) as f64 / 1000.0;
+    let duration = (crate::backend::now_ms() - start_ms) as f64 / 1000.0;
     let message = if cleared > 0 {
         format!(
             "Cleared {cleared} leftover update folder{} in {duration:.1}s. Start {name} to download its update again.",
@@ -698,10 +667,7 @@ async fn repair(job: &Arc<JobCore>, game_path: &Path, start_ms: i64) -> Result<(
     log::info!("{name} repair: {message}");
 
     job.clear_update_cache();
-    job.publish(
-        Phase::Done,
-        json!({ "status": engine::status::COMPLETED, "message": message }),
-    );
+    job.publish(Phase::Done, json!({ "status": engine::status::COMPLETED, "message": message }));
     Ok(())
 }
 
@@ -735,25 +701,17 @@ mod tests {
     }
 
     #[test]
-    fn missing_request_parameters_come_from_the_built_in_profile() {
-        let bare = json!({ "bpHotUpdateUrls": ["https://a"], "bpGameId": "60001" });
-        let cfg = api_config(&bare).unwrap();
-        let builtin = crate::backend::library::game_profiles::profile("re1999");
-        assert_eq!(Some(cfg.channel_id), builtin["bpChannelId"].as_i64());
-        assert_eq!(Some(cfg.sub_channel_id.as_str()), builtin["bpSubChannelId"].as_str());
-        assert_eq!(Some(cfg.os_type), builtin["bpOsType"].as_i64());
-        assert_eq!(Some(cfg.env_type), builtin["bpEnvType"].as_i64());
-        assert_eq!(Some(cfg.lang.as_str()), builtin["bpLang"].as_str());
+    fn each_region_asks_the_api_with_its_own_ids() {
+        let global = api_config(crate::backend::library::game_profiles::profile("re1999")).unwrap();
+        assert_eq!(global.hot_update, ["https://hotupdate-hw.sl916.com", "https://hotupdate-bak-hw.sl916.com"]);
+        let ids = (global.game_id.as_str(), global.channel_id, global.sub_channel_id.as_str());
+        assert_eq!(ids, ("60001", 200, "6001"));
+        assert_eq!((global.os_type, global.env_type, global.lang.as_str()), (2, 4, "en"));
 
-        let custom = json!({
-            "bpHotUpdateUrls": ["https://a"],
-            "bpGameId": "60001",
-            "bpChannelId": 7,
-            "bpLang": "ja",
-        });
-        let cfg = api_config(&custom).unwrap();
-        assert_eq!(cfg.channel_id, 7);
-        assert_eq!(cfg.lang, "ja");
+        let japan = api_config(crate::backend::library::game_profiles::profile("re1999-jp")).unwrap();
+        assert_eq!((japan.game_id.as_str(), japan.channel_id, japan.sub_channel_id.as_str()), ("70001", 300, "6002"));
+        assert_eq!((japan.os_type, japan.env_type, japan.lang.as_str()), (2, 4, "en"), "the rest is the global game's");
+        assert!(api_config(crate::backend::library::game_profiles::profile("wuwa")).is_err());
     }
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {
@@ -857,7 +815,10 @@ mod tests {
         let dir = diff_folder("bp-diff", "3.8.0", "3.9.0");
         dir.write("reverse1999_Data/metadata.json", b"{}");
         let named: Vec<(String, Option<u64>)> =
-            diff_leftovers(dir.path(), Some("3.8.0"), "3.9.0", Some(&HashSet::new())).into_iter().map(|f| (f.path.to_string(), f.size)).collect();
+            diff_leftovers(dir.path(), Some("3.8.0"), "3.9.0", Some(&HashSet::new()))
+                .into_iter()
+                .map(|f| (f.path.to_string(), f.size))
+                .collect();
         let meta_len = std::fs::metadata(dir.path().join(DIFF_METADATA)).unwrap().len();
         let del_len = std::fs::metadata(dir.path().join(DIFF_DELETIONS)).unwrap().len();
         assert_eq!(
@@ -869,21 +830,36 @@ mod tests {
             ]
         );
 
-        assert!(diff_leftovers(dir.path(), Some("3.7.0"), "3.9.0", Some(&HashSet::new())).is_empty(), "a note from another update stays");
-        assert!(diff_leftovers(dir.path(), Some("3.9.0"), "3.9.0", Some(&HashSet::new())).is_empty(), "a reinstall of the same version is no diff");
-        assert!(diff_leftovers(dir.path(), None, "3.9.0", Some(&HashSet::new())).is_empty(), "an unknown installed version is no diff");
+        assert!(
+            diff_leftovers(dir.path(), Some("3.7.0"), "3.9.0", Some(&HashSet::new())).is_empty(),
+            "a note from another update stays"
+        );
+        assert!(
+            diff_leftovers(dir.path(), Some("3.9.0"), "3.9.0", Some(&HashSet::new())).is_empty(),
+            "a reinstall of the same version is no diff"
+        );
+        assert!(
+            diff_leftovers(dir.path(), None, "3.9.0", Some(&HashSet::new())).is_empty(),
+            "an unknown installed version is no diff"
+        );
 
         let nested = crate::backend::system::fs_util::TempDir::new("bp-nested");
         nested.write("reverse1999_Data/metadata.json", b"{}");
         nested.write("reverse1999_Data/deletions.json", b"[\"x.dat\"]");
-        assert!(diff_leftovers(nested.path(), Some("3.8.0"), "3.9.0", Some(&HashSet::new())).is_empty(), "only the root holds the diff's notes");
+        assert!(
+            diff_leftovers(nested.path(), Some("3.8.0"), "3.9.0", Some(&HashSet::new())).is_empty(),
+            "only the root holds the diff's notes"
+        );
     }
 
     #[test]
     fn an_unreadable_deletion_list_keeps_itself_and_its_files() {
         let dir = diff_folder("bp-broken", "3.8.0", "3.9.0");
         dir.write(DIFF_DELETIONS, b"{ broken");
-        let named: Vec<String> = diff_leftovers(dir.path(), Some("3.8.0"), "3.9.0", Some(&HashSet::new())).into_iter().map(|f| f.path.to_string()).collect();
+        let named: Vec<String> = diff_leftovers(dir.path(), Some("3.8.0"), "3.9.0", Some(&HashSet::new()))
+            .into_iter()
+            .map(|f| f.path.to_string())
+            .collect();
         assert_eq!(named, [DIFF_METADATA]);
     }
 

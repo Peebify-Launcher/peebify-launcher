@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 
 use windows_numerics::Matrix3x2;
 
-use crate::Rect;
 use crate::event::{Access, Cursor, Event, Focus, Hit, Input, States};
 use crate::flush::Canvas;
 use crate::look::{BoxLook, Clip, Content, Style, PLAIN};
 use crate::motion::{self, Timed};
 use crate::spring::{Driven, Motion};
+use crate::Rect;
 
 const NO_INPUT: Input = Input {
     hit: Hit::Children,
@@ -126,6 +126,7 @@ pub(crate) struct Repeat {
     pub to: f32,
     pub timed: Timed,
     pub alternate: bool,
+    pub delay: Duration,
     pub serial: u32,
     pub begun: bool,
     pub parked: bool,
@@ -149,6 +150,7 @@ pub(crate) struct Node {
     pub watched: bool,
     pub dirty: Dirty,
     pub opacity: Driven,
+    layout_opacity: Option<f32>,
     pub lift: Driven,
     pub moved: Vec<(Property, Driven)>,
     pub hover: Driven,
@@ -158,6 +160,7 @@ pub(crate) struct Node {
     pub repeats: Vec<Repeat>,
     pub run: u32,
     pub hide: bool,
+    pub preparing: bool,
     pub veiled: bool,
     pub made: bool,
     pub spot: Option<(i32, i32)>,
@@ -229,7 +232,10 @@ impl Node {
     fn put(&mut self, property: Property, value: f32) {
         *self.driven(property) = Driven::new(value);
         match property {
-            Property::Opacity => self.faded = None,
+            Property::Opacity => {
+                self.faded = None;
+                self.layout_opacity = None;
+            }
             Property::OffsetY => self.spot = None,
             _ => {}
         }
@@ -258,6 +264,9 @@ impl Node {
             if now {
                 self.put(property, value);
             } else {
+                if property == Property::Opacity {
+                    self.layout_opacity = None;
+                }
                 kept.push((property, value));
             }
         }
@@ -273,9 +282,11 @@ impl Node {
         let Some(repeat) = self.repeats.iter_mut().find(|repeat| repeat.serial == serial) else {
             return;
         };
+        let delay = if !repeat.begun || repeat.parked { repeat.delay } else { Duration::ZERO };
         repeat.begun = true;
+        repeat.parked = false;
         let (to, motion) = (vec![(repeat.property, repeat.to)], Motion::Timed(repeat.timed));
-        self.ask(Asked { to, motion, delay: Duration::ZERO, repeat: Some(serial) }, false);
+        self.ask(Asked { to, motion, delay, repeat: Some(serial) }, false);
     }
 
     // Starts a repeat's next leg, swapping ends when it alternates or jumping back to its start.
@@ -551,7 +562,13 @@ impl Scene {
 
     // Sets a node's layout style, also marking its children when it starts or stops being plain.
     pub fn set_style(&mut self, id: NodeId, style: Style) {
-        let crossed = self.node(id).is_some_and(|node| (node.style == PLAIN) != (style == PLAIN));
+        let Some(node) = self.node(id) else {
+            return;
+        };
+        if node.style == style {
+            return;
+        }
+        let crossed = (node.style == PLAIN) != (style == PLAIN);
         self.mark(id, Dirty::LAYOUT, |node| node.style = style);
         if crossed {
             for child in self.children(id).to_vec() {
@@ -562,6 +579,9 @@ impl Scene {
 
     // Sets how a node takes pointer and keyboard input.
     pub fn set_input(&mut self, id: NodeId, input: Input) {
+        if self.node(id).is_some_and(|node| node.input == input) {
+            return;
+        }
         self.mark(id, Dirty::PAINT | Dirty::ACCESS, |node| node.input = input);
     }
 
@@ -572,6 +592,9 @@ impl Scene {
 
     // Sets how a node clips what it holds.
     pub fn set_clip(&mut self, id: NodeId, clip: Clip) {
+        if self.node(id).is_some_and(|node| node.clip == clip) {
+            return;
+        }
         self.mark(id, Dirty::CLIP, |node| node.clip = clip);
     }
 
@@ -582,6 +605,9 @@ impl Scene {
 
     // Sets what a node tells screen readers.
     pub fn set_access(&mut self, id: NodeId, access: Access) {
+        if self.node(id).is_some_and(|node| node.access.as_ref() == Some(&access)) {
+            return;
+        }
         self.mark(id, Dirty::ACCESS, |node| node.access = Some(access));
     }
 
@@ -593,6 +619,27 @@ impl Scene {
     // Stores the rectangle layout gave a node.
     pub(crate) fn set_laid(&mut self, id: NodeId, rect: Rect) {
         self.mark(id, Dirty::PAINT, |node| node.laid = Some(rect));
+    }
+
+    // Saves the opacity target once while layout hides a node.
+    pub(crate) fn conceal_for_layout(&mut self, id: NodeId) {
+        let Some(node) = found(&mut self.slots, id) else {
+            return;
+        };
+        if node.layout_opacity.is_none() {
+            let kept = node.bound(Property::Opacity);
+            node.forget(Property::Opacity);
+            node.put(Property::Opacity, 0.0);
+            node.layout_opacity = Some(kept);
+            self.touch();
+        }
+    }
+
+    // Restores opacity only if the view has not set a new value or requested a new fade.
+    pub(crate) fn restore_for_layout(&mut self, id: NodeId) {
+        if let Some(kept) = self.node(id).and_then(|node| node.layout_opacity) {
+            self.set(id, Property::Opacity, kept);
+        }
     }
 
     // Stores a node's unrounded rectangle, drawing a text again when its place moves by a fraction.
@@ -614,12 +661,20 @@ impl Scene {
 
     // Turns on or off reporting a node's size changes to its view.
     pub fn watch_size(&mut self, id: NodeId, on: bool) {
+        if self.node(id).is_some_and(|node| node.watched == on) {
+            return;
+        }
         self.mark(id, Dirty::LAYOUT, |node| node.watched = on);
     }
 
     // Keeps a node hidden until its picture has been drawn, or stops doing so.
     pub fn hide_until_drawn(&mut self, id: NodeId, on: bool) {
         self.mark(id, Dirty::PAINT, |node| node.hide = on);
+    }
+
+    // Holds the first reveal until the subtree is laid out and painted, leaving later updates visible.
+    pub fn prepare_reveal(&mut self, id: NodeId) {
+        self.mark(id, Dirty::PAINT, |node| node.preparing = true);
     }
 
     // Takes the given marks off a node once a flush step has handled them.
@@ -668,7 +723,20 @@ impl Scene {
 
     // Starts a property moving between two values over and over on a timed curve.
     pub fn repeat(&mut self, id: NodeId, property: Property, from: f32, to: f32, timed: Timed, alternate: bool) {
-        let repeat = Repeat { property, from, to, timed, alternate, serial: 0, begun: false, parked: false };
+        self.repeat_after(id, property, (from, to), timed, alternate, Duration::ZERO);
+    }
+
+    // Staggers the first leg on start and resume without inserting a wait at every turn.
+    pub fn repeat_after(
+        &mut self,
+        id: NodeId,
+        property: Property,
+        (from, to): (f32, f32),
+        timed: Timed,
+        alternate: bool,
+        delay: Duration,
+    ) {
+        let repeat = Repeat { property, from, to, timed, alternate, delay, serial: 0, begun: false, parked: false };
         self.start_repeat(id, repeat, motion::reduced());
     }
 
@@ -716,9 +784,6 @@ impl Scene {
             let parked: Vec<u32> =
                 node.repeats.iter_mut().filter(|repeat| repeat.parked).map(|repeat| repeat.serial).collect();
             for serial in parked {
-                if let Some(repeat) = node.repeats.iter_mut().find(|repeat| repeat.serial == serial) {
-                    repeat.parked = false;
-                }
                 node.turn(serial);
             }
         }
@@ -756,8 +821,18 @@ impl Scene {
             return true;
         };
         let current = node.drawn.is_some() && node.drawn == self.generation.map(|number| (number, self.scale));
-        let own = !node.content.takes_ink() || (current && !node.spoiled);
+        let own = !node.content.painted() || (current && !node.spoiled);
         own && node.children.iter().all(|child| self.ready(child.index))
+    }
+
+    // Waits for placement, borders and surface draws, allowing a failed surface to fall back after its attempt.
+    pub(crate) fn prepared(&self, index: u32) -> bool {
+        let Some(node) = self.at(index) else {
+            return true;
+        };
+        let placed = node.shaped && node.dressed && node.spot.is_some();
+        let painted = !node.content.painted() || self.generation.is_some_and(|n| node.drawn == Some((n, self.scale)));
+        placed && painted && node.children.iter().all(|child| self.prepared(child.index))
     }
 
     // Returns a node's interaction state with its disabled flag taken from its input.
@@ -860,7 +935,7 @@ impl Scene {
 }
 
 // Returns a node's own transform from its box, origin, resting scale, turn and offsets.
-fn local(node: &Node) -> Matrix3x2 {
+pub(crate) fn local(node: &Node) -> Matrix3x2 {
     let rect = node.laid.unwrap_or(node.rect);
     let scale = node.rest(Property::Scale);
     let (wide, tall) = (scale * node.rest(Property::ScaleX), scale * node.rest(Property::ScaleY));
@@ -875,11 +950,11 @@ fn local(node: &Node) -> Matrix3x2 {
 
 #[cfg(test)]
 mod tests {
-    use crate::Curve;
     use crate::event::Role;
     use crate::flush::tests::{scene, words};
     use crate::look::{Corners, Position};
     use crate::spring::Spring;
+    use crate::Curve;
 
     use super::*;
 
@@ -894,7 +969,9 @@ mod tests {
         Rect { x, y, w, h }
     }
 
-    fn waiting(scene: &Scene, id: NodeId) -> Vec<(Vec<(Property, f32)>, Duration, Option<u32>)> {
+    type PendingTween = (Vec<(Property, f32)>, Duration, Option<u32>);
+
+    fn waiting(scene: &Scene, id: NodeId) -> Vec<PendingTween> {
         scene.node(id).unwrap().asked.iter().map(|asked| (asked.to.clone(), asked.delay, asked.repeat)).collect()
     }
 
@@ -965,9 +1042,10 @@ mod tests {
         let (mut scene, _) = scene();
         let node = scene.add(scene.root(), Content::Group);
         let hovered = NodeState { hovered: true, ..NodeState::default() };
-        let cases: [(&dyn Fn(&mut Scene), Dirty); 11] = [
+        type DirtyCase<'a> = (&'a dyn Fn(&mut Scene), Dirty);
+        let cases: [DirtyCase<'_>; 11] = [
             (&|scene| scene.set_rect(node, at(1.0, 2.0, 3.0, 4.0)), Dirty::LAYOUT | Dirty::PAINT),
-            (&|scene| scene.set_style(node, Style::default()), Dirty::LAYOUT),
+            (&|scene| scene.set_style(node, Style { position: Position::Relative, ..Style::default() }), Dirty::LAYOUT),
             (&|scene| scene.set_input(node, Input { hit: Hit::Box, ..Input::default() }), Dirty::PAINT | Dirty::ACCESS),
             (&|scene| scene.set_states(node, States { press_scale: Some(0.97), ..States::default() }), Dirty::PAINT),
             (&|scene| scene.set_clip(node, Clip::Rounded(Corners::all(9.0))), Dirty::CLIP),
@@ -995,6 +1073,33 @@ mod tests {
         assert_eq!(scene.laid(node), None);
         assert_eq!(scene.value(node, Property::Scale, Instant::now()), 0.97);
         assert_eq!(scene.value(node, Property::ScaleX, Instant::now()), 1.0);
+    }
+
+    #[test]
+    fn setting_an_unchanged_value_marks_nothing_and_asks_for_no_flush() {
+        let (mut scene, _) = scene();
+        let node = scene.add(scene.root(), Content::Group);
+        let child = scene.add(node, Content::Group);
+        let style = Style { position: Position::Relative, ..Style::default() };
+        let input = Input { hit: Hit::Box, ..Input::default() };
+        scene.set_style(node, style.clone());
+        scene.set_input(node, input);
+        scene.set_clip(node, Clip::Rounded(Corners::all(4.0)));
+        scene.set_access(node, Access::new(Role::Button, "Play"));
+        scene.watch_size(node, true);
+        scene.clear_dirty(node, Dirty::ALL);
+        scene.clear_dirty(child, Dirty::ALL);
+        scene.settled();
+        let before = scene.changes();
+        scene.set_style(node, style);
+        scene.set_input(node, input);
+        scene.set_clip(node, Clip::Rounded(Corners::all(4.0)));
+        scene.set_access(node, Access::new(Role::Button, "Play"));
+        scene.watch_size(node, true);
+        assert_eq!((scene.changes(), scene.touched()), (before, false));
+        assert_eq!((scene.dirty(node), scene.dirty(child)), (Dirty::default(), Dirty::default()));
+        scene.set_style(node, Style::default());
+        assert_eq!((scene.dirty(node), scene.dirty(child)), (Dirty::LAYOUT, Dirty::LAYOUT));
     }
 
     #[test]
@@ -1037,7 +1142,9 @@ mod tests {
         let (mut scene, _) = scene();
         let dot = scene.add(scene.root(), Content::Group);
         let (property, timed, alternate) = (Property::Opacity, EASE, true);
-        let pulse = Repeat { property, from: 1.0, to: 0.3, timed, alternate, serial: 0, begun: false, parked: false };
+        let delay = Duration::ZERO;
+        let pulse =
+            Repeat { property, from: 1.0, to: 0.3, timed, alternate, delay, serial: 0, begun: false, parked: false };
         scene.start_repeat(dot, pulse, false);
         let serial = scene.legs;
         assert_eq!(waiting(&scene, dot), [(vec![(Property::Opacity, 0.3)], Duration::ZERO, Some(serial))]);

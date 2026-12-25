@@ -173,7 +173,8 @@ unsafe fn module_range(module: HMODULE) -> Option<Range<usize>> {
         return None;
     }
     let mut info: MODULEINFO = core::mem::zeroed();
-    let read = K32GetModuleInformation(GetCurrentProcess(), module, &mut info, core::mem::size_of::<MODULEINFO>() as u32);
+    let read =
+        K32GetModuleInformation(GetCurrentProcess(), module, &mut info, core::mem::size_of::<MODULEINFO>() as u32);
     let start = info.lpBaseOfDll as usize;
     (read != 0 && start != 0 && info.SizeOfImage > 0).then(|| start..start.saturating_add(info.SizeOfImage as usize))
 }
@@ -196,7 +197,9 @@ pub unsafe fn start(runtime: HMODULE, tables: &[*mut usize], originals: &[usize]
         return;
     }
     if STATE.compare_exchange(UNSET, ON, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-        writer::log(&format!("pipelines created again are handed back from up to {MAX_KEPT} kept ones (NVIDIA 621 or later)"));
+        writer::log(&format!(
+            "pipelines created again are handed back from up to {MAX_KEPT} kept ones (NVIDIA 621 or later)"
+        ));
     }
 }
 
@@ -321,8 +324,8 @@ fn word_at(data: &[u8], at: usize) -> usize {
 fn pointer_spans(kind: u32) -> &'static [Range<usize>] {
     match kind {
         sub::STREAM_OUTPUT => &[0..8, 16..24],
-        sub::INPUT_LAYOUT => &[0..8],
-        sub::VIEW_INSTANCING => &[8..16],
+        sub::INPUT_LAYOUT => std::slice::from_ref(&(0..8)),
+        sub::VIEW_INSTANCING => std::slice::from_ref(&(8..16)),
         _ => &[],
     }
 }
@@ -379,7 +382,13 @@ pub unsafe fn device_for(this: *mut c_void, riid: *const GUID, out: *mut *mut c_
 }
 
 // Hands back the kept pipeline for the key when nobody else holds it and the device is still alive.
-pub unsafe fn claim(this: *mut c_void, device: usize, key: &Key, riid: *const GUID, out: *mut *mut c_void) -> Option<i32> {
+pub unsafe fn claim(
+    this: *mut c_void,
+    device: usize,
+    key: &Key,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> Option<i32> {
     let (pinned, free, dropped) = {
         let mut store = store();
         let dropped = store.switch(device);
@@ -489,7 +498,12 @@ fn private_data(object: *mut c_void, guid: *const GUID) {
 }
 
 // Checks private data set on a pipeline, then passes the call to the original method.
-unsafe extern "system" fn set_private<const T: usize>(this: *mut c_void, guid: *const GUID, size: u32, data: *const c_void) -> i32 {
+unsafe extern "system" fn set_private<const T: usize>(
+    this: *mut c_void,
+    guid: *const GUID,
+    size: u32,
+    data: *const c_void,
+) -> i32 {
     private_data(this, guid);
     match PRIVATE[T][0].load(Ordering::Acquire) {
         0 => E_FAIL,
@@ -498,7 +512,11 @@ unsafe extern "system" fn set_private<const T: usize>(this: *mut c_void, guid: *
 }
 
 // Checks a private interface set on a pipeline, then passes the call to the original method.
-unsafe extern "system" fn set_interface<const T: usize>(this: *mut c_void, guid: *const GUID, data: *const c_void) -> i32 {
+unsafe extern "system" fn set_interface<const T: usize>(
+    this: *mut c_void,
+    guid: *const GUID,
+    data: *const c_void,
+) -> i32 {
     private_data(this, guid);
     match PRIVATE[T][1].load(Ordering::Acquire) {
         0 => E_FAIL,
@@ -578,7 +596,11 @@ mod tests {
         };
         let base = build(0x1000, 0, &[(blob.as_ptr() as usize, 64)]);
         assert!(base.is_some());
-        assert_eq!(build(0x2000, 0, &[(blob.as_ptr() as usize, 64)]), base, "shaders and pointers are keyed by the record");
+        assert_eq!(
+            build(0x2000, 0, &[(blob.as_ptr() as usize, 64)]),
+            base,
+            "shaders and pointers are keyed by the record"
+        );
         assert_ne!(build(0x1000, 1, &[(blob.as_ptr() as usize, 64)]), base, "the rasterized stream");
         assert_ne!(build(0x1000, 0, &[(other.as_ptr() as usize, 64)]), base, "the CachedPSO blob");
         let twice = build(0x1000, 0, &[(other.as_ptr() as usize, 64), (blob.as_ptr() as usize, 64)]);
@@ -609,7 +631,8 @@ mod tests {
         let mut compute: ComputeDesc = unsafe { core::mem::zeroed() };
         compute.cached.length = 9;
         assert_eq!(unsafe { compute_extra((&compute as *const ComputeDesc).cast()) }, None);
-        let record = Record::Compute12(d3d12::ComputePso { root_signature: NONE, shader: key(1), node_mask: 0, flags: 0 });
+        let record =
+            Record::Compute12(d3d12::ComputePso { root_signature: NONE, shader: key(1), node_mask: 0, flags: 0 });
         assert_ne!(key_of(1, &record, &[]), key_of(2, &record, &[]), "the device");
         assert_ne!(key_of(1, &record, &[]), key_of(1, &record, &[0]));
     }
@@ -634,7 +657,12 @@ mod tests {
         (*(this as *const Fake)).count.fetch_sub(1, Ordering::AcqRel) - 1
     }
 
-    unsafe extern "system" fn fake_private(_this: *mut c_void, _guid: *const GUID, _size: u32, _data: *const c_void) -> i32 {
+    unsafe extern "system" fn fake_private(
+        _this: *mut c_void,
+        _guid: *const GUID,
+        _size: u32,
+        _data: *const c_void,
+    ) -> i32 {
         0
     }
 

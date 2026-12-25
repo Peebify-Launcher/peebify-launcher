@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::backend::library::game_profiles;
 use crate::backend::system::host::App;
+use crate::playtime::{GameStat, OlderSessions, PillStats, PlaytimeDashboard, PlaytimeData, SessionEntry};
 
 pub(crate) const MAX_SESSIONS: usize = 1000;
 const MIN_SESSION_MS: i64 = 30_000;
@@ -26,28 +27,18 @@ fn counts_as_session(duration_ms: i64) -> bool {
 
 // Returns today's local date as a day key.
 fn current_date_key() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
+    jiff::ZonedDateTime::now().date().to_string()
 }
 
 // Returns the local date the given number of days ago as a day key.
 fn days_ago_key(days: i64) -> String {
-    let today = chrono::Local::now().date_naive();
-    today
-        .checked_sub_days(chrono::Days::new(days.max(0) as u64))
-        .unwrap_or(today)
-        .format("%Y-%m-%d")
-        .to_string()
+    let today = jiff::ZonedDateTime::now().date();
+    jiff::Span::new().try_days(days.max(0)).and_then(|span| today.checked_sub(span)).unwrap_or(today).to_string()
 }
 
 // Returns the local date of a timestamp as a day key, or nothing when it has no local time.
 pub(super) fn local_day_key(ms: i64) -> Option<String> {
-    use chrono::TimeZone;
-    match chrono::Local.timestamp_millis_opt(ms) {
-        chrono::LocalResult::Single(dt) | chrono::LocalResult::Ambiguous(dt, _) => {
-            Some(dt.format("%Y-%m-%d").to_string())
-        }
-        chrono::LocalResult::None => None,
-    }
+    crate::backend::local_time(ms).map(|dt| dt.date().to_string())
 }
 
 pub(super) struct ProcessIdentity {
@@ -55,7 +46,9 @@ pub(super) struct ProcessIdentity {
     pub(super) created_ms: i64,
 }
 
+#[derive(Clone)]
 pub(super) struct ActiveSession {
+    finished: bool,
     pub(super) start_ms: i64,
     pub(super) game_id: String,
     pub(super) proc_name: String,
@@ -75,6 +68,7 @@ impl ActiveSession {
             proc_name,
             pid: None,
             created_ms: None,
+            finished: false,
             active_ms: 0,
             last_tick_ms: start_ms,
             days: BTreeMap::new(),
@@ -87,21 +81,22 @@ impl ActiveSession {
         by_name: Option<u32>,
         identify: impl Fn(u32) -> Option<ProcessIdentity>,
     ) -> Option<u32> {
+        if self.finished {
+            return None;
+        }
         let same_image = |id: &ProcessIdentity| id.image.eq_ignore_ascii_case(&self.proc_name);
         let ran_then = |id: &ProcessIdentity| id.created_ms <= self.last_tick_ms;
         match (self.pid, self.created_ms) {
-            (Some(pid), Some(created_ms)) => identify(pid)
-                .filter(|id| same_image(id) && id.created_ms == created_ms)
-                .map(|_| pid),
+            (Some(pid), Some(created_ms)) => {
+                identify(pid).filter(|id| same_image(id) && id.created_ms == created_ms).map(|_| pid)
+            }
             (Some(pid), None) => match identify(pid) {
                 Some(id) => (same_image(&id) && ran_then(&id)).then_some(pid),
                 None => (by_name == Some(pid)).then_some(pid),
             },
             (None, _) => {
                 let pid = by_name?;
-                identify(pid)
-                    .filter(|id| same_image(id) && ran_then(id))
-                    .map(|_| pid)
+                identify(pid).filter(|id| same_image(id) && ran_then(id)).map(|_| pid)
             }
         }
     }
@@ -119,7 +114,7 @@ impl ActiveSession {
 
     // Adds the time up to now to the session.
     fn advance_to_now(&mut self) {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::backend::now_ms();
         let day = local_day_key(now_ms).unwrap_or_else(current_date_key);
         self.advance(now_ms, &day);
     }
@@ -134,6 +129,9 @@ impl ActiveSession {
             "lastSeenMs": self.last_tick_ms,
             "days": self.days,
         });
+        if self.finished {
+            value["finished"] = json!(true);
+        }
         if let Some(pid) = self.pid {
             value["pid"] = json!(pid);
         }
@@ -153,33 +151,16 @@ impl ActiveSession {
         let days = v
             .get("days")
             .and_then(Value::as_object)
-            .map(|map| {
-                map.iter()
-                    .filter_map(|(day, ms)| Some((day.clone(), ms.as_i64()?.max(0))))
-                    .collect()
-            })
+            .map(|map| map.iter().filter_map(|(day, ms)| Some((day.clone(), ms.as_i64()?.max(0)))).collect())
             .unwrap_or_default();
         Some(Self {
             start_ms,
-            proc_name: v
-                .get("procName")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            pid: v
-                .get("pid")
-                .and_then(Value::as_u64)
-                .and_then(|pid| u32::try_from(pid).ok())
-                .filter(|pid| *pid != 0),
-            created_ms: v
-                .get("createdMs")
-                .and_then(Value::as_i64)
-                .filter(|ms| *ms > 0),
+            proc_name: v.get("procName").and_then(Value::as_str).unwrap_or_default().to_string(),
+            pid: v.get("pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid != 0),
+            created_ms: v.get("createdMs").and_then(Value::as_i64).filter(|ms| *ms > 0),
+            finished: v["finished"] == true,
             active_ms: v.get("activeMs").and_then(Value::as_i64).unwrap_or(0).max(0),
-            last_tick_ms: v
-                .get("lastSeenMs")
-                .and_then(Value::as_i64)
-                .unwrap_or(start_ms),
+            last_tick_ms: v.get("lastSeenMs").and_then(Value::as_i64).unwrap_or(start_ms),
             days,
             game_id,
         })
@@ -187,31 +168,16 @@ impl ActiveSession {
 }
 
 // Adds a finished session to a game's playtime totals and history, or nothing when it is already there.
-fn record_session(
-    playtime: &mut serde_json::Map<String, Value>,
-    session: &ActiveSession,
-    end_ms: i64,
-) -> Option<f64> {
+fn record_session(playtime: &mut serde_json::Map<String, Value>, session: &ActiveSession, end_ms: i64) -> Option<f64> {
     let num = |v: Option<&Value>| v.and_then(Value::as_f64).unwrap_or(0.0);
     let duration_ms = session.active_ms.max(0);
-    let mut sessions = playtime
-        .get("sessions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if sessions
-        .iter()
-        .any(|s| s.get("startTime").and_then(Value::as_i64) == Some(session.start_ms))
-    {
+    let mut sessions = playtime.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+    if sessions.iter().any(|s| s.get("startTime").and_then(Value::as_i64) == Some(session.start_ms)) {
         return None;
     }
 
     let new_total = num(playtime.get("totalPlaytime")) + duration_ms as f64;
-    let mut daily = playtime
-        .get("dailyPlaytime")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let mut daily = playtime.get("dailyPlaytime").and_then(Value::as_object).cloned().unwrap_or_default();
     for (day, ms) in session.days.iter().filter(|(_, ms)| **ms > 0) {
         let day_total = num(daily.get(day)) + *ms as f64;
         daily.insert(day.clone(), json!(day_total));
@@ -235,10 +201,7 @@ fn record_session(
 
     playtime.insert("totalPlaytime".to_string(), json!(new_total));
     playtime.insert("dailyPlaytime".to_string(), Value::Object(daily));
-    playtime.insert(
-        "mostRecentSession".to_string(),
-        json!({ "startTime": session.start_ms, "duration": duration_ms }),
-    );
+    playtime.insert("mostRecentSession".to_string(), json!({ "startTime": session.start_ms, "duration": duration_ms }));
     playtime.insert("sessionCount".to_string(), json!(new_session_count));
     playtime.insert("sessions".to_string(), Value::Array(sessions));
     Some(new_total)
@@ -252,10 +215,31 @@ struct LiveSession {
     days: BTreeMap<String, i64>,
 }
 
+#[derive(Default)]
+struct Recovery {
+    restoring: Vec<ActiveSession>,
+    pending: Vec<ActiveSession>,
+}
+
+impl Recovery {
+    // Keeps the other games recoverable while their processes are still being identified.
+    fn resolved(&mut self, session: &ActiveSession) {
+        self.restoring.retain(|s| s.game_id != session.game_id || s.start_ms != session.start_ms);
+    }
+
+    // Marks a finished session so a restart can retry the write without resuming its clock.
+    fn finish(&mut self, mut session: ActiveSession) {
+        if counts_as_session(session.active_ms) {
+            session.finished = true;
+            self.pending.push(session);
+        }
+    }
+}
+
 pub struct PlaytimeTracker {
     sessions: Mutex<HashMap<String, ActiveSession>>,
     store: Option<PathBuf>,
-    store_lock: Mutex<()>,
+    recovery: Mutex<Recovery>,
     last_checkpoint_ms: AtomicI64,
 }
 
@@ -264,21 +248,19 @@ impl PlaytimeTracker {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
-            store: crate::backend::user_data_dir_before_setup()
-                .map(|dir| dir.join(OPEN_SESSIONS_FILE)),
-            store_lock: Mutex::new(()),
+            store: crate::backend::system::host::user_data_dir().map(|dir| dir.join(OPEN_SESSIONS_FILE)),
+            recovery: Mutex::default(),
             last_checkpoint_ms: AtomicI64::new(0),
         }
     }
 
     // Opens a session for a game that has just started and saves a checkpoint.
     pub fn start_tracking(&self, game_id: &str, proc_name: &str) {
-        let start_ms = chrono::Utc::now().timestamp_millis();
+        let start_ms = crate::backend::now_ms();
         log::info!("Playtime tracking started for {game_id}");
-        self.sessions.lock().insert(
-            game_id.to_string(),
-            ActiveSession::new(game_id.to_string(), proc_name.to_string(), start_ms),
-        );
+        self.sessions
+            .lock()
+            .insert(game_id.to_string(), ActiveSession::new(game_id.to_string(), proc_name.to_string(), start_ms));
         self.checkpoint();
     }
 
@@ -300,7 +282,7 @@ impl PlaytimeTracker {
 
     // Counts time for every open session except the held ones and checkpoints once a minute.
     pub fn tick_holding(&self, held: &[String]) {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::backend::now_ms();
         {
             let mut sessions = self.sessions.lock();
             if sessions.is_empty() {
@@ -320,23 +302,17 @@ impl PlaytimeTracker {
     }
 
     // Ends a game's session at the given time and saves it, giving back its active time.
-    pub fn stop_tracking_at(
-        &self,
-        app: &App,
-        game_id: &str,
-        ended_ms: i64,
-    ) -> Option<i64> {
+    pub fn stop_tracking_at(&self, app: &App, game_id: &str, ended_ms: i64) -> Option<i64> {
+        let mut recovery = self.recovery.lock();
         let mut session = self.sessions.lock().remove(game_id)?;
-        let end_ms = ended_ms.min(chrono::Utc::now().timestamp_millis());
+        let end_ms = ended_ms.min(crate::backend::now_ms());
         let day = local_day_key(end_ms).unwrap_or_else(current_date_key);
         session.advance(end_ms, &day);
-        log::info!(
-            "Playtime session ended ({game_id}). Active duration: {}s",
-            session.active_ms / 1000
-        );
-        Self::save_session_data(app, &session, end_ms);
-        self.checkpoint();
-        Some(session.active_ms)
+        log::info!("Playtime session ended ({game_id}). Active duration: {}s", session.active_ms / 1000);
+        let duration = session.active_ms;
+        recovery.finish(session);
+        self.commit_finished(app, &mut recovery);
+        Some(duration)
     }
 
     // Returns copies of the open sessions long enough to count, for the playtime page.
@@ -357,21 +333,12 @@ impl PlaytimeTracker {
 
     // Ends and saves every open session, used when the launcher exits.
     pub fn flush_all(&self, app: &App) {
-        let drained: Vec<ActiveSession> = self.sessions.lock().drain().map(|(_, s)| s).collect();
-        if drained.is_empty() {
-            return;
-        }
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        for mut session in drained {
+        let mut recovery = self.recovery.lock();
+        for (_, mut session) in self.sessions.lock().drain() {
             session.advance_to_now();
-            log::info!(
-                "Playtime session for {} saved on exit. Active duration: {}s",
-                session.game_id,
-                session.active_ms / 1000
-            );
-            Self::save_session_data(app, &session, now_ms);
+            recovery.finish(session);
         }
-        self.checkpoint();
+        self.commit_finished(app, &mut recovery);
     }
 
     // Reads the sessions the last run left open, or none when there is no checkpoint file.
@@ -379,7 +346,7 @@ impl PlaytimeTracker {
         let Some(path) = self.store.as_ref() else {
             return Vec::new();
         };
-        let _guard = self.store_lock.lock();
+        let mut recovery = self.recovery.lock();
         let raw = match std::fs::read(path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -388,117 +355,103 @@ impl PlaytimeTracker {
                 return Vec::new();
             }
         };
-        serde_json::from_slice::<Value>(&raw)
+        recovery.restoring = serde_json::from_slice::<Value>(&raw)
             .ok()
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default()
             .iter()
             .filter_map(ActiveSession::from_json)
-            .collect()
+            .collect();
+        recovery.restoring.clone()
     }
 
     // Takes over a session left by the last run whose game is still running.
     pub(super) fn adopt(&self, mut session: ActiveSession) {
-        session.last_tick_ms = chrono::Utc::now().timestamp_millis();
+        let mut recovery = self.recovery.lock();
+        recovery.resolved(&session);
+        session.last_tick_ms = crate::backend::now_ms();
         log::info!(
             "Playtime session for {} resumed after a restart ({}s so far)",
             session.game_id,
             session.active_ms / 1000
         );
-        self.sessions
-            .lock()
-            .entry(session.game_id.clone())
-            .or_insert(session);
+        self.sessions.lock().entry(session.game_id.clone()).or_insert(session);
     }
 
-    // Saves a session left by the last run, ending it at its last checkpoint.
-    pub(super) fn close_leftover(&self, app: &App, session: &ActiveSession) {
-        log::info!(
-            "Playtime session for {} was left open by the last run. Closing it at its last checkpoint ({}s).",
-            session.game_id,
-            session.active_ms / 1000
-        );
-        Self::save_session_data(app, session, session.last_tick_ms);
+    // Moves a session that cannot resume into the batch awaiting a durable commit.
+    pub(super) fn close_leftover(&self, session: ActiveSession) {
+        let mut recovery = self.recovery.lock();
+        recovery.resolved(&session);
+        recovery.finish(session);
     }
 
-    // Writes the open sessions to the checkpoint file, removing it when none are open.
+    // Persists all closed sessions in one transaction after startup recovery or at shutdown.
+    pub(crate) fn retry_finished(&self, app: &App) {
+        self.commit_finished(app, &mut self.recovery.lock());
+    }
+
+    // Retains each closed session until the config replacement has succeeded, including across restarts.
+    fn commit_finished(&self, app: &App, recovery: &mut Recovery) {
+        self.write_checkpoint(recovery);
+        if recovery.pending.is_empty() {
+            return;
+        }
+        let result = app.backend().config.commit(|data| {
+            for session in &recovery.pending {
+                let slot = &mut data["games"][&session.game_id]["playtime"];
+                if !slot.is_object() {
+                    *slot = json!({});
+                }
+                let playtime = slot.as_object_mut().ok_or("Cannot save playtime")?;
+                record_session(playtime, session, session.last_tick_ms);
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                recovery.pending.clear();
+                self.write_checkpoint(recovery);
+            }
+            Err(e) => log::warn!("Could not commit playtime, keeping sessions for retry: {e}"),
+        }
+    }
+
+    // Serializes snapshot collection with publication so older snapshots cannot overwrite newer ones.
     pub fn checkpoint(&self) {
+        self.write_checkpoint(&self.recovery.lock());
+    }
+
+    // Includes unprocessed startup records and finished sessions alongside running ones.
+    fn write_checkpoint(&self, recovery: &Recovery) {
         let Some(path) = self.store.as_ref() else {
             return;
         };
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        self.last_checkpoint_ms.store(now_ms, Ordering::SeqCst);
-        let open: Vec<Value> = self
+        self.last_checkpoint_ms.store(crate::backend::now_ms(), Ordering::SeqCst);
+        let rows: Vec<Value> = self
             .sessions
             .lock()
             .values()
+            .chain(&recovery.restoring)
+            .chain(&recovery.pending)
             .map(ActiveSession::to_json)
             .collect();
-        let _guard = self.store_lock.lock();
-        if open.is_empty() {
+        if rows.is_empty() {
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => log::warn!("Could not clear open playtime sessions: {e}"),
             }
-            return;
+        } else if let Err(e) =
+            crate::backend::system::fs_util::write_atomic(path, Value::Array(rows).to_string().as_bytes())
+        {
+            log::warn!("Could not save playtime checkpoint: {e}");
         }
-        let tmp = path.with_extension("json.tmp");
-        let written = std::fs::write(&tmp, Value::Array(open).to_string())
-            .map_err(|e| e.to_string())
-            .and_then(|()| crate::backend::system::fs_util::finalize_replace(&tmp, path));
-        if let Err(e) = written {
-            log::warn!("Could not save open playtime sessions: {e}");
-        }
-    }
-
-    // Adds a finished session to the game's saved playtime, skipping short or already recorded ones.
-    fn save_session_data(app: &App, session: &ActiveSession, end_ms: i64) {
-        let config = app.backend().config.clone();
-        let game_id = &session.game_id;
-        if !counts_as_session(session.active_ms) {
-            log::info!(
-                "Playtime session for {game_id} not recorded: {}s is under the {}s minimum.",
-                session.active_ms / 1000,
-                MIN_SESSION_MS / 1000
-            );
-            return;
-        }
-
-        let mut new_total = None;
-        config.update(&format!("games.{game_id}.playtime"), |prev| {
-            let mut playtime = prev.as_object().cloned().unwrap_or_default();
-            new_total = record_session(&mut playtime, session, end_ms);
-            if new_total.is_none() {
-                return false;
-            }
-            *prev = Value::Object(playtime);
-            true
-        });
-        let Some(new_total) = new_total else {
-            log::info!(
-                "Playtime session for {game_id} started at {} is already recorded.",
-                session.start_ms
-            );
-            return;
-        };
-        config.flush();
-        log::info!(
-            "Saved session ({game_id}). New total playtime: {} minutes.",
-            (new_total / 1000.0 / 60.0).round()
-        );
     }
 }
 
 // Formats a timestamp as UTC ISO text, or nothing when it is out of range.
 fn iso_utc(ms: i64) -> Option<String> {
-    use chrono::TimeZone;
-    match chrono::Utc.timestamp_millis_opt(ms) {
-        chrono::LocalResult::Single(dt) => {
-            Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-        }
-        _ => None,
-    }
+    jiff::Timestamp::from_millisecond(ms).ok().map(|dt| format!("{dt:.3}"))
 }
 
 struct GameTotals {
@@ -514,10 +467,7 @@ fn is_recorded(games_cfg: &Value, game_id: &str, start: i64) -> bool {
         .and_then(|g| g.get("playtime"))
         .and_then(|p| p.get("sessions"))
         .and_then(Value::as_array)
-        .is_some_and(|rows| {
-            rows.iter()
-                .any(|s| s.get("startTime").and_then(Value::as_i64) == Some(start))
-        })
+        .is_some_and(|rows| rows.iter().any(|s| s.get("startTime").and_then(Value::as_i64) == Some(start)))
 }
 
 // Returns a session's end time, using its start and length when the saved end is missing or wrong.
@@ -534,38 +484,23 @@ fn session_end(row: &Value, start: i64, duration_ms: f64) -> i64 {
 fn collect(
     games_cfg: &Value,
     live: &[LiveSession],
-) -> (
-    HashMap<String, GameTotals>,
-    HashMap<String, HashMap<String, f64>>,
-) {
+) -> (HashMap<String, GameTotals>, HashMap<String, HashMap<String, f64>>) {
     let mut games: HashMap<String, GameTotals> = HashMap::new();
     let mut daily: HashMap<String, HashMap<String, f64>> = HashMap::new();
 
-    let mut ids: Vec<&str> = games_cfg
-        .as_object()
-        .map(|map| map.keys().map(String::as_str).collect())
-        .unwrap_or_default();
+    let mut ids: Vec<&str> =
+        games_cfg.as_object().map(|map| map.keys().map(String::as_str).collect()).unwrap_or_default();
     for session in live {
         if !ids.contains(&session.game_id.as_str()) {
             ids.push(&session.game_id);
         }
     }
     for id in ids {
-        let pt = games_cfg
-            .get(id)
-            .and_then(|g| g.get("playtime"))
-            .unwrap_or(&Value::Null);
+        let pt = games_cfg.get(id).and_then(|g| g.get("playtime")).unwrap_or(&Value::Null);
         let open: Vec<&LiveSession> = live.iter().filter(|s| s.game_id == id).collect();
-        let total = pt
-            .get("totalPlaytime")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
+        let total = pt.get("totalPlaytime").and_then(Value::as_f64).unwrap_or(0.0)
             + open.iter().map(|s| s.active_ms as f64).sum::<f64>();
-        let sessions = pt
-            .get("sessionCount")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            + open.len() as f64;
+        let sessions = pt.get("sessionCount").and_then(Value::as_f64).unwrap_or(0.0) + open.len() as f64;
         let last = pt.get("mostRecentSession").and_then(|s| {
             let start = s.get("startTime").and_then(Value::as_i64)?;
             let duration = s.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
@@ -573,11 +508,7 @@ fn collect(
         });
         games.insert(
             id.to_string(),
-            GameTotals {
-                total_minutes: (total / 60000.0).round(),
-                sessions,
-                last_played_ms: last,
-            },
+            GameTotals { total_minutes: (total / 60000.0).round(), sessions, last_played_ms: last },
         );
         let mut day_ms: HashMap<&str, f64> = HashMap::new();
         if let Some(day_map) = pt.get("dailyPlaytime").and_then(|v| v.as_object()) {
@@ -591,10 +522,7 @@ fn collect(
             }
         }
         for (date, ms) in day_ms {
-            daily
-                .entry(date.to_string())
-                .or_default()
-                .insert(id.to_string(), (ms / 60000.0).round());
+            daily.entry(date.to_string()).or_default().insert(id.to_string(), (ms / 60000.0).round());
         }
     }
 
@@ -611,19 +539,12 @@ struct SessionRow {
 }
 
 // Lists all sessions newest first, with running ones added, and each game's longest session.
-fn session_rows(
-    games_cfg: &Value,
-    live: &[LiveSession],
-) -> (HashMap<String, f64>, Vec<SessionRow>) {
+fn session_rows(games_cfg: &Value, live: &[LiveSession]) -> (HashMap<String, f64>, Vec<SessionRow>) {
     let mut rows: Vec<SessionRow> = Vec::new();
     let mut local_keys: HashSet<(String, i64)> = HashSet::new();
     if let Some(map) = games_cfg.as_object() {
         for (id, g) in map {
-            let Some(arr) = g
-                .get("playtime")
-                .and_then(|p| p.get("sessions"))
-                .and_then(Value::as_array)
-            else {
+            let Some(arr) = g.get("playtime").and_then(|p| p.get("sessions")).and_then(Value::as_array) else {
                 continue;
             };
             for s in arr {
@@ -671,26 +592,21 @@ fn session_rows(
 }
 
 // Turns a session row into the form the playtime page shows.
-fn session_json(row: &SessionRow) -> Value {
-    let mut value = json!({
-        "gameId": row.game_id,
-        "start": row.start,
-        "end": row.end,
-        "minutes": (row.minutes * 10.0).round() / 10.0,
-        "local": row.local,
-    });
-    if row.live {
-        value["live"] = json!(true);
+fn session_entry(row: &SessionRow) -> SessionEntry {
+    SessionEntry {
+        game_id: row.game_id.clone(),
+        start: row.start as f64,
+        end: Some(row.end as f64),
+        minutes: (row.minutes * 10.0).round() / 10.0,
+        local: row.local,
+        live: row.live,
     }
-    value
 }
 
 // Returns when each game was last played, from its totals and its session rows.
 fn last_played(rows: &[SessionRow], games: &HashMap<String, GameTotals>) -> HashMap<String, i64> {
-    let mut out: HashMap<String, i64> = games
-        .iter()
-        .filter_map(|(id, g)| Some((id.clone(), g.last_played_ms?)))
-        .collect();
+    let mut out: HashMap<String, i64> =
+        games.iter().filter_map(|(id, g)| Some((id.clone(), g.last_played_ms?))).collect();
     for row in rows {
         let at = out.entry(row.game_id.clone()).or_insert(row.end);
         *at = (*at).max(row.end);
@@ -698,27 +614,24 @@ fn last_played(rows: &[SessionRow], games: &HashMap<String, GameTotals>) -> Hash
     out
 }
 
-// Returns up to the limit of sessions that started before the given time, and whether more remain.
+// Keeps all sessions at the boundary together so a timestamp cursor never skips a tied row.
 fn session_page(rows: &[SessionRow], before: i64, limit: usize) -> (&[SessionRow], bool) {
     let rest = &rows[rows.partition_point(|row| row.start >= before)..];
-    let n = limit.min(rest.len());
+    let mut n = limit.min(rest.len());
+    if n > 0 && n < rest.len() {
+        let boundary = rest[n - 1].start;
+        n += rest[n..].partition_point(|row| row.start == boundary);
+    }
     (&rest[..n], rest.len() > n)
 }
 
 // Answers the playtime page's request for an older page of session history.
-pub(in crate::backend) async fn get_playtime_sessions(app: &App, args: &[Value]) -> Result<Value, String> {
-    let before = args
-        .first()
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
-        .map_or(i64::MAX, |v| v as i64);
+pub(crate) fn get_playtime_sessions(app: &App, before: f64) -> OlderSessions {
+    let before = if before.is_finite() { before as i64 } else { i64::MAX };
     let config = app.backend().config.clone();
     let (_, rows) = session_rows(&config.get("games"), &[]);
     let (page, has_more) = session_page(&rows, before, RECENT_SESSIONS);
-    Ok(crate::backend::ok_with(json!({
-        "sessions": page.iter().map(session_json).collect::<Vec<_>>(),
-        "hasMore": has_more,
-    })))
+    OlderSessions { sessions: page.iter().map(session_entry).collect(), has_more }
 }
 
 // Removes a session from a game's playtime and takes its time off the totals, or nothing when not found.
@@ -735,10 +648,7 @@ fn remove_session(playtime: &mut serde_json::Map<String, Value>, start: i64) -> 
         .map(|s| json!({ "startTime": s.get("startTime"), "duration": s.get("duration") }));
 
     let duration = num(removed.get("duration")).max(0.0);
-    let end = removed
-        .get("endTime")
-        .and_then(Value::as_i64)
-        .unwrap_or(start + duration as i64);
+    let end = removed.get("endTime").and_then(Value::as_i64).unwrap_or(start + duration as i64);
 
     let total = (num(playtime.get("totalPlaytime")) - duration).max(0.0);
     playtime.insert("totalPlaytime".to_string(), json!(total));
@@ -746,16 +656,10 @@ fn remove_session(playtime: &mut serde_json::Map<String, Value>, start: i64) -> 
     playtime.insert("sessionCount".to_string(), json!(count));
 
     let slices: Vec<(String, f64)> = match removed.get("days").and_then(Value::as_object) {
-        Some(days) => days
-            .iter()
-            .map(|(day, ms)| (day.clone(), ms.as_f64().unwrap_or(0.0).max(0.0)))
-            .collect(),
+        Some(days) => days.iter().map(|(day, ms)| (day.clone(), ms.as_f64().unwrap_or(0.0).max(0.0))).collect(),
         None => local_day_key(end).map(|day| (day, duration)).into_iter().collect(),
     };
-    if let Some(daily) = playtime
-        .get_mut("dailyPlaytime")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(daily) = playtime.get_mut("dailyPlaytime").and_then(Value::as_object_mut) {
         for (day, slice) in slices {
             if let Some(ms) = daily.get(&day).and_then(Value::as_f64) {
                 let left = (ms - slice).max(0.0);
@@ -768,10 +672,7 @@ fn remove_session(playtime: &mut serde_json::Map<String, Value>, start: i64) -> 
         }
     }
 
-    let recent_was_removed = playtime
-        .get("mostRecentSession")
-        .and_then(start_of)
-        .is_some_and(|at| at == start);
+    let recent_was_removed = playtime.get("mostRecentSession").and_then(start_of).is_some_and(|at| at == start);
     if recent_was_removed {
         match latest {
             Some(latest) => {
@@ -787,41 +688,28 @@ fn remove_session(playtime: &mut serde_json::Map<String, Value>, start: i64) -> 
 }
 
 // Deletes a session recorded on this PC, refusing one it cannot find.
-pub(in crate::backend) async fn delete_session(app: &App, args: &[Value]) -> Result<Value, String> {
-    let game_id = crate::backend::arg_str(args, 0).unwrap_or_default().to_string();
-    let start = args
-        .get(1)
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
-        .map_or(0, |v| v as i64);
+pub(crate) async fn delete_session(app: &App, game_id: String, start: f64) -> Result<(), String> {
+    let start = if start.is_finite() { start as i64 } else { 0 };
     if game_id.is_empty() || game_id.contains('.') || start <= 0 {
-        return Ok(crate::backend::err_response("That session could not be found."));
+        return Err("That session could not be found.".to_string());
     }
     let state = app.backend();
     let config = state.config.clone();
-    let key = format!("games.{game_id}.playtime");
-    let mut removed = None;
-    config.update(&key, |playtime| {
-        removed = playtime
+    let removed_ms = config.commit(|data| {
+        let duration = data["games"][&game_id]["playtime"]
             .as_object_mut()
-            .and_then(|playtime| remove_session(playtime, start));
-        removed.is_some()
-    });
-    let Some(removed_ms) = removed else {
-        return Ok(crate::backend::err_response(
-            "That session could not be found. Only sessions recorded on this PC can be removed.",
-        ));
-    };
-    config.flush();
-    log::info!(
-        "Removed playtime session ({game_id}) started at {start}, {}s long.",
-        (removed_ms / 1000.0).round()
-    );
-    Ok(crate::backend::ok_response())
+            .and_then(|playtime| remove_session(playtime, start))
+            .ok_or_else(|| {
+                "That session could not be found. Only sessions recorded on this PC can be removed.".to_string()
+            })?;
+        Ok(duration)
+    })?;
+    log::info!("Removed playtime session ({game_id}) started at {start}, {}s long.", (removed_ms / 1000.0).round());
+    Ok(())
 }
 
 // Builds the playtime page's totals, daily minutes and recent sessions, including running games.
-pub(in crate::backend) async fn get_playtime_data(app: &App) -> Result<Value, String> {
+pub(crate) fn get_playtime_data(app: &App) -> PlaytimeData {
     let state = app.backend();
     let config = state.config.clone();
     let games_cfg = config.get("games");
@@ -837,68 +725,40 @@ pub(in crate::backend) async fn get_playtime_data(app: &App) -> Result<Value, St
     let last = last_played(&rows, &games);
     let last_iso = |id: &str| last.get(id).copied().and_then(iso_utc);
 
-    let mut pill = serde_json::Map::new();
+    let mut pill = HashMap::new();
     let mut ids: Vec<&str> = game_profiles::GAME_IDS.to_vec();
     for id in games.keys() {
         if !ids.contains(&id.as_str()) {
             ids.push(id);
         }
     }
-    for id in &ids {
-        let g = games.get(*id);
-        pill.insert(
-            id.to_string(),
-            json!({
-                "allTimeMinutes": g.map_or(0.0, |g| g.total_minutes),
-                "sessions": g.map_or(0.0, |g| g.sessions),
-                "lastPlayed": last_iso(id),
-            }),
-        );
+    let mut game_list = Vec::with_capacity(ids.len());
+    for id in ids {
+        let g = games.get(id);
+        let minutes = g.map_or(0.0, |g| g.total_minutes);
+        let sessions = g.map_or(0.0, |g| g.sessions);
+        pill.insert(id.to_owned(), PillStats { all_time_minutes: minutes, sessions, last_played: last_iso(id) });
+        game_list.push(GameStat {
+            id: id.to_owned(),
+            minutes,
+            sessions: sessions.trunc(),
+            longest_session_minutes: longest.get(id).map_or(0.0, |l| (l * 10.0).round() / 10.0),
+        });
     }
-
-    let sessions_total = rows.len();
-    let recent_sessions: Vec<Value> = rows.iter().take(RECENT_SESSIONS).map(session_json).collect();
-
-    let game_list: Vec<Value> = ids
-        .iter()
-        .map(|id| {
-            let g = games.get(*id);
-            let ls = longest.get(*id);
-            json!({
-                "id": id,
-                "minutes": g.map_or(0.0, |g| g.total_minutes),
-                "sessions": g.map_or(0.0, |g| g.sessions) as i64,
-                "longestSessionMinutes": ls.map_or(0.0, |l| (l * 10.0).round() / 10.0),
-            })
-        })
-        .collect();
-
+    let (recent, sessions_truncated) = session_page(&rows, i64::MAX, RECENT_SESSIONS);
     let cutoff = days_ago_key(372);
-    let mut daily_out = serde_json::Map::new();
-    for (date, per_game) in &daily {
-        if date.as_str() < cutoff.as_str() {
-            continue;
-        }
-        let mut m = serde_json::Map::new();
-        for (gid, min) in per_game {
-            if *min > 0.0 {
-                m.insert(gid.clone(), json!(min));
-            }
-        }
-        if !m.is_empty() {
-            daily_out.insert(date.clone(), Value::Object(m));
-        }
-    }
-
-    Ok(crate::backend::ok_with(json!({
-        "pill": pill,
-        "dashboard": {
-            "games": game_list,
-            "daily": Value::Object(daily_out),
-            "recentSessions": recent_sessions,
-            "sessionsTruncated": sessions_total > RECENT_SESSIONS,
-        },
-    })))
+    let mut daily = daily;
+    daily.retain(|date, per_game| {
+        per_game.retain(|_, min| *min > 0.0);
+        date >= &cutoff && !per_game.is_empty()
+    });
+    let dashboard = PlaytimeDashboard {
+        games: game_list,
+        daily,
+        recent_sessions: recent.iter().map(session_entry).collect(),
+        sessions_truncated,
+    };
+    PlaytimeData { pill, dashboard }
 }
 
 // ------------ Tests ------------
@@ -1062,8 +922,8 @@ mod tests {
         let (_, rows) = session_rows(&games, &open);
         let open_row = rows.iter().find(|r| r.game_id == "wuwa" && r.live).unwrap();
         assert!(!open_row.local, "an open session cannot be removed");
-        assert_eq!(session_json(open_row)["live"], json!(true));
-        assert!(session_json(&rows[rows.len() - 1]).get("live").is_none());
+        assert!(session_entry(open_row).live);
+        assert!(!session_entry(&rows[rows.len() - 1]).live);
     }
 
     #[test]
@@ -1080,7 +940,7 @@ mod tests {
         let last = last_played(&rows, &totals);
         assert_eq!(last["wuwa"], 50_000_000, "the end, not the start");
         assert_eq!(last["zzz"], 2_060_000, "no rows left, so the saved marker");
-        assert_eq!(session_json(&rows[0])["end"], json!(50_000_000));
+        assert_eq!(session_entry(&rows[0]).end, Some(50_000_000.0));
     }
 
     #[test]
@@ -1092,6 +952,77 @@ mod tests {
         let (_, rows) = session_rows(&games, &open);
         assert_eq!(rows.len(), 1);
         assert!(rows[0].local);
+    }
+
+    #[test]
+    fn a_page_includes_all_ties_and_moves_past_them_once() {
+        let mut all = rows(&[500, 400, 400, 200]);
+        all[2].game_id = "zzz".into();
+        let (page, more) = session_page(&all, i64::MAX, 2);
+        assert_eq!(page.len(), 3);
+        assert!(more);
+        let (page, more) = session_page(&all, page.last().unwrap().start, 2);
+        assert_eq!(page[0].start, 200);
+        assert!(!more);
+        let tied = rows(&[400; RECENT_SESSIONS + 1]);
+        let (page, more) = session_page(&tied, i64::MAX, RECENT_SESSIONS);
+        assert_eq!(page.len(), tied.len());
+        assert!(!more);
+    }
+
+    #[test]
+    fn a_failed_close_survives_restart_and_is_committed_exactly_once() {
+        use crate::backend::system::{
+            config::{LauncherConfig, CONFIG_FILE},
+            fs_util::TempDir,
+        };
+        let dir = TempDir::new("playtime-recovery");
+        let path = dir.path().join(OPEN_SESSIONS_FILE);
+        let start = || {
+            let config = LauncherConfig::load(dir.path());
+            let app = App::new();
+            app.set_backend(crate::backend::BackendState::assemble(&app, dir.path().to_owned(), config));
+            let tracker = PlaytimeTracker { store: Some(path.clone()), ..PlaytimeTracker::new() };
+            (app, tracker)
+        };
+        let (app, tracker) = start();
+        let now = crate::backend::now_ms();
+        let mut session = open_session(now - 90000);
+        session.advance(now - 60000, "2026-12-19");
+        session.advance(now - 30000, "2026-12-19");
+        tracker.sessions.lock().insert("wuwa".into(), session);
+        tracker.checkpoint();
+        let blocked = dir.path().join(format!("{CONFIG_FILE}.tmp"));
+        std::fs::create_dir(&blocked).unwrap();
+        assert_eq!(tracker.stop_tracking_at(&app, "wuwa", now), Some(90000));
+        tracker.flush_all(&app);
+        let retry = std::fs::read(&path).unwrap();
+        assert_eq!(app.backend().config.get("games.wuwa.playtime.sessionCount"), json!(0));
+        std::fs::remove_dir(&blocked).unwrap();
+        for _ in 0..2 {
+            std::fs::write(&path, &retry).unwrap();
+            let (app, tracker) = start();
+            let mut records = tracker.take_leftovers();
+            assert_eq!(records.len(), 1);
+            let session = records.pop().unwrap();
+            assert!(session.finished);
+            assert_eq!(session.resumable_pid(Some(1), |_| unreachable!()), None);
+            tracker.close_leftover(session);
+            tracker.checkpoint();
+            tracker.retry_finished(&app);
+            assert!(!path.exists());
+        }
+        let (app, tracker) = start();
+        assert!(tracker.take_leftovers().is_empty());
+        let report = get_playtime_data(&app);
+        assert_eq!(report.pill["wuwa"].all_time_minutes, 2.0);
+        let recent = &report.dashboard.recent_sessions;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].minutes, 1.5);
+        assert_eq!(&get_playtime_sessions(&app, now as f64).sessions, recent);
+        assert!(get_playtime_sessions(&app, recent[0].start).sessions.is_empty());
+        assert_eq!(app.backend().config.get("games.wuwa.playtime.totalPlaytime").as_f64(), Some(90000.0));
+        assert_eq!(app.backend().config.get("games.wuwa.playtime.sessionCount").as_f64(), Some(1.0));
     }
 
     fn open_session(start: i64) -> ActiveSession {
@@ -1180,10 +1111,7 @@ mod tests {
     }
 
     fn running(image: &str, created_ms: i64) -> Option<ProcessIdentity> {
-        Some(ProcessIdentity {
-            image: image.to_string(),
-            created_ms,
-        })
+        Some(ProcessIdentity { image: image.to_string(), created_ms })
     }
 
     #[test]
@@ -1216,15 +1144,9 @@ mod tests {
 
     #[test]
     fn day_keys_step_back_by_calendar_day() {
-        let today = chrono::Local::now().date_naive();
-        assert_eq!(days_ago_key(0), today.format("%Y-%m-%d").to_string());
-        assert_eq!(
-            days_ago_key(1),
-            today.pred_opt().unwrap().format("%Y-%m-%d").to_string()
-        );
-        assert_eq!(
-            days_ago_key(372),
-            (today - chrono::Days::new(372)).format("%Y-%m-%d").to_string()
-        );
+        let today = jiff::ZonedDateTime::now().date();
+        assert_eq!(days_ago_key(0), today.to_string());
+        assert_eq!(days_ago_key(1), today.yesterday().unwrap().to_string());
+        assert_eq!(days_ago_key(372), (today - jiff::Span::new().days(372)).to_string());
     }
 }

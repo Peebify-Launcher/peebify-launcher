@@ -25,8 +25,6 @@ pub mod settings;
 pub mod settings_games;
 pub mod shader_data;
 pub mod shaders;
-#[cfg(debug_assertions)]
-pub mod snapshot;
 pub mod store;
 pub mod text;
 pub mod widgets;
@@ -44,7 +42,7 @@ use peebify_ui::{clipboard, pacer, Color, Px};
 use serde_json::Value;
 
 use crate::backend::overlay::windows::DRAWER_LABEL;
-use crate::backend::system::host::App;
+use crate::backend::system::host::{App, TypedEvent};
 use crate::backend::system::window as native_window;
 use crate::views::assets::Phase;
 
@@ -62,21 +60,25 @@ pub(crate) fn host() -> Option<&'static App> {
 }
 
 // ------------ Start ------------
-// The backend handle for every call, the crash dialog, and one subscription that hands each backend event to the UI
-// thread. The main window opens once the backend has placed it (`open_main`).
+// The backend handle for every call, the crash dialog, and the subscriptions that hand each backend event, JSON or
+// typed, to the UI thread. The main window opens once the backend has placed it (`open_main`).
 
-// Keeps the backend handle, installs the crash dialog and forwards backend events to the UI thread.
+// Keeps the backend handle, installs the crash dialog and forwards the backend events the views route to the UI thread.
 pub(crate) fn start(host: &App) {
     ipc::set_app(host);
     let _ = HOST.set(host.clone());
     install_crash_dialog();
     host.subscribe(|event| {
-        if !for_views(event.window) {
+        if !for_views(event.window) || events::route_of(event.name).is_none() {
             return;
         }
         let name = event.name.to_string();
         let payload = event.payload.clone();
         crate::backend::system::host::post(move |ui| self::event(ui, &name, payload));
+    });
+    host.subscribe_typed(|event| {
+        let event = event.clone();
+        crate::backend::system::host::post(move |ui| typed_event(ui, event));
     });
 }
 
@@ -92,6 +94,15 @@ pub fn event(ui: &mut Ui, name: &str, payload: Value) {
         return;
     };
     app::heard(ui, window, |cx, screens| events::route(cx, screens, name, &payload));
+}
+
+// Routes a typed backend event to the views of the main window, or the drawer when no main window is open.
+fn typed_event(ui: &mut Ui, event: TypedEvent) {
+    let windows = ui.slot::<app::Windows>();
+    let Some(window) = windows.main.or(windows.drawer) else {
+        return;
+    };
+    app::heard(ui, window, |cx, screens| events::route_typed(cx, screens, event));
 }
 
 // Returns the main window, or nothing while it is not open.
@@ -151,7 +162,7 @@ fn on(ui: &mut Ui, window: WindowId, event: WindowEvent) {
             screens.event(cx, &peebify_ui::event::Event::Frame(now));
         }),
         WindowEvent::Activated(on) => {
-            native_window::activated();
+            native_window::wake_cover_watch();
             app::with(ui, window, |cx, screens| screens.activated(cx, on));
         }
         WindowEvent::Maximized(maximized) => {
@@ -160,6 +171,11 @@ fn on(ui: &mut Ui, window: WindowId, event: WindowEvent) {
         WindowEvent::Moved => {
             if let Some(app) = host() {
                 native_window::moved(app);
+            }
+        }
+        WindowEvent::Restore => {
+            if let Some(app) = host() {
+                native_window::restore_asked(app);
             }
         }
         WindowEvent::Close => {
@@ -193,6 +209,7 @@ pub(crate) fn returning(ui: &mut Ui, held: bool, show: Box<dyn FnOnce()>) {
 pub(crate) fn rest(ui: &mut Ui) {
     if let Some(main) = main_window(ui) {
         app::with(ui, main, |cx, screens| screens.rest(cx));
+        window::hold_restore(ui, main);
     }
     peebify_ui::image::drop_spares(ui);
     assets::forget(ui);
@@ -233,11 +250,8 @@ fn crash_dialog() {
         match shown {
             MessageDialogResult::Custom(choice) if choice == logs => {
                 if let Some(app) = host() {
-                    let _ = crate::backend::system::host::runtime().block_on(crate::backend::dispatch(
-                        app,
-                        "open-logs-folder",
-                        &[],
-                    ));
+                    let opened = crate::backend::system::config::open_logs_folder(app);
+                    let _ = crate::backend::system::host::runtime().block_on(opened);
                 }
             }
             MessageDialogResult::Custom(choice) if choice == restart => {
@@ -315,7 +329,6 @@ pub const GLASS_BORDER: Color = white(0.1);
 pub const GLASS_STRONG: Color = rgba(18, 18, 22, 0.72);
 pub const RAIL: Color = rgba(14, 14, 18, 0.7);
 pub const TOOLTIP: Color = rgba(20, 20, 26, 0.95);
-pub const SETUP: Color = rgba(10, 10, 13, 0.86);
 pub const BACKDROP: Color = black(0.55);
 pub const VEIL: Color = rgba(10, 10, 13, 0.9);
 pub const ACCENT_A: Color = white(1.0);
@@ -326,19 +339,14 @@ pub const DANGER_SOFT: Color = rgba(252, 165, 165, 1.0);
 pub const WARNING: Color = rgba(252, 211, 77, 1.0);
 pub const RED: Color = rgba(239, 68, 68, 1.0);
 pub const RED_500: Color = rgba(251, 44, 54, 1.0);
-pub const RED_400: Color = rgba(255, 100, 103, 1.0);
 pub const RED_300: Color = rgba(255, 162, 162, 1.0);
-pub const RED_100: Color = rgba(255, 226, 226, 1.0);
 pub const EMERALD_300: Color = rgba(94, 233, 181, 1.0);
 pub const EMERALD_400: Color = rgba(0, 212, 146, 1.0);
-pub const AMBER_200: Color = rgba(254, 230, 133, 1.0);
 pub const AMBER_300: Color = rgba(255, 210, 48, 1.0);
 pub const AMBER_400: Color = rgba(255, 185, 0, 1.0);
-pub const YELLOW_400: Color = rgba(253, 199, 0, 1.0);
 pub const ROSE_400: Color = rgba(255, 99, 126, 1.0);
 pub const BLUE_300: Color = rgba(142, 197, 255, 1.0);
 pub const AMBER: Color = rgba(245, 158, 11, 1.0);
-pub const RUNNING: Color = rgba(52, 211, 153, 1.0);
 pub const PROGRESS_TRACK: Color = black(0.45);
 
 // ------------ Gradients And Masks ------------
@@ -431,13 +439,10 @@ pub const START: Shadow = drop(0.0, 2.0, 8.0, 0.0, black(0.18));
 pub const START_RAISED: [Shadow; 2] = [drop(0.0, 10.0, 22.0, -6.0, black(0.5)), START];
 pub const START_PRESSED: Shadow = drop(0.0, 1.0, 4.0, 0.0, black(0.22));
 
-pub const Z_CHROME: i32 = 20;
 pub const Z_BANNER: i32 = 40;
-pub const Z_CONTROLS: i32 = 45;
 pub const Z_VIEWER: i32 = 50;
 pub const Z_TOAST: i32 = 55;
 pub const Z_PANEL: i32 = 60;
-pub const Z_SETUP: i32 = 70;
 pub const Z_MODAL: i32 = 80;
 pub const Z_TOOLTIP: i32 = 90;
 
@@ -453,7 +458,6 @@ pub enum Recipe {
     Status,
     BannerArt,
     Dialog,
-    Setup,
     Lens,
     Opaque,
 }
@@ -465,15 +469,7 @@ pub const fn hairline(color: Color) -> Border {
 
 // Builds a plain glass pane with the given tint, blur and saturation and no border.
 fn pane(tint: Color, blur: f32, saturate: f32) -> GlassLook {
-    GlassLook {
-        blur,
-        saturate,
-        brightness: 1.0,
-        tint,
-        border: None,
-        radius: Corners::default(),
-        shadows: Vec::new(),
-    }
+    GlassLook { blur, saturate, brightness: 1.0, tint, border: None, radius: Corners::default(), shadows: Vec::new() }
 }
 
 // Adds a hairline border in the given color to a glass look.
@@ -496,7 +492,6 @@ pub fn glass(recipe: Recipe) -> GlassLook {
             let look = bordered(pane(GLASS_BG, 20.0, 1.8), GLASS_BORDER);
             GlassLook { shadows: vec![SHADOW_2XL], ..look }
         }
-        Recipe::Setup => pane(SETUP, 28.0, 1.6),
         Recipe::Lens => {
             let look = bordered(pane(white(0.15), 0.5, 1.8), white(0.7));
             GlassLook { brightness: 1.25, shadows: vec![drop(0.0, 1.0, 4.0, 0.0, black(0.4))], ..look }
@@ -506,11 +501,9 @@ pub fn glass(recipe: Recipe) -> GlassLook {
 }
 
 // ------------ Breakpoints ------------
-// Widths in CSS px, at dpi times the interface zoom: Tailwind's `lg` and `xl`, and the page-level switches. The
-// Playtime width is its container's, the others are the window's or the page's as each page measures them.
+// Widths in CSS px, at dpi times the interface zoom, where a page changes its layout. The Playtime width is its
+// container's, the others are the window's or the page's as each page measures them.
 
-pub const LG: f32 = 1024.0;
-pub const XL: f32 = 1280.0;
 pub const PLAYTIME_WIDE: f32 = 820.0;
 pub const DOWNLOADS_GRAPHS: f32 = 760.0;
 pub const HOME_MENUS: f32 = 1000.0;
@@ -656,7 +649,6 @@ mod tests {
         }
         assert_eq!(blur(Recipe::BannerArt), (30.0, 1.8, 0.72));
         assert_eq!(blur(Recipe::Dialog), (20.0, 1.8, 0.6));
-        assert_eq!(blur(Recipe::Setup), (28.0, 1.6, 0.86));
         assert_eq!(blur(Recipe::Lens), (0.5, 1.8, 0.15));
         assert_eq!(glass(Recipe::Lens).brightness, 1.25);
         for recipe in [Recipe::Panel, Recipe::Sheet, Recipe::Rail, Recipe::Status, Recipe::BannerArt, Recipe::Dialog] {
@@ -674,7 +666,7 @@ mod tests {
         assert_eq!(look(Recipe::Status).shadows, STATUS_CARD.to_vec());
         assert_eq!(look(Recipe::Dialog).shadows, vec![SHADOW_2XL]);
         assert_eq!(look(Recipe::Lens).border.map(|line| line.color.a), Some(0.7));
-        for recipe in [Recipe::Sheet, Recipe::Rail, Recipe::Setup] {
+        for recipe in [Recipe::Sheet, Recipe::Rail] {
             assert!(look(recipe).border.is_none() && look(recipe).shadows.is_empty(), "{recipe:?}");
         }
         assert_eq!(look(Recipe::Panel).radius, Corners::default());
@@ -691,36 +683,30 @@ mod tests {
             (WARNING, "#fcd34d"),
             (RED, "#ef4444"),
             (AMBER, "#f59e0b"),
-            (RUNNING, "#34d399"),
             (GLASS_BG, "#121216"),
             (RAIL, "#0e0e12"),
             (TOOLTIP, "#14141a"),
-            (SETUP, "#0a0a0d"),
         ];
         for (color, written) in named {
             assert_eq!(hex(color), written);
         }
         let palette = [
-            (RED_100, "#ffe2e2"),
             (RED_300, "#ffa2a2"),
-            (RED_400, "#ff6467"),
             (RED_500, "#fb2c36"),
             (EMERALD_300, "#5ee9b5"),
             (EMERALD_400, "#00d492"),
-            (AMBER_200, "#fee685"),
             (AMBER_300, "#ffd230"),
             (AMBER_400, "#ffb900"),
-            (YELLOW_400, "#fdc700"),
             (ROSE_400, "#ff637e"),
             (BLUE_300, "#8ec5ff"),
         ];
         for (color, oklch) in palette {
             assert_eq!((hex(color), color.a), (oklch.to_string(), 1.0));
         }
-        let alphas = [GLASS_BG.a, GLASS_STRONG.a, RAIL.a, TOOLTIP.a, SETUP.a, BACKDROP.a, VEIL.a];
-        assert_eq!(alphas, [0.6, 0.72, 0.7, 0.95, 0.86, 0.55, 0.9]);
-        assert_eq!([Z_CHROME, Z_BANNER, Z_CONTROLS, Z_VIEWER, Z_TOAST], [20, 40, 45, 50, 55]);
-        assert_eq!([Z_PANEL, Z_SETUP, Z_MODAL, Z_TOOLTIP], [60, 70, 80, 90]);
+        let alphas = [GLASS_BG.a, GLASS_STRONG.a, RAIL.a, TOOLTIP.a, BACKDROP.a, VEIL.a];
+        assert_eq!(alphas, [0.6, 0.72, 0.7, 0.95, 0.55, 0.9]);
+        assert_eq!([Z_BANNER, Z_VIEWER, Z_TOAST], [40, 50, 55]);
+        assert_eq!([Z_PANEL, Z_MODAL, Z_TOOLTIP], [60, 80, 90]);
         assert_eq!(sans(13.0, 500), Font { stack: &["Segoe UI Variable Text", "Segoe UI"], size: 13.0, weight: 500 });
         assert_eq!(display(20.0, 600).stack[0], "Segoe UI Variable Display");
         assert_eq!(mono(12.0, 400).stack, ["Cascadia Mono", "Consolas"]);

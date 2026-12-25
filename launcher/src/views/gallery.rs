@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use peebify_ui::event::{Access, Cursor, Event, Focus, Hit, Input, Key, LayerId, PlayerId, Role, TrapId, VideoId};
 use peebify_ui::glass::GlassLook;
 use peebify_ui::image::{self, Fit, ImageLook, Source};
@@ -31,19 +31,21 @@ use crate::backend::system::fs_util::ui_may_open;
 use crate::views::actions::{fmt_day_heading, group_by_day, today};
 use crate::views::app::{Cx, Screens};
 use crate::views::assets::{
-    css, fade, icon_fallback, icon_src_for, tween, X, ARROW_LEFT, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, FADE_MS,
-    FILM, FOLDER_OPEN, HOVER_MS, IMAGE, IMAGES, LOADER_2, PAUSE, PLAY, REFRESH_CW, SCISSORS, SETTINGS, STAR, TRASH_2,
-    VOLUME_2, VOLUME_X,
+    css, fade, icon_fallback, icon_src_for, tween, ARROW_LEFT, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, FADE_MS, FILM,
+    FOLDER_OPEN, HOVER_MS, IMAGE, IMAGES, LOADER_2, PAUSE, PLAY, REFRESH_CW, SCISSORS, SETTINGS, STAR, TRASH_2,
+    VOLUME_2, VOLUME_X, X,
 };
 use crate::views::data::{game, game_meta, GameId, SettingsCategory};
-use crate::views::ipc::{open_capture_folder, reveal_capture, trim_clip, CaptureDone, MediaItem, MediaKind, MediaSlice};
+use crate::views::ipc::{
+    open_capture_folder, reveal_capture, trim_clip, CaptureDone, MediaItem, MediaKind, MediaSlice,
+};
 use crate::views::menus::{Hint, HintProps, IconButton, IconButtonProps, IconLook, Placement};
 use crate::views::store::{self, Changed, Confirm, KindFilter, MediaStore, View};
 use crate::views::text::{fmt_bytes, fmt_date_time, fmt_duration, t, tv, Arg};
 use crate::views::widgets::{
-    activated, flow, glyph, ink_to, label, lit, pad, plain_text, plant_icon, plate, pressable, pulse, ActionButton,
-    ButtonProps, GlassPage, Icon, Ink, PageProps, SegmentProps, SegmentedControl, Size, Slider, SliderOut, SliderProps,
-    Variant,
+    activated, filled, flow, glyph, ink_to, label, lit, pad, plain_text, plant_icon, plate, pressable, pulse,
+    ActionButton, ButtonProps, GlassPage, Icon, Ink, PageProps, SegmentProps, SegmentedControl, Size, Slider, SliderOut,
+    SliderProps, Variant,
 };
 use crate::views::{
     black, layout, sans, white, Recipe, CLEAR, DANGER, DANGER_SOFT, JOB_ICON, ON_ACCENT, RADIUS_KEY, RADIUS_SMALL,
@@ -84,7 +86,7 @@ pub fn reads() -> Changed {
 // Capture events keep the list fresh otherwise, so entering the page does not read the folder again.
 
 // Tells whether opening the page lists the captures, only before the first list or after a failure.
-fn lists_on_entry(media: &MediaStore) -> bool {
+pub fn lists_on_entry(media: &MediaStore) -> bool {
     !media.loading && (!media.hydrated || media.error.is_some())
 }
 
@@ -107,8 +109,8 @@ fn shape_of(hydrated: bool, failed: bool, count: usize, nothing_captured: bool) 
 }
 
 // Returns a day's heading, naming today and yesterday and dating older days.
-fn day_heading(today: NaiveDate, date: NaiveDate) -> String {
-    match (today - date).num_days() {
+fn day_heading(today: Date, date: Date) -> String {
+    match today.duration_since(date).as_hours() / 24 {
         0 => t("common.today"),
         1 => t("gallery.yesterday"),
         _ => fmt_day_heading(today, date),
@@ -221,7 +223,7 @@ impl EmptyBox {
         }
         if let Some((text, open)) = self.hint.take_if(|_| !nothing_captured) {
             open.remove(cx);
-            drop_node(cx, text);
+            cx.drop_node(text);
         }
         let overlay_on = cx.stores.settings.value("overlayEnabled") == "true";
         let hotkeys = cx.stores.overlay.config.as_ref().map(|config| config.hotkeys.as_slice()).unwrap_or_default();
@@ -256,7 +258,7 @@ impl EmptyBox {
         if let Some((_, open)) = self.hint.take() {
             open.remove(cx);
         }
-        drop_node(cx, self.node);
+        cx.drop_node(self.node);
     }
 }
 
@@ -272,7 +274,7 @@ fn header_glass() -> Content {
 
 struct Section {
     key: String,
-    date: NaiveDate,
+    date: Date,
     node: NodeId,
     header: NodeId,
     heading: NodeId,
@@ -286,7 +288,7 @@ const DAY_INK: Ink = Ink { rest: white(0.7), hover: white(1.0) };
 
 impl Section {
     // Plants a day's group with its grid and sticky heading, or nothing when the window has no scene.
-    fn plant(cx: &mut Cx, parent: NodeId, key: &str, date: NaiveDate) -> Option<Section> {
+    fn plant(cx: &mut Cx, parent: NodeId, key: &str, date: Date) -> Option<Section> {
         let scene = cx.scene()?;
         let node = group(scene, parent, Style { direction: Direction::Column, shrink: 0.0, ..flow() });
         let margin = Edges { top: Dim::Px(HEADER_HEIGHT + 10.0), ..Edges::all(Dim::Px(0.0)) };
@@ -370,7 +372,7 @@ impl Section {
         for tile in self.tiles {
             tile.remove(cx);
         }
-        drop_node(cx, self.node);
+        cx.drop_node(self.node);
     }
 }
 
@@ -379,10 +381,10 @@ impl Section {
 // are kept; a new filter brings a new grid, faded in.
 
 struct Shown<'a> {
-    groups: Vec<(String, NaiveDate, Vec<&'a MediaItem>)>,
-    days: HashMap<String, Vec<String>>,
-    selected: HashSet<String>,
-    icons: HashMap<GameId, MediaSlice>,
+    groups: Vec<(String, Date, Vec<&'a MediaItem>)>,
+    days: HashMap<String, usize>,
+    selected: &'a HashSet<String>,
+    icons: &'a HashMap<GameId, MediaSlice>,
 }
 
 enum Pressed {
@@ -421,13 +423,13 @@ impl Grid {
             let Some(mut section) = found.or_else(|| Section::plant(cx, self.node, key, *date)) else {
                 continue;
             };
-            section.sync(cx, items, &shown.icons);
-            section.dress(cx, shown.days.get(key).map_or(items.len(), Vec::len), selecting);
+            section.sync(cx, items, shown.icons);
+            section.dress(cx, shown.days.get(key).copied().unwrap_or(items.len()), selecting);
             for (tile, item) in section.tiles.iter_mut().zip(items) {
                 let selected = shown.selected.contains(&item.path);
                 let favourite = item.favourite;
                 let facts = TileFacts { selecting, selected, favourite, length: item.duration_ms, deleting: None };
-                tile.shade(cx, facts, &shown.icons);
+                tile.shade(cx, facts, shown.icons);
             }
             self.sections.push(section);
         }
@@ -467,7 +469,7 @@ impl Grid {
         for section in self.sections {
             section.remove(cx);
         }
-        drop_node(cx, self.node);
+        cx.drop_node(self.node);
     }
 }
 
@@ -487,7 +489,7 @@ impl Body {
     fn remove(self, cx: &mut Cx) {
         match self {
             Body::Empty(empty) => empty.remove(cx),
-            Body::Loading(node) => drop_node(cx, node),
+            Body::Loading(node) => cx.drop_node(node),
             Body::Grid(grid) => grid.remove(cx),
             Body::Nothing => {}
         }
@@ -502,9 +504,7 @@ pub struct CapturesTab {
     body: Body,
     bar: Option<SelectionBar>,
     leaving: Vec<(u32, SelectionBar)>,
-    viewer: Option<MediaViewer>,
-    viewing: Option<String>,
-    viewed: usize,
+    viewing: Viewing,
     limit: usize,
     anchor: Option<String>,
     watch: ScrollWatch,
@@ -557,9 +557,7 @@ impl CapturesTab {
             body: Body::Nothing,
             bar: None,
             leaving: Vec::new(),
-            viewer: None,
-            viewing: None,
-            viewed: 0,
+            viewing: Viewing::default(),
             limit: PAGE,
             anchor: None,
             watch: ScrollWatch::default(),
@@ -594,7 +592,7 @@ impl CapturesTab {
         }
         self.page.set(cx, page_props(truncated));
         let size = self.visible.iter().map(|item| item.size_bytes).sum();
-        let icons = cx.stores.customization.game_icons.clone();
+        let icons = std::mem::take(&mut cx.stores.customization.game_icons);
         let facts = BarFacts {
             kind: keyed.0,
             favourites: keyed.2,
@@ -609,8 +607,9 @@ impl CapturesTab {
         let nothing_captured = keyed.0 == KindFilter::All && keyed.1.is_none() && !keyed.2;
         let shape = shape_of(hydrated, error.is_some(), self.visible.len(), nothing_captured);
         if changed.meets(dresses_body()) {
-            self.dress_body(cx, shape, selected.clone());
+            self.dress_body(cx, shape, &selected, &icons);
         }
+        cx.stores.customization.game_icons = icons;
         self.dress_bar(cx, &selected);
         self.dress_viewer(cx);
     }
@@ -624,7 +623,7 @@ impl CapturesTab {
                 return true;
             }
         }
-        if let Some(out) = self.viewer.as_mut().and_then(|viewer| viewer.event(cx, event)) {
+        if let Some(out) = self.viewing.viewer.as_mut().and_then(|viewer| viewer.event(cx, event)) {
             self.viewer_out(cx, out);
             return true;
         }
@@ -670,7 +669,7 @@ impl CapturesTab {
             }
             Some(BarOut::Favourite) => {
                 let chosen = self.chosen(cx);
-                let on = !self.all_favourite(&chosen);
+                let on = !self.all_favourite(&cx.stores.media.selected);
                 store::favour(cx, chosen, on);
             }
             Some(BarOut::Clear) => store::edit_media(cx, |media| media.selected.clear()),
@@ -682,9 +681,7 @@ impl CapturesTab {
     // Takes the page, its viewer, bars, body and filters off the screen.
     pub fn remove(mut self, cx: &mut Cx) {
         self.watch.stop(cx);
-        if let Some(viewer) = self.viewer.take() {
-            viewer.remove(cx);
-        }
+        self.viewing.close(cx);
         for bar in self.bar.take().into_iter().chain(self.leaving.drain(..).map(|(_, bar)| bar)) {
             bar.remove(cx);
         }
@@ -712,9 +709,9 @@ impl CapturesTab {
         self.visible.iter().filter(|item| selected.contains(&item.path)).map(|item| item.path.clone()).collect()
     }
 
-    // Tells whether every chosen capture is already a favourite.
-    fn all_favourite(&self, chosen: &[String]) -> bool {
-        self.visible.iter().filter(|item| chosen.contains(&item.path)).all(|item| item.favourite)
+    // Tells whether every selected capture the filters let through is already a favourite.
+    fn all_favourite(&self, selected: &HashSet<String>) -> bool {
+        self.visible.iter().filter(|item| selected.contains(&item.path)).all(|item| item.favourite)
     }
 
     // Selects every capture the filters let through.
@@ -726,7 +723,7 @@ impl CapturesTab {
     // Shows, updates or removes the error banner to match the read error.
     fn dress_error(&mut self, cx: &mut Cx, error: Option<&str>, loading: bool) {
         if let Some(banner) = self.error.take_if(|_| error.is_none()) {
-            drop_node(cx, banner.node);
+            cx.drop_node(banner.node);
         }
         if error.is_some() && self.error.is_none() {
             self.error = ErrorBanner::plant(cx, self.page.body);
@@ -737,7 +734,13 @@ impl CapturesTab {
     }
 
     // Plants a new body when its shape or filters change, then fills the empty box or the grid.
-    fn dress_body(&mut self, cx: &mut Cx, shape: Shape, selected: HashSet<String>) {
+    fn dress_body(
+        &mut self,
+        cx: &mut Cx,
+        shape: Shape,
+        selected: &HashSet<String>,
+        icons: &HashMap<GameId, MediaSlice>,
+    ) {
         let fresh = match (&self.body, shape) {
             (Body::Loading(_), Shape::Loading) | (Body::Nothing, Shape::Nothing) => false,
             (Body::Empty(_), Shape::Empty { .. }) => false,
@@ -761,9 +764,9 @@ impl CapturesTab {
                 let groups = group_by_day(self.visible.iter().take(self.limit), |item| item.taken_at);
                 let shown = Shown {
                     groups: groups.into_iter().map(|group| (group.key, group.date, group.items)).collect(),
-                    days: day_paths(&self.visible),
+                    days: day_counts(&self.visible),
                     selected,
-                    icons: cx.stores.customization.game_icons.clone(),
+                    icons,
                 };
                 grid.sync(cx, &shown);
                 self.watch.wake(cx);
@@ -780,7 +783,7 @@ impl CapturesTab {
             store::edit_media(cx, |media| media.selected.clear());
             chosen.clear();
         }
-        let all_favourite = self.all_favourite(&chosen);
+        let all_favourite = self.all_favourite(selected);
         match (!chosen.is_empty(), self.bar.take()) {
             (true, Some(mut bar)) => {
                 bar.dress(cx, &chosen, all_favourite);
@@ -797,31 +800,14 @@ impl CapturesTab {
 
     // Keeps the open viewer on its capture, or the one now at its place, and closes it when none is left.
     fn dress_viewer(&mut self, cx: &mut Cx) {
-        let Some(viewing) = self.viewing.clone() else {
-            return;
-        };
-        let (path, viewed) = fallback(&self.visible, &viewing, self.viewed);
-        self.viewed = viewed;
-        match path {
-            Some(path) => self.show(cx, path),
-            None => self.close_viewer(cx),
+        if let Some(out) = self.viewing.dress(cx, false, &self.visible) {
+            self.viewer_out(cx, out);
         }
     }
 
     // Opens the viewer on a capture or moves the open viewer to it.
     fn show(&mut self, cx: &mut Cx, path: String) {
-        if let Some(at) = self.visible.iter().position(|item| item.path == path) {
-            self.viewed = at;
-        }
-        let out = match self.viewer.as_mut() {
-            Some(viewer) => viewer.set(cx, &self.visible, &path),
-            None => {
-                self.viewer = MediaViewer::open(cx, false, &self.visible, &path);
-                None
-            }
-        };
-        self.viewing = Some(path);
-        if let Some(out) = out {
+        if let Some(out) = self.viewing.show(cx, false, &self.visible, path) {
             self.viewer_out(cx, out);
         }
     }
@@ -830,15 +816,7 @@ impl CapturesTab {
     fn viewer_out(&mut self, cx: &mut Cx, out: ViewerOut) {
         match out {
             ViewerOut::Path(path) => self.show(cx, path),
-            ViewerOut::Close | ViewerOut::Delete(_) => self.close_viewer(cx),
-        }
-    }
-
-    // Closes the viewer and forgets which capture was viewed.
-    fn close_viewer(&mut self, cx: &mut Cx) {
-        self.viewing = None;
-        if let Some(viewer) = self.viewer.take() {
-            viewer.remove(cx);
+            ViewerOut::Close | ViewerOut::Delete(_) => self.viewing.close(cx),
         }
     }
 
@@ -858,7 +836,7 @@ impl CapturesTab {
             }
             Pressed::Tile(_, TileOut::Delete) => {}
             Pressed::Day(key) => {
-                let paths = day_paths(&self.visible).remove(&key).unwrap_or_default();
+                let paths = day_paths(&self.visible, &key);
                 store::edit_media(cx, |media| media.select_many(&paths));
             }
         }
@@ -875,7 +853,7 @@ impl CapturesTab {
 
     // Clears the selection on Escape or selects all on Ctrl+A, only while no viewer or dialog is open.
     fn keys(&mut self, cx: &mut Cx, key: &Key) -> bool {
-        let idle = self.viewer.is_none() && cx.stores.modal.modal.is_none();
+        let idle = self.viewing.viewer.is_none() && cx.stores.modal.modal.is_none();
         if !key.down || !idle {
             return false;
         }
@@ -1022,7 +1000,7 @@ impl SelectionBar {
     fn remove(self, cx: &mut Cx) {
         self.delete.remove(cx);
         self.clear.remove(cx);
-        drop_node(cx, self.node);
+        cx.drop_node(self.node);
     }
 }
 
@@ -1062,7 +1040,7 @@ fn bar_row(gap: (f32, f32)) -> Style {
 // A 34 px chip with a picture before its words, pressed in while its filter is on, with an optional tooltip.
 
 // Gives a chip's rest and hover looks, pressed in and unchanged on hover while its filter is on.
-fn chip_looks(active: bool) -> (BoxLook, BoxLook) {
+pub(super) fn chip_looks(active: bool) -> (BoxLook, BoxLook) {
     let line = |a: f32| Some((white(a), false));
     if active {
         let look = plate(white(0.12), line(0.3), RADIUS_UI);
@@ -1073,7 +1051,7 @@ fn chip_looks(active: bool) -> (BoxLook, BoxLook) {
 }
 
 // Gives a chip's text ink, full white while its filter is on and brightening on hover otherwise.
-fn chip_ink(active: bool) -> Ink {
+pub(super) fn chip_ink(active: bool) -> Ink {
     if active {
         Ink::fixed(white(1.0))
     } else {
@@ -1082,7 +1060,7 @@ fn chip_ink(active: bool) -> Ink {
 }
 
 // Returns the look of a game's icon inside its chip.
-fn game_look(source: Source) -> ImageLook {
+pub(super) fn game_look(source: Source) -> ImageLook {
     ImageLook { fit: Fit::Cover, radius: Corners::all(RADIUS_SMALL), ..ImageLook::of(source) }
 }
 
@@ -1337,11 +1315,6 @@ const CHIP: Color = Color { r: 10, g: 10, b: 14, a: 0.72 };
 const CHIP_HOVER: Color = Color { r: 40, g: 40, b: 48, a: 0.9 };
 const LENGTH_CHIP: Color = Color { r: 10, g: 10, b: 14, a: 0.78 };
 
-// Returns a layout that fills its parent edge to edge.
-fn filled() -> Style {
-    absolute(Edges::all(Dim::Px(0.0)))
-}
-
 // Adds a node with its content and style in one step.
 pub(super) fn put(scene: &mut Scene, parent: NodeId, content: Content, style: Style) -> NodeId {
     let node = scene.add(parent, content);
@@ -1357,13 +1330,6 @@ pub(super) fn group(scene: &mut Scene, parent: NodeId, style: Style) -> NodeId {
 // Adds an empty text node under the parent and returns it.
 pub(super) fn text_node(scene: &mut Scene, parent: NodeId) -> NodeId {
     put(scene, parent, plain_text(), flow())
-}
-
-// Removes a node from the page, doing nothing when the window has no scene.
-pub(super) fn drop_node(cx: &mut Cx, node: NodeId) {
-    if let Some(scene) = cx.scene() {
-        scene.remove(node);
-    }
 }
 
 // Shows or hides a style by switching its display on or off.
@@ -1435,9 +1401,10 @@ impl TileArt {
     pub fn plant(cx: &mut Cx, parent: NodeId, item: &MediaItem) -> TileArt {
         let pick = tile_pick(item, ui_may_open);
         let scale = window::scale(cx.ui, cx.window);
-        let warm = pick.as_ref().map(|pick| tile_source(cx.ui, pick)).filter(|source| {
-            image::ready(&tile_picture_look(source.clone()), scale)
-        });
+        let warm = pick
+            .as_ref()
+            .map(|pick| tile_source(cx.ui, pick))
+            .filter(|source| image::ready(&tile_picture_look(source.clone()), scale));
         let mut art = TileArt { node: parent, kind: item.kind, pick, picture: None, mark: None, zoomed: None };
         let Some(scene) = cx.scene() else {
             return art;
@@ -1593,13 +1560,15 @@ pub(super) fn game_counts(items: &[MediaItem], kind: KindFilter, favourites: boo
         .collect()
 }
 
-// Maps each day to the paths of all its filtered captures.
-pub(super) fn day_paths(visible: &[MediaItem]) -> HashMap<String, Vec<String>> {
-    let mut days: HashMap<String, Vec<String>> = HashMap::new();
-    for group in group_by_day(visible.iter(), |item| item.taken_at) {
-        days.entry(group.key).or_default().extend(group.items.iter().map(|item| item.path.clone()));
-    }
-    days
+// Returns the paths of the filtered captures taken on the given day.
+pub(super) fn day_paths(visible: &[MediaItem], key: &str) -> Vec<String> {
+    let day = group_by_day(visible.iter(), |item| item.taken_at).into_iter().find(|group| group.key == key);
+    day.map(|group| group.items.iter().map(|item| item.path.clone()).collect()).unwrap_or_default()
+}
+
+// Counts the shown captures of each day.
+pub(super) fn day_counts(visible: &[MediaItem]) -> HashMap<String, usize> {
+    group_by_day(visible.iter(), |item| item.taken_at).into_iter().map(|group| (group.key, group.items.len())).collect()
 }
 
 // Returns the paths between two captures in either order, or nothing when either is missing.
@@ -2037,7 +2006,8 @@ impl MediaTile {
         if self.art.event(cx, event) {
             return None;
         }
-        let parts: [(NodeId, fn(bool) -> TileOut); 2] = [(self.tick, TileOut::Tick), (self.tile, TileOut::Open)];
+        type TilePart = (NodeId, fn(bool) -> TileOut);
+        let parts: [TilePart; 2] = [(self.tick, TileOut::Tick), (self.tile, TileOut::Open)];
         for (node, out) in parts {
             match event {
                 Event::Click { node: clicked, mods, .. } if *clicked == node => return Some(out(mods.shift)),
@@ -2316,14 +2286,21 @@ fn forget(cx: &mut Cx, token: u64) {
     answers.failed.remove(&token);
 }
 
-// Starts deleting the captures and records the start and how many were deleted under the given number.
+// Starts deleting the captures and records the start and, while its button stays, how many were deleted.
 fn start_delete(cx: &mut Cx, token: u64, paths: Vec<String>) {
     cx.ui.slot::<Answers>().started.insert(token);
     cx.stores.changed.insert(Changed::MEDIA);
     store::remove(cx, paths, move |cx, _, deleted| {
-        cx.ui.slot::<Answers>().deleted.insert(token, deleted);
+        settle(cx.ui.slot::<Answers>(), token, deleted);
         cx.stores.changed.insert(Changed::MEDIA);
     });
+}
+
+// Keeps how many files a delete removed, unless the button that started it is gone.
+fn settle(answers: &mut Answers, token: u64, deleted: usize) {
+    if answers.started.contains(&token) {
+        answers.deleted.insert(token, deleted);
+    }
 }
 
 // ------------ The Viewer ------------
@@ -2339,13 +2316,13 @@ pub enum ViewerOut {
 
 enum Remover {
     Confirm(DeleteButton),
-    Twice(IconButton),
+    Twice(Box<IconButton>),
 }
 
 enum Media {
     Picture(NodeId),
     Broken(NodeId),
-    Clip(ClipPlayer),
+    Clip(Box<ClipPlayer>),
 }
 
 struct Head {
@@ -2366,6 +2343,51 @@ struct Warming {
     items: Vec<MediaItem>,
     forward: bool,
     timer: Option<u32>,
+}
+
+// The viewer a page has open, the capture it shows and that capture's place in the page's list.
+#[derive(Default)]
+pub struct Viewing {
+    pub viewer: Option<MediaViewer>,
+    pub path: Option<String>,
+    at: usize,
+}
+
+impl Viewing {
+    // Keeps the open viewer on its capture, or the one now at its place, and closes it when none is left.
+    pub fn dress(&mut self, cx: &mut Cx, overlay: bool, items: &[MediaItem]) -> Option<ViewerOut> {
+        let (path, at) = fallback(items, self.path.as_deref()?, self.at);
+        self.at = at;
+        let Some(path) = path else {
+            self.close(cx);
+            return None;
+        };
+        self.show(cx, overlay, items, path)
+    }
+
+    // Opens the viewer on a capture or moves the open viewer to it.
+    pub fn show(&mut self, cx: &mut Cx, overlay: bool, items: &[MediaItem], path: String) -> Option<ViewerOut> {
+        if let Some(at) = items.iter().position(|item| item.path == path) {
+            self.at = at;
+        }
+        let out = match self.viewer.as_mut() {
+            Some(viewer) => viewer.set(cx, items, &path),
+            None => {
+                self.viewer = MediaViewer::open(cx, overlay, items, &path);
+                None
+            }
+        };
+        self.path = Some(path);
+        out
+    }
+
+    // Closes the viewer and forgets which capture was viewed.
+    pub fn close(&mut self, cx: &mut Cx) {
+        self.path = None;
+        if let Some(viewer) = self.viewer.take() {
+            viewer.remove(cx);
+        }
+    }
 }
 
 pub struct MediaViewer {
@@ -2481,7 +2503,7 @@ impl MediaViewer {
         let reveal = IconButton::plant(cx, actions, header_props(t("gallery.showInFolder"), FOLDER_OPEN));
         let delete_at = cx.scene().map_or(actions, |scene| group(scene, actions, owned_style(true)));
         let remover = if overlay {
-            Remover::Twice(IconButton::plant(cx, delete_at, twice_props(false)))
+            Remover::Twice(Box::new(IconButton::plant(cx, delete_at, twice_props(false))))
         } else {
             Remover::Confirm(DeleteButton::in_viewer(cx, delete_at))
         };
@@ -2829,7 +2851,7 @@ impl MediaViewer {
     fn load(&mut self, cx: &mut Cx) {
         match self.media.take() {
             Some(Media::Clip(clip)) => clip.close(cx),
-            Some(Media::Picture(node) | Media::Broken(node)) => drop_node(cx, node),
+            Some(Media::Picture(node) | Media::Broken(node)) => cx.drop_node(node),
             None => {}
         }
         self.drop_poster(cx);
@@ -2854,7 +2876,7 @@ impl MediaViewer {
         }
         self.media = match item.kind {
             MediaKind::Clip => {
-                Some(Media::Clip(ClipPlayer::open(cx, self.frame, &path, &item.name, !item.read_only)))
+                Some(Media::Clip(Box::new(ClipPlayer::open(cx, self.frame, &path, &item.name, !item.read_only))))
             }
             MediaKind::Screenshot => cx.scene().map(|scene| {
                 let node = scene.add(self.frame, Content::Image(look));
@@ -2886,7 +2908,7 @@ impl MediaViewer {
     // Removes the poster, if any.
     fn drop_poster(&mut self, cx: &mut Cx) {
         if let Some((node, _)) = self.poster.take() {
-            drop_node(cx, node);
+            cx.drop_node(node);
         }
     }
 
@@ -3085,7 +3107,7 @@ impl MediaViewer {
             (false, true) => {
                 for (holder, button) in self.arrows.take().into_iter().flatten() {
                     button.remove(cx);
-                    drop_node(cx, holder);
+                    cx.drop_node(holder);
                 }
             }
             (true, true) => {
@@ -3384,7 +3406,7 @@ fn delete_look() -> IconLook {
 
 enum Face {
     Action(ActionButton),
-    Icon(IconButton),
+    Icon(Box<IconButton>),
 }
 
 pub(super) struct DeleteButton {
@@ -3405,7 +3427,7 @@ impl DeleteButton {
     fn in_viewer(cx: &mut Cx, parent: NodeId) -> DeleteButton {
         let button =
             IconButton::plant(cx, parent, IconButtonProps { look: delete_look(), ..IconButtonProps::default() });
-        DeleteButton::wear(cx, Face::Icon(button), Vec::new())
+        DeleteButton::wear(cx, Face::Icon(Box::new(button)), Vec::new())
     }
 
     // Gives a planted face its own reply number and draws it.
@@ -3456,8 +3478,11 @@ impl DeleteButton {
     // Picks up the delete's start and end, spinning meanwhile, and returns how many files went once done.
     pub fn settled(&mut self, cx: &mut Cx) -> Option<usize> {
         let answers = cx.ui.slot::<Answers>();
-        let started = answers.started.remove(&self.token);
+        let started = !self.pending && answers.started.contains(&self.token);
         let deleted = answers.deleted.remove(&self.token);
+        if deleted.is_some() {
+            answers.started.remove(&self.token);
+        }
         if started {
             self.pending = true;
         }
@@ -3555,6 +3580,7 @@ pub struct ClipPlayer {
     pointed: bool,
     within: bool,
     bar_shown: bool,
+    bar_gone_at: Option<Instant>,
     hide_timer: Option<u32>,
     wanted: bool,
     resting: bool,
@@ -3564,6 +3590,7 @@ pub struct ClipPlayer {
     duration: u32,
     draft: Option<u32>,
     shown: String,
+    seek_words: String,
 }
 
 // Builds the play or pause button's props for whether the clip plays.
@@ -3692,6 +3719,7 @@ impl ClipPlayer {
             pointed: false,
             within: false,
             bar_shown: true,
+            bar_gone_at: None,
             hide_timer: None,
             wanted: true,
             resting: false,
@@ -3701,6 +3729,7 @@ impl ClipPlayer {
             duration: 0,
             draft: None,
             shown: String::new(),
+            seek_words: t("gallery.viewer.seek"),
         };
         clip.sync(cx);
         clip
@@ -3804,9 +3833,7 @@ impl ClipPlayer {
         if let Some(cut) = self.cut.take() {
             cut.remove(cx);
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.stage);
-        }
+        cx.drop_node(self.stage);
     }
 
     // Marks the cut's start at the playback position, or its end, then saves the part between as a new clip.
@@ -3886,12 +3913,16 @@ impl ClipPlayer {
         }
     }
 
-    // Fades the bar in or out, doing nothing when it already is.
+    // Fades the bar in or out, bringing its time up to date first, doing nothing when it already is.
     fn fade_bar(&mut self, cx: &mut Cx, shown: bool) {
         if shown == self.bar_shown {
             return;
         }
         self.bar_shown = shown;
+        self.bar_gone_at = (!shown).then_some(cx.now);
+        if shown {
+            self.paint_time(cx);
+        }
         if let Some(scene) = cx.scene() {
             scene.animate(self.bar, &[(Property::Opacity, if shown { 1.0 } else { 0.0 })], css(BAR_FADE_MS));
         }
@@ -4025,8 +4056,19 @@ impl ClipPlayer {
         self.volume.set(cx, volume);
     }
 
-    // Updates the time text and the seek bar for the current or dragged position.
+    // Updates the time and seek bar while the bar can be seen or is dragged, then shows or times out the bar.
     fn follow(&mut self, cx: &mut Cx) {
+        let fading = self.bar_gone_at.is_some_and(|at| {
+            cx.now.saturating_duration_since(at) < Duration::from_millis(u64::from(BAR_FADE_MS))
+        });
+        if self.bar_shown || fading || self.draft.is_some() {
+            self.paint_time(cx);
+        }
+        self.reveal(cx);
+    }
+
+    // Writes the time text and the seek bar for the current or dragged position.
+    fn paint_time(&mut self, cx: &mut Cx) {
         let at = self.draft.unwrap_or(self.position);
         let text = format!("{} / {}", clock(at), clock(self.duration));
         if text != self.shown {
@@ -4042,12 +4084,11 @@ impl ClipPlayer {
             step: 1.0,
             value: self.position.min(self.duration.max(1)) as f32,
             disabled: self.duration == 0,
-            aria: Some(t("gallery.viewer.seek")),
+            aria: Some(self.seek_words.clone()),
             compact: true,
             ..SliderProps::default()
         };
         self.scrub.set(cx, scrub);
-        self.reveal(cx);
     }
 }
 
@@ -4082,10 +4123,10 @@ mod tests {
 
     #[test]
     fn the_last_two_days_are_named_and_older_ones_dated() {
-        let today = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
+        let today = jiff::civil::date(2026, 11, 16);
         assert_eq!(day_heading(today, today), t("common.today"));
-        assert_eq!(day_heading(today, today.pred_opt().unwrap()), t("gallery.yesterday"));
-        let older = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        assert_eq!(day_heading(today, today.yesterday().unwrap()), t("gallery.yesterday"));
+        let older = jiff::civil::date(2026, 11, 14);
         assert_eq!(day_heading(today, older), fmt_day_heading(today, older));
     }
 
@@ -4138,9 +4179,12 @@ mod tests {
     #[test]
     fn a_days_paths_cover_every_filtered_capture_and_a_run_goes_either_way() {
         let all = library();
-        let days = day_paths(&all);
-        assert_eq!(days.values().map(Vec::len).sum::<usize>(), 4);
-        assert!(days.values().all(|paths| !paths.is_empty()));
+        let days = day_counts(&all);
+        assert_eq!(days.values().sum::<usize>(), 4);
+        assert!(days.values().all(|count| *count > 0));
+        let paths: usize = days.keys().map(|key| day_paths(&all, key).len()).sum();
+        assert_eq!(paths, 4);
+        assert!(day_paths(&all, "never").is_empty());
         assert_eq!(run_between(&all, "c.png", "a.png").unwrap(), ["a.png", "b.mp4", "c.png"]);
         assert_eq!(run_between(&all, "b.mp4", "d.mp4").unwrap(), ["b.mp4", "c.png", "d.mp4"]);
         assert!(run_between(&all, "gone.png", "a.png").is_none());
@@ -4282,6 +4326,16 @@ mod media_viewer_tests {
         assert_eq!(warm_order(3, 0, true), [1, 2]);
         assert_eq!(warm_order(2, 1, true), [0]);
         assert!(warm_order(1, 0, true).is_empty() && warm_order(0, 0, true).is_empty());
+    }
+
+    #[test]
+    fn a_delete_answer_is_kept_only_while_its_button_waits_for_it() {
+        let mut answers = Answers::default();
+        answers.started.insert(1);
+        settle(&mut answers, 1, 3);
+        assert_eq!(answers.deleted.get(&1), Some(&3));
+        settle(&mut answers, 2, 4);
+        assert!(!answers.deleted.contains_key(&2), "the button that asked is gone");
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub(crate) mod extract;
 pub(crate) mod install;
 pub(crate) mod manifest;
 pub(crate) mod members;
+pub(crate) mod mirrors;
 pub(crate) mod queue;
 pub(crate) mod repair;
 pub(crate) mod validator;

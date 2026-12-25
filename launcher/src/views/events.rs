@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use peebify_ui::event::{Hit, Input, Key};
@@ -18,19 +19,22 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 
-use crate::views::actions::quality_label;
+use crate::backend::system::host::TypedEvent;
+use crate::backend::system::window::QuitAnswer;
+use crate::views::actions::{load_steam, quality_label};
 use crate::views::app::{Cx, Screens};
 use crate::views::data::{game, game_meta, GameId};
 use crate::views::ipc::{
-    answer_quit, apply_queue_jobs, as_media_item, captures_changed, check_game_update, cloud_status_of, compile_shaders,
-    download_enqueue, download_state, fps_unlock_status, game_launch_failed, game_started, game_stopped, games_detected,
-    get_running_game_ids, get_settings, id_of, installation_complete, list_games, mod_ini_changed, mod_progress,
-    mods_load_failed, mods_notice, mods_status_changed, network_status_changed, open_leftover_folder, queue_state,
-    remote_media, renderer_power_save, shader_ask, shader_fold_waits, shader_progress, shader_queue, shader_recorded,
-    string, suspend_overlay_hotkeys, update_available, window_covered, window_maximized_changed, ConfigNotice,
-    ModsNoticeKind, QueueJob, ShaderAsk, ShaderFinishedItem, ShaderJobKind, ShaderQueueState, ShaderRecorded,
-    ShaderRecordedStatus, ENDED_PHASES,
+    answer_quit, apply_queue_jobs, captures_changed, check_game_update, cloud_status, compile_shaders, download_enqueue,
+    download_state, fps_unlock_status, game_launch_failed, game_started, game_stopped, games_detected,
+    get_running_game_ids, get_settings, id_of, installation_complete, list_games, mod_ini_changed, mods_load_failed,
+    mods_notice, mods_status_changed, network_status_changed, open_leftover_folder, remote_media, renderer_power_save,
+    shader_ask, shader_progress, shader_queue, shader_recorded, string, suspend_overlay_hotkeys, update_available,
+    window_covered, window_maximized_changed, ConfigNotice, ModProgress, ModsNoticeKind, QueueJob, ShaderAsk,
+    ShaderFinishedItem, ShaderJobKind, ShaderQueueState, ShaderRecorded, ShaderRecordedStatus, UpdateInfo,
+    ENDED_PHASES,
 };
+use crate::views::ipc::{capture_folder_changed, captured_item, CaptureEvent};
 use crate::views::shader_data::{api_label, failure_key, finished_notice, fmt_count, FinishedNotice};
 use crate::views::store::{self, job_key, Changed, Confirm, Notice, NotifType, Run, Stores, Target, View};
 use crate::views::text::{fmt_bytes, has, now_ms, t, tv, Arg};
@@ -48,6 +52,7 @@ use crate::views::{white, RADIUS_SMALL, RADIUS_TINY};
 pub const VIEWS_STARTED: &str = "views-started";
 const SHADER_ASK_KEY: &str = "shader-ask";
 const RESTORE_THROTTLE_MS: f64 = 2000.0;
+const RESTORE_RECHECK_MS: f64 = 600_000.0;
 
 // ------------ The Route Table ------------
 // Each event name and what it moves. Names the views don't handle (the web's own window events) are dropped.
@@ -64,34 +69,21 @@ pub enum Route {
     GameUpdate,
     InstallationComplete,
     GamesDetected,
-    QueueState,
-    WallpaperMedia,
     Network,
     Maximized,
     Covered,
     Away,
     PowerSave,
     Restored,
-    SettingsChanged,
     OpenView,
     ModsLoadFailed,
     ModsNotice,
     ModToolsUpdating,
     ModsStatusChanged,
-    ModsProgress,
     ModIniChanged,
     OverlayStatus,
     OverlayShown(bool),
-    OverlayRecord,
     OverlayBlocked,
-    Captures,
-    ShaderProgress,
-    ShaderQueue,
-    ShaderCloud,
-    ShaderAsk,
-    ShaderFoldWaits,
-    ShaderRecorded,
-    LauncherUpdate,
     LauncherUpdateDiscarded,
     QuitAsk,
 }
@@ -109,43 +101,22 @@ pub fn route_of(name: &str) -> Option<Route> {
         "update-available" => Route::GameUpdate,
         "installation-complete" => Route::InstallationComplete,
         "games-detected" => Route::GamesDetected,
-        "download-queue-state" => Route::QueueState,
-        "wallpaper-media-updated" => Route::WallpaperMedia,
         "network-status-changed" => Route::Network,
         "window:maximized-changed" => Route::Maximized,
         "window-covered" => Route::Covered,
         "display-off" => Route::Away,
         "renderer-power-save" => Route::PowerSave,
         "window-restored" => Route::Restored,
-        "settings-changed" => Route::SettingsChanged,
         "open-view" => Route::OpenView,
         "mods-load-failed" => Route::ModsLoadFailed,
         "mods-notice" => Route::ModsNotice,
         "mods-tools-updating" => Route::ModToolsUpdating,
         "mods-status-changed" => Route::ModsStatusChanged,
-        "mods-progress" => Route::ModsProgress,
         "mod-ini-changed" => Route::ModIniChanged,
         "overlay-status" | "overlay-hotkeys-registered" => Route::OverlayStatus,
         "overlay-opened" => Route::OverlayShown(true),
         "overlay-closed" => Route::OverlayShown(false),
-        "overlay-record-starting"
-        | "overlay-record-started"
-        | "overlay-record-stopped"
-        | "overlay-record-failed"
-        | "overlay-record-cancelled" => Route::OverlayRecord,
         "overlay-fullscreen-blocked" => Route::OverlayBlocked,
-        "overlay-capture"
-        | "overlay-capture-deleted"
-        | "overlay-capture-added"
-        | "overlay-replay-saved"
-        | "overlay-thumbs-ready" => Route::Captures,
-        "shader-progress" => Route::ShaderProgress,
-        "shader-queue" => Route::ShaderQueue,
-        "shader-cloud" => Route::ShaderCloud,
-        "shader-ask" => Route::ShaderAsk,
-        "shader-fold-waits" => Route::ShaderFoldWaits,
-        "shader-recorded" => Route::ShaderRecorded,
-        "launcher-update-available" => Route::LauncherUpdate,
         "launcher-update-discarded" => Route::LauncherUpdateDiscarded,
         "quit-confirm" => Route::QuitAsk,
         _ => return None,
@@ -186,18 +157,12 @@ pub fn route(cx: &mut Cx<'_>, screens: &mut Screens, name: &str, payload: &Value
         Route::GameUpdate => game_update(cx.stores, payload),
         Route::InstallationComplete => installation_done(cx, payload),
         Route::GamesDetected => detected(cx, payload),
-        Route::QueueState => queue_jobs(cx, screens, queue_state(payload)),
-        Route::WallpaperMedia => store::apply_media(cx.stores, remote_media(payload)),
         Route::Network => store::network_changed(cx.stores, network_status_changed(payload)),
         Route::Maximized => store::maximized_changed(cx.stores, window_maximized_changed(payload)),
         Route::Covered => store::set_covered(cx.stores, window_covered(payload)),
         Route::Away => store::set_away(cx.stores, window_covered(payload)),
         Route::PowerSave => power_save(cx, renderer_power_save(payload)),
         Route::Restored => restored(cx),
-        Route::SettingsChanged => {
-            store::settings_changed(cx, payload);
-            refresh_captures(cx, name, payload);
-        }
         Route::OpenView => open_view(cx, payload),
         Route::ModsLoadFailed | Route::ModsNotice | Route::ModToolsUpdating => mods_notes(cx.stores, route, payload),
         Route::ModsStatusChanged => {
@@ -207,7 +172,6 @@ pub fn route(cx: &mut Cx<'_>, screens: &mut Screens, name: &str, payload: &Value
                 drawer.mods_status_changed(cx, changed.as_deref());
             }
         }
-        Route::ModsProgress => store::mod_progress(cx, mod_progress(payload)),
         Route::ModIniChanged => {
             if let Ok(id) = mod_ini_changed(payload).parse::<GameId>() {
                 store::reload_loader(cx, id);
@@ -216,21 +180,32 @@ pub fn route(cx: &mut Cx<'_>, screens: &mut Screens, name: &str, payload: &Value
         }
         Route::OverlayStatus => store::reload_status(cx),
         Route::OverlayShown(shown) => store::set_shown(cx.stores, shown),
-        Route::OverlayRecord => {
-            store::record_event(cx.stores, name, payload);
-            refresh_captures(cx, name, payload);
-        }
         Route::OverlayBlocked => tell_overlay_blocked(cx.stores),
-        Route::Captures => refresh_captures(cx, name, payload),
-        Route::ShaderProgress
-        | Route::ShaderQueue
-        | Route::ShaderCloud
-        | Route::ShaderAsk
-        | Route::ShaderFoldWaits
-        | Route::ShaderRecorded => shaders_event(cx, route, payload),
-        Route::LauncherUpdate => store::update_available(cx, payload),
         Route::LauncherUpdateDiscarded => store::update_discarded(cx),
         Route::QuitAsk => ask_quit(cx.stores, payload),
+    }
+}
+
+// Sends a typed backend event to the store or handler that keeps it.
+pub fn route_typed(cx: &mut Cx<'_>, screens: &mut Screens, event: TypedEvent) {
+    match &event {
+        TypedEvent::Queue(jobs) => queue_jobs(cx, screens, Arc::clone(jobs)),
+        TypedEvent::ModsProgress(progress) => store::mod_progress(cx, ModProgress::clone(progress)),
+        TypedEvent::ShaderProgress(_)
+        | TypedEvent::ShaderQueue(_)
+        | TypedEvent::ShaderCloud(_)
+        | TypedEvent::ShaderAsk(_)
+        | TypedEvent::ShaderFoldWaits(_)
+        | TypedEvent::ShaderRecorded(_) => shader_typed(cx, &event),
+        TypedEvent::Capture(capture) => capture_event(cx, capture),
+        TypedEvent::SettingsChanged(change) => {
+            store::settings_changed(cx, change);
+            if capture_folder_changed(change) {
+                refresh_captures(cx);
+            }
+        }
+        TypedEvent::LauncherUpdate(offer) => store::update_available(cx, UpdateInfo::clone(offer)),
+        TypedEvent::WallpaperMedia(media) => store::apply_media(cx.stores, remote_media(media)),
     }
 }
 
@@ -265,12 +240,12 @@ fn ask_quit(stores: &mut Stores, p: &Value) {
         confirm_label: Some(t("app.quit.quitAnyway")),
         cancel_label: None,
         danger: true,
-        on_confirm: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, "quit")),
+        on_confirm: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, QuitAnswer::Quit)),
     };
     let extra = store::ConfirmExtra {
         label: t("app.quit.keepInTray"),
-        run: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, "tray")),
-        on_cancel: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, "cancel")),
+        run: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, QuitAnswer::Tray)),
+        on_cancel: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, QuitAnswer::Cancel)),
     };
     store::open_extra_confirm(stores, confirm, extra);
 }
@@ -285,6 +260,7 @@ struct Heard {
     shaders_told: HashSet<String>,
     config_notice: bool,
     restored_at: Option<f64>,
+    checked_at: Option<f64>,
 }
 
 // Pushes a notification and marks the notification list as changed.
@@ -310,8 +286,9 @@ fn known_name(id: &str) -> Option<String> {
 // Runs the first refresh once the main window is open: config notice, installs, queue and running games.
 fn started(cx: &mut Cx<'_>) {
     announce_config_notice(cx);
+    cx.ui.slot::<Heard>().checked_at = Some(now_ms());
     refresh_installed(cx, None, true);
-    download_state(cx, |cx, screens, jobs| queue_jobs(cx, screens, jobs));
+    download_state(cx, queue_jobs);
     seed_running(cx);
 }
 
@@ -507,7 +484,7 @@ fn detected(cx: &mut Cx<'_>, p: &Value) {
 fn tell_games_detected(stores: &mut Stores, ids: &[String]) {
     let names: Vec<String> = ids.iter().map(|id| game_meta(Some(id)).name).collect();
     let count = ("count", Arg::Number(names.len() as f64));
-    let title = tv("app.gamesDetected.title", &[count.clone()]);
+    let title = tv("app.gamesDetected.title", std::slice::from_ref(&count));
     let text = tv("app.gamesDetected.text", &[count, ("names", Arg::Text(names.join(", ")))]);
     notify(stores, Notice::new(NotifType::Success, title, text));
 }
@@ -532,17 +509,22 @@ pub fn finished_jobs(before: &HashMap<String, String>, jobs: &[QueueJob]) -> (Ha
 }
 
 // Applies a queue update, recording and telling each finished job and refreshing its game.
-fn queue_jobs(cx: &mut Cx<'_>, screens: &mut Screens, jobs: Vec<QueueJob>) {
+fn queue_jobs(cx: &mut Cx<'_>, screens: &mut Screens, jobs: Arc<[QueueJob]>) {
     let before = std::mem::take(&mut cx.ui.slot::<Heard>().phases);
     let (phases, finished) = finished_jobs(&before, &jobs);
     cx.ui.slot::<Heard>().phases = phases;
-    apply_queue_jobs(cx, screens, jobs);
+    apply_queue_jobs(cx, screens, &jobs);
     for job in &finished {
         let kind = job.base_kind_or_kind().to_string();
         if job.phase != "deferred" {
             store::add_history(cx, &QueueJob { kind: kind.clone(), ..job.clone() });
         }
         job_notice(cx.stores, job, &kind);
+    }
+    for moved in finished.iter().filter(|job| job.base_kind_or_kind() == "move") {
+        if let Ok(id) = moved.game_id.parse() {
+            load_steam(cx, id);
+        }
     }
     if !finished.is_empty() {
         let games = finished.iter().filter_map(|job| job.game_id.parse().ok()).collect();
@@ -561,6 +543,11 @@ pub fn restore_due(last: Option<f64>, now: f64) -> bool {
     last.is_none_or(|last| now - last >= RESTORE_THROTTLE_MS)
 }
 
+// Tells whether a window restore should check every game for an update again, at most once every ten minutes.
+pub fn recheck_due(last: Option<f64>, now: f64) -> bool {
+    last.is_none_or(|last| now - last >= RESTORE_RECHECK_MS)
+}
+
 // Turns power saving on or off and reloads the gallery if a capture change was missed meanwhile.
 fn power_save(cx: &mut Cx<'_>, on: bool) {
     store::set_power_save(cx.stores, on);
@@ -570,7 +557,7 @@ fn power_save(cx: &mut Cx<'_>, on: bool) {
     }
 }
 
-// Ends power saving after a restore and, when due, reads the queue, installs and running games again.
+// Ends power saving after a restore and, when due, reads the queue, installs, running games and updates again.
 fn restored(cx: &mut Cx<'_>) {
     power_save(cx, false);
     super::actions::shown(cx);
@@ -580,8 +567,12 @@ fn restored(cx: &mut Cx<'_>) {
         return;
     }
     heard.restored_at = Some(now);
-    download_state(cx, |cx, screens, jobs| queue_jobs(cx, screens, jobs));
-    refresh_installed(cx, None, false);
+    let recheck = recheck_due(heard.checked_at, now);
+    if recheck {
+        heard.checked_at = Some(now);
+    }
+    download_state(cx, queue_jobs);
+    refresh_installed(cx, (!recheck).then(Vec::new), false);
     seed_running(cx);
 }
 
@@ -638,6 +629,13 @@ fn tell_mods_notice(stores: &mut Stores, kind: ModsNoticeKind, id: &str, message
         ModsNoticeKind::GameUpdated => {
             (NotifType::Info, tv("app.modsNotice.gameUpdatedTitle", &game()), t("app.modsNotice.gameUpdatedText"))
         }
+        ModsNoticeKind::StagedOnly => {
+            (NotifType::Info, tv("app.modsNotice.stagedTitle", &game()), t("app.modsNotice.stagedText"))
+        }
+        ModsNoticeKind::PakSyncFailed => (NotifType::Warning, t("app.modsNotice.pakSyncFailed"), message),
+        ModsNoticeKind::StillIn => {
+            (NotifType::Warning, tv("app.modsNotice.stillInTitle", &game()), t("app.modsNotice.stillInText"))
+        }
         ModsNoticeKind::Restarted { mods, fps } => {
             let text = match (mods, fps) {
                 (true, true) => "app.modsNotice.restartedBoth",
@@ -666,17 +664,27 @@ fn tell_overlay_blocked(stores: &mut Stores) {
     notify(stores, Notice::new(NotifType::Warning, title, t("app.overlayBlocked.text")));
 }
 
-// Reloads the capture gallery after a capture change, or marks it missed while power saving.
-fn refresh_captures(cx: &mut Cx<'_>, name: &str, p: &Value) {
-    if !captures_changed(name, p) || !cx.stores.media.hydrated {
+// Moves the recording phase, then adds, drops or reloads the gallery's captures after a capture change.
+fn capture_event(cx: &mut Cx<'_>, event: &CaptureEvent) {
+    store::record_event(cx.stores, event);
+    if !captures_changed(event) || !cx.stores.media.hydrated {
         return;
     }
-    if let Some(item) = p.get("item").and_then(as_media_item) {
+    if let Some(item) = captured_item(event) {
+        let item = item.clone();
         store::edit_media(cx, |media| media.insert(item));
         return;
     }
-    if let Some(path) = p["path"].as_str().filter(|_| name == "overlay-capture-deleted") {
+    if let CaptureEvent::Deleted(path) = event {
         store::edit_media(cx, |media| media.remove(path));
+        return;
+    }
+    refresh_captures(cx);
+}
+
+// Reloads the capture gallery once it has loaded, or marks it missed while power saving.
+fn refresh_captures(cx: &mut Cx<'_>) {
+    if !cx.stores.media.hydrated {
         return;
     }
     if cx.stores.ui.power_save {
@@ -690,29 +698,30 @@ fn refresh_captures(cx: &mut Cx<'_>, name: &str, p: &Value) {
 // Progress, the queue and the sharing status go to the shader store, which says whether anything moved. A queue event
 // tells each finished compile once; an ask replaces the last one (an empty ask only takes it away).
 
-// Applies a shader progress, queue, sharing, ask, fold or recording event and marks shaders changed.
-fn shaders_event(cx: &mut Cx<'_>, route: Route, p: &Value) {
-    let moved = match route {
-        Route::ShaderProgress => cx.stores.shaders.apply(shader_progress(p), now_ms()),
-        Route::ShaderCloud => cx.stores.shaders.set_cloud(cloud_status_of(p), now_ms()),
-        Route::ShaderQueue => {
+// Applies a shader progress, queue, sharing, ask, fold or recording event and marks shaders changed when one moved.
+fn shader_typed(cx: &mut Cx<'_>, event: &TypedEvent) {
+    let moved = match event {
+        TypedEvent::ShaderCloud(cloud) => cx.stores.shaders.set_cloud(cloud_status(cloud), now_ms()),
+        TypedEvent::ShaderAsk(asked) => {
+            tell_shader_ask(cx.stores, shader_ask(asked));
+            false
+        }
+        TypedEvent::ShaderFoldWaits(game_id) => {
+            tell_fold_waits(cx.stores, game_id);
+            false
+        }
+        TypedEvent::ShaderRecorded(recorded) => {
+            shader_recorded_notice(cx.stores, &shader_recorded(recorded));
+            false
+        }
+        TypedEvent::ShaderProgress(progress) => cx.stores.shaders.apply(shader_progress(progress)),
+        TypedEvent::ShaderQueue(queue) => {
             let told = std::mem::take(&mut cx.ui.slot::<Heard>().shaders_told);
-            let (told, fresh) = fresh_finished(&told, shader_queue(p));
+            let (told, fresh) = fresh_finished(&told, shader_queue(queue));
             cx.ui.slot::<Heard>().shaders_told = told;
             queue_changed(cx.stores, fresh, now_ms())
         }
-        Route::ShaderAsk => {
-            tell_shader_ask(cx.stores, shader_ask(p));
-            false
-        }
-        Route::ShaderFoldWaits => {
-            tell_fold_waits(cx.stores, &shader_fold_waits(p));
-            false
-        }
-        _ => {
-            shader_recorded_notice(cx.stores, &shader_recorded(p));
-            false
-        }
+        _ => false,
     };
     if moved {
         cx.stores.changed.insert(Changed::SHADERS);
@@ -873,10 +882,9 @@ fn action_run(action: &JobAction) -> (String, Run) {
         JobAction::Update(id) => {
             (t("common.update"), Rc::new(move |cx: &mut Cx<'_>, _: &mut Screens| download_enqueue(cx, id, None)))
         }
-        JobAction::OpenDownloads => (
-            t("app.openDownloads"),
-            Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| store::set_view(cx, View::Downloads)),
-        ),
+        JobAction::OpenDownloads => {
+            (t("app.openDownloads"), Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| store::set_view(cx, View::Downloads)))
+        }
     }
 }
 
@@ -967,7 +975,8 @@ fn recorded_text(rec: &ShaderRecorded, vars: &[(&str, Arg)]) -> (NotifType, Stri
         ShaderRecordedStatus::HelperExited
         | ShaderRecordedStatus::Failed
         | ShaderRecordedStatus::NotStarted
-        | ShaderRecordedStatus::NotAttached => {
+        | ShaderRecordedStatus::NotAttached
+        | ShaderRecordedStatus::Unknown => {
             let key = if rec.attached { "app.shaderRecorded.failedInGame" } else { "app.shaderRecorded.noAttach" };
             (NotifType::Warning, said(key))
         }
@@ -987,7 +996,8 @@ pub fn shader_recorded_notice(stores: &mut Stores, rec: &ShaderRecorded) {
         ShaderRecordedStatus::HelperExited
         | ShaderRecordedStatus::Failed
         | ShaderRecordedStatus::NotStarted
-        | ShaderRecordedStatus::NotAttached => tv("app.shaderRecorded.failedTitle", &vars),
+        | ShaderRecordedStatus::NotAttached
+        | ShaderRecordedStatus::Unknown => tv("app.shaderRecorded.failedTitle", &vars),
         _ => tv("app.shaderRecorded.title", &vars),
     };
     let (kind, mut text) = recorded_text(rec, &vars);
@@ -1165,9 +1175,7 @@ impl Keys {
 
     // Takes the shortcut's keys off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Draws the shortcut as one small pill when compact, else as a row of key caps.
@@ -1333,27 +1341,44 @@ mod tests {
     #[test]
     fn every_event_the_web_listened_to_has_a_route() {
         let names = [
-            "game-started", "game-stopped", "game-launch-failed", "game-launch-waiting", "custom-launcher-missing",
-            "fps-unlock-status", "update-available", "installation-complete", "games-detected", "download-queue-state",
-            "wallpaper-media-updated", "network-status-changed", "window:maximized-changed", "window-covered",
-            "renderer-power-save", "window-restored", "settings-changed", "mods-load-failed", "mods-notice",
-            "mods-tools-updating", "mods-status-changed", "mods-progress", "mod-ini-changed", "overlay-status",
-            "overlay-hotkeys-registered", "overlay-opened", "overlay-closed", "overlay-record-starting",
-            "overlay-record-started", "overlay-record-stopped", "overlay-record-failed", "overlay-record-cancelled",
-            "overlay-fullscreen-blocked", "overlay-capture", "overlay-capture-deleted", "shader-progress",
-            "shader-queue", "shader-cloud", "shader-ask", "shader-fold-waits", "shader-recorded", VIEWS_STARTED,
+            "game-started",
+            "game-stopped",
+            "game-launch-failed",
+            "game-launch-waiting",
+            "custom-launcher-missing",
+            "fps-unlock-status",
+            "update-available",
+            "installation-complete",
+            "games-detected",
+            "network-status-changed",
+            "window:maximized-changed",
+            "window-covered",
+            "renderer-power-save",
+            "window-restored",
+            "mods-load-failed",
+            "mods-notice",
+            "mods-tools-updating",
+            "mods-status-changed",
+            "mod-ini-changed",
+            "overlay-status",
+            "overlay-hotkeys-registered",
+            "overlay-opened",
+            "overlay-closed",
+            "overlay-fullscreen-blocked",
+            VIEWS_STARTED,
         ];
         for name in names {
             assert!(route_of(name).is_some(), "{name} has no route");
         }
         assert_eq!(route_of("overlay-opened"), Some(Route::OverlayShown(true)));
-        assert_eq!(route_of("launcher-update-available"), Some(Route::LauncherUpdate));
         assert_eq!(route_of("launcher-update-discarded"), Some(Route::LauncherUpdateDiscarded));
         assert_eq!(route_of("overlay-closed"), Some(Route::OverlayShown(false)));
         assert_eq!(route_of("overlay-hotkeys-registered"), Some(Route::OverlayStatus));
-        assert_eq!(route_of("overlay-record-stopped"), Some(Route::OverlayRecord));
+        assert_eq!(route_of("overlay-record-stopped"), None);
         assert_eq!(route_of(crate::backend::system::window::QUIT_ASK_EVENT), Some(Route::QuitAsk));
-        for gone in ["main-window-revealed", "ui-scale-transition", "window-ready-to-show", "overlay-page-ready", ""] {
+        let typed = ["shader-cloud", "shader-ask", "shader-fold-waits", "shader-recorded", "settings-changed"];
+        let gone = ["main-window-revealed", "ui-scale-transition", "window-ready-to-show", "overlay-page-ready", ""];
+        for gone in gone.into_iter().chain(typed) {
             assert_eq!(route_of(gone), None, "{gone}");
         }
     }
@@ -1383,6 +1408,13 @@ mod tests {
         assert!(restore_due(None, 0.0));
         assert!(!restore_due(Some(1000.0), 2999.0));
         assert!(restore_due(Some(1000.0), 3000.0));
+    }
+
+    #[test]
+    fn a_restore_checks_for_updates_again_only_after_ten_minutes() {
+        assert!(recheck_due(None, 0.0));
+        assert!(!recheck_due(Some(1000.0), 600_999.0));
+        assert!(recheck_due(Some(1000.0), 601_000.0));
     }
 
     fn finished_item(game_id: &str, at_ms: f64) -> ShaderFinishedItem {
@@ -1983,7 +2015,17 @@ mod app_notices_tests {
         let mut stores = Stores::default();
         shader_recorded_notice(&mut stores, &recorded(|r| r.status = ShaderRecordedStatus::TooShort));
         assert!(rows(&stores).is_empty());
-        assert_eq!("too-short".parse::<ShaderRecordedStatus>(), Ok(ShaderRecordedStatus::TooShort));
+    }
+
+    #[test]
+    fn a_recording_whose_status_the_report_left_out_is_told_as_a_failed_attach() {
+        let mut stores = Stores::default();
+        let unknown = recorded(|r| (r.status, r.attached) = (ShaderRecordedStatus::Unknown, false));
+        shader_recorded_notice(&mut stores, &unknown);
+        let vars = [("game", Arg::Text(game_or_the_game("wuwa")))];
+        let told = rows(&stores);
+        assert_eq!(told[0].1, tv("app.shaderRecorded.failedTitle", &vars));
+        assert_eq!(told[0].0, NotifType::Warning);
     }
 
     #[test]

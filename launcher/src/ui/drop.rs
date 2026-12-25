@@ -1,36 +1,48 @@
 // ------------ Dropped Files ------------
-// The drop target a window registers so files dragged in from Explorer reach its views: files held over the window,
-// then dropped or taken away, each told to the views as `Event::Files` through a posted job.
+// The drop target a window registers so files dragged in from Explorer reach its views as `Event::Files`: files held
+// over the window, then dropped or taken away. Run as administrator, a window takes only the drop, as a message.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{HWND, POINT, POINTL};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, POINTL};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows::Win32::System::Ole::{
     IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP,
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, MSGFLT_ALLOW, WM_COPYDATA, WM_DROPFILES};
 use windows_core::{implement, Ref, Result};
 
 use crate::event::Event;
 use crate::surface::{self, WindowEvent};
-use crate::thread::{Poster, Ui};
+use crate::thread::{Message, Poster, Ui};
 use crate::window::{self, WindowId};
 
 const EVERY_FILE: u32 = u32::MAX;
+const WM_COPYGLOBALDATA: u32 = 0x0049;
 
 // ------------ Registering ------------
 // OLE is started once on the UI thread, and each window holds at most one target. A window lets its target go
 // before it closes, and every target goes when the thread ends.
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Ole,
+    Messages,
+}
+
 #[derive(Default)]
 struct Targets {
     started: Option<bool>,
-    held: Vec<(WindowId, isize)>,
+    held: Vec<(WindowId, isize, Route)>,
 }
 
 // Registers a window as a drop target, starting OLE once on first use and doing nothing twice.
@@ -38,11 +50,15 @@ pub(crate) fn register(ui: &mut Ui, window: WindowId) {
     let Some(hwnd) = window::hwnd(ui, window) else {
         return;
     };
-    let poster = ui.poster();
-    let targets = ui.slot::<Targets>();
-    if targets.held.iter().any(|(held, _)| *held == window) {
+    if ui.slot::<Targets>().held.iter().any(|(held, ..)| *held == window) {
         return;
     }
+    if elevated() {
+        accept_messages(ui, window, hwnd);
+        return;
+    }
+    let poster = ui.poster();
+    let targets = ui.slot::<Targets>();
     let started = *targets.started.get_or_insert_with(|| match unsafe { OleInitialize(None) } {
         Ok(()) => true,
         Err(error) => {
@@ -56,7 +72,7 @@ pub(crate) fn register(ui: &mut Ui, window: WindowId) {
     let (paths, last) = (RefCell::new(Vec::new()), Cell::new(None));
     let target: IDropTarget = Target { poster, window, hwnd, paths, last }.into();
     match unsafe { RegisterDragDrop(HWND(hwnd as _), &target) } {
-        Ok(()) => targets.held.push((window, hwnd)),
+        Ok(()) => targets.held.push((window, hwnd, Route::Ole)),
         Err(error) => log::error!("A native window could not take dropped files: {error}"),
     }
     ui.on_quit(revoke_all);
@@ -65,18 +81,88 @@ pub(crate) fn register(ui: &mut Ui, window: WindowId) {
 // Lets a window's drop target go before the window closes.
 pub(crate) fn revoke(ui: &mut Ui, window: WindowId) {
     let targets = ui.slot::<Targets>();
-    let Some(at) = targets.held.iter().position(|(held, _)| *held == window) else {
+    let Some(at) = targets.held.iter().position(|(held, ..)| *held == window) else {
         return;
     };
-    let (_, hwnd) = targets.held.remove(at);
-    let _ = unsafe { RevokeDragDrop(HWND(hwnd as _)) };
+    let (_, hwnd, route) = targets.held.remove(at);
+    let_go(hwnd, route);
 }
 
 // Lets every window's drop target go when the UI thread ends.
 fn revoke_all(ui: &mut Ui) {
-    for (_, hwnd) in std::mem::take(&mut ui.slot::<Targets>().held) {
-        let _ = unsafe { RevokeDragDrop(HWND(hwnd as _)) };
+    for (_, hwnd, route) in std::mem::take(&mut ui.slot::<Targets>().held) {
+        let_go(hwnd, route);
     }
+}
+
+// Stops a window taking drops the way it took them.
+fn let_go(hwnd: isize, route: Route) {
+    match route {
+        Route::Ole => {
+            let _ = unsafe { RevokeDragDrop(HWND(hwnd as _)) };
+        }
+        Route::Messages => unsafe { DragAcceptFiles(HWND(hwnd as _), false) },
+    }
+}
+
+// ------------ Run As Administrator ------------
+// Explorer's OLE drags never reach a window run as administrator, so such a window takes the older drop message,
+// let in from lower integrity. Nothing tells the views while files are held over the window, only when they land.
+
+// Tells whether this process runs as administrator, worked out once.
+fn elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut size = 0u32;
+        let read = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        );
+        let _ = CloseHandle(token);
+        read.is_ok() && elevation.TokenIsElevated != 0
+    })
+}
+
+// Has a window take dropped files as messages, letting the drop's messages in from programs not run as administrator.
+fn accept_messages(ui: &mut Ui, window: WindowId, hwnd: isize) {
+    for message in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+        if let Err(error) = unsafe { ChangeWindowMessageFilterEx(HWND(hwnd as _), message, MSGFLT_ALLOW, None) } {
+            log::warn!("A window run as administrator may miss files dropped from Explorer: {error}");
+        }
+    }
+    unsafe { DragAcceptFiles(HWND(hwnd as _), true) };
+    ui.slot::<Targets>().held.push((window, hwnd, Route::Messages));
+    ui.on_message(dropped);
+    ui.on_quit(revoke_all);
+}
+
+// Tells the views of the window a drop message landed on that files were dropped, then frees the drop.
+fn dropped(ui: &mut Ui, message: &Message) {
+    if message.id != WM_DROPFILES {
+        return;
+    }
+    let drop = HDROP(message.wparam as *mut c_void);
+    let paths = drop_paths(drop);
+    let mut at = POINT::default();
+    let _ = unsafe { DragQueryPoint(drop, &mut at) };
+    unsafe { DragFinish(drop) };
+    let held =
+        ui.slot::<Targets>().held.iter().find(|(_, hwnd, route)| *hwnd == message.hwnd && *route == Route::Messages);
+    let Some(&(window, ..)) = held else {
+        return;
+    };
+    let scale = window::scale(ui, window).max(f32::MIN_POSITIVE);
+    let (x, y) = (at.x as f32 / scale, at.y as f32 / scale);
+    surface::deliver(ui, window, WindowEvent::Input(Event::Files { over: false, paths, x, y }));
+    ui.mark();
 }
 
 // ------------ The Target ------------
@@ -183,7 +269,13 @@ fn paths(data: &IDataObject) -> Vec<PathBuf> {
     let Ok(mut medium) = (unsafe { data.GetData(&asked) }) else {
         return Vec::new();
     };
-    let drop = HDROP(unsafe { medium.u.hGlobal }.0);
+    let found = drop_paths(HDROP(unsafe { medium.u.hGlobal }.0));
+    unsafe { ReleaseStgMedium(&mut medium) };
+    found
+}
+
+// Reads every file path a drop handle carries.
+fn drop_paths(drop: HDROP) -> Vec<PathBuf> {
     let count = unsafe { DragQueryFileW(drop, EVERY_FILE, None) };
     let mut found = Vec::with_capacity(count as usize);
     for index in 0..count {
@@ -195,6 +287,5 @@ fn paths(data: &IDataObject) -> Vec<PathBuf> {
             found.push(PathBuf::from(String::from_utf16_lossy(&name)));
         }
     }
-    unsafe { ReleaseStgMedium(&mut medium) };
     found
 }

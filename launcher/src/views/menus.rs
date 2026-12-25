@@ -39,8 +39,8 @@ use crate::views::assets::{
 };
 use crate::views::text::{self, Arg};
 use crate::views::widgets::{
-    activated, flow, glyph, ink_to, label, lit, name_of, pad, plain_box, plain_text, plant_icon, plate, pressable, Icon,
-    Ink,
+    activated, flow, glyph, ink_to, label, lit, name_of, pad, plain_box, plain_text, plant_icon, plate, pressable,
+    Icon, Ink,
 };
 use crate::views::{
     black, hairline, white, Recipe, ON_ACCENT, RADIUS_KEY, RADIUS_SMALL, RADIUS_TILE, RADIUS_UI, RED_300, RED_500,
@@ -148,7 +148,6 @@ pub struct Fold {
     full: Option<f32>,
     open: bool,
     moving: bool,
-    collapse: Collapse,
     upwards: bool,
 }
 
@@ -181,19 +180,8 @@ impl Fold {
             full: None,
             open: false,
             moving: false,
-            collapse: COLLAPSE,
             upwards: false,
         }
-    }
-
-    // Tells whether the fold is open or opening.
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
-    // Sets the springs and fades the fold opens and closes with.
-    pub fn set_collapse(&mut self, collapse: Collapse) {
-        self.collapse = collapse;
     }
 
     // Makes the fold open upwards, its body staying on the bottom edge while the top edge moves.
@@ -223,7 +211,7 @@ impl Fold {
             self.height = Driven::new(if self.open { self.full.unwrap_or(0.0) } else { 0.0 });
         }
         self.open = open;
-        let (opacity, fade) = self.collapse.go(&mut self.height, open, self.full.unwrap_or(0.0), now);
+        let (opacity, fade) = COLLAPSE.go(&mut self.height, open, self.full.unwrap_or(0.0), now);
         let at = self.height.at(now).max(0.0);
         if let Some(scene) = cx.scene() {
             scene.animate(self.body, &[(Property::Opacity, opacity)], fade);
@@ -338,7 +326,6 @@ pub fn spot_style(spot: Spot) -> Style {
 
 pub struct Pane {
     pub layer: LayerId,
-    pub group: NodeId,
     pub glass: NodeId,
     pub inner: NodeId,
 }
@@ -361,7 +348,7 @@ pub fn open_pane(cx: &mut Cx, spot: Spot, look: GlassLook, anchor: Option<NodeId
     if let Some(anchor) = anchor {
         layer::hold_inside(scene, layer, anchor);
     }
-    Some(Pane { layer, group, glass, inner })
+    Some(Pane { layer, glass, inner })
 }
 
 // Returns where a menu opens under its button, flipping above when it would not fit below.
@@ -487,12 +474,6 @@ pub struct MenuItem {
     pub disabled: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowIn {
-    Menu,
-    List,
-}
-
 struct Tile {
     node: NodeId,
     fill: NodeId,
@@ -505,21 +486,20 @@ pub struct MenuRow {
     highlight: NodeId,
     tile: Option<Tile>,
     text: NodeId,
-    within: RowIn,
     item: MenuItem,
     hovered: bool,
 }
 
 impl MenuRow {
-    // Plants a menu or list row with its label and highlight.
-    pub fn plant(cx: &mut Cx, parent: NodeId, item: MenuItem, within: RowIn) -> MenuRow {
+    // Plants a menu row with its label and highlight.
+    pub fn plant(cx: &mut Cx, parent: NodeId, item: MenuItem) -> MenuRow {
         let Some(scene) = cx.scene() else {
-            return MenuRow { node: parent, highlight: parent, tile: None, text: parent, within, item, hovered: false };
+            return MenuRow { node: parent, highlight: parent, tile: None, text: parent, item, hovered: false };
         };
         let node = scene.add(parent, plain_box());
         let text = scene.add(node, plain_text());
         let highlight = plant_highlight(scene, node, Edges { top: 1.0, right: 4.0, bottom: 1.0, left: 4.0 });
-        let mut row = MenuRow { node, highlight, tile: None, text, within, item: MenuItem::default(), hovered: false };
+        let mut row = MenuRow { node, highlight, tile: None, text, item: MenuItem::default(), hovered: false };
         row.dress(scene, item);
         row
     }
@@ -553,13 +533,6 @@ impl MenuRow {
         (!self.item.disabled && activated(cx, self.node, event)).then_some(())
     }
 
-    // Takes the shortcut's keys off the screen.
-    pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
-    }
-
     // Draws the row's label, role, focus kind and icon tile for its item.
     fn dress(&mut self, scene: &mut Scene, item: MenuItem) {
         let look = menu_row(item.danger);
@@ -571,13 +544,9 @@ impl MenuRow {
             shrink: 0.0,
             ..flow()
         };
-        let (role, focus) = match self.within {
-            RowIn::Menu => (Role::MenuItem, Focus::Item),
-            RowIn::List => (Role::Button, Focus::Stop),
-        };
         scene.set_style(self.node, style);
-        scene.set_input(self.node, pressable(focus, item.disabled));
-        scene.set_access(self.node, Access::new(role, &item.label));
+        scene.set_input(self.node, pressable(Focus::Item, item.disabled));
+        scene.set_access(self.node, Access::new(Role::MenuItem, &item.label));
         let mut text = label(&item.label, super::sans(look.size, 400), look.ink);
         text.trim = Trim::Ellipsis;
         scene.set_content(self.text, Content::Text(text));
@@ -670,25 +639,6 @@ impl PopoverMenu {
         Some(menu)
     }
 
-    // Takes new items, planting the rows again when their count changed.
-    pub fn set(&mut self, cx: &mut Cx, props: MenuProps) {
-        if props == self.props {
-            return;
-        }
-        if props.items.len() != self.rows.len() {
-            for row in self.rows.drain(..) {
-                row.remove(cx);
-            }
-        }
-        self.fill(cx, props.items.clone());
-        self.props = props;
-    }
-
-    // Starts closing the menu.
-    pub fn close(&mut self, cx: &mut Cx) {
-        self.panel.close(cx);
-    }
-
     // Handles focus leaving, arrow keys, picks and dismissal, returning what happened to the menu.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<MenuOut> {
         if let Event::Focus { node: Some(node), .. } = event {
@@ -728,7 +678,7 @@ impl PopoverMenu {
             match self.rows.get_mut(at) {
                 Some(row) => row.set(cx, item),
                 None => {
-                    let row = MenuRow::plant(cx, self.list, item, RowIn::Menu);
+                    let row = MenuRow::plant(cx, self.list, item);
                     self.rows.push(row);
                 }
             }
@@ -1202,9 +1152,7 @@ impl Hint {
     // Hides the tip and removes the icon button from the scene.
     pub fn remove(mut self, cx: &mut Cx) {
         self.tip.hide(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -1244,14 +1192,6 @@ impl OneLine {
         OneLine { node, look, tip: Tip::new(node, HintProps::default()) }
     }
 
-    // Shows the tip while the pointer is over another node, letting clicks on the line reach that node.
-    pub fn tip_over(&mut self, cx: &mut Cx, anchor: NodeId) {
-        if let Some(scene) = cx.scene() {
-            scene.set_input(self.node, Input { hit: Hit::None, ..Input::default() });
-        }
-        (self.tip.anchor, self.tip.focus) = (anchor, anchor);
-    }
-
     // Draws new words or a new look, doing nothing when they are unchanged.
     pub fn set(&mut self, cx: &mut Cx, look: TextLook) {
         if look == self.look {
@@ -1277,14 +1217,6 @@ impl OneLine {
     // Hides the tip, for a line whose row fades out with it.
     pub fn hide(&mut self, cx: &mut Cx) {
         self.tip.hide(cx);
-    }
-
-    // Hides the tip and removes the line from the scene.
-    pub fn remove(mut self, cx: &mut Cx) {
-        self.tip.hide(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
     }
 }
 
@@ -1390,9 +1322,7 @@ impl IconButton {
     // Hides the tip and removes the icon button from the scene.
     pub fn remove(mut self, cx: &mut Cx) {
         self.tip.hide(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Draws the button's fill, size, input, name and opacity, replacing the icon when it changed.
@@ -1473,7 +1403,7 @@ pub fn list_layout(button: Rect, window: (f32, f32), count: usize) -> ListLayout
     let fits_above = button.y > estimated + WINDOW_MARGIN;
     let flip_up = !fits_below && (fits_above || button.y > below);
     let available = if flip_up { button.y - WINDOW_MARGIN } else { below - WINDOW_MARGIN };
-    let max_h = (available - ROOM_KEPT).min(LIST_MOST).max(LIST_LEAST);
+    let max_h = (available - ROOM_KEPT).clamp(LIST_LEAST, LIST_MOST);
     let x = Across::Right(window.0 - (button.x + button.w));
     let y = if flip_up { Along::Bottom(window.1 - bottom) } else { Along::Top(button.y) };
     ListLayout { spot: Spot { x, y, width: button.w }, flip_up, row_h: button.h - 2.0, max_h }
@@ -1535,11 +1465,32 @@ pub struct Select {
     sizers: Vec<NodeId>,
     shown: NodeId,
     props: SelectProps,
+    fixed: Option<f32>,
     hot: bool,
     active: usize,
     typed: String,
     timer: Option<u32>,
     list: Option<List>,
+}
+
+// Returns the dropdown button's style, as wide as its content unless given a width.
+fn select_style(width: Option<f32>) -> Style {
+    let size = (width.map_or(Dim::Auto, Dim::Px), Dim::Auto);
+    Style {
+        direction: Direction::Row,
+        align: Align::Center,
+        gap: (8.0, 0.0),
+        padding: Edges { top: 9.0, right: 12.0, bottom: 9.0, left: 15.0 },
+        size,
+        ..flow()
+    }
+}
+
+// Returns the style of the box holding the shown label and the unseen ones, filling the button when it has a width.
+fn sizer_style(fixed: bool) -> Style {
+    let padding = Edges { right: 4.0, ..Edges::all(0.0) };
+    let (size, grow) = if fixed { ((Dim::Px(0.0), Dim::Auto), 1.0) } else { ((Dim::Auto, Dim::Auto), 0.0) };
+    Style { direction: Direction::Column, padding, size, grow, min: (Dim::Px(0.0), Dim::Auto), ..flow() }
 }
 
 impl Select {
@@ -1553,22 +1504,25 @@ impl Select {
         let shown = scene.add(sizer, plain_text());
         let chevron = plant_icon(scene, node, Icon { shape: CHEVRON_DOWN, size: 15.0, spin: false }, white(0.45));
         let highlight = plant_highlight(scene, node, Edges::all(5.0));
-        let style = Style {
-            direction: Direction::Row,
-            align: Align::Center,
-            gap: (8.0, 0.0),
-            padding: Edges { top: 9.0, right: 12.0, bottom: 9.0, left: 15.0 },
-            ..flow()
-        };
-        scene.set_style(node, style);
-        let padding = Edges { right: 4.0, ..Edges::all(0.0) };
-        let column = Direction::Column;
-        scene.set_style(sizer, Style { direction: column, padding, min: (Dim::Px(0.0), Dim::Auto), ..flow() });
+        scene.set_style(node, select_style(None));
+        scene.set_style(sizer, sizer_style(false));
         scene.set_style(shown, Style { min: (Dim::Px(0.0), Dim::Auto), ..flow() });
         scene.set_input(chevron, Input { hit: Hit::None, ..Input::default() });
         let mut select = Select { node, highlight, sizer, shown, ..Select::empty(parent, SelectProps::default()) };
         select.dress(scene, props);
         select
+    }
+
+    // Makes the button one width whatever its options say, trimming a longer label, or sizes it to its options again.
+    pub fn fix_width(&mut self, cx: &mut Cx, width: Option<f32>) {
+        if self.fixed == width {
+            return;
+        }
+        self.fixed = width;
+        if let Some(scene) = cx.scene() {
+            scene.set_style(self.node, select_style(width));
+            scene.set_style(self.sizer, sizer_style(width.is_some()));
+        }
     }
 
     // Returns a select with every node pointing at the given one, used when there is no scene.
@@ -1580,6 +1534,7 @@ impl Select {
             sizers: Vec::new(),
             shown: node,
             props,
+            fixed: None,
             hot: false,
             active: 0,
             typed: String::new(),
@@ -1671,9 +1626,7 @@ impl Select {
     // Drops the open list and removes the dropdown from the scene.
     pub fn remove(mut self, cx: &mut Cx) {
         self.drop_list(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Tells whether the list panel is on screen, including while it pours back.
@@ -1917,6 +1870,7 @@ impl Select {
         };
         let name = name_of(&self.props.aria, "");
         scene.set_access(pane.glass, Access::new(Role::ListBox, &name));
+        scene.set_access(self.node, Access { expanded: Some(true), ..Access::new(Role::Combobox, &name) });
         let mut head = None;
         if !layout.flip_up {
             head = Some(plant_head(scene, pane.inner, layout.row_h));
@@ -1970,6 +1924,8 @@ impl Select {
         list.fold.go(cx, true);
         if let Some(scene) = cx.scene() {
             scene.set_content(list.glass, Content::Glass(menu_panel()));
+            let name = name_of(&self.props.aria, "");
+            scene.set_access(self.node, Access { expanded: Some(true), ..Access::new(Role::Combobox, &name) });
             scene.animate(list.chevron, &[(Property::Rotation, 180.0)], SPRING_THUMB);
             self.shade_rows(scene);
         }
@@ -2183,11 +2139,6 @@ impl ExpandUp {
         self.parts.body
     }
 
-    // Tells whether the panel is open or opening.
-    pub fn is_open(&self) -> bool {
-        self.rise.open
-    }
-
     // Restyles the slot and trigger when the props change.
     pub fn set(&mut self, cx: &mut Cx, props: ExpandProps) {
         if props == self.props {
@@ -2250,6 +2201,7 @@ impl ExpandUp {
             if let Some(layer) = self.layer.take() {
                 layer::close_layer(scene, layer);
             }
+            scene.set_input(self.parts.room, still());
             self.turn(scene, false);
         }
     }
@@ -2275,6 +2227,7 @@ impl ExpandUp {
                 layer::open_layer(scene, Z_PANEL, Dismiss { escape: true, outside: true, viewport: false });
             layer::hold_inside(scene, layer, self.node);
             self.layer = Some(layer);
+            scene.set_input(self.parts.room, Input::default());
             self.turn(scene, true);
         }
     }
@@ -2447,7 +2400,12 @@ impl Parts {
     // Applies one rise write to the room, shell or contents.
     fn write(&self, scene: &mut Scene, write: Write) {
         match write {
-            Write::Shown(shown) => scene.set_style(self.room, room_style(shown)),
+            Write::Shown(shown) => {
+                scene.set_style(self.room, room_style(shown));
+                if shown {
+                    scene.prepare_reveal(self.body);
+                }
+            }
             Write::Shell(height) => scene.set_style(self.shell, shell_style(height)),
             Write::Offset(hidden) => scene.set(self.body, Property::OffsetY, hidden),
             Write::Fade(opacity, fade) => scene.animate(self.body, &[(Property::Opacity, opacity)], fade),
@@ -2478,7 +2436,7 @@ impl Rise {
         }
         let resting = !self.moving && !self.waiting;
         self.open = open;
-        let mut writes = if open { vec![Write::Shown(true)] } else { Vec::new() };
+        let mut writes = if open && resting { vec![Write::Shown(true)] } else { Vec::new() };
         let Some(full) = self.full else {
             self.waiting = open;
             if !open {
@@ -2653,7 +2611,7 @@ pub fn hex_to_hsv(hex: &str) -> Hsv {
 pub fn hsv_to_hex(hsv: Hsv) -> String {
     let channel = |n: f64| {
         let k = (n + hsv.h / 60.0) % 6.0;
-        ((hsv.v - hsv.v * hsv.s * k.min(4.0 - k).min(1.0).max(0.0)) * 255.0).round().clamp(0.0, 255.0) as u8
+        ((hsv.v - hsv.v * hsv.s * k.min(4.0 - k).clamp(0.0, 1.0)) * 255.0).round().clamp(0.0, 255.0) as u8
     };
     format!("#{:02x}{:02x}{:02x}", channel(5.0), channel(3.0), channel(1.0))
 }
@@ -2857,7 +2815,6 @@ pub struct ColorPopover {
     loupe: Option<Loupe>,
     typing: bool,
     revert_hovered: bool,
-    dropper_hovered: bool,
 }
 
 const DROPPER_INK: Ink = Ink { rest: white(0.7), hover: white(1.0) };
@@ -2917,7 +2874,6 @@ impl ColorPopover {
             loupe: None,
             typing: false,
             revert_hovered: false,
-            dropper_hovered: false,
         };
         picker.revert_tip.focus_with(picker.revert);
         picker.lay_presets(scene);
@@ -3122,7 +3078,6 @@ impl ColorPopover {
             self.revert_hovered = on;
             self.paint_revert(scene);
         } else if node == self.dropper {
-            self.dropper_hovered = on;
             let fade = assets::css(HOVER_MS);
             scene.animate(self.dropper_icon, &[(Property::Opacity, DROPPER_INK.opacity(on))], fade);
         } else if self.presets.iter().any(|preset| preset.node == node) {
@@ -3579,8 +3534,6 @@ impl Loupe {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use crate::views::{hairline, GLASS_BORDER};
 
     use super::*;
@@ -3669,6 +3622,15 @@ mod tests {
     // ------------ Tooltip Tests ------------
     // Placement sides and bud corners, the window margin, the pointer's box and hit test, the bubble's look, and an
     // icon button's tip falling back to its label.
+
+    #[test]
+    fn fixed_tips_keep_the_gap_from_the_anchor() {
+        let anchor = Rect { x: 100.0, y: 100.0, w: 30.0, h: 20.0 };
+        let at = |placement| fixed(anchor, (40.0, 16.0), (640.0, 480.0), placement);
+        assert_eq!(at(Placement::Right).x, 142.0);
+        assert_eq!(at(Placement::Left).x, 48.0);
+        assert_eq!(at(Placement::Bottom).y, 132.0);
+    }
 
     #[test]
     fn each_placement_keeps_the_gap_and_buds_from_the_side_facing_the_anchor() {
@@ -3900,6 +3862,23 @@ mod tests {
         assert!(frames.contains(&Write::Shown(false)));
         assert_eq!(rise.placed, (0.0, 150.0));
         assert!(rise.go(true, start + Duration::from_secs(4), scale).contains(&Write::Frames(true)));
+    }
+
+    #[test]
+    fn reversing_a_pullout_keeps_its_contents_visible_and_reuses_the_frame_clock() {
+        let mut rise = rise();
+        let start = Instant::now();
+        rise.measured(200.0, start, 1.5);
+        rise.go(true, start, 1.5);
+        let closing = start + Duration::from_millis(100);
+        let reopening = closing + Duration::from_millis(50);
+        let mut writes = rise.go(false, closing, 1.5);
+        writes.extend(rise.go(true, reopening, 1.5));
+        assert!(!writes.iter().any(|write| matches!(write, Write::Shown(_) | Write::Frames(_))));
+        let finished = run(&mut rise, reopening, 1.5).concat();
+        assert!(!finished.contains(&Write::Shown(false)));
+        assert_eq!(finished.last(), Some(&Write::Frames(false)));
+        assert_eq!(rise.placed, (200.0, 0.0));
     }
 
     // ------------ Color Picker Tests ------------

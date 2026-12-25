@@ -31,27 +31,24 @@ use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcessId, S
 use windows_sys::Win32::UI::WindowsAndMessaging::CallNextHookEx;
 
 const DLL_PROCESS_ATTACH: u32 = 1;
-const POLL_MS: u32 = 250;
+const POLL_MS: u32 = 50;
 const SLOW_POLL_MS: u32 = 2000;
 const FAST_POLLING: Duration = Duration::from_secs(60);
 const REMINDER: Duration = Duration::from_secs(30);
 
 type ApiHook = (&'static str, u32, unsafe fn() -> hooks::Install);
 
-static APIS: [ApiHook; 2] = [
-    ("Direct3D 11", API_D3D11, hooks::install),
-    ("Direct3D 12", API_D3D12, hooks12::install),
-];
+static APIS: [ApiHook; 2] = [("Direct3D 11", API_D3D11, hooks::install), ("Direct3D 12", API_D3D12, hooks12::install)];
 
-// Passes every window message on untouched, since the hook only exists to load the DLL.
+// Forwards the message with the original hook arguments supplied by Windows.
 #[no_mangle]
-pub unsafe extern "system" fn RecorderProc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn RecorderProc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     CallNextHookEx(core::ptr::null_mut(), code, wparam, lparam)
 }
 
-// Starts the recorder thread on process attach, holding a reference to the DLL for it.
+// Starts the recorder on process attach using the module handle supplied by the Windows loader.
 #[no_mangle]
-pub unsafe extern "system" fn DllMain(instance: *mut c_void, reason: u32, _reserved: *mut c_void) -> BOOL {
+unsafe extern "system" fn DllMain(instance: *mut c_void, reason: u32, _reserved: *mut c_void) -> BOOL {
     if reason != DLL_PROCESS_ATTACH {
         return 1;
     }
@@ -115,8 +112,7 @@ unsafe fn pinned_session() -> Option<&'static Session> {
 
 // Tells whether a job the session carries is still wanted: recording, or the traversal fix.
 fn has_work(session: &Session) -> bool {
-    (session.records() && !session.stop_requested())
-        || (session.traverses() && !session.traversal_stop_requested())
+    (session.records() && !session.stop_requested()) || (session.traverses() && !session.traversal_stop_requested())
 }
 
 // Serves the session when one is meant for this game, else lets the DLL unload; the Vulkan layer arms itself.
@@ -188,7 +184,9 @@ unsafe fn record(session: &'static Session, path: &Path) -> u32 {
     let mut refused: Option<String> = None;
     while !pending.is_empty() {
         if writer::halted() {
-            writer::log("Peebify stopped the recording before every Direct3D version was hooked, so nothing more is hooked");
+            writer::log(
+                "Peebify stopped the recording before every Direct3D version was hooked, so nothing more is hooked",
+            );
             return 0;
         }
         if writer::failed() {
@@ -200,9 +198,12 @@ unsafe fn record(session: &'static Session, path: &Path) -> u32 {
                 hooked = true;
                 writer::log(&format!("hooked {name}"));
                 session.dll_stage.store(STAGE_HOOKED, Ordering::Release);
-                let _ = session
-                    .status
-                    .compare_exchange(STATUS_ATTACHED, STATUS_RECORDING, Ordering::AcqRel, Ordering::Acquire);
+                let _ = session.status.compare_exchange(
+                    STATUS_ATTACHED,
+                    STATUS_RECORDING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 false
             }
             hooks::Install::NotYet => true,
@@ -216,11 +217,7 @@ unsafe fn record(session: &'static Session, path: &Path) -> u32 {
             if started.elapsed() >= reminded + REMINDER {
                 reminded += REMINDER;
                 let names: Vec<&str> = pending.iter().map(|(name, _, _)| *name).collect();
-                writer::log(&format!(
-                    "still waiting for {} ({} s)",
-                    names.join(" and "),
-                    started.elapsed().as_secs()
-                ));
+                writer::log(&format!("still waiting for {} ({} s)", names.join(" and "), started.elapsed().as_secs()));
             }
             Sleep(if started.elapsed() < FAST_POLLING { POLL_MS } else { SLOW_POLL_MS });
         }

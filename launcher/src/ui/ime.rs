@@ -334,8 +334,34 @@ pub(crate) fn lines(comp: &Composition, geo: &Geo, scale: f32) -> Vec<Rect> {
     found
 }
 
-// Returns the boxes of the composed characters, or of the caret when nothing is composed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Spotted {
+    text: Vec<u16>,
+    caret: usize,
+    comp: Option<Composition>,
+    scroll: f32,
+    look: FieldLook,
+    size: (f32, f32),
+    scale: f32,
+    spots: Vec<Rect>,
+}
+
+// Returns the composed characters' or caret's boxes, laying the field out again only when what they hang on changed.
 pub(crate) fn spots(editor: &mut Editor, look: &FieldLook, size: (f32, f32), scale: f32) -> Vec<Rect> {
+    let kept = editor.spotted.as_ref().is_some_and(|kept| {
+        let editing = (&kept.text, kept.caret, &kept.comp) == (&editor.text, editor.caret, &editor.comp);
+        editing && kept.scroll == editor.scroll && kept.look == *look && kept.size == size && kept.scale == scale
+    });
+    if !kept {
+        let spots = placed(editor, look, size, scale);
+        let (text, caret, comp, scroll) = (editor.text.clone(), editor.caret, editor.comp.clone(), editor.scroll);
+        editor.spotted = Some(Spotted { text, caret, comp, scroll, look: look.clone(), size, scale, spots });
+    }
+    editor.spotted.as_ref().map_or_else(Vec::new, |kept| kept.spots.clone())
+}
+
+// Lays the field out and returns the boxes of the composed characters, or of the caret when nothing is composed.
+fn placed(editor: &mut Editor, look: &FieldLook, size: (f32, f32), scale: f32) -> Vec<Rect> {
     let Some(geo) = field::geometry(editor, look, size, scale) else {
         return Vec::new();
     };

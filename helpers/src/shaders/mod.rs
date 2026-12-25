@@ -41,7 +41,6 @@ pub mod d3d12;
 pub mod dxbc;
 pub mod helper_log;
 pub mod nvapi;
-pub mod nvosc;
 pub mod pack;
 pub mod pe;
 pub mod rootsig;
@@ -174,7 +173,7 @@ const DISPLAY_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e
 
 // Reads a text value from a registry key, giving none when it is missing or unreadable.
 #[cfg(windows)]
-pub fn registry_text(
+fn registry_text(
     key: windows_sys::Win32::System::Registry::HKEY,
     sub: &str,
     value: &str,
@@ -446,7 +445,8 @@ mod tests {
 
     #[test]
     fn the_hardware_adapter_with_the_most_video_memory_is_chosen() {
-        let candidates = [card(10, 1, 512, false), card(20, 2, 8192, true), card(30, 3, 4096, false), card(40, 4, 4096, false)];
+        let candidates =
+            [card(10, 1, 512, false), card(20, 2, 8192, true), card(30, 3, 4096, false), card(40, 4, 4096, false)];
         assert_eq!(best_adapter(&candidates), Some(2), "software skipped, most memory wins, the first of equals");
         assert_eq!(best_adapter(&[card(10, 1, 0, true)]), None);
         assert_eq!(best_adapter(&[]), None);
@@ -459,7 +459,11 @@ mod tests {
         assert_eq!(best_adapter(&[igpu(5, 0), card(10, 1, 8 << 30, false)]), Some(1));
         assert_eq!(best_adapter(&[card(10, 1, 8 << 30, false), igpu(5, 128 << 20)]), Some(0));
         assert_eq!(best_adapter(&[card(20, 2, 8 << 30, true), igpu(5, 0)]), Some(1), "over a software adapter");
-        assert_eq!(wanted_adapter(&[card(10, 1, 8 << 30, false), igpu(5, 0)], 5, None), Some(1), "asked for by its LUID");
+        assert_eq!(
+            wanted_adapter(&[card(10, 1, 8 << 30, false), igpu(5, 0)], 5, None),
+            Some(1),
+            "asked for by its LUID"
+        );
     }
 
     #[test]
@@ -467,12 +471,28 @@ mod tests {
         let candidates = [card(10, 1, 512, false), card(20, 2, 8192, true), card(30, 3, 4096, false)];
         let ids = |vendor, device, subsystem| Some((vendor, device, subsystem));
         let board = 0x1431_196e;
-        assert_eq!(wanted_adapter(&candidates, 10, ids(0x10de, 1, board)), Some(0), "the adapter asked for wins with less memory");
+        assert_eq!(
+            wanted_adapter(&candidates, 10, ids(0x10de, 1, board)),
+            Some(0),
+            "the adapter asked for wins with less memory"
+        );
         assert_eq!(wanted_adapter(&candidates, 20, ids(0x10de, 2, board)), None, "a software adapter is never chosen");
-        assert_eq!(wanted_adapter(&candidates, 99, ids(0x10de, 3, board)), Some(2), "a driver reload gave it a new LUID");
+        assert_eq!(
+            wanted_adapter(&candidates, 99, ids(0x10de, 3, board)),
+            Some(2),
+            "a driver reload gave it a new LUID"
+        );
         assert_eq!(wanted_adapter(&candidates, 99, ids(0x1002, 3, board)), None, "another vendor's card isn't it");
-        assert_eq!(wanted_adapter(&candidates, 99, ids(0x10de, 3, 0x1111_196e)), None, "another board of the model isn't it");
-        assert_eq!(wanted_adapter(&candidates, 99, None), None, "a card that is gone isn't swapped for the biggest one");
+        assert_eq!(
+            wanted_adapter(&candidates, 99, ids(0x10de, 3, 0x1111_196e)),
+            None,
+            "another board of the model isn't it"
+        );
+        assert_eq!(
+            wanted_adapter(&candidates, 99, None),
+            None,
+            "a card that is gone isn't swapped for the biggest one"
+        );
     }
 
     #[test]

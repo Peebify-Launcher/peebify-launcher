@@ -15,29 +15,30 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::Ime::{
-    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPATTR, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR,
-    HIMC, IMECHARPOSITION, IME_COMPOSITION_STRING, IMR_QUERYCHARPOSITION, ISC_SHOWUICOMPOSITIONWINDOW,
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPATTR, GCS_COMPSTR, GCS_CURSORPOS,
+    GCS_RESULTSTR, HIMC, IMECHARPOSITION, IME_COMPOSITION_STRING, IMR_QUERYCHARPOSITION, ISC_SHOWUICOMPOSITIONWINDOW,
 };
 use windows::Win32::UI::Input::Pointer::GetPointerType;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateCursor, DefWindowProcW, GetClientRect, GetWindowLongPtrW, IsZoomed, LoadCursorW, SetCursor, SetWindowLongPtrW,
-    SetWindowPos, CREATESTRUCTW, GWLP_USERDATA, HCURSOR, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO,
-    IDC_SIZEALL, IDC_WAIT, MA_NOACTIVATE, MINMAXINFO, NCCALCSIZE_PARAMS, PA_NOACTIVATE, POINTER_INPUT_TYPE, PT_TOUCH,
-    SWP_NOACTIVATE, SWP_NOZORDER, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETDPISCALEDSIZE, WM_GETMINMAXINFO, WM_IME_CHAR,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST, WM_IME_SETCONTEXT,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_POINTERACTIVATE, WM_POINTERCAPTURECHANGED,
-    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CreateCursor, DefWindowProcW, GetClientRect, GetWindowLongPtrW, IsIconic, IsZoomed, LoadCursorW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, CREATESTRUCTW, GWLP_USERDATA, HCURSOR, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_WAIT, MA_NOACTIVATE, MINMAXINFO, NCCALCSIZE_PARAMS,
+    PA_NOACTIVATE, POINTER_INPUT_TYPE, PT_TOUCH, SC_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETDPISCALEDSIZE, WM_GETMINMAXINFO, WM_IME_CHAR, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCHITTEST, WM_POINTERACTIVATE, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP,
+    WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::Rect;
 use crate::event::Cursor;
 use crate::thread::{record, Message, Payload};
 use crate::window::{taskbar_created, Answers, TRAY_CALLBACK};
+use crate::Rect;
 
 const REGISTERED_FROM: u32 = 0xC000;
 
@@ -64,6 +65,7 @@ pub(crate) struct Block {
     pub focus: Cell<u32>,
     pub nc_activate: Cell<u32>,
     pub client: Cell<(i32, i32)>,
+    pub holds_restore: Cell<bool>,
     received: Option<Received>,
 }
 
@@ -80,6 +82,7 @@ enum Reply {
     Finger,
     Context,
     Rescale,
+    Restore,
     SessionEnd,
     Default,
 }
@@ -97,6 +100,7 @@ impl Block {
             focus: Cell::new(0),
             nc_activate: Cell::new(0),
             client: Cell::new((0, 0)),
+            holds_restore: Cell::new(false),
             received,
         }
     }
@@ -138,6 +142,8 @@ impl Block {
             WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCHAR | WM_IME_NOTIFY => Reply::RecordThenDefault,
             WM_IME_SETCONTEXT => Reply::Context,
             WM_DPICHANGED => Reply::Rescale,
+            // Windows keeps the low four bits of a system command for itself.
+            WM_SYSCOMMAND if self.holds_restore.get() && wparam & 0xFFF0 == SC_RESTORE as usize => Reply::Restore,
             WM_ENDSESSION if wparam != 0 => Reply::SessionEnd,
             WM_MOUSEMOVE
             | WM_MOUSELEAVE
@@ -164,6 +170,7 @@ impl Block {
             | WM_IME_ENDCOMPOSITION
             | WM_SIZE
             | WM_MOVE
+            | WM_DROPFILES
             | TRAY_CALLBACK => Reply::Record,
             _ if id >= REGISTERED_FROM && id == taskbar_created() => Reply::Record,
             _ => Reply::Default,
@@ -418,6 +425,14 @@ pub(crate) unsafe extern "system" fn procedure(hwnd: HWND, id: u32, wparam: WPAR
             record(message(suggested.map(Payload::Rect)));
             LRESULT(0)
         }
+        Reply::Restore if unsafe { IsIconic(hwnd) }.as_bool() => {
+            block.holds_restore.set(false);
+            // Windows may refuse a window that asks to come to the front only after the click that restores it.
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+            record(message(None));
+            LRESULT(0)
+        }
+        Reply::Restore => unsafe { DefWindowProcW(hwnd, id, wparam, lparam) },
         Reply::SessionEnd => {
             if let Some(hook) = SESSION_END.get() {
                 hook();
@@ -567,13 +582,15 @@ fn bytes(context: HIMC, index: IME_COMPOSITION_STRING) -> Vec<u8> {
 
 // Reads one of the input method's composition strings as UTF-16 units.
 fn units(context: HIMC, index: IME_COMPOSITION_STRING) -> Vec<u16> {
-    bytes(context, index).chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()
+    bytes(context, index).as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()
 }
 
 // ------------ Tests ------------
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::SC_MINIMIZE;
+
     use super::*;
 
     // ------------ Window Procedure Tests ------------
@@ -611,6 +628,7 @@ mod tests {
             Reply::Finger => "finger",
             Reply::Context => "context",
             Reply::Rescale => "rescale",
+            Reply::Restore => "restore",
             Reply::SessionEnd => "session end",
             Reply::Default => "default",
         }
@@ -687,6 +705,16 @@ mod tests {
         let held = main.answers.borrow_mut();
         assert_eq!(named(main.reply(WM_NCHITTEST, 0, 0)), "default");
         drop(held);
+    }
+
+    #[test]
+    fn only_a_window_that_holds_its_restore_answers_one_itself() {
+        let main = block(main_window());
+        let restore = SC_RESTORE as usize | 2;
+        assert_eq!(named(main.reply(WM_SYSCOMMAND, restore, 0)), "default");
+        main.holds_restore.set(true);
+        assert_eq!(named(main.reply(WM_SYSCOMMAND, restore, 0)), "restore");
+        assert_eq!(named(main.reply(WM_SYSCOMMAND, SC_MINIMIZE as usize, 0)), "default");
     }
 
     #[test]

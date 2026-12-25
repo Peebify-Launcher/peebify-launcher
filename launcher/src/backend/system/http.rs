@@ -83,7 +83,7 @@ impl ToolJob {
     // Creates a job for a tool download that stops when the given flag is set.
     pub fn new(cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self {
-            gate: peebify_transfer::control::RunGate::sharing(cancelled, false),
+            gate: peebify_transfer::control::RunGate::sharing(cancelled),
             tracker: peebify_transfer::progress::ProgressTracker::new(),
         }
     }
@@ -106,12 +106,12 @@ impl peebify_transfer::JobHooks for ToolJob {
     }
 
     // Checks whether the Peebify server can be reached.
-    fn reaches_home(&self) -> futures::future::BoxFuture<'static, bool> {
+    fn reaches_home(&self) -> futures_util::future::BoxFuture<'static, bool> {
         Box::pin(reaches_home())
     }
 
     // Checks whether the host behind a link can be reached.
-    fn can_reach(&self, url: &str) -> futures::future::BoxFuture<'static, bool> {
+    fn can_reach(&self, url: &str) -> futures_util::future::BoxFuture<'static, bool> {
         let url = url.to_string();
         Box::pin(async move { can_reach(&url).await })
     }
@@ -120,40 +120,18 @@ impl peebify_transfer::JobHooks for ToolJob {
 pub const MAX_IN_MEMORY_RESPONSE: u64 = 32 * 1024 * 1024;
 pub const MAX_FEED_RESPONSE: u64 = 8 * 1024 * 1024;
 
-// Tells whether a debug override link is https, or plain http to this PC only.
-#[cfg(debug_assertions)]
-pub fn is_safe_override_url(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    match parsed.scheme() {
-        "https" => true,
-        "http" => matches!(
-            parsed.host_str(),
-            Some("localhost") | Some("127.0.0.1") | Some("[::1]") | Some("::1")
-        ),
-        _ => false,
-    }
-}
-
 // Reads a whole response into memory, refusing bodies over 32 MB.
 pub(crate) async fn read_capped(response: reqwest::Response, url: &str) -> Result<bytes::Bytes, String> {
     read_capped_to(response, url, MAX_IN_MEMORY_RESPONSE).await
 }
 
 // Reads a whole response into memory, refusing one that declares or sends more than the limit.
-pub(crate) async fn read_capped_to(
-    response: reqwest::Response,
-    url: &str,
-    limit: u64,
-) -> Result<bytes::Bytes, String> {
-    use futures::StreamExt;
+pub(crate) async fn read_capped_to(response: reqwest::Response, url: &str, limit: u64) -> Result<bytes::Bytes, String> {
+    use futures_util::StreamExt;
 
     if let Some(len) = response.content_length() {
         if len > limit {
-            return Err(format!(
-                "Refusing {url}: it declares {len} bytes, over the {limit}-byte limit."
-            ));
+            return Err(format!("Refusing {url}: it declares {len} bytes, over the {limit}-byte limit."));
         }
     }
 
@@ -162,9 +140,7 @@ pub(crate) async fn read_capped_to(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("Stream error: {}", describe(&e)))?;
         if collected.len() as u64 + chunk.len() as u64 > limit {
-            return Err(format!(
-                "Refusing {url}: the response exceeded the {limit}-byte limit."
-            ));
+            return Err(format!("Refusing {url}: the response exceeded the {limit}-byte limit."));
         }
         collected.extend_from_slice(&chunk);
     }
@@ -172,11 +148,7 @@ pub(crate) async fn read_capped_to(
 }
 
 // Reads a capped response as text, dropping a leading byte order mark.
-pub(crate) async fn read_text_capped(
-    response: reqwest::Response,
-    url: &str,
-    limit: u64,
-) -> Result<String, String> {
+pub(crate) async fn read_text_capped(response: reqwest::Response, url: &str, limit: u64) -> Result<String, String> {
     let bytes = read_capped_to(response, url, limit).await?;
     let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes[..]);
     Ok(String::from_utf8_lossy(body).into_owned())
@@ -184,11 +156,7 @@ pub(crate) async fn read_text_capped(
 
 // Fetches a link as UTF-8 text, failing on any status but 200.
 pub async fn get_text(url: &str) -> Result<String, String> {
-    let response = client()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Request error: {}", describe(&e)))?;
+    let response = client().get(url).send().await.map_err(|e| format!("Request error: {}", describe(&e)))?;
     let status = response.status().as_u16();
     note_reachable();
     if status != 200 {
@@ -206,11 +174,7 @@ pub async fn get_json(url: &str) -> Result<Value, String> {
 
 // Fetches a link as bytes over the download client, failing on any status but 200.
 pub async fn get_bytes(url: &str) -> Result<bytes::Bytes, String> {
-    let response = download_client()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Request error: {}", describe(&e)))?;
+    let response = download_client().get(url).send().await.map_err(|e| format!("Request error: {}", describe(&e)))?;
     let status = response.status().as_u16();
     note_reachable();
     note_protocol(url, response.version());
@@ -234,25 +198,12 @@ async fn head_length(url: &str) -> Option<u64> {
     if response.status().as_u16() != 200 {
         return None;
     }
-    response
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|n| *n > 0)
+    response.headers().get(reqwest::header::CONTENT_LENGTH)?.to_str().ok()?.trim().parse().ok().filter(|n| *n > 0)
 }
 
 // Reads a file's size from a one-byte range request, or None when ranges are not served.
 async fn ranged_length(url: &str) -> Option<u64> {
-    let response = download_client()
-        .get(url)
-        .header(reqwest::header::RANGE, "bytes=0-0")
-        .send()
-        .await
-        .ok()?;
+    let response = download_client().get(url).header(reqwest::header::RANGE, "bytes=0-0").send().await.ok()?;
     if response.status().as_u16() != 206 {
         return None;
     }
@@ -275,7 +226,12 @@ fn total_from_content_range(value: &str) -> Option<u64> {
     total.parse().ok().filter(|n| *n > 0)
 }
 
-// Runs an operation until it succeeds, retrying with backoff but never on a permanent client error.
+// Tells whether an error is a reply that came whole but could not be read, which asking again will not change.
+fn unreadable_reply(error: &str) -> bool {
+    error.starts_with("Invalid JSON from") || error.starts_with("Invalid UTF-8 from")
+}
+
+// Runs an operation until it succeeds, retrying with backoff but never on a permanent client error or unreadable reply.
 pub async fn with_retry<T, F, Fut>(
     mut operation: F,
     max_retries: u32,
@@ -291,7 +247,7 @@ where
         match operation().await {
             Ok(value) => return Ok(value),
             Err(e) => {
-                if attempt >= max_retries || permanent_client_status(&e).is_some() {
+                if attempt >= max_retries || permanent_client_status(&e).is_some() || unreadable_reply(&e) {
                     return Err(e);
                 }
                 let delay = retry_delay(attempt, base_delay_ms);
@@ -310,10 +266,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 // Tells whether a DNS lookup for google.com succeeds within three seconds.
 async fn resolves_google() -> bool {
-    matches!(
-        tokio::time::timeout(PROBE_TIMEOUT, tokio::net::lookup_host("google.com:443")).await,
-        Ok(Ok(_))
-    )
+    matches!(tokio::time::timeout(PROBE_TIMEOUT, tokio::net::lookup_host("google.com:443")).await, Ok(Ok(_)))
 }
 
 // Tells whether a TCP connection to the host opens within three seconds, looking its name up with the fallback.
@@ -322,10 +275,7 @@ async fn opens(host: &str, port: u16) -> bool {
         return false;
     };
     let addrs: Vec<std::net::SocketAddr> = ips.into_iter().map(|ip| std::net::SocketAddr::new(ip, port)).collect();
-    matches!(
-        tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(&addrs[..])).await,
-        Ok(Ok(_))
-    )
+    matches!(tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(&addrs[..])).await, Ok(Ok(_)))
 }
 
 // Tells whether a connection to the Peebify server can be opened.
@@ -354,8 +304,7 @@ const ONLINE_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const OFFLINE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const RESUME_SETTLE: Duration = Duration::from_secs(5);
 
-static SETTLE_BEFORE_RECHECK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static SETTLE_BEFORE_RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // Returns the signal that wakes the network monitor early.
 fn monitor_wake() -> &'static tokio::sync::Notify {
@@ -410,36 +359,30 @@ fn apply_status(app: &App, is_online: bool, first: bool) {
         return;
     }
     if !first {
-        log::info!(
-            "Network status changed: {}",
-            if is_online { "ONLINE" } else { "OFFLINE" }
-        );
+        log::info!("Network status changed: {}", if is_online { "ONLINE" } else { "OFFLINE" });
         if is_online {
             on_reconnect(app);
         }
     }
-    let _ = app.emit(
-        "network-status-changed",
-        serde_json::json!({ "isOnline": is_online }),
-    );
+    let _ = app.emit("network-status-changed", serde_json::json!({ "isOnline": is_online }));
 }
 
-// Wakes the shader policy, mod tools, shader sharing, updater and game update checks once back online.
+// Wakes the mod tools, shader sharing, updater, endpoint check and game update checks once back online.
 fn on_reconnect(app: &App) {
-    crate::backend::system::remote_config::spawn_refresh(app);
     crate::backend::mods::xxmi_tools::wake();
     crate::backend::shaders::cloud::online_again(app);
     super::updater::recheck_after_reconnect(app);
+    super::remote_config::online_again();
     if let Some(state) = app.try_backend() {
         state.game_updater.resume_skipped_startup_sweep();
     }
 }
 
 // Checks the network now and returns whether the PC is online.
-pub(in crate::backend) async fn network_recheck(app: &App) -> Result<Value, String> {
+pub(crate) async fn network_recheck(app: &App) -> Result<bool, String> {
     let online = is_online().await;
     apply_status(app, online, false);
-    Ok(crate::backend::ok_with(serde_json::json!({ "isOnline": online })))
+    Ok(online)
 }
 
 // Starts the background loop that checks the network and tells the interface when it changes.
@@ -472,11 +415,7 @@ pub struct TtlCache<V> {
 impl<V: Clone> TtlCache<V> {
     // Creates an empty cache whose entries stay fresh for the given time, holding at most max entries.
     pub const fn new(ttl: Duration, max: usize) -> Self {
-        Self {
-            entries: parking_lot::Mutex::new(Vec::new()),
-            ttl,
-            max,
-        }
+        Self { entries: parking_lot::Mutex::new(Vec::new()), ttl, max }
     }
 
     // Returns a cached value while it is still fresh, or None.
@@ -539,10 +478,7 @@ pub async fn get_text_conditional(url: &str, etag: Option<&str>) -> Result<Condi
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
 
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("Request error: {}", describe(&e)))?;
+    let response = request.send().await.map_err(|e| format!("Request error: {}", describe(&e)))?;
 
     let status = response.status().as_u16();
     note_reachable();
@@ -568,13 +504,7 @@ pub async fn get_text_conditional(url: &str, etag: Option<&str>) -> Result<Condi
 
 // Reads the seconds a Retry-After header asks to wait, or None when it is missing or a date.
 pub fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()
 }
 
 // Returns a random wait from zero up to the given length, so launchers told the same news don't all ask at once.
@@ -827,10 +757,8 @@ mod tests {
         assert!(full.starts_with(&error.to_string()), "{full}");
         assert!(full.len() > error.to_string().len(), "{full}");
         assert!(short.len() <= full.len(), "{short} vs {full}");
-        assert_eq!(
-            super::super::fs_util::classify(&format!("Request error: {full}")),
-            super::super::fs_util::FailureKind::Network
-        );
+        assert_eq!(peebify_transfer::net::request_error(&error).kind, super::super::fs_util::FailureKind::Network);
+        assert_eq!(peebify_transfer::net::request_error(&error).message, format!("Request error: {full}"));
         assert!(!can_reach(&format!("http://127.0.0.1:{port}/")).await);
     }
 
@@ -900,6 +828,8 @@ mod tests {
         assert_eq!(calls_until_given_up("HTTP Error: 403 for URL x", 3).await, 1);
         assert_eq!(calls_until_given_up("HTTP 503 for x", 3).await, 3);
         assert_eq!(calls_until_given_up("Request error: timed out", 3).await, 3);
+        assert_eq!(calls_until_given_up("Invalid JSON from https://cdn.example/index.json: eof", 3).await, 1);
+        assert_eq!(calls_until_given_up("Invalid UTF-8 from https://cdn.example/x: bad byte", 3).await, 1);
     }
 
     // ------------ DNS Fallback Tests ------------

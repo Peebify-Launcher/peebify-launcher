@@ -2,10 +2,11 @@
 // The notify icon, its tip and its popup menu, built from plain data, and placing a popup beside the icon. The shell
 // call sits behind a small seam for tests.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -18,16 +19,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CalculatePopupWindowPosition, ChangeWindowMessageFilterEx, CreateIcon, CreatePopupMenu, DestroyMenu,
     GetCursorPos, GetSystemMetrics, PostMessageW, SetForegroundWindow, TrackPopupMenu, CW_USEDEFAULT, HICON, HMENU,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, SM_MENUDROPALIGNMENT, TPM_BOTTOMALIGN, TPM_CENTERALIGN,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, SM_MENUDROPALIGNMENT, TPM_BOTTOMALIGN, TPM_CENTERALIGN,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_VERTICAL, TPM_WORKAREA, WM_CONTEXTMENU,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_OVERLAPPED,
 };
-use windows::core::{PCSTR, PCWSTR};
 
-use crate::Px;
 use crate::thread::{lock, Message, Ui};
 use crate::window::{self, taskbar_created, wide, Answers, Spec, WindowId, TRAY_CALLBACK};
+use crate::Px;
 
 const WINDOW_CLASS: &str = "PeebifyTray";
 const TIP_ROOM: usize = 127;
@@ -43,7 +43,6 @@ pub struct Entry {
     pub label: String,
     pub enabled: bool,
     pub separator: bool,
-    pub children: Vec<Entry>,
 }
 
 pub struct Pixels {
@@ -249,13 +248,11 @@ fn icon_handle(pixels: &Pixels) -> Option<isize> {
         return None;
     }
     let mut colors = pixels.rgba.clone();
-    let mut mask = Vec::with_capacity(count);
-    for pixel in colors.chunks_exact_mut(4) {
-        if let [red, _, blue, alpha] = pixel {
-            mask.push(alpha.wrapping_sub(u8::MAX));
-            std::mem::swap(red, blue);
-        }
+    for pixel in colors.as_chunks_mut::<4>().0 {
+        let [red, _, blue, _] = pixel;
+        std::mem::swap(red, blue);
     }
+    let mask = and_mask(pixels);
     let made =
         unsafe { CreateIcon(None, pixels.width as i32, pixels.height as i32, 1, 32, mask.as_ptr(), colors.as_ptr()) };
     match made {
@@ -265,6 +262,20 @@ fn icon_handle(pixels: &Pixels) -> Option<isize> {
             None
         }
     }
+}
+
+// Returns the icon's one-bit mask, rows padded to whole 16-bit words, set where a pixel is fully transparent.
+fn and_mask(pixels: &Pixels) -> Vec<u8> {
+    let (width, height) = (pixels.width as usize, pixels.height as usize);
+    let stride = width.div_ceil(16) * 2;
+    let mut mask = vec![0u8; stride * height];
+    for (at, pixel) in pixels.rgba.as_chunks::<4>().0.iter().enumerate() {
+        if pixel[3] == 0 {
+            let (row, column) = (at / width, at % width);
+            mask[row * stride + column / 8] |= 0x80 >> (column % 8);
+        }
+    }
+    mask
 }
 
 // ------------ Placing A Popup ------------
@@ -484,7 +495,7 @@ fn popup(hwnd: isize, at: POINT, entries: &[Entry]) -> u32 {
     }
 }
 
-// Builds a Windows popup menu from the entries, with submenus, separators and greyed items.
+// Builds a Windows popup menu from the entries, with separators and greyed items.
 fn build(entries: &[Entry]) -> Option<HMENU> {
     let menu = match unsafe { CreatePopupMenu() } {
         Ok(menu) => menu,
@@ -498,13 +509,8 @@ fn build(entries: &[Entry]) -> Option<HMENU> {
         let state = if entry.enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
         let added = if entry.separator {
             unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }
-        } else if entry.children.is_empty() {
-            unsafe { AppendMenuW(menu, state, entry.id as usize, PCWSTR(label.as_ptr())) }
         } else {
-            let Some(children) = build(&entry.children) else {
-                continue;
-            };
-            unsafe { AppendMenuW(menu, state | MF_POPUP, children.0 as usize, PCWSTR(label.as_ptr())) }
+            unsafe { AppendMenuW(menu, state, entry.id as usize, PCWSTR(label.as_ptr())) }
         };
         if let Err(error) = added {
             log::error!("The tray menu entry {} could not be added: {error}", entry.label);
@@ -520,12 +526,12 @@ mod tests {
     use std::cell::Cell;
     use std::time::Duration;
 
+    use windows::core::{GUID, PWSTR};
     use windows::Win32::UI::Shell::NIF_GUID;
     use windows::Win32::UI::WindowsAndMessaging::{
         DestroyIcon, GetMenuItemCount, GetMenuItemInfoW, IsWindow, SendMessageW, MENUITEMINFOW, MFS_GRAYED,
-        MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, WM_CLOSE, WM_MOUSEMOVE,
+        MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, WM_CLOSE, WM_MOUSEMOVE,
     };
-    use windows::core::{GUID, PWSTR};
 
     use crate::thread::{seat, Running};
 
@@ -641,7 +647,7 @@ mod tests {
                 let mut label = [0u16; 128];
                 let mut info = MENUITEMINFOW {
                     cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                    fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING,
+                    fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_STRING,
                     dwTypeData: PWSTR(label.as_mut_ptr()),
                     cch: label.len() as u32,
                     ..Default::default()
@@ -650,16 +656,24 @@ mod tests {
                 if info.fType.contains(MFT_SEPARATOR) {
                     return Entry { separator: true, ..Default::default() };
                 }
-                let children = if info.hSubMenu.is_invalid() { Vec::new() } else { read(info.hSubMenu) };
                 Entry {
-                    id: if children.is_empty() { info.wID } else { 0 },
+                    id: info.wID,
                     label: String::from_utf16_lossy(&label[..info.cch as usize]),
                     enabled: info.fState.0 & MFS_GRAYED.0 == 0,
                     separator: false,
-                    children,
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn the_icon_mask_is_one_bit_a_pixel_in_word_rows_set_only_where_fully_transparent() {
+        let mut rgba = vec![255u8; 17 * 2 * 4];
+        for (at, alpha) in [(0, 0), (16, 128), (17 + 16, 0), (17 + 9, 0)] {
+            rgba[at * 4 + 3] = alpha;
+        }
+        let mask = and_mask(&Pixels { width: 17, height: 2, rgba });
+        assert_eq!(mask, [0x80, 0, 0, 0, 0, 0x40, 0x80, 0]);
     }
 
     #[test]
@@ -667,10 +681,8 @@ mod tests {
         let entries = vec![
             item(1, "Show Launcher", true),
             Entry { separator: true, ..Default::default() },
-            Entry {
-                children: vec![item(100, "A game that is ready", true), item(101, "A game that is not", false)],
-                ..item(0, "Launch a game", true)
-            },
+            item(100, "A game that is ready", true),
+            item(101, "A game that is not", false),
             Entry { separator: true, ..Default::default() },
             item(2, "Quit", true),
         ];
@@ -770,13 +782,8 @@ mod tests {
         assert!(lock(&shell.calls).is_empty());
         assert!(tray.show(&pixels(), TIP));
         restart();
-        let wanted = vec![
-            added(1, window),
-            versioned(1, window),
-            removed(1, window),
-            added(1, window),
-            versioned(1, window),
-        ];
+        let wanted =
+            vec![added(1, window), versioned(1, window), removed(1, window), added(1, window), versioned(1, window)];
         assert_eq!(*lock(&shell.calls), wanted);
         tray.hide();
         restart();

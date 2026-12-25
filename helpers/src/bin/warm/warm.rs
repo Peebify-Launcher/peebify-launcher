@@ -13,9 +13,7 @@ use peebify_helpers::shaders;
 use peebify_helpers::shaders::pack::{self, Key, Record};
 use peebify_helpers::shaders::pe;
 use peebify_helpers::shaders::warm_states::{self, Priority, Replay, StatesFile};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation, BELOW_NORMAL_PRIORITY_CLASS,
     IDLE_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -44,7 +42,7 @@ unsafe impl Sync for SdkPath {}
 
 #[used]
 #[no_mangle]
-pub static D3D12SDKPath: SdkPath = SdkPath(b".\\D3D12\\\0".as_ptr());
+pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
 
 // ------------ D3DSCache Flushes ------------
 // On NVIDIA 621 and later d3dscache.dll flushes under its writer lock, which stalls every create.
@@ -137,10 +135,15 @@ pub fn note(message: &str) {
     emit(&format!(r#"{{"event":"note","message":"{}"}}"#, json_escape(message)));
 }
 
+// Prints an error event with its kind (crash, device or other) and message for the launcher.
+fn error_event(kind: &str, message: &str) {
+    emit(&format!(r#"{{"event":"error","kind":"{kind}","message":"{}"}}"#, json_escape(message)));
+}
+
 // Picks the graphics card to compile on, the one asked for or the best hardware one, with its name.
 fn pick_adapter(luid: Option<u64>, ids: Option<(u32, u32, u32)>) -> Result<(IDXGIAdapter1, String), Fail> {
     let factory: IDXGIFactory1 =
-        unsafe { CreateDXGIFactory1() }.map_err(|e| Fail::Message(format!("DXGI is unavailable: {e}")))?;
+        unsafe { CreateDXGIFactory1() }.map_err(|e| Fail::Device(format!("DXGI is unavailable: {e}")))?;
     let mut adapters = Vec::new();
     let mut candidates = Vec::new();
     for index in 0.. {
@@ -150,9 +153,7 @@ fn pick_adapter(luid: Option<u64>, ids: Option<(u32, u32, u32)>) -> Result<(IDXG
         let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
             continue;
         };
-        let name = String::from_utf16_lossy(&desc.Description)
-            .trim_end_matches('\0')
-            .to_string();
+        let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
         candidates.push(shaders::Candidate {
             luid: shaders::luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
             ids: (desc.VendorId, desc.DeviceId, desc.SubSysId),
@@ -164,11 +165,12 @@ fn pick_adapter(luid: Option<u64>, ids: Option<(u32, u32, u32)>) -> Result<(IDXG
     let index = match luid {
         Some(luid) => shaders::wanted_adapter(&candidates, luid, ids)
             .ok_or_else(|| Fail::Adapter("the graphics card Peebify compiles for isn't there".to_string()))?,
-        None => shaders::best_adapter(&candidates).ok_or_else(|| Fail::Message("no hardware GPU was found".into()))?,
+        None => shaders::best_adapter(&candidates).ok_or_else(|| Fail::Device("no hardware GPU was found".into()))?,
     };
     Ok(adapters.swap_remove(index))
 }
 
+#[expect(clippy::large_enum_variant, reason = "One replayer lives for the entire warm-up process.")]
 pub enum Backend {
     D11(d3d11::Replayer),
     D12(d3d12::Replayer),
@@ -214,14 +216,14 @@ impl Backend {
 
 enum Fail {
     Message(String),
+    Device(String),
     Agility(String),
     Adapter(String),
 }
 
 // Reorders the items as the order file lists them, failing when the file does not fit the pack.
 fn ordered(items: Vec<Record<'static>>, order: &std::path::Path) -> Result<Vec<Record<'static>>, Fail> {
-    let bytes =
-        std::fs::read(order).map_err(|e| Fail::Message(format!("could not read {}: {e}", order.display())))?;
+    let bytes = std::fs::read(order).map_err(|e| Fail::Message(format!("could not read {}: {e}", order.display())))?;
     let picked = warm_states::order_of(&bytes, items.len())
         .ok_or_else(|| Fail::Message(format!("{} doesn't fit the pack", order.display())))?;
     let mut slots: Vec<Option<Record<'static>>> = items.into_iter().map(Some).collect();
@@ -234,8 +236,7 @@ pub fn run() -> i32 {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         flush_again();
-        let message = format!("the shader compiler failed: {info}");
-        emit(&format!(r#"{{"event":"error","message":"{}"}}"#, json_escape(&message)));
+        error_event("crash", &format!("the shader compiler failed: {info}"));
         default_hook(info);
     }));
     let result = warm();
@@ -244,15 +245,19 @@ pub fn run() -> i32 {
         Ok(true) => 0,
         Ok(false) => warm_states::COMMIT_UNSEEN_EXIT as i32,
         Err(Fail::Message(message)) => {
-            emit(&format!(r#"{{"event":"error","message":"{}"}}"#, json_escape(&message)));
+            error_event("other", &message);
+            1
+        }
+        Err(Fail::Device(message)) => {
+            error_event("device", &message);
             1
         }
         Err(Fail::Agility(message)) => {
-            emit(&format!(r#"{{"event":"error","message":"{}"}}"#, json_escape(&message)));
+            error_event("device", &message);
             warm_states::AGILITY_FAILED_EXIT as i32
         }
         Err(Fail::Adapter(message)) => {
-            emit(&format!(r#"{{"event":"error","message":"{}"}}"#, json_escape(&message)));
+            error_event("device", &message);
             warm_states::ADAPTER_MISSING_EXIT as i32
         }
     }
@@ -333,9 +338,9 @@ fn vulkan_context(
     blobs: &HashMap<Key, &[u8]>,
     seeds: &[std::path::PathBuf],
 ) -> Result<vulkan::Context, Fail> {
-    let desc = unsafe { adapter.GetDesc1() }.map_err(|e| Fail::Message(format!("DXGI can't describe the GPU: {e}")))?;
+    let desc = unsafe { adapter.GetDesc1() }.map_err(|e| Fail::Device(format!("DXGI can't describe the GPU: {e}")))?;
     let luid = shaders::luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
-    vulkan::Context::for_run(luid, items, blobs, seeds).map_err(Fail::Message)
+    vulkan::Context::for_run(luid, items, blobs, seeds).map_err(Fail::Device)
 }
 
 // Reads the options and pack, compiles every item on the workers and tells whether the cache was saved.
@@ -470,7 +475,7 @@ fn warm() -> Result<bool, Fail> {
     if outcome.fatal || (done == 0 && total > 0) {
         if let Some(e) = outcome.error {
             finish(keeper);
-            return Err(Fail::Message(e));
+            return Err(Fail::Device(e));
         }
     }
     let top: Vec<String> = outcome
@@ -478,8 +483,7 @@ fn warm() -> Result<bool, Fail> {
         .iter()
         .map(|((reason, hr), count)| format!(r#"{{"reason":"{}","hr":{hr},"count":{count}}}"#, reason.code()))
         .collect();
-    let first: Vec<String> =
-        outcome.first.iter().map(|(item, hr)| format!(r#"{{"item":{item},"hr":{hr}}}"#)).collect();
+    let first: Vec<String> = outcome.first.iter().map(|(item, hr)| format!(r#"{{"item":{item},"hr":{hr}}}"#)).collect();
     emit(&format!(
         concat!(
             r#"{{"event":"done","done":{},"total":{},{},"seconds":{:.1},"#,

@@ -127,11 +127,7 @@ struct Seen {
     file: HashSet<Key>,
 }
 
-static QUEUE: Mutex<Queue> = Mutex::new(Queue {
-    items: VecDeque::new(),
-    bytes: 0,
-    dropped: 0,
-});
+static QUEUE: Mutex<Queue> = Mutex::new(Queue { items: VecDeque::new(), bytes: 0, dropped: 0 });
 static WAKE: Condvar = Condvar::new();
 static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
 static LOG: OnceLock<Mutex<LineLog<File>>> = OnceLock::new();
@@ -241,10 +237,9 @@ fn word_hash(bytes: &[u8]) -> u128 {
     const K2: u64 = 0xc2b2_ae3d_27d4_eb4f;
     let length = bytes.len() as u64;
     let (mut a, mut b) = (K1 ^ length, K2 ^ length.rotate_left(32));
-    let words = bytes.chunks_exact(8);
-    let tail = words.remainder();
+    let (words, tail) = bytes.as_chunks::<8>();
     for word in words {
-        let word = u64::from_le_bytes(word.try_into().unwrap_or([0; 8]));
+        let word = u64::from_le_bytes(*word);
         a = mix(a, word, K1);
         b = mix(b, word.rotate_left(29), K2);
     }
@@ -560,7 +555,9 @@ fn halt(out: &mut impl Write, saved: u32, waiting: usize, on_stopped: &impl Fn()
         Ok(()) => log(&format!(
             "Peebify stopped the recording: {saved} new entries were saved and {dropped} still waiting were dropped"
         )),
-        Err(error) => log(&format!("Peebify stopped the recording, but its last entries could not be written ({error})")),
+        Err(error) => {
+            log(&format!("Peebify stopped the recording, but its last entries could not be written ({error})"))
+        }
     }
     on_stopped();
 }

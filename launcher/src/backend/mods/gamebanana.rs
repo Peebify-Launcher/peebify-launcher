@@ -4,15 +4,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::backend::library::game_profiles;
+use crate::backend::library::game_profiles::{self, GameProfile};
 use crate::backend::system::host::{self, App};
 use crate::backend::system::{fs_util, http};
-use crate::backend::{arg_str, err_response, ok_response, ok_with, resolve_profile};
 
 const API: &str = "https://gamebanana.com/apiv11";
 
@@ -44,19 +43,13 @@ async fn get_json(url: &str) -> Result<Value, String> {
             let status = response.status().as_u16();
             if status != 200 {
                 let error = format!("GameBanana returned HTTP {status}");
-                return if retryable_status(status) {
-                    Err(error)
-                } else {
-                    Ok(Err(error))
-                };
+                return if retryable_status(status) { Err(error) } else { Ok(Err(error)) };
             }
             let body = http::read_capped(response, url).await?;
             if body.iter().all(u8::is_ascii_whitespace) {
                 return Err("GameBanana sent back an empty response".to_string());
             }
-            serde_json::from_slice(&body)
-                .map(Ok)
-                .map_err(|e| format!("Invalid JSON from GameBanana: {e}"))
+            serde_json::from_slice(&body).map(Ok).map_err(|e| format!("Invalid JSON from GameBanana: {e}"))
         },
         3,
         400,
@@ -67,18 +60,12 @@ async fn get_json(url: &str) -> Result<Value, String> {
 
 // Tells whether the setting to show NSFW mods is on.
 fn nsfw_allowed(app: &App) -> bool {
-    app.backend()
-        .config
-        .get("behavior.showNsfwMods")
-        == Value::Bool(true)
+    app.backend().config.get("behavior.showNsfwMods") == Value::Bool(true)
 }
 
 // Tells whether GameBanana marks a mod record with content ratings.
 fn is_nsfw(record: &Value) -> bool {
-    record
-        .get("_bHasContentRatings")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    record.get("_bHasContentRatings").and_then(Value::as_bool).unwrap_or(false)
 }
 
 // Returns a record's preview media list in either of the layouts GameBanana uses.
@@ -86,11 +73,7 @@ fn preview_media(record: &Value) -> &[Value] {
     let Some(media) = record.get("_aPreviewMedia") else {
         return &[];
     };
-    media
-        .as_array()
-        .or_else(|| media.get("_aImages").and_then(Value::as_array))
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    media.as_array().or_else(|| media.get("_aImages").and_then(Value::as_array)).map(Vec::as_slice).unwrap_or_default()
 }
 
 // Returns the address of a record's first preview picture at the largest listed size.
@@ -103,27 +86,50 @@ fn preview_url(record: &Value) -> Option<String> {
     Some(format!("{}/{}", base.trim_end_matches('/'), file))
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameBananaMod {
+    pub id: i64,
+    pub name: String,
+    pub profile_url: Option<String>,
+    pub version: Option<String>,
+    pub updated_at: Option<f64>,
+    pub likes: f64,
+    pub views: f64,
+    pub category: Option<String>,
+    pub submitter: Option<String>,
+    pub thumbnail_url: Option<String>,
+}
+
+// Returns a text field of a GameBanana record, if it has one.
+fn text(record: &Value, key: &str) -> Option<String> {
+    record.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+// Returns a GameBanana id field as a whole number, zero when it has none.
+fn id_of(record: &Value) -> i64 {
+    record.get("_idRow").and_then(Value::as_u64).map_or(0, |id| id as i64)
+}
+
+// Returns a time field of a GameBanana record in seconds, if it has one.
+fn stamp(record: &Value, key: &str) -> Option<f64> {
+    record.get(key).and_then(Value::as_u64).map(|at| at as f64)
+}
+
 // Turns a GameBanana mod record into the fields the Mods page shows on a card.
-fn flatten_record(record: &Value) -> Value {
-    json!({
-        "id": record.get("_idRow").and_then(Value::as_u64),
-        "name": record.get("_sName").and_then(Value::as_str).unwrap_or(""),
-        "profileUrl": record.get("_sProfileUrl").and_then(Value::as_str),
-        "version": record.get("_sVersion").and_then(Value::as_str),
-        "updatedAt": record.get("_tsDateUpdated").and_then(Value::as_u64),
-        "likes": record.get("_nLikeCount").and_then(Value::as_u64).unwrap_or(0),
-        "views": record.get("_nViewCount").and_then(Value::as_u64).unwrap_or(0),
-        "category": record
-            .get("_aSubCategory")
-            .or_else(|| record.get("_aRootCategory"))
-            .and_then(|c| c.get("_sName"))
-            .and_then(Value::as_str),
-        "submitter": record
-            .get("_aSubmitter")
-            .and_then(|s| s.get("_sName"))
-            .and_then(Value::as_str),
-        "thumbnailUrl": preview_url(record),
-    })
+fn flatten_record(record: &Value) -> GameBananaMod {
+    let category = record.get("_aSubCategory").or_else(|| record.get("_aRootCategory"));
+    GameBananaMod {
+        id: id_of(record),
+        name: text(record, "_sName").unwrap_or_default(),
+        profile_url: text(record, "_sProfileUrl"),
+        version: text(record, "_sVersion"),
+        updated_at: stamp(record, "_tsDateUpdated"),
+        likes: number(record, "_nLikeCount") as f64,
+        views: number(record, "_nViewCount") as f64,
+        category: category.and_then(|c| text(c, "_sName")),
+        submitter: record.get("_aSubmitter").and_then(|s| text(s, "_sName")),
+        thumbnail_url: preview_url(record),
+    }
 }
 
 // ------------ GameBanana Browsing ------------
@@ -132,8 +138,6 @@ fn flatten_record(record: &Value) -> Value {
 
 // ------------ Browsing And Search ------------
 // The mod feed, search and category lists, including the paging and caching that stop the page from jumping around.
-const DEFAULT_PER_PAGE: u64 = 16;
-
 const MAX_PER_PAGE: u64 = 50;
 
 const RAW_PER_PAGE: u64 = 50;
@@ -177,17 +181,12 @@ fn sort_alias(sort: &str) -> &'static str {
 
 // Returns the total record count from a GameBanana reply, if it has one.
 fn record_count(json: &Value) -> Option<u64> {
-    json.get("_aMetadata")
-        .and_then(|m| m.get("_nRecordCount"))
-        .and_then(Value::as_u64)
+    json.get("_aMetadata").and_then(|m| m.get("_nRecordCount")).and_then(Value::as_u64)
 }
 
 // Returns the records of a GameBanana reply, empty when it has none.
 fn records(json: &Value) -> &[Value] {
-    json.get("_aRecords")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    json.get("_aRecords").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
 }
 
 // Returns how many pages a GameBanana reply spans, at least one.
@@ -198,19 +197,84 @@ fn page_count(json: &Value, per_page: u64) -> u64 {
         .and_then(Value::as_u64)
         .filter(|n| *n > 0)
         .unwrap_or(per_page);
-    record_count(json)
-        .map(|r| r.div_ceil(per_page).max(1))
-        .unwrap_or(1)
+    record_count(json).map(|r| r.div_ceil(per_page).max(1)).unwrap_or(1)
 }
 
-struct FeedQuery {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GameBananaSort {
+    Relevance,
+    #[default]
+    New,
+    Updated,
+    Likes,
+    Views,
+    Downloads,
+}
+
+impl GameBananaSort {
+    // Returns the sort's name as the feed and search code compare it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GameBananaSort::Relevance => "relevance",
+            GameBananaSort::New => "new",
+            GameBananaSort::Updated => "updated",
+            GameBananaSort::Likes => "likes",
+            GameBananaSort::Views => "views",
+            GameBananaSort::Downloads => "downloads",
+        }
+    }
+}
+
+impl std::str::FromStr for GameBananaSort {
+    type Err = ();
+
+    // Reads a sort from its name, refusing a name it does not know.
+    fn from_str(value: &str) -> Result<GameBananaSort, ()> {
+        let all = [
+            GameBananaSort::Relevance,
+            GameBananaSort::New,
+            GameBananaSort::Updated,
+            GameBananaSort::Likes,
+            GameBananaSort::Views,
+            GameBananaSort::Downloads,
+        ];
+        all.into_iter().find(|sort| sort.as_str() == value).ok_or(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedQuery {
+    pub page: u32,
+    pub sort: GameBananaSort,
+    pub query: String,
+    pub category: Option<i64>,
+    pub per_page: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FeedPage {
+    pub mods: Vec<GameBananaMod>,
+    pub total_pages: f64,
+    pub has_more: bool,
+    pub matches: f64,
+    pub total_matches: f64,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameBananaCategory {
+    pub id: i64,
+    pub name: String,
+}
+
+struct Query {
     gb_id: u64,
     sort: String,
     query: String,
     category: Option<u64>,
 }
 
-impl FeedQuery {
+impl Query {
     // Tells whether the query is a text search rather than a plain feed.
     fn searching(&self) -> bool {
         !self.query.is_empty()
@@ -248,15 +312,13 @@ struct SearchWorkingSet {
     downloads: HashMap<u64, u64>,
 }
 
-static SEARCH_CACHE: http::TtlCache<SearchWorkingSet> =
-    http::TtlCache::new(SEARCH_CACHE_TTL, SEARCH_CACHE_ENTRIES);
+static SEARCH_CACHE: http::TtlCache<SearchWorkingSet> = http::TtlCache::new(SEARCH_CACHE_TTL, SEARCH_CACHE_ENTRIES);
 
-static UPDATE_CACHE: http::TtlCache<Vec<Value>> =
-    http::TtlCache::new(UPDATE_CACHE_TTL, 16);
+static UPDATE_CACHE: http::TtlCache<Vec<ModUpdate>> = http::TtlCache::new(UPDATE_CACHE_TTL, 16);
 
 #[derive(Clone)]
 struct FeedWorkingSet {
-    clean: Arc<Vec<Value>>,
+    clean: Arc<Vec<GameBananaMod>>,
     raw_seen: u64,
     next_page: u64,
     total: Option<u64>,
@@ -264,21 +326,13 @@ struct FeedWorkingSet {
     started: std::time::Instant,
 }
 
-static FEED_CACHE: http::TtlCache<FeedWorkingSet> =
-    http::TtlCache::new(FEED_CACHE_TTL, FEED_CACHE_ENTRIES);
+static FEED_CACHE: http::TtlCache<FeedWorkingSet> = http::TtlCache::new(FEED_CACHE_TTL, FEED_CACHE_ENTRIES);
 
-static CATEGORY_CACHE: http::TtlCache<Vec<Value>> = http::TtlCache::new(CATEGORY_CACHE_TTL, 16);
+static CATEGORY_CACHE: http::TtlCache<Vec<GameBananaCategory>> = http::TtlCache::new(CATEGORY_CACHE_TTL, 16);
 
 // Returns the root category id of a mod record, read from its category link.
 fn root_category_id(record: &Value) -> Option<u64> {
-    record
-        .get("_aRootCategory")?
-        .get("_sProfileUrl")?
-        .as_str()?
-        .rsplit('/')
-        .next()?
-        .parse()
-        .ok()
+    record.get("_aRootCategory")?.get("_sProfileUrl")?.as_str()?.rsplit('/').next()?.parse().ok()
 }
 
 // Returns a whole number field of a record, zero when missing.
@@ -292,11 +346,9 @@ fn search_rank(record: &Value, sort: &str, downloads: &HashMap<u64, u64>) -> u64
         "updated" => number(record, "_tsDateModified").max(number(record, "_tsDateUpdated")),
         "likes" => number(record, "_nLikeCount"),
         "views" => number(record, "_nViewCount"),
-        "downloads" => record
-            .get("_idRow")
-            .and_then(Value::as_u64)
-            .and_then(|id| downloads.get(&id).copied())
-            .unwrap_or(0),
+        "downloads" => {
+            record.get("_idRow").and_then(Value::as_u64).and_then(|id| downloads.get(&id).copied()).unwrap_or(0)
+        }
         _ => number(record, "_tsDateAdded"),
     }
 }
@@ -310,14 +362,11 @@ async fn download_counts(ids: &[u64]) -> HashMap<u64, u64> {
             return HashMap::new();
         }
     };
-    records
-        .into_iter()
-        .filter_map(|(id, record)| Some((id, record.get("_nDownloadCount")?.as_u64()?)))
-        .collect()
+    records.into_iter().filter_map(|(id, record)| Some((id, record.get("_nDownloadCount")?.as_u64()?))).collect()
 }
 
 // Fetches up to ten pages of search results without duplicates, telling whether more were left.
-async fn search_working_set(q: &FeedQuery) -> Result<(Vec<Value>, u64, bool), String> {
+async fn search_working_set(q: &Query) -> Result<(Vec<Value>, u64, bool), String> {
     let first = get_json(&q.search_url(1)).await?;
     let total_matches = record_count(&first).unwrap_or(0);
     let available = total_matches.div_ceil(SEARCH_PER_PAGE).max(1);
@@ -329,7 +378,7 @@ async fn search_working_set(q: &FeedQuery) -> Result<(Vec<Value>, u64, bool), St
             let url = q.search_url(p);
             async move { get_json(&url).await }
         });
-        for result in futures::future::join_all(requests).await {
+        for result in futures_util::future::join_all(requests).await {
             match result {
                 Ok(json) => records_out.extend(records(&json).iter().cloned()),
                 Err(e) => log::warn!("gamebanana: a search page failed: {e}"),
@@ -338,22 +387,13 @@ async fn search_working_set(q: &FeedQuery) -> Result<(Vec<Value>, u64, bool), St
     }
 
     let mut seen = HashSet::new();
-    records_out.retain(|r| {
-        r.get("_idRow")
-            .and_then(Value::as_u64)
-            .is_some_and(|id| seen.insert(id))
-    });
+    records_out.retain(|r| r.get("_idRow").and_then(Value::as_u64).is_some_and(|id| seen.insert(id)));
 
     Ok((records_out, total_matches, available > pages))
 }
 
 // Answers a search from cached results, filtering, sorting and paging them for the page.
-async fn search_feed(
-    app: &App,
-    q: &FeedQuery,
-    page: u64,
-    per_page: u64,
-) -> Result<Value, String> {
+async fn search_feed(app: &App, q: &Query, page: u64, per_page: u64) -> Result<FeedPage, String> {
     let key = format!("{}:{}", q.gb_id, q.query.to_lowercase());
     let mut working = match SEARCH_CACHE.get(&key) {
         Some(hit) => hit,
@@ -370,26 +410,17 @@ async fn search_feed(
             }
             Err(e) => {
                 log::warn!("gamebanana: search failed: {e}");
-                return Ok(err_response(e));
+                return Err(e);
             }
         },
     };
 
     if q.sort == "downloads" && working.downloads.is_empty() {
-        let ids: Vec<u64> = working
-            .records
-            .iter()
-            .filter_map(|r| r.get("_idRow").and_then(Value::as_u64))
-            .collect();
+        let ids: Vec<u64> = working.records.iter().filter_map(|r| r.get("_idRow").and_then(Value::as_u64)).collect();
         working.downloads = download_counts(&ids).await;
         SEARCH_CACHE.set(&key, working.clone());
     }
-    let SearchWorkingSet {
-        records: records_out,
-        total_matches,
-        truncated,
-        downloads,
-    } = working;
+    let SearchWorkingSet { records: records_out, total_matches, truncated, downloads } = working;
 
     let allow_nsfw = nsfw_allowed(app);
     let mut matches: Vec<&Value> = records_out
@@ -405,21 +436,16 @@ async fn search_feed(
         matches.sort_by_key(|r| std::cmp::Reverse(search_rank(r, &q.sort, &downloads)));
     }
 
-    let mods: Vec<Value> = matches
-        .iter()
-        .skip(((page - 1) * per_page) as usize)
-        .take(per_page as usize)
-        .map(|r| flatten_record(r))
-        .collect();
+    let mods = matches.iter().skip(((page - 1) * per_page) as usize).take(per_page as usize).map(|r| flatten_record(r));
 
-    Ok(ok_with(json!({
-        "mods": mods,
-        "totalPages": (matches.len() as u64).div_ceil(per_page).max(1),
-        "hasMore": (matches.len() as u64) > page * per_page,
-        "matches": matches.len(),
-        "totalMatches": total_matches,
-        "truncated": truncated,
-    })))
+    Ok(FeedPage {
+        mods: mods.collect(),
+        total_pages: (matches.len() as u64).div_ceil(per_page).max(1) as f64,
+        has_more: (matches.len() as u64) > page * per_page,
+        matches: matches.len() as f64,
+        total_matches: total_matches as f64,
+        truncated,
+    })
 }
 
 // Estimates how many pages the feed has once NSFW mods are taken out.
@@ -429,36 +455,24 @@ fn visible_page_count(total: Option<u64>, clean: u64, raw_seen: u64, per_page: u
         return total.div_ceil(per_page).max(1);
     }
     let ratio = clean as f64 / raw_seen as f64;
-    ((total as f64 * ratio).round() as u64)
-        .div_ceil(per_page)
-        .max(1)
+    ((total as f64 * ratio).round() as u64).div_ceil(per_page).max(1)
 }
 
 // Returns one page of a game's mod feed or search, hiding NSFW mods unless they are allowed.
-pub(in crate::backend) async fn feed(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn feed(app: &App, game_id: String, asked: FeedQuery) -> Result<FeedPage, String> {
+    let profile = super::game_profile(app, Some(&game_id))?;
     let Some(gb_id) = game_profiles::mod_gamebanana_id(profile) else {
-        return Ok(err_response(format!(
-            "{} has no GameBanana page.",
-            game_profiles::display_name(profile)
-        )));
+        return Err(format!("{} has no GameBanana page.", game_profiles::display_name(profile)));
     };
 
-    let page = args.get(1).and_then(Value::as_u64).unwrap_or(1).max(1);
-    let q = FeedQuery {
+    let page = u64::from(asked.page).max(1);
+    let q = Query {
         gb_id,
-        sort: arg_str(args, 2).unwrap_or("new").to_string(),
-        query: arg_str(args, 3).unwrap_or("").trim().to_string(),
-        category: args.get(4).and_then(Value::as_u64).filter(|c| *c > 0),
+        sort: asked.sort.as_str().to_string(),
+        query: asked.query.trim().to_string(),
+        category: asked.category.and_then(|c| u64::try_from(c).ok()).filter(|c| *c > 0),
     };
-    let per_page = args
-        .get(5)
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_PER_PAGE)
-        .clamp(1, MAX_PER_PAGE);
+    let per_page = u64::from(asked.per_page).clamp(1, MAX_PER_PAGE);
 
     if q.searching() {
         return search_feed(app, &q, page, per_page).await;
@@ -469,22 +483,20 @@ pub(in crate::backend) async fn feed(app: &App, args: &[Value]) -> Result<Value,
             Ok(v) => v,
             Err(e) => {
                 log::warn!("gamebanana: feed request failed: {e}");
-                return Ok(err_response(e));
+                return Err(e);
             }
         };
-        let mods: Vec<Value> = records(&json).iter().map(flatten_record).collect();
         let total_pages = page_count(&json, per_page);
-        return Ok(ok_with(json!({
-            "mods": mods,
-            "totalPages": total_pages,
-            "hasMore": page < total_pages,
-        })));
+        return Ok(FeedPage {
+            mods: records(&json).iter().map(flatten_record).collect(),
+            total_pages: total_pages as f64,
+            has_more: page < total_pages,
+            ..FeedPage::default()
+        });
     }
 
     let key = format!("{}:{}:{}", q.gb_id, q.sort, q.category.unwrap_or(0));
-    let cached = FEED_CACHE
-        .get(&key)
-        .filter(|w| w.started.elapsed() < FEED_CACHE_TTL);
+    let cached = FEED_CACHE.get(&key).filter(|w| w.started.elapsed() < FEED_CACHE_TTL);
     let mut working = match cached {
         Some(hit) => hit,
         None => {
@@ -492,7 +504,7 @@ pub(in crate::backend) async fn feed(app: &App, args: &[Value]) -> Result<Value,
                 Ok(v) => v,
                 Err(e) => {
                     log::warn!("gamebanana: feed request failed: {e}");
-                    return Ok(err_response(e));
+                    return Err(e);
                 }
             };
             let batch = records(&first);
@@ -516,23 +528,13 @@ pub(in crate::backend) async fn feed(app: &App, args: &[Value]) -> Result<Value,
     let skip = (page - 1) * per_page;
     if let Some(e) = failure {
         if clean_len <= skip {
-            return Ok(err_response(e));
+            return Err(e);
         }
     }
     let (total_pages, has_more) = feed_paging(&working, page, per_page);
-    let mods: Vec<Value> = working
-        .clean
-        .iter()
-        .skip(skip as usize)
-        .take(per_page as usize)
-        .cloned()
-        .collect();
+    let mods = working.clean.iter().skip(skip as usize).take(per_page as usize).cloned().collect();
 
-    Ok(ok_with(json!({
-        "mods": mods,
-        "totalPages": total_pages,
-        "hasMore": has_more,
-    })))
+    Ok(FeedPage { mods, total_pages: total_pages as f64, has_more, ..FeedPage::default() })
 }
 
 // Returns how many raw feed pages there are for a total, if the total is known.
@@ -552,18 +554,12 @@ fn feed_paging(working: &FeedWorkingSet, page: u64, per_page: u64) -> (u64, bool
 }
 
 // Fetches more raw feed pages until enough clean mods are loaded, giving the first failure.
-async fn extend_feed(q: &FeedQuery, working: &mut FeedWorkingSet, wanted: u64) -> Option<String> {
+async fn extend_feed(q: &Query, working: &mut FeedWorkingSet, wanted: u64) -> Option<String> {
     let budget_end = working.next_page + MAX_RAW_FETCHES_PER_REQUEST - 1;
     let mut failure = None;
-    while (working.clean.len() as u64) < wanted
-        && !working.exhausted
-        && working.next_page <= budget_end
-    {
-        let ratio = if working.raw_seen > 0 {
-            (working.clean.len() as f64 / working.raw_seen as f64).max(0.2)
-        } else {
-            1.0
-        };
+    while (working.clean.len() as u64) < wanted && !working.exhausted && working.next_page <= budget_end {
+        let ratio =
+            if working.raw_seen > 0 { (working.clean.len() as f64 / working.raw_seen as f64).max(0.2) } else { 1.0 };
         let short = wanted - working.clean.len() as u64;
         let needed = ((short as f64) / (ratio * RAW_PER_PAGE as f64)).ceil() as u64;
         let mut last = (working.next_page + needed.max(1) - 1).min(budget_end);
@@ -578,12 +574,9 @@ async fn extend_feed(q: &FeedQuery, working: &mut FeedWorkingSet, wanted: u64) -
             let url = q.url(p, RAW_PER_PAGE);
             async move { get_json(&url).await }
         });
-        let results = futures::future::join_all(requests).await;
+        let results = futures_util::future::join_all(requests).await;
         let clean = Arc::make_mut(&mut working.clean);
-        let mut seen: HashSet<u64> = clean
-            .iter()
-            .filter_map(|r| r.get("id").and_then(Value::as_u64))
-            .collect();
+        let mut seen: HashSet<i64> = clean.iter().map(|r| r.id).filter(|id| *id > 0).collect();
         for result in results {
             match result {
                 Ok(json) => {
@@ -599,11 +592,7 @@ async fn extend_feed(q: &FeedQuery, working: &mut FeedWorkingSet, wanted: u64) -
                             .iter()
                             .filter(|r| !is_nsfw(r))
                             .map(flatten_record)
-                            .filter(|r| {
-                                r.get("id")
-                                    .and_then(Value::as_u64)
-                                    .is_none_or(|id| seen.insert(id))
-                            }),
+                            .filter(|r| r.id <= 0 || seen.insert(r.id)),
                     );
                 }
                 Err(e) => {
@@ -624,60 +613,87 @@ async fn extend_feed(q: &FeedQuery, working: &mut FeedWorkingSet, wanted: u64) -
 }
 
 // Returns a game's GameBanana mod categories, cached for an hour.
-pub(in crate::backend) async fn categories(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn categories(app: &App, game_id: String) -> Result<Vec<GameBananaCategory>, String> {
+    let profile = super::game_profile(app, Some(&game_id))?;
     let Some(gb_id) = game_profiles::mod_gamebanana_id(profile) else {
-        return Ok(ok_with(json!({ "categories": [] })));
+        return Ok(Vec::new());
     };
 
     let cache_key = gb_id.to_string();
     if let Some(categories) = CATEGORY_CACHE.get(&cache_key) {
-        return Ok(ok_with(json!({ "categories": categories })));
+        return Ok(categories);
     }
 
-    let json = match get_json(&format!("{API}/Game/{gb_id}/ProfilePage")).await {
-        Ok(v) => v,
-        Err(e) => return Ok(err_response(e)),
-    };
+    let json = get_json(&format!("{API}/Game/{gb_id}/ProfilePage")).await?;
 
-    let categories: Vec<Value> = json
+    let categories: Vec<GameBananaCategory> = json
         .get("_aModRootCategories")
         .and_then(Value::as_array)
         .map(|list| {
             list.iter()
                 .filter_map(|c| {
-                    Some(json!({
-                        "id": c.get("_idRow")?.as_u64()?,
-                        "name": c.get("_sName")?.as_str()?,
-                    }))
+                    let id = c.get("_idRow")?.as_u64()?;
+                    Some(GameBananaCategory { id: id as i64, name: c.get("_sName")?.as_str()?.to_string() })
                 })
                 .collect()
         })
         .unwrap_or_default();
 
     CATEGORY_CACHE.set(&cache_key, categories.clone());
-    Ok(ok_with(json!({ "categories": categories })))
+    Ok(categories)
 }
 
 // ------------ Mod Details ------------
 // Fetches one mod's page: description, preview images and downloadable files.
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameBananaImage {
+    pub url: String,
+    pub thumb_url: String,
+    pub hero_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameBananaFile {
+    pub id: i64,
+    pub file_name: String,
+    pub size_bytes: f64,
+    pub version: Option<String>,
+    pub description: Option<String>,
+    pub av_result: String,
+    pub installable: bool,
+    pub date_added: Option<f64>,
+    pub family: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameBananaProfile {
+    pub id: i64,
+    pub name: String,
+    pub profile_url: Option<String>,
+    pub version: Option<String>,
+    pub likes: f64,
+    pub views: f64,
+    pub updated_at: Option<f64>,
+    pub submitter: Option<String>,
+    pub category: Option<String>,
+    pub tagline: Option<String>,
+    pub description: String,
+    pub images: Vec<GameBananaImage>,
+    pub files: Vec<GameBananaFile>,
+    pub files_error: Option<String>,
+}
+
 // Returns one mod's details with its description, preview images and downloadable files.
-pub(in crate::backend) async fn mod_profile(_app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(mod_id) = args.first().and_then(Value::as_u64) else {
-        return Ok(err_response("No mod was specified."));
+pub(crate) async fn mod_profile(mod_id: i64) -> Result<GameBananaProfile, String> {
+    let Ok(mod_id) = u64::try_from(mod_id) else {
+        return Err("No mod was specified.".to_string());
     };
 
     let profile_url = format!("{API}/Mod/{mod_id}/ProfilePage");
     let downloads_url = format!("{API}/Mod/{mod_id}/DownloadPage");
     let (profile, downloads) = tokio::join!(get_json(&profile_url), get_json(&downloads_url));
-    let profile = match profile {
-        Ok(v) => v,
-        Err(e) => return Ok(err_response(e)),
-    };
+    let profile = profile?;
     let (files, files_error) = match downloads {
         Ok(d) => (flatten_files(&d), None),
         Err(e) => {
@@ -686,19 +702,23 @@ pub(in crate::backend) async fn mod_profile(_app: &App, args: &[Value]) -> Resul
         }
     };
 
-    let mut reply = flatten_record(&profile);
-    reply["id"] = json!(mod_id);
-    reply["updatedAt"] = json!(profile.get("_tsDateModified").and_then(Value::as_u64));
-    reply["tagline"] = json!(profile.get("_sDescription").and_then(Value::as_str));
-    reply["description"] = json!(profile
-        .get("_sText")
-        .and_then(Value::as_str)
-        .map(html_to_text)
-        .unwrap_or_default());
-    reply["images"] = json!(preview_images(&profile));
-    reply["files"] = json!(files);
-    reply["filesError"] = json!(files_error);
-    Ok(ok_with(reply))
+    let card = flatten_record(&profile);
+    Ok(GameBananaProfile {
+        id: mod_id as i64,
+        name: card.name,
+        profile_url: card.profile_url,
+        version: card.version,
+        likes: card.likes,
+        views: card.views,
+        updated_at: stamp(&profile, "_tsDateModified"),
+        submitter: card.submitter,
+        category: card.category,
+        tagline: text(&profile, "_sDescription"),
+        description: profile.get("_sText").and_then(Value::as_str).map(html_to_text).unwrap_or_default(),
+        images: preview_images(&profile),
+        files,
+        files_error,
+    })
 }
 
 // Percent-encodes text for use in an address query.
@@ -706,9 +726,7 @@ fn urlencode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.as_bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char)
-            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
             b' ' => out.push_str("%20"),
             b => out.push_str(&format!("%{b:02X}")),
         }
@@ -718,20 +736,7 @@ fn urlencode(input: &str) -> String {
 
 // Turns a mod's HTML description into plain text with line breaks, dropping scripts and styles.
 fn html_to_text(html: &str) -> String {
-    const BLOCK_TAGS: [&str; 12] = [
-        "br",
-        "p",
-        "div",
-        "li",
-        "tr",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "blockquote",
-    ];
+    const BLOCK_TAGS: [&str; 12] = ["br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote"];
     const VOID_CONTENT_TAGS: [&str; 2] = ["script", "style"];
 
     let mut out = String::with_capacity(html.len());
@@ -825,26 +830,23 @@ fn decode_entities(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let decoded = rest[1..]
-            .find(';')
-            .filter(|end| *end <= 10)
-            .and_then(|end| {
-                let entity = &rest[1..=end];
-                let c = if let Some(num) = entity.strip_prefix('#') {
-                    let code = match num.strip_prefix(['x', 'X']) {
-                        Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                        None => num.parse::<u32>().ok(),
-                    }?;
-                    if code == 0xA0 {
-                        ' '
-                    } else {
-                        char::from_u32(code).filter(|c| *c != '\0')?
-                    }
+        let decoded = rest[1..].find(';').filter(|end| *end <= 10).and_then(|end| {
+            let entity = &rest[1..=end];
+            let c = if let Some(num) = entity.strip_prefix('#') {
+                let code = match num.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => num.parse::<u32>().ok(),
+                }?;
+                if code == 0xA0 {
+                    ' '
                 } else {
-                    NAMED.iter().find(|(name, _)| *name == entity)?.1
-                };
-                Some((c, end + 2))
-            });
+                    char::from_u32(code).filter(|c| *c != '\0')?
+                }
+            } else {
+                NAMED.iter().find(|(name, _)| *name == entity)?.1
+            };
+            Some((c, end + 2))
+        });
         match decoded {
             Some((c, len)) => {
                 out.push(c);
@@ -861,53 +863,43 @@ fn decode_entities(text: &str) -> String {
 }
 
 // Returns full, thumbnail and large picture addresses for each preview image of a mod.
-fn preview_images(record: &Value) -> Vec<Value> {
+fn preview_images(record: &Value) -> Vec<GameBananaImage> {
     preview_media(record)
         .iter()
         .filter_map(|img| {
             let base = img.get("_sBaseUrl")?.as_str()?.trim_end_matches('/');
-            let full = ["_sFile", "_sFile530", "_sFile220"]
-                .iter()
-                .find_map(|k| img.get(*k).and_then(Value::as_str))?;
+            let full = ["_sFile", "_sFile530", "_sFile220"].iter().find_map(|k| img.get(*k).and_then(Value::as_str))?;
             let thumb = ["_sFile220", "_sFile100", "_sFile530", "_sFile"]
                 .iter()
                 .find_map(|k| img.get(*k).and_then(Value::as_str))?;
-            let hero = ["_sFile530", "_sFile220", "_sFile"]
-                .iter()
-                .find_map(|k| img.get(*k).and_then(Value::as_str))?;
-            Some(json!({
-                "url": format!("{base}/{full}"),
-                "thumbUrl": format!("{base}/{thumb}"),
-                "heroUrl": format!("{base}/{hero}"),
-            }))
+            let hero = ["_sFile530", "_sFile220", "_sFile"].iter().find_map(|k| img.get(*k).and_then(Value::as_str))?;
+            Some(GameBananaImage {
+                url: format!("{base}/{full}"),
+                thumb_url: format!("{base}/{thumb}"),
+                hero_url: Some(format!("{base}/{hero}")),
+            })
         })
         .collect()
 }
 
 // Turns a mod's download page into the file list the page shows, marking which are installable.
-fn flatten_files(download_page: &Value) -> Vec<Value> {
-    download_page
-        .get("_aFiles")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+fn flatten_files(download_page: &Value) -> Vec<GameBananaFile> {
+    let files = download_page.get("_aFiles").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    files
         .iter()
         .map(|f| {
-            let av = f
-                .get("_sAvResult")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            json!({
-                "id": f.get("_idRow").and_then(Value::as_u64),
-                "fileName": f.get("_sFile").and_then(Value::as_str).unwrap_or(""),
-                "sizeBytes": f.get("_nFilesize").and_then(Value::as_u64).unwrap_or(0),
-                "version": f.get("_sVersion").and_then(Value::as_str),
-                "description": f.get("_sDescription").and_then(Value::as_str),
-                "avResult": av,
-                "installable": is_clean_file(f),
-                "dateAdded": f.get("_tsDateAdded").and_then(Value::as_u64),
-                "family": file_family(f.get("_sFile").and_then(Value::as_str).unwrap_or("")),
-            })
+            let file_name = text(f, "_sFile").unwrap_or_default();
+            GameBananaFile {
+                id: id_of(f),
+                family: Some(file_family(&file_name)),
+                file_name,
+                size_bytes: number(f, "_nFilesize") as f64,
+                version: text(f, "_sVersion"),
+                description: text(f, "_sDescription"),
+                av_result: text(f, "_sAvResult").unwrap_or_else(|| "unknown".to_string()),
+                installable: is_clean_file(f),
+                date_added: stamp(f, "_tsDateAdded"),
+            }
         })
         .collect()
 }
@@ -916,30 +908,26 @@ fn flatten_files(download_page: &Value) -> Vec<Value> {
 // Fills in missing preview pictures for mods that are already installed.
 
 // Looks up preview pictures for installed GameBanana mods that lack one and saves them.
-pub(in crate::backend) async fn backfill_thumbnails(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn backfill_thumbnails(app: &App, game_id: String) -> Result<usize, String> {
+    let profile = super::game_profile(app, Some(&game_id))?;
     let game_id = game_profiles::profile_id(profile).to_string();
 
-    use futures::StreamExt;
+    use futures_util::StreamExt;
 
     let missing = super::mods_missing_thumbnails(app, &game_id);
     if missing.is_empty() {
-        return Ok(ok_with(json!({ "updated": 0 })));
+        return Ok(0);
     }
     let mut ids: Vec<u64> = missing.iter().map(|(_, id)| *id).collect();
     ids.sort_unstable();
     ids.dedup();
 
-    let batches = ids.chunks(MULTI_CHUNK).map(|chunk| async move {
-        (chunk, mod_multi(chunk, THUMBNAIL_PROPERTIES).await)
-    });
+    let batches =
+        ids.chunks(MULTI_CHUNK).map(|chunk| async move { (chunk, mod_multi(chunk, THUMBNAIL_PROPERTIES).await) });
     let mut records = HashMap::new();
     let mut answered: HashSet<u64> = HashSet::new();
     let mut refused: Vec<Vec<u64>> = Vec::new();
-    for (chunk, result) in futures::future::join_all(batches).await {
+    for (chunk, result) in futures_util::future::join_all(batches).await {
         sort_thumbnail_batch(chunk, result, &mut records, &mut answered, &mut refused);
     }
     while !refused.is_empty() && http::is_online_cached() {
@@ -950,7 +938,7 @@ pub(in crate::backend) async fn backfill_thumbnails(app: &App, args: &[Value]) -
                 [left, right]
             })
             .collect();
-        let results: Vec<_> = futures::stream::iter(halves)
+        let results: Vec<_> = futures_util::stream::iter(halves)
             .map(|half| async move {
                 let result = mod_multi(&half, THUMBNAIL_PROPERTIES).await;
                 (half, result)
@@ -979,7 +967,7 @@ pub(in crate::backend) async fn backfill_thumbnails(app: &App, args: &[Value]) -
     if updated > 0 {
         log::info!("gamebanana: backfilled {updated} mod thumbnail(s) for {game_id}");
     }
-    Ok(ok_with(json!({ "updated": updated })))
+    Ok(updated)
 }
 
 // Sorts one thumbnail lookup result into found records, answered ids or batches to split and retry.
@@ -1024,119 +1012,85 @@ fn thumbnail_answers(
 // ------------ Installing Mods ------------
 // Downloads a mod file from GameBanana, checks the archive and hands it to the mod library to install.
 
+pub(crate) struct InstallArgs {
+    pub game_id: Option<String>,
+    pub mod_id: u64,
+    pub file_id: u64,
+    pub title: String,
+    pub thumbnail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModInstall {
+    Installed { installed: Vec<String>, already_installed: bool },
+    Cancelled,
+}
+
 // Installs a GameBanana mod file that cannot be cancelled by the caller.
-pub(crate) async fn install(app: &App, args: &[Value]) -> Result<Value, String> {
+pub(crate) async fn install(app: &App, args: InstallArgs) -> Result<ModInstall, String> {
     install_with_cancel(app, args, None).await
 }
 
-// Installs a GameBanana mod file and logs whether it was cancelled, refused or failed.
+// Installs a GameBanana mod file and logs whether it was cancelled or refused.
 pub(crate) async fn install_with_cancel(
     app: &App,
-    args: &[Value],
+    args: InstallArgs,
     cancel: Option<Arc<AtomicBool>>,
-) -> Result<Value, String> {
-    let id_text = |index: usize| {
-        args.get(index)
-            .and_then(Value::as_u64)
-            .map_or_else(|| "none".to_string(), |id| id.to_string())
-    };
+) -> Result<ModInstall, String> {
     log::info!(
         "gamebanana: install requested (game {}, mod {}, file {})",
-        arg_str(args, 0).unwrap_or("active"),
-        id_text(1),
-        id_text(2),
+        args.game_id.as_deref().unwrap_or("active"),
+        args.mod_id,
+        args.file_id,
     );
+    if args.mod_id == 0 || args.file_id == 0 {
+        log::warn!("gamebanana: install refused: No mod file was specified.");
+        return Err("No mod file was specified.".to_string());
+    }
     let outcome = install_inner(app, args, cancel).await;
     match &outcome {
-        Ok(value) if value.get("cancelled") == Some(&Value::Bool(true)) => {
-            log::info!("gamebanana: install cancelled");
-        }
-        Ok(value) if value.get("success") == Some(&Value::Bool(false)) => {
-            let reason = value.get("error").and_then(Value::as_str).unwrap_or("");
-            log::warn!("gamebanana: install refused: {reason}");
-        }
-        Err(e) => log::warn!("gamebanana: install failed: {e}"),
-        _ => {}
+        Ok(ModInstall::Cancelled) => log::info!("gamebanana: install cancelled"),
+        Ok(ModInstall::Installed { .. }) => {}
+        Err(reason) => log::warn!("gamebanana: install refused: {reason}"),
     }
     outcome
 }
 
-// Returns the reply for an install that was cancelled.
-fn cancelled_response() -> Value {
-    json!({ "success": false, "cancelled": true })
-}
-
-// Cancels a game's running mod downloads, or one mod file's when it is named.
-pub(in crate::backend) async fn cancel_install(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+// Cancels a game's running mod downloads.
+pub(crate) async fn cancel_install(app: &App, game_id: String) -> Result<(), String> {
+    let profile = super::game_profile(app, Some(&game_id))?;
     let game_id = game_profiles::profile_id(profile);
-    let target = match (
-        args.get(1).and_then(Value::as_u64),
-        args.get(2).and_then(Value::as_u64),
-    ) {
-        (Some(mod_id), Some(file_id)) => Some((mod_id, file_id)),
-        _ => None,
-    };
-    let stopped = cancel_fetches(game_id, target);
+    let stopped = cancel_fetches(game_id);
     log::info!("gamebanana: cancel requested for {stopped} {game_id} mod download(s)");
-    Ok(ok_response())
+    Ok(())
 }
 
-// Flags matching downloads of a game to stop, skipping ones the caller cancels itself.
-fn cancel_fetches(game_id: &str, target: Option<(u64, u64)>) -> usize {
+// Flags a game's downloads to stop, skipping ones the caller cancels itself.
+fn cancel_fetches(game_id: &str) -> usize {
     let active = IN_FLIGHT.lock();
     let mut stopped = 0;
-    for fetch in active.iter().filter(|f| f.game_id == game_id) {
-        let hit = match target {
-            Some(key) => fetch.key == key && !fetch.caller_cancel,
-            None => !fetch.caller_cancel,
-        };
-        if hit {
-            fetch.cancel.store(true, Ordering::SeqCst);
-            stopped += 1;
-        }
+    for fetch in active.iter().filter(|f| f.game_id == game_id && !f.caller_cancel) {
+        fetch.cancel.store(true, Ordering::SeqCst);
+        stopped += 1;
     }
     stopped
 }
 
-// Downloads and installs a mod file, skipping the download when that file is already installed.
-async fn install_inner(
-    app: &App,
-    args: &[Value],
-    cancel: Option<Arc<AtomicBool>>,
-) -> Result<Value, String> {
+// Downloads and installs a mod file switched off and in no profile, skipping one already installed.
+async fn install_inner(app: &App, args: InstallArgs, cancel: Option<Arc<AtomicBool>>) -> Result<ModInstall, String> {
     if !super::master_enabled(app) {
-        return Ok(err_response("Turn on mod support first."));
+        return Err("Turn on mod support first.".to_string());
     }
 
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+    let profile = super::game_profile(app, args.game_id.as_deref())?;
     let profile_id = game_profiles::profile_id(profile).to_string();
     let Some(variant) = game_profiles::mod_variant(profile).map(str::to_string) else {
-        return Ok(err_response(format!(
-            "{} can't use mods.",
-            game_profiles::display_name(profile)
-        )));
+        return Err(format!("{} can't use mods.", game_profiles::display_name(profile)));
     };
-    let (Some(mod_id), Some(file_id)) = (
-        args.get(1).and_then(Value::as_u64),
-        args.get(2).and_then(Value::as_u64),
-    ) else {
-        return Ok(err_response("No mod file was specified."));
-    };
-
-    let title = arg_str(args, 3)
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
+    let (mod_id, file_id) = (args.mod_id, args.file_id);
+    let title = Some(args.title.trim()).filter(|t| !t.is_empty()).map(str::to_string);
     let label = title.clone().unwrap_or_else(|| "the mod".to_string());
-    let publish =
-        |message: &str, percent: f64| super::publish_progress(app, &profile_id, message, percent);
+    let publish = |message: &str, percent: f64| super::publish_progress(app, &profile_id, message, percent);
 
     let existing: Vec<super::files::GbEntry> = super::files::gamebanana_entries(app, &profile_id)
         .into_iter()
@@ -1146,39 +1100,29 @@ async fn install_inner(
         log::info!(
             "gamebanana: file {file_id} of mod {mod_id} is already installed for {profile_id}, skipping the download"
         );
-        let folders: Vec<&str> = existing.iter().map(|e| e.folder.as_str()).collect();
-        return Ok(ok_with(json!({
-            "alreadyInstalled": true,
-            "installed": folders,
-            "folder": folders[0],
-            "enabled": existing.iter().any(|e| e.enabled),
-        })));
+        let installed = existing.into_iter().map(|e| e.folder).collect();
+        return Ok(ModInstall::Installed { installed, already_installed: true });
     }
 
     let record = mod_multi(&[mod_id], RECORD_FIELDS).await.ok().and_then(|mut found| found.remove(&mod_id));
     if let Some(refusal) = record.as_ref().and_then(|record| wrong_game(record, profile)) {
         log::warn!("gamebanana: refused mod {mod_id} for {profile_id}: {refusal}");
-        return Ok(err_response(refusal));
+        return Err(refusal);
     }
 
     let fetched = match fetch_gb_file(app, &profile_id, mod_id, file_id, &label, cancel).await {
         Ok(fetched) => fetched,
-        Err(e) if e == fs_util::CANCELLED_MSG => return Ok(cancelled_response()),
-        Err(e) => return Ok(err_response(e)),
+        Err(e) if e == fs_util::CANCELLED_MSG => return Ok(ModInstall::Cancelled),
+        Err(e) => return Err(e),
     };
     if fetched.cancel_requested(app, &profile_id) {
-        return Ok(cancelled_response());
+        return Ok(ModInstall::Cancelled);
     }
 
     let installing = format!("Installing {label}…");
     publish(&installing, INSTALL_PERCENT);
-    let thumbnail = arg_str(args, 4)
-        .map(str::to_string)
-        .or_else(|| preview_url(&fetched.listing));
-    let mut source = gb_source(&fetched, mod_id, file_id, thumbnail);
-    if let (Some(map), Some(record)) = (source.as_object_mut(), record.as_ref()) {
-        map.extend(category_of(record));
-    }
+    let thumbnail = args.thumbnail.or_else(|| preview_url(&fetched.listing));
+    let source = gb_source(&fetched, mod_id, file_id, thumbnail);
 
     let result = super::files::install_archive(
         app,
@@ -1189,24 +1133,22 @@ async fn install_inner(
         super::files::ArchiveOptions {
             label: title.as_deref(),
             progress: Some((&installing, INSTALL_PERCENT, 99.0)),
-            disabled: false,
+            disabled: true,
+            in_parts: None,
         },
     )
     .await;
-    let _ = std::fs::remove_dir_all(&fetched.staging);
+    host::remove_dir(&fetched.staging).await;
 
     match result {
         Ok(installed) => {
             super::finish_progress(app, &profile_id, false);
-            let on: Vec<String> = installed.iter().filter(|f| !super::is_disabled_folder(f)).cloned().collect();
-            let ids = super::files::mod_ids_for_folders(app, &profile_id, &on);
-            super::profiles::add_to_active(app, &profile_id, &ids);
             super::notify_mods_changed(app, &profile_id);
-            Ok(ok_with(json!({ "installed": installed })))
+            Ok(ModInstall::Installed { installed, already_installed: false })
         }
         Err(e) => {
             super::finish_progress(app, &profile_id, true);
-            Ok(err_response(e))
+            Err(e)
         }
     }
 }
@@ -1232,12 +1174,7 @@ struct InFlight {
 
 impl InFlight {
     // Registers a download of one mod file, giving nothing when that file is already downloading.
-    fn claim(
-        game_id: &str,
-        mod_id: u64,
-        file_id: u64,
-        cancel: Option<Arc<AtomicBool>>,
-    ) -> Option<Self> {
+    fn claim(game_id: &str, mod_id: u64, file_id: u64, cancel: Option<Arc<AtomicBool>>) -> Option<Self> {
         let key = (mod_id, file_id);
         let mut active = IN_FLIGHT.lock();
         if active.iter().any(|f| f.key == key) {
@@ -1245,12 +1182,7 @@ impl InFlight {
         }
         let caller_cancel = cancel.is_some();
         let cancel = cancel.unwrap_or_default();
-        active.push(ActiveFetch {
-            key,
-            game_id: game_id.to_string(),
-            cancel: cancel.clone(),
-            caller_cancel,
-        });
+        active.push(ActiveFetch { key, game_id: game_id.to_string(), cancel: cancel.clone(), caller_cancel });
         Some(Self { key, cancel })
     }
 }
@@ -1309,18 +1241,6 @@ impl Fetched {
     }
 }
 
-// Tells whether a download error should not be retried: cancelled, too large, refused or disk full.
-fn final_download_error(e: &str) -> bool {
-    e == fs_util::CANCELLED_MSG
-        || e == OVERSIZED_DOWNLOAD
-        || e == TOO_LARGE_DOWNLOAD
-        || e
-            .strip_prefix("GameBanana returned ")
-            .and_then(http::permanent_client_status)
-            .is_some()
-        || fs_util::classify(e) == fs_util::FailureKind::DiskFull
-}
-
 // Builds the library source record for a mod installed from GameBanana.
 fn gb_source(fetched: &Fetched, mod_id: u64, file_id: u64, thumbnail: Option<String>) -> Value {
     json!({
@@ -1332,10 +1252,10 @@ fn gb_source(fetched: &Fetched, mod_id: u64, file_id: u64, thumbnail: Option<Str
     })
 }
 
-const RECORD_FIELDS: &str = "_idRow,_aGame,_aRootCategory,_aSubCategory";
+const RECORD_FIELDS: &str = "_idRow,_aGame";
 
 // Returns a plain refusal when GameBanana files the mod under a different game than this one.
-fn wrong_game(record: &Value, profile: &Value) -> Option<String> {
+fn wrong_game(record: &Value, profile: &GameProfile) -> Option<String> {
     let expected = game_profiles::mod_gamebanana_id(profile)?;
     let game = record.get("_aGame")?;
     let found = game.get("_idRow").and_then(Value::as_u64)?;
@@ -1349,32 +1269,9 @@ fn wrong_game(record: &Value, profile: &Value) -> Option<String> {
     })
 }
 
-// Returns the category names GameBanana files a mod under, for grouping mods later.
-fn category_of(record: &Value) -> serde_json::Map<String, Value> {
-    let name = |key: &str| {
-        record
-            .get(key)
-            .and_then(|category| category.get("_sName"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(|name| Value::String(name.to_string()))
-    };
-    let mut out = serde_json::Map::new();
-    if let Some(root) = name("_aRootCategory") {
-        out.insert("category".to_string(), root);
-    }
-    if let Some(sub) = name("_aSubCategory") {
-        out.insert("subcategory".to_string(), sub);
-    }
-    out
-}
-
 // Tells whether GameBanana's virus scan marked a file clean.
 fn is_clean_file(file: &Value) -> bool {
-    file.get("_sAvResult")
-        .and_then(Value::as_str)
-        .is_some_and(|av| av.eq_ignore_ascii_case(CLEAN_AV_RESULT))
+    file.get("_sAvResult").and_then(Value::as_str).is_some_and(|av| av.eq_ignore_ascii_case(CLEAN_AV_RESULT))
 }
 
 // Returns a file name's words without numbers or version words, to match later uploads of it.
@@ -1395,9 +1292,7 @@ fn file_family(name: &str) -> String {
 fn update_target(listing: &Value, installed_file_id: u64) -> Option<&Value> {
     let files = listing.get("_aFiles")?.as_array()?;
     let mut clean = files.iter().filter(|f| is_clean_file(f));
-    let installed = files
-        .iter()
-        .find(|f| f.get("_idRow").and_then(Value::as_u64) == Some(installed_file_id));
+    let installed = files.iter().find(|f| f.get("_idRow").and_then(Value::as_u64) == Some(installed_file_id));
     let Some(installed) = installed else {
         let only = clean.next();
         return only.filter(|_| clean.next().is_none());
@@ -1432,81 +1327,52 @@ async fn fetch_gb_file(
     let claim = InFlight::claim(profile_id, mod_id, file_id, cancel)
         .ok_or_else(|| format!("{label} is already downloading. Wait for it to finish."))?;
     let cancel = claim.cancel.clone();
-    let publish =
-        |message: &str, percent: f64| super::publish_progress(app, profile_id, message, percent);
+    let publish = |message: &str, percent: f64| super::publish_progress(app, profile_id, message, percent);
 
     let listing = get_json(&format!("{API}/Mod/{mod_id}/DownloadPage")).await?;
     let file = listing
         .get("_aFiles")
         .and_then(Value::as_array)
-        .and_then(|files| {
-            files
-                .iter()
-                .find(|f| f.get("_idRow").and_then(Value::as_u64) == Some(file_id))
-        })
+        .and_then(|files| files.iter().find(|f| f.get("_idRow").and_then(Value::as_u64) == Some(file_id)))
         .cloned()
         .ok_or("That file is no longer available.")?;
 
-    let av = file
-        .get("_sAvResult")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
+    let av = file.get("_sAvResult").and_then(Value::as_str).unwrap_or("unknown");
     if !av.eq_ignore_ascii_case(CLEAN_AV_RESULT) {
         log::warn!("gamebanana: refusing file {file_id} — AV result \"{av}\"");
-        return Err(format!(
-            "GameBanana's virus scan reported \"{av}\" for this file, so Peebify won't install it."
-        ));
+        return Err(format!("GameBanana's virus scan reported \"{av}\" for this file, so Peebify won't install it."));
     }
 
-    let download_url = file
-        .get("_sDownloadUrl")
-        .and_then(Value::as_str)
-        .ok_or("That file has no download link.")?
-        .to_string();
+    let download_url =
+        file.get("_sDownloadUrl").and_then(Value::as_str).ok_or("That file has no download link.")?.to_string();
     if !download_url.starts_with("https://") {
         log::warn!("gamebanana: refusing file {file_id} — download link is not HTTPS ({download_url})");
         return Err("GameBanana gave a download link that is not secure, so Peebify won't install it.".to_string());
     }
-    let file_name = archive_file_name(
-        file.get("_sFile")
-            .and_then(Value::as_str)
-            .unwrap_or("mod.zip"),
-    );
-    let expected_md5 = file
-        .get("_sMd5Checksum")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let file_name = archive_file_name(file.get("_sFile").and_then(Value::as_str).unwrap_or("mod.zip"));
+    let expected_md5 = file.get("_sMd5Checksum").and_then(Value::as_str).map(str::to_string);
     let listed_size = file.get("_nFilesize").and_then(Value::as_u64).unwrap_or(0);
+    let split = expected_md5.is_some() && listed_size >= SPLIT_MIN_BYTES;
 
     publish(&format!("Downloading {label}…"), 1.0);
     let progress = ProgressGuard::new(|| super::finish_progress(app, profile_id, true));
 
     let state = app.backend();
     let downloads_root = state.user_data.join("mods").join(".downloads");
-    super::files::prune_stale_staging(
-        &downloads_root,
-        std::time::Duration::from_secs(60 * 60 * 24),
-    );
-    let staging: PathBuf = downloads_root.join(format!(
-        "{mod_id}-{file_id}-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    super::files::prune_stale_staging(&downloads_root, std::time::Duration::from_secs(60 * 60 * 24));
+    let staging: PathBuf = downloads_root.join(format!("{mod_id}-{file_id}-{}", crate::backend::now_ms()));
     std::fs::create_dir_all(&staging).map_err(|e| format!("Could not prepare a download: {e}"))?;
     let archive = staging.join(&file_name);
 
     let downloaded = http::with_retry(
         || async {
-            let attempt = async {
-                download(&download_url, &archive, listed_size, &cancel, |p| {
-                    publish(&format!("Downloading {label}…"), (p * 0.8).clamp(1.0, 99.0))
-                })
-                .await?;
-                archive_sanity_check(&archive)
-            }
+            let fetched = download(&download_url, &archive, listed_size, split, &cancel, |p| {
+                publish(&format!("Downloading {label}…"), (p * 0.8).clamp(1.0, 99.0))
+            })
             .await;
-            match attempt {
-                Err(e) if final_download_error(&e) => Ok(Err(e)),
-                other => other.map(Ok),
+            match fetched {
+                Ok(()) => archive_sanity_check(&archive).map(Ok),
+                Err(e) => Ok(Err(e)),
             }
         },
         3,
@@ -1515,14 +1381,11 @@ async fn fetch_gb_file(
     )
     .await
     .and_then(|r| r);
-    let abandon = || {
-        let _ = std::fs::remove_dir_all(&staging);
-    };
     if let Err(e) = downloaded {
         if e == fs_util::CANCELLED_MSG {
             log::info!("gamebanana: download of {file_name} cancelled");
         }
-        abandon();
+        host::remove_dir(&staging).await;
         return Err(e);
     }
 
@@ -1533,26 +1396,25 @@ async fn fetch_gb_file(
         let hashed = host::spawn_blocking(move || {
             fs_util::md5_file(&hash_path, &mut || hash_cancel.load(Ordering::SeqCst), &mut |_| {})
         })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
         match hashed {
             Ok(actual) if actual.eq_ignore_ascii_case(expected) => {}
             Err(e) if e == fs_util::CANCELLED_MSG => {
                 log::info!("gamebanana: download of {file_name} cancelled while it was verified");
-                abandon();
+                host::remove_dir(&staging).await;
                 return Err(e);
             }
             Ok(actual) => {
-                abandon();
+                host::remove_dir(&staging).await;
                 log::warn!("gamebanana: md5 mismatch for {file_name} ({actual} != {expected})");
                 return Err(
-                    "The downloaded file didn't match GameBanana's checksum, so it wasn't installed."
-                        .to_string(),
+                    "The downloaded file didn't match GameBanana's checksum, so it wasn't installed.".to_string()
                 );
             }
             Err(e) => {
-                abandon();
+                host::remove_dir(&staging).await;
                 log::warn!("gamebanana: could not hash {file_name}: {e}");
                 return Err(
                     "Peebify couldn't check the downloaded file against GameBanana's checksum, so it wasn't installed."
@@ -1563,30 +1425,20 @@ async fn fetch_gb_file(
     }
 
     progress.disarm();
-    Ok(Fetched {
-        staging,
-        archive,
-        listing,
-        file,
-        _claim: claim,
-    })
+    Ok(Fetched { staging, archive, listing, file, _claim: claim })
 }
 
 // Fetches chosen fields for many mods in batches, failing only when every batch failed.
 async fn mod_multi(ids: &[u64], properties: &str) -> Result<HashMap<u64, Value>, String> {
     let requests = ids.chunks(MULTI_CHUNK).map(|chunk| {
-        let csv = chunk
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
+        let csv = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
         let url = format!("{API}/Mod/Multi?_csvRowIds={csv}&_csvProperties={properties}");
         async move { (csv, get_json(&url).await) }
     });
     let mut out = HashMap::new();
     let mut succeeded = 0usize;
     let mut last_error = None;
-    for (csv, result) in futures::future::join_all(requests).await {
+    for (csv, result) in futures_util::future::join_all(requests).await {
         let json = match result {
             Ok(json) => json,
             Err(e) => {
@@ -1611,40 +1463,40 @@ async fn mod_multi(ids: &[u64], properties: &str) -> Result<HashMap<u64, Value>,
 // ------------ Mod Updates ------------
 // Checks whether newer files exist for installed GameBanana mods and updates them on request.
 
-// Finds installed GameBanana mods with a newer upload, cached for an hour unless forced.
-pub(in crate::backend) async fn check_updates(app: &App, args: &[Value]) -> Result<Value, String> {
-    use futures::StreamExt;
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModUpdate {
+    pub mod_id: String,
+    pub name: String,
+    pub file_id: i64,
+    pub version: Option<String>,
+    pub removed: bool,
+}
 
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+// Finds installed GameBanana mods with a newer upload, cached for an hour unless forced.
+pub(crate) async fn check_updates(app: &App, game_id: Option<String>, force: bool) -> Result<Vec<ModUpdate>, String> {
+    use futures_util::StreamExt;
+
+    let profile = super::game_profile(app, game_id.as_deref())?;
     let game_id = game_profiles::profile_id(profile).to_string();
-    let force = args.get(1).and_then(Value::as_bool).unwrap_or(false);
 
     if !force {
         if let Some(cached) = UPDATE_CACHE.get(&game_id) {
-            return Ok(ok_with(json!({ "updates": cached })));
+            return Ok(cached);
         }
     }
 
     let entries = super::files::gamebanana_entries(app, &game_id);
     if entries.is_empty() {
         UPDATE_CACHE.set(&game_id, Vec::new());
-        return Ok(ok_with(json!({ "updates": [] })));
+        return Ok(Vec::new());
     }
 
-    let ids: Vec<u64> = entries
-        .iter()
-        .map(|e| e.gb_mod_id)
-        .collect::<HashSet<u64>>()
-        .into_iter()
-        .collect();
+    let ids: Vec<u64> = entries.iter().map(|e| e.gb_mod_id).collect::<HashSet<u64>>().into_iter().collect();
     let records = match mod_multi(&ids, "_idRow,_tsDateUpdated,_tsDateModified,_sVersion").await {
         Ok(records) => records,
         Err(e) => {
             log::warn!("gamebanana: update check failed: {e}");
-            return Ok(err_response(e));
+            return Err(e);
         }
     };
 
@@ -1664,7 +1516,7 @@ pub(in crate::backend) async fn check_updates(app: &App, args: &[Value]) -> Resu
         .map(|(index, entry)| (index, entry.gb_mod_id))
         .collect();
 
-    let checks: Vec<(usize, Result<Value, String>)> = futures::stream::iter(candidates)
+    let checks: Vec<(usize, Result<Value, String>)> = futures_util::stream::iter(candidates)
         .map(|(index, gb_mod_id)| async move {
             let listing = get_json(&format!("{API}/Mod/{gb_mod_id}/DownloadPage")).await;
             (index, listing)
@@ -1686,7 +1538,8 @@ pub(in crate::backend) async fn check_updates(app: &App, args: &[Value]) -> Resu
         let Some(newest) = update_target(&listing, entry.gb_file_id) else {
             if file_removed(&listing, entry.gb_file_id) {
                 log::info!("gamebanana: the installed file of \"{}\" was removed, so the player picks one", entry.name);
-                updates.push(json!({ "modId": entry.mod_id, "name": entry.name, "fileId": 0, "removed": true }));
+                let name = entry.name.clone();
+                updates.push(ModUpdate { mod_id: entry.mod_id.clone(), name, removed: true, ..ModUpdate::default() });
             }
             continue;
         };
@@ -1696,102 +1549,82 @@ pub(in crate::backend) async fn check_updates(app: &App, args: &[Value]) -> Resu
         if newest_id == entry.gb_file_id {
             continue;
         }
-        updates.push(json!({
-            "modId": entry.mod_id,
-            "name": entry.name,
-            "fileId": newest_id,
-            "version": newest
-                .get("_sVersion")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-                .or_else(|| records.get(&entry.gb_mod_id)?.get("_sVersion")?.as_str()),
-        }));
+        let version = newest
+            .get("_sVersion")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .or_else(|| records.get(&entry.gb_mod_id)?.get("_sVersion")?.as_str());
+        updates.push(ModUpdate {
+            mod_id: entry.mod_id.clone(),
+            name: entry.name.clone(),
+            file_id: newest_id as i64,
+            version: version.map(str::to_string),
+            removed: false,
+        });
     }
-    updates.sort_by(|a, b| {
-        a["name"]
-            .as_str()
-            .unwrap_or_default()
-            .to_lowercase()
-            .cmp(&b["name"].as_str().unwrap_or_default().to_lowercase())
-    });
+    updates.sort_by_cached_key(|update| update.name.to_lowercase());
 
-    log::info!(
-        "gamebanana: {} of {} installed mod(s) for {game_id} have a newer upload",
-        updates.len(),
-        entries.len()
-    );
+    log::info!("gamebanana: {} of {} installed mod(s) for {game_id} have a newer upload", updates.len(), entries.len());
     UPDATE_CACHE.set(&game_id, updates.clone());
-    Ok(ok_with(json!({ "updates": updates })))
+    Ok(updates)
 }
 
-// Downloads a newer file for an installed GameBanana mod and replaces the old one with it.
-pub(in crate::backend) async fn update_mod(app: &App, args: &[Value]) -> Result<Value, String> {
+// Replaces an installed GameBanana mod with its newer file and gives its folder, or none when cancelled.
+pub(crate) async fn update_mod(
+    app: &App,
+    game_id: Option<String>,
+    local_id: String,
+    file_id: Option<i64>,
+) -> Result<Option<String>, String> {
     if !super::master_enabled(app) {
-        return Ok(err_response("Turn on mod support first."));
+        return Err("Turn on mod support first.".to_string());
     }
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+    let profile = super::game_profile(app, game_id.as_deref())?;
     let game_id = game_profiles::profile_id(profile).to_string();
     let Some(variant) = game_profiles::mod_variant(profile).map(str::to_string) else {
-        return Ok(err_response(format!(
-            "{} can't use mods.",
-            game_profiles::display_name(profile)
-        )));
+        return Err(format!("{} can't use mods.", game_profiles::display_name(profile)));
     };
-    let Some(local_id) = arg_str(args, 1).map(str::to_string) else {
-        return Ok(err_response("No mod was specified."));
-    };
-    let Some(entry) = super::files::gamebanana_entries(app, &game_id)
-        .into_iter()
-        .find(|e| e.mod_id == local_id)
-    else {
-        return Ok(err_response(
-            "That mod did not come from GameBanana, or it is no longer installed.",
-        ));
+    if local_id.is_empty() {
+        return Err("No mod was specified.".to_string());
+    }
+    let Some(entry) = super::files::gamebanana_entries(app, &game_id).into_iter().find(|e| e.mod_id == local_id) else {
+        return Err("That mod did not come from GameBanana, or it is no longer installed.".to_string());
     };
 
-    let chosen = args.get(2).and_then(Value::as_u64);
+    let chosen = file_id.and_then(|id| u64::try_from(id).ok());
     let cached_target = || {
         UPDATE_CACHE
             .get(&game_id)
-            .and_then(|list| list.into_iter().find(|u| u["modId"].as_str() == Some(&local_id)))
-            .and_then(|u| u["fileId"].as_u64())
+            .and_then(|list| list.into_iter().find(|u| u.mod_id == local_id))
+            .and_then(|u| u64::try_from(u.file_id).ok())
             .filter(|file_id| *file_id > 0)
     };
     let file_id = match chosen.or_else(cached_target) {
         Some(id) => id,
         None => {
-            let listing = match get_json(&format!("{API}/Mod/{}/DownloadPage", entry.gb_mod_id)).await {
-                Ok(listing) => listing,
-                Err(e) => return Ok(err_response(e)),
-            };
+            let listing = get_json(&format!("{API}/Mod/{}/DownloadPage", entry.gb_mod_id)).await?;
             match update_target(&listing, entry.gb_file_id).and_then(|f| f.get("_idRow")?.as_u64()) {
                 Some(id) => id,
                 None if file_removed(&listing, entry.gb_file_id) => {
-                    return Ok(err_response(format!(
-                        "{}'s file was removed from GameBanana. Pick another one there.",
-                        entry.name
-                    )))
+                    return Err(format!("{}'s file was removed from GameBanana. Pick another one there.", entry.name));
                 }
-                None => return Ok(err_response(format!("{} is already up to date.", entry.name))),
+                None => return Err(format!("{} is already up to date.", entry.name)),
             }
         }
     };
     if file_id == entry.gb_file_id {
-        return Ok(err_response(format!("{} is already up to date.", entry.name)));
+        return Err(format!("{} is already up to date.", entry.name));
     }
 
     let label = entry.name.clone();
     let publish = |message: &str, percent: f64| super::publish_progress(app, &game_id, message, percent);
     let fetched = match fetch_gb_file(app, &game_id, entry.gb_mod_id, file_id, &label, None).await {
         Ok(fetched) => fetched,
-        Err(e) if e == fs_util::CANCELLED_MSG => return Ok(cancelled_response()),
-        Err(e) => return Ok(err_response(e)),
+        Err(e) if e == fs_util::CANCELLED_MSG => return Ok(None),
+        Err(e) => return Err(e),
     };
     if fetched.cancel_requested(app, &game_id) {
-        return Ok(cancelled_response());
+        return Ok(None);
     }
 
     let updating = format!("Updating {label}…");
@@ -1808,21 +1641,21 @@ pub(in crate::backend) async fn update_mod(app: &App, args: &[Value]) -> Result<
         Some((&updating, INSTALL_PERCENT, 99.0)),
     )
     .await;
-    let _ = std::fs::remove_dir_all(&fetched.staging);
+    host::remove_dir(&fetched.staging).await;
 
     match result {
         Ok(folder) => {
             super::finish_progress(app, &game_id, false);
             if let Some(mut list) = UPDATE_CACHE.get(&game_id) {
-                list.retain(|u| u["modId"].as_str() != Some(&local_id));
+                list.retain(|u| u.mod_id != local_id);
                 UPDATE_CACHE.set(&game_id, list);
             }
             super::notify_mods_changed(app, &game_id);
-            Ok(ok_with(json!({ "folderName": folder, "modId": local_id })))
+            Ok(Some(folder))
         }
         Err(e) => {
             super::finish_progress(app, &game_id, true);
-            Ok(err_response(e))
+            Err(e)
         }
     }
 }
@@ -1832,10 +1665,11 @@ pub(in crate::backend) async fn update_mod(app: &App, args: &[Value]) -> Result<
 const OVERSIZED_DOWNLOAD: &str =
     "GameBanana sent more data than the file size it announced, so the download was stopped.";
 
-const TOO_LARGE_DOWNLOAD: &str =
-    "GameBanana sent a file larger than 8 GB, so the download was stopped.";
+const TOO_LARGE_DOWNLOAD: &str = "GameBanana sent a file larger than 8 GB, so the download was stopped.";
 
 const MAX_ARCHIVE_BYTES: u64 = 8 << 30;
+
+const SPLIT_MIN_BYTES: u64 = 4 << 20;
 
 // Returns why a download must stop when it grows past its announced size or the 8 GB cap.
 fn download_refusal(received: u64, announced: u64) -> Option<&'static str> {
@@ -1848,11 +1682,12 @@ fn download_refusal(received: u64, announced: u64) -> Option<&'static str> {
     }
 }
 
-// Downloads a file to disk with the size limits, reporting percent done and stopping on cancel.
+// Downloads a file to disk with the size limits, split over several connections if asked, stopping on cancel.
 async fn download(
     url: &str,
     destination: &std::path::Path,
     listed_size: u64,
+    split: bool,
     cancel: &Arc<AtomicBool>,
     mut on_percent: impl FnMut(f64),
 ) -> Result<(), String> {
@@ -1866,22 +1701,21 @@ async fn download(
         log::warn!("gamebanana: {url} is refused ({received} received, {announced} announced): {refused}");
         Some(refused.to_string())
     };
-    peebify_transfer::download_stream(
-        &http::shared_transfer(),
-        &job,
-        url,
-        destination,
-        &refusal,
-        &mut |written, announced| {
-            let total = if announced > 0 { announced } else { listed_size };
-            if total > 0 {
-                on_percent((written as f64 / total as f64) * 100.0);
-            }
-        },
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| if e == peebify_transfer::files::CANCELLED { fs_util::CANCELLED_MSG.to_string() } else { e })
+    let mut on_progress = |written: u64, announced: u64| {
+        let total = if announced > 0 { announced } else { listed_size };
+        if total > 0 {
+            on_percent((written as f64 / total as f64) * 100.0);
+        }
+    };
+    let transfer = http::shared_transfer();
+    let fetched = if split {
+        peebify_transfer::download_split(&transfer, &job, url, destination, &refusal, &mut on_progress).await
+    } else {
+        peebify_transfer::download_stream(&transfer, &job, url, destination, &refusal, &mut on_progress).await
+    };
+    fetched
+        .map(|_| ())
+        .map_err(|e| if e == peebify_transfer::files::CANCELLED { fs_util::CANCELLED_MSG.to_string() } else { e })
 }
 
 // Checks that a downloaded file is not empty and not a web page sent in place of the mod.
@@ -1898,10 +1732,7 @@ fn archive_sanity_check(path: &std::path::Path) -> Result<(), String> {
     let text = String::from_utf8_lossy(&head[..read]);
     let start = text.trim_start().to_ascii_lowercase();
     if start.starts_with("<!doctype") || start.starts_with("<html") {
-        return Err(
-            "GameBanana sent back a web page instead of the mod file. Try again in a moment."
-                .to_string(),
-        );
+        return Err("GameBanana sent back a web page instead of the mod file. Try again in a moment.".to_string());
     }
     Ok(())
 }
@@ -1909,9 +1740,7 @@ fn archive_sanity_check(path: &std::path::Path) -> Result<(), String> {
 // Returns a safe file name for a downloaded archive, keeping its extension.
 fn archive_file_name(raw: &str) -> String {
     let (stem, extension) = match raw.rsplit_once('.') {
-        Some((stem, extension)) if !stem.trim().is_empty() => {
-            (stem, fs_util::sanitize_folder_name(extension))
-        }
+        Some((stem, extension)) if !stem.trim().is_empty() => (stem, fs_util::sanitize_folder_name(extension)),
         _ => (raw, String::new()),
     };
     let stem = fs_util::sanitize_folder_name(stem);
@@ -1967,22 +1796,19 @@ mod tests {
         use std::sync::Arc;
 
         let restore_flag = Arc::new(AtomicBool::new(false));
-        let restore =
-            InFlight::claim("test-b", 9_000_002, 1, Some(restore_flag.clone())).expect("restore");
+        let restore = InFlight::claim("test-b", 9_000_002, 1, Some(restore_flag.clone())).expect("restore");
         let first = InFlight::claim("test-b", 9_000_002, 2, None).expect("first");
         let second = InFlight::claim("test-b", 9_000_002, 3, None).expect("second");
         let elsewhere = InFlight::claim("test-c", 9_000_002, 4, None).expect("other game");
 
-        assert_eq!(cancel_fetches("test-b", Some((9_000_002, 2))), 1);
+        assert_eq!(cancel_fetches("test-b"), 2);
         assert!(first.cancel.load(Ordering::SeqCst));
-        assert!(!second.cancel.load(Ordering::SeqCst));
+        assert!(second.cancel.load(Ordering::SeqCst));
 
         let third = InFlight::claim("test-b", 9_000_002, 5, None).expect("third");
         assert!(!third.cancel.load(Ordering::SeqCst));
-        assert!(first.cancel.load(Ordering::SeqCst));
-
-        assert_eq!(cancel_fetches("test-b", None), 3);
-        assert!(second.cancel.load(Ordering::SeqCst));
+        assert_eq!(cancel_fetches("test-b"), 3);
+        assert!(third.cancel.load(Ordering::SeqCst));
         assert!(!restore_flag.load(Ordering::SeqCst));
         assert!(!elsewhere.cancel.load(Ordering::SeqCst));
 
@@ -2037,9 +1863,7 @@ mod tests {
     }
 
     fn target_id(listing: &serde_json::Value, installed: u64) -> Option<u64> {
-        super::update_target(listing, installed)
-            .and_then(|f| f.get("_idRow"))
-            .and_then(serde_json::Value::as_u64)
+        super::update_target(listing, installed).and_then(|f| f.get("_idRow")).and_then(serde_json::Value::as_u64)
     }
 
     #[test]
@@ -2085,7 +1909,7 @@ mod tests {
 
     fn working(clean: usize, total: Option<u64>, raw_seen: u64, exhausted: bool) -> super::FeedWorkingSet {
         super::FeedWorkingSet {
-            clean: std::sync::Arc::new(vec![serde_json::Value::Null; clean]),
+            clean: std::sync::Arc::new(vec![super::GameBananaMod::default(); clean]),
             raw_seen,
             next_page: 9,
             total,
@@ -2148,23 +1972,17 @@ mod tests {
 
     #[test]
     fn a_mod_filed_under_another_game_is_refused_by_name() {
-        let profile = serde_json::json!({ "displayName": "Wuthering Waves", "mods": { "gameBananaId": 20357 } });
+        use crate::backend::library::game_profiles::{GameProfile, ModDefinition};
+
+        let mods = Some(ModDefinition { game_banana_id: Some(20357), ..ModDefinition::BLANK });
+        let profile = GameProfile { display_name: "Wuthering Waves", mods, ..GameProfile::BLANK };
         let ours = serde_json::json!({ "_aGame": { "_idRow": 20357, "_sName": "Wuthering Waves" } });
         let theirs = serde_json::json!({ "_aGame": { "_idRow": 8552, "_sName": "Genshin Impact" } });
         assert_eq!(super::wrong_game(&ours, &profile), None);
         let refusal = super::wrong_game(&theirs, &profile).unwrap();
         assert!(refusal.contains("Genshin Impact") && refusal.contains("Wuthering Waves"), "{refusal}");
         assert_eq!(super::wrong_game(&serde_json::json!({}), &profile), None, "an unknown game never blocks");
-        assert_eq!(super::wrong_game(&theirs, &serde_json::json!({ "displayName": "Other" })), None);
-    }
-
-    #[test]
-    fn the_category_names_are_kept_for_grouping() {
-        use serde_json::json;
-        let record = json!({ "_aRootCategory": { "_sName": "Skins" }, "_aSubCategory": { "_sName": " Rover " } });
-        let kept = super::category_of(&record);
-        assert_eq!(kept["category"], json!("Skins"));
-        assert_eq!(kept["subcategory"], json!("Rover"));
-        assert!(super::category_of(&json!({})).is_empty());
+        let other = GameProfile { display_name: "Other", ..GameProfile::BLANK };
+        assert_eq!(super::wrong_game(&theirs, &other), None);
     }
 }

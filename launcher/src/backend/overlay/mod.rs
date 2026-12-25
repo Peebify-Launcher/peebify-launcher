@@ -8,8 +8,8 @@ pub(crate) mod recorder_session;
 pub(crate) mod windows;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -21,16 +21,16 @@ use peebify_helpers::overlay::shared::{
 use serde_json::{json, Value};
 use tokio::process::Child;
 
+use crate::backend::overlay::capture::CaptureEvent;
 use crate::backend::overlay::windows::{
     activate_drawer, client_rect, create_windows, destroy_windows, drawer_blocked_by_fullscreen, drawer_is_open,
     drawer_window_exists, ensure_hud, find_game_window, focus_game, foreground_is_game_or_overlay, game_hwnd,
-    hide_drawer_window, pending_feedback, set_drawer_open, show_drawer_window, start_tracking, stop_tracking,
-    tracking_ended, tracking_may_have_ended, we_hold_foreground, DRAWER_LABEL,
+    hide_drawer_window, set_drawer_open, show_drawer_window, start_tracking, stop_tracking, tracking_ended,
+    tracking_may_have_ended, we_hold_foreground, DRAWER_LABEL,
 };
 use crate::backend::system::fs_util::dialog::Pick;
 use crate::backend::system::host::{self, App};
 use crate::backend::system::{config, fs_util, process};
-use crate::backend::{arg_str, err_response, ok_with};
 
 const HELPER_EXIT_WAIT: Duration = Duration::from_secs(5);
 const FEEDBACK_HOLD_MS: i64 = 5_000;
@@ -74,9 +74,8 @@ pub fn supports_per_app_audio() -> bool {
 // Returns the default capture folder, a Peebify folder inside the user's Videos.
 pub fn default_capture_dir() -> PathBuf {
     crate::backend::system::host::videos_dir()
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Videos")
-        })
+        .or_else(|| crate::backend::system::host::profile_dir().map(|home| home.join("Videos")))
+        .unwrap_or_default()
         .join("Peebify")
 }
 
@@ -98,85 +97,88 @@ fn capture_dir_in(config: &crate::backend::system::config::LauncherConfig) -> Pa
 fn csv_setting(app: &App, key: &str, fallback: &str) -> Vec<String> {
     let raw = app.backend().config.get(key);
     let text = raw.as_str().unwrap_or(fallback);
-    text.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+    text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
 }
 
-// Returns the overlay's hotkeys, audio tracks, capture folder and recording estimate for the page.
-pub(super) async fn get_overlay_config(app: &App) -> Result<Value, String> {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlayHotkey {
+    pub id: String,
+    pub label: String,
+    pub accelerator: String,
+    pub default: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlayAudioTrack {
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlayConfig {
+    pub hotkeys: Vec<OverlayHotkey>,
+    pub audio_tracks: Vec<OverlayAudioTrack>,
+    pub selected_audio_tracks: Vec<String>,
+    pub per_app_audio: bool,
+    pub capture_folder: String,
+    pub capture_folder_is_default: bool,
+    pub launch_action: String,
+    pub replay_game: Option<String>,
+    pub instant_replay: bool,
+}
+
+// Returns the overlay's hotkeys, audio tracks, capture folder and instant replay state for the page.
+pub(crate) fn overlay_config(app: &App) -> OverlayConfig {
     let config = &app.backend().config;
-
-    let hotkeys: Vec<Value> = HOTKEYS
+    let hotkeys = HOTKEYS
         .iter()
-        .map(|(key, label, default)| {
-            json!({
-                "id": key,
-                "label": label,
-                "accelerator": hotkey_text(|k| config.get(k), key, default),
-                "default": default,
-            })
+        .map(|(key, label, default)| OverlayHotkey {
+            id: key.to_string(),
+            label: label.to_string(),
+            accelerator: hotkey_text(|k| config.get(k), key, default),
+            default: default.to_string(),
         })
         .collect();
-
     let per_app_audio = supports_per_app_audio();
-    let tracks: Vec<Value> = AUDIO_TRACKS
+    let audio_tracks = AUDIO_TRACKS
         .iter()
-        .map(|(id, label, needs_win11)| {
-            json!({
-                "id": id,
-                "label": label,
-                "available": !needs_win11 || per_app_audio,
-            })
+        .map(|(id, label, needs_win11)| OverlayAudioTrack {
+            id: id.to_string(),
+            label: label.to_string(),
+            available: !needs_win11 || per_app_audio,
         })
         .collect();
-
     let folder = capture_dir(app);
-    Ok(ok_with(json!({
-        "hotkeys": hotkeys,
-        "audioTracks": tracks,
-        "selectedAudioTracks": csv_setting(app, "behavior.overlayAudioTracks", DEFAULT_AUDIO_TRACKS),
-        "perAppAudio": per_app_audio,
-        "captureFolder": folder.to_string_lossy(),
-        "captureFolderIsDefault": folder == default_capture_dir(),
-        "launchAction": config.get("behavior.launchAction"),
-        "recEstimate": rec_estimate(),
-        "replayGame": app.backend().overlay.owner(),
-        "instantReplay": app.backend().overlay.owner().is_some_and(|game_id| {
-            config.get(&format!("games.{game_id}.instantReplay")) == Value::Bool(true)
-        }),
-    })))
+    let replay_game = app.backend().overlay.owner();
+    let instant_replay = replay_game
+        .as_ref()
+        .is_some_and(|game_id| config.get(&format!("games.{game_id}.instantReplay")) == Value::Bool(true));
+    OverlayConfig {
+        hotkeys,
+        audio_tracks,
+        selected_audio_tracks: csv_setting(app, "behavior.overlayAudioTracks", DEFAULT_AUDIO_TRACKS),
+        per_app_audio,
+        capture_folder: folder.to_string_lossy().to_string(),
+        capture_folder_is_default: folder == default_capture_dir(),
+        launch_action: config.get("behavior.launchAction").as_str().unwrap_or_default().to_string(),
+        replay_game,
+        instant_replay,
+    }
 }
 
-// Returns the recorder's bitrate model with the game window's size, or the screen's when no game runs.
-fn rec_estimate() -> Value {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    let (width, height) = game_hwnd()
-        .and_then(client_rect)
-        .map(|rect| (rect.width, rect.height))
-        .unwrap_or_else(|| unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) });
-    let mut model = recorder::bitrate_model();
-    model["sourceWidth"] = json!(width.max(0));
-    model["sourceHeight"] = json!(height.max(0));
-    model
-}
-
-// Saves a new overlay shortcut, refusing ones that are invalid or already used elsewhere.
-pub(super) async fn set_overlay_hotkey(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(id) = arg_str(args, 0) else {
-        return Ok(err_response("No hotkey was specified."));
-    };
+// Saves a new overlay shortcut, or its default when given none, and hands back any warning about it.
+pub(crate) fn set_overlay_hotkey(app: &App, id: &str, accelerator: &str) -> Result<Option<&'static str>, String> {
+    if id.is_empty() {
+        return Err("No hotkey was specified.".into());
+    }
     let Some((key, _, default)) = HOTKEYS.iter().find(|(k, _, _)| *k == id) else {
-        return Ok(err_response("That isn't an overlay hotkey."));
+        return Err("That isn't an overlay hotkey.".into());
     };
 
-    let accelerator = arg_str(args, 1).unwrap_or(default).trim().to_string();
+    let accelerator = if accelerator.is_empty() { default } else { accelerator }.trim().to_string();
     let Some(parsed) = parse_accelerator(&accelerator) else {
-        return Ok(err_response(
-            "That shortcut won't work. Use a function key, or a modifier plus another key.",
-        ));
+        return Err("That shortcut won't work. Use a function key, or a modifier plus another key.".into());
     };
     let warning = (!accelerator.contains('+')).then_some(BARE_KEY_WARNING);
 
@@ -189,90 +191,63 @@ pub(super) async fn set_overlay_hotkey(app: &App, args: &[Value]) -> Result<Valu
         (parse_accelerator(&current) == Some(parsed)).then_some(label)
     });
     if let Some(label) = clash {
-        return Ok(err_response(format!(
-            "\"{label}\" already uses that shortcut."
-        )));
+        return Err(format!("\"{label}\" already uses that shortcut."));
     }
     let loader =
         crate::backend::mods::xxmi::loader_key_using(&app.backend().config, |text| same_key(text, &accelerator));
     if let Some((label, game)) = loader {
-        return Ok(err_response(format!("The mod loader's \"{label}\" for {game} already uses that shortcut.")));
+        return Err(format!("The mod loader's \"{label}\" for {game} already uses that shortcut."));
     }
 
-    app.backend().config.set(
-        &format!("behavior.{key}"),
-        Value::String(accelerator.clone()),
-    );
+    app.backend().config.set(&format!("behavior.{key}"), Value::String(accelerator.clone()));
     log::info!("overlay: {key} bound to {accelerator}");
     app.backend().overlay.publish_hotkeys();
-    let _ = app.emit("settings-changed", json!({ "key": key, "value": accelerator }));
-    Ok(ok_with(
-        json!({ "id": key, "accelerator": accelerator, "warning": warning }),
-    ))
+    config::announce_setting(app, Some(key), Some(config::SettingValue::Text(accelerator)));
+    Ok(warning)
 }
 
-// Lets the player pick the capture folder, or resets it to the default when given none.
-pub(super) async fn set_overlay_capture_folder(
-    app: &App,
-    args: &[Value],
-) -> Result<Value, String> {
+// Lets the player pick the capture folder, or resets it to the default, handing back the folder now in use.
+pub(crate) async fn set_overlay_capture_folder(app: &App, pick: bool) -> Result<Option<String>, String> {
     let state = app.backend();
 
-    if args.first() == Some(&Value::Null) || args.first().and_then(Value::as_str) == Some("") {
+    if !pick {
         let default_dir = default_capture_dir();
-        state.config.set(
-            "behavior.overlayCaptureFolder",
-            Value::String(String::new()),
-        );
-        let _ = app.emit("settings-changed", json!({ "key": "overlayCaptureFolder" }));
-        return Ok(ok_with(json!({
-            "path": default_dir.to_string_lossy(),
-            "isDefault": true,
-        })));
+        state.config.set("behavior.overlayCaptureFolder", Value::String(String::new()));
+        config::announce_setting(app, Some("overlayCaptureFolder"), None);
+        return Ok(Some(default_dir.to_string_lossy().to_string()));
     }
 
-    let owner = if drawer_is_open() {
-        DRAWER_LABEL
-    } else {
-        "main"
-    };
-    let picked = crate::backend::system::fs_util::dialog::pick_folder(
-        Pick {
-            title: "Choose where captures are saved".into(),
-            owner,
-            ..Pick::default()
-        },
-    )
+    let owner = if drawer_is_open() { DRAWER_LABEL } else { "main" };
+    let picked = crate::backend::system::fs_util::dialog::pick_folder(Pick {
+        title: "Choose where captures are saved".into(),
+        owner,
+        ..Pick::default()
+    })
     .await?;
-    let Some(path) = picked.as_deref() else {
-        return Ok(json!({ "success": false, "cancelled": true }));
+    let Some(path) = picked else {
+        return Ok(None);
     };
 
-    state.config.set(
-        "behavior.overlayCaptureFolder",
-        Value::String(path.to_string()),
-    );
+    state.config.set("behavior.overlayCaptureFolder", Value::String(path.clone()));
     log::info!("overlay: captures will be saved to {path}");
-    let _ = app.emit("settings-changed", json!({ "key": "overlayCaptureFolder" }));
-    Ok(ok_with(json!({ "path": path, "isDefault": false })))
+    config::announce_setting(app, Some("overlayCaptureFolder"), None);
+    Ok(Some(path))
 }
 
 // Closes the overlay drawer and brings the launcher window to the front.
-pub(super) async fn open_launcher(app: &App) -> Result<Value, String> {
+pub(crate) fn open_launcher(app: &App) {
     let state = app.backend();
     state.overlay.close_drawer(false);
     state.window.show_window();
-    Ok(super::ok_response())
 }
 
 // Opens the capture folder in Explorer, creating it first if needed.
-pub(super) async fn open_capture_folder(app: &App) -> Result<Value, String> {
+pub(crate) fn open_capture_folder(app: &App) -> Result<(), String> {
     let dir = capture_dir(app);
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Ok(err_response(format!("Could not open that folder: {e}")));
+        return Err(format!("Could not open that folder: {e}"));
     }
-    crate::backend::system::fs_util::dialog::open_folder(&dir)?;
-    Ok(super::ok_response())
+    crate::backend::system::fs_util::dialog::open_folder(&dir)
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -292,11 +267,8 @@ impl HotkeyReport {
                 keys.join(", ")
             }
         };
-        let mut text = format!(
-            "hotkeys registered: {}; not registered: {}",
-            list(&self.registered),
-            list(&self.unregistered)
-        );
+        let mut text =
+            format!("hotkeys registered: {}; not registered: {}", list(&self.registered), list(&self.unregistered));
         if !self.invalid.is_empty() {
             text.push_str(&format!("; invalid: {}", list(&self.invalid)));
         }
@@ -354,31 +326,24 @@ async fn retire_helper(mut child: Child) {
 
 // Returns when a process started in Unix milliseconds, or nothing when it cannot be opened.
 fn process_started_ms(pid: u32) -> Option<i64> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use peebify_helpers::common::process::process_created;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     const UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
 
     if pid == 0 {
         return None;
     }
-    let zero = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    let timed = unsafe {
+    let ticks = unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
             return None;
         }
-        let timed = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+        let ticks = process_created(handle);
         CloseHandle(handle);
-        timed
+        ticks
     };
-    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    (timed && ticks != 0).then(|| (ticks / 10_000) as i64 - UNIX_EPOCH_MS)
+    ticks.map(|ticks| (ticks / 10_000) as i64 - UNIX_EPOCH_MS)
 }
 
 // Tells whether two shortcut texts name the same key combination.
@@ -466,7 +431,7 @@ fn virtual_key(lowercase: &str) -> Option<u32> {
 
 // ------------ Discord Audio Clients ------------
 // Finds which Discord apps are running (stable, PTB, Canary, Development) so the recorder can capture Discord's
-// voice audio, and answers the overlay with that list.
+// voice audio.
 
 pub const AUDIO_CLIENTS: &[(&str, &str)] = &[
     ("discord.exe", "Discord"),
@@ -490,23 +455,10 @@ pub fn running_audio_clients() -> Vec<(String, String, u32)> {
             continue;
         }
         let owned: Vec<u32> = mine.iter().map(|(pid, _)| *pid).collect();
-        let root = mine
-            .iter()
-            .find(|(_, parent)| !owned.contains(parent))
-            .map(|(pid, _)| *pid)
-            .unwrap_or(mine[0].0);
+        let root = mine.iter().find(|(_, parent)| !owned.contains(parent)).map(|(pid, _)| *pid).unwrap_or(mine[0].0);
         out.push(((*executable).to_string(), (*label).to_string(), root));
     }
     out
-}
-
-// Answers the overlay with the running Discord apps it can record voice audio from.
-pub(in crate::backend) async fn list_audio_clients() -> Result<Value, String> {
-    let clients: Vec<Value> = running_audio_clients()
-        .into_iter()
-        .map(|(id, label, pid)| json!({ "id": id, "label": label, "pid": pid }))
-        .collect();
-    Ok(crate::backend::ok_with(json!({ "clients": clients })))
 }
 
 // ------------ Recording ------------
@@ -516,8 +468,7 @@ pub(in crate::backend) async fn list_audio_clients() -> Result<Value, String> {
 impl OverlayManager {
     // Returns the clip recorder, starting it on first use.
     fn recorder(&self) -> &recorder::RecorderHandle {
-        self.recorder
-            .get_or_init(|| recorder::start(self.app.clone()))
+        self.recorder.get_or_init(|| recorder::start(self.app.clone()))
     }
 
     // Tells whether a clip is being recorded right now.
@@ -527,28 +478,20 @@ impl OverlayManager {
 
     // Stops the recording and waits up to the timeout, giving true when no recorder ever started.
     pub fn stop_recording_and_wait(&self, timeout: Duration) -> bool {
-        self.recorder
-            .get()
-            .is_none_or(|recorder| recorder.stop_and_wait(timeout))
+        self.recorder.get().is_none_or(|recorder| recorder.stop_and_wait(timeout))
     }
 
     // Returns the file the current recording is being written to, or nothing when idle.
     pub fn active_recording_path(&self) -> Option<PathBuf> {
         let recorder = self.recorder.get()?;
-        (!recorder.status.is_idle())
-            .then(|| recorder.status.active_path())
-            .flatten()
+        (!recorder.status.is_idle()).then(|| recorder.status.active_path()).flatten()
     }
 
     // Builds the recorder settings from the saved resolution, codec, frame rate, quality and folder.
     fn rec_settings(&self) -> recorder::RecSettings {
         let config = self.config();
         let number = |key: &str, fallback: u32| {
-            config
-                .get(&format!("behavior.{key}"))
-                .as_str()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(fallback)
+            config.get(&format!("behavior.{key}")).as_str().and_then(|s| s.parse::<u32>().ok()).unwrap_or(fallback)
         };
         let (audio, warnings) = self.audio_sources();
         recorder::RecSettings {
@@ -558,17 +501,9 @@ impl OverlayManager {
                 Some("1440") => 1440,
                 _ => 0,
             },
-            codec: config
-                .get("behavior.overlayRecCodec")
-                .as_str()
-                .unwrap_or("h264")
-                .to_string(),
+            codec: config.get("behavior.overlayRecCodec").as_str().unwrap_or("h264").to_string(),
             fps: number("overlayRecFps", 60).clamp(24, 240),
-            quality: config
-                .get("behavior.overlayRecQuality")
-                .as_str()
-                .unwrap_or("balanced")
-                .to_string(),
+            quality: config.get("behavior.overlayRecQuality").as_str().unwrap_or("balanced").to_string(),
             directory: capture_dir(&self.app),
             audio,
             warnings,
@@ -580,17 +515,10 @@ impl OverlayManager {
         use recorder::AudioSource;
         use recorder_session::SourceKind;
 
-        let chosen = csv_setting(
-            &self.app,
-            "behavior.overlayAudioTracks",
-            DEFAULT_AUDIO_TRACKS,
-        );
+        let chosen = csv_setting(&self.app, "behavior.overlayAudioTracks", DEFAULT_AUDIO_TRACKS);
         let mut sources = Vec::new();
         let mut warnings = Vec::new();
-        let source = |kind: SourceKind, name: &str| AudioSource {
-            kind,
-            name: name.to_string(),
-        };
+        let source = |kind: SourceKind, name: &str| AudioSource { kind, name: name.to_string() };
         let desktop = chosen.iter().any(|t| t == "desktop");
 
         if desktop {
@@ -626,9 +554,7 @@ impl OverlayManager {
             match self.game_pid() {
                 0 => {
                     log::warn!("recorder: no game process to capture audio from");
-                    warnings.push(
-                        "No game audio in this clip: the game process was not found.".to_string(),
-                    );
+                    warnings.push("No game audio in this clip: the game process was not found.".to_string());
                 }
                 pid => sources.push(source(SourceKind::Process(pid), "game")),
             }
@@ -706,7 +632,7 @@ impl OverlayManager {
     }
 
     // Saves the last half minute when instant replay runs, telling the readout why not otherwise.
-    pub(in crate::backend) fn save_replay(&self) {
+    pub(crate) fn save_replay(&self) {
         let replaying = self.recorder.get().is_some_and(|r| r.status.is_replaying());
         if replaying {
             self.recorder().save_replay();
@@ -716,22 +642,18 @@ impl OverlayManager {
             true => "Instant replay is still starting. Try again in a moment.",
             false => "Instant replay is off for this game. Turn it on in the overlay.",
         };
-        let _ = self.app.emit("overlay-replay-failed", json!({ "error": error }));
+        capture::tell(&self.app, CaptureEvent::ReplayFailed(error.to_string()));
     }
 
     // Tells the overlay why recording was refused and returns that reason as an error.
     fn refuse_recording(&self, error: &str) -> Result<(), String> {
-        let _ = self.app.emit("overlay-record-failed", json!({ "error": error }));
+        capture::tell(&self.app, CaptureEvent::RecordFailed(error.to_string()));
         Err(error.to_string())
     }
 
     // Returns when the current recording started in milliseconds, or zero when not recording.
     pub(in crate::backend) fn recording_since_ms(&self) -> u64 {
-        self.recorder
-            .get()
-            .filter(|r| r.status.is_recording())
-            .map(|r| r.status.started_ms())
-            .unwrap_or(0)
+        self.recorder.get().filter(|r| r.status.is_recording()).map(|r| r.status.started_ms()).unwrap_or(0)
     }
 }
 
@@ -822,11 +744,7 @@ impl OverlayManager {
 
     // Returns the game's pid from the shared section, or zero when no session is live.
     pub(super) fn game_pid(&self) -> u32 {
-        self.link
-            .lock()
-            .as_ref()
-            .map(|link| link.section.shared().game_pid.load(Ordering::Relaxed))
-            .unwrap_or(0)
+        self.link.lock().as_ref().map(|link| link.section.shared().game_pid.load(Ordering::Relaxed)).unwrap_or(0)
     }
 
     // Returns the launcher's current config.
@@ -842,31 +760,22 @@ impl OverlayManager {
     // Sets the helper state and announces it with the helper's error message.
     fn set_state(&self, state: HelperState) {
         *self.state.lock() = state;
-        let _ = self.app.emit(
-            "overlay-status",
-            json!({ "state": state.label(), "error": self.error_message() }),
-        );
+        let _ = self.app.emit("overlay-status", json!({ "state": state.label(), "error": self.error_message() }));
     }
 
     // Returns the helper's error message from the shared section, empty when none.
     fn error_message(&self) -> String {
-        self.link
-            .lock()
-            .as_ref()
-            .map(|l| l.section.shared().error_message())
-            .unwrap_or_default()
+        self.link.lock().as_ref().map(|l| l.section.shared().error_message()).unwrap_or_default()
     }
 
-    // Records that the overlay window could not be made, announces it and notifies the user.
+    // Records that the overlay window could not be made and announces it in the overlay status.
     pub(super) fn window_failed(&self, error: String) {
         log::error!("overlay: {error}");
         *self.window_error.lock() = Some(error.clone());
         self.set_game_in_front(false);
         let state = *self.state.lock();
-        let _ = self.app.emit(
-            "overlay-status",
-            json!({ "state": state.label(), "error": error, "windowError": error }),
-        );
+        let _ =
+            self.app.emit("overlay-status", json!({ "state": state.label(), "error": error, "windowError": error }));
     }
 
     // Writes the hotkey settings into the shared section and tells the helper to reload them.
@@ -914,10 +823,7 @@ impl OverlayManager {
             let Some(link) = link.as_ref() else {
                 return;
             };
-            link.section
-                .shared()
-                .hotkey_suspend
-                .store(u32::from(on), Ordering::Release);
+            link.section.shared().hotkey_suspend.store(u32::from(on), Ordering::Release);
             if let Some(signal) = link.to_helper.as_ref() {
                 signal.raise();
             }
@@ -969,10 +875,6 @@ impl OverlayManager {
         if !self.enabled() {
             return;
         }
-        if !self.allowed_for(game_id) {
-            log::info!("overlay: turned off for {game_id}, so no session starts");
-            return;
-        }
         let previous = self.owner_game.lock().replace(game_id.to_string());
         if let Some(previous) = previous.filter(|p| p != game_id) {
             log::info!("overlay: moving from {previous} to {game_id}");
@@ -999,16 +901,10 @@ impl OverlayManager {
                 return;
             }
         };
-        section
-            .shared()
-            .game_pid
-            .store(pid.unwrap_or(0), Ordering::Relaxed);
+        section.shared().game_pid.store(pid.unwrap_or(0), Ordering::Relaxed);
         section.shared().game_in_front.store(0, Ordering::Relaxed);
 
-        *self.link.lock() = Some(Link {
-            section,
-            to_helper: Signal::open_or_create(SIGNAL_TO_HELPER).ok(),
-        });
+        *self.link.lock() = Some(Link { section, to_helper: Signal::open_or_create(SIGNAL_TO_HELPER).ok() });
         self.publish_hotkeys();
         self.set_state(HelperState::Starting);
 
@@ -1026,11 +922,10 @@ impl OverlayManager {
             self.set_state(HelperState::Failed);
             return;
         };
-        let cwd = helper
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_default();
-        let launcher_pid = std::process::id().to_string();
+        let cwd = helper.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        let mut args = vec![std::process::id().to_string()];
+        let logs = host::user_data_dir().map(|dir| dir.join(host::LOGS_NAME));
+        args.extend(logs.map(|dir| dir.to_string_lossy().into_owned()));
 
         {
             let mut slot = self.helper.lock().await;
@@ -1044,7 +939,7 @@ impl OverlayManager {
                 Some(link) => link.section.shared().reset_session(),
                 None => return,
             }
-            match process::spawn_tool(&helper, &[launcher_pid], &[], &cwd).await {
+            match process::spawn_tool(&helper, &args, &cwd).await {
                 Ok(child) => *slot = Some(child),
                 Err(e) => {
                     log::warn!("overlay: the helper was not started ({e})");
@@ -1089,11 +984,7 @@ impl OverlayManager {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
-        let status = self
-            .link
-            .lock()
-            .as_ref()
-            .map(|l| l.section.shared().status.load(Ordering::Acquire));
+        let status = self.link.lock().as_ref().map(|l| l.section.shared().status.load(Ordering::Acquire));
         let error = self.error_message();
         log::warn!(
             "overlay: the helper did not report in within 10s (status {}, error: {})",
@@ -1123,12 +1014,8 @@ impl OverlayManager {
                     self.set_game_in_front(false);
                     return;
                 };
-                if let Some(hwnd) = host::spawn_blocking(move || {
-                    find_game_window(probe).map(|h| h as i64)
-                })
-                .await
-                .ok()
-                .flatten()
+                if let Some(hwnd) =
+                    host::spawn_blocking(move || find_game_window(probe).map(|h| h as i64)).await.ok().flatten()
                 {
                     found = Some((hwnd, probe));
                     break;
@@ -1137,9 +1024,7 @@ impl OverlayManager {
             }
 
             let Some((raw, probe)) = found else {
-                log::warn!(
-                    "overlay: {game_id} never showed a window — the overlay will not attach"
-                );
+                log::warn!("overlay: {game_id} never showed a window — the overlay will not attach");
                 self.set_game_in_front(false);
                 return;
             };
@@ -1239,10 +1124,7 @@ impl OverlayManager {
 
     // Runs the action for a fired hotkey, ignoring it when the game is not in front.
     fn on_hotkey(&self, index: usize) {
-        let name = HOTKEYS
-            .get(index)
-            .map(|(_, label, _)| *label)
-            .unwrap_or("unknown");
+        let name = HOTKEYS.get(index).map(|(_, label, _)| *label).unwrap_or("unknown");
         if !self.hotkey_target_in_front() {
             log::info!("overlay: hotkey {index} ({name}) ignored because the game is not in front");
             return;
@@ -1254,7 +1136,7 @@ impl OverlayManager {
                 ensure_hud(&self.app);
                 let app = self.app.clone();
                 host::spawn(async move {
-                    let _ = capture::take_screenshot(&app, &[]).await;
+                    let _ = capture::take_screenshot(&app, None).await;
                 });
             }
             HOTKEY_RECORD => {
@@ -1284,28 +1166,18 @@ impl OverlayManager {
         }
     }
 
-    // Follows a game's own overlay and instant replay switches when either changes.
-    pub fn on_game_setting_changed(self: &Arc<Self>, game_id: &str, key: &str) {
-        match key {
-            "overlay" => self.apply_enabled(),
-            "instantReplay" if self.owner().as_deref() == Some(game_id) => {
-                self.publish_hotkeys();
-                self.follow_replay();
-            }
-            _ => {}
+    // Follows a game's own instant replay switch when it changes while that game owns the overlay.
+    pub fn on_replay_changed(self: &Arc<Self>, game_id: &str) {
+        if self.owner().as_deref() == Some(game_id) {
+            self.publish_hotkeys();
+            self.follow_replay();
         }
-    }
-
-    // Tells whether the overlay is on for the game, which it is unless that game's own switch is off.
-    fn allowed_for(&self, game_id: &str) -> bool {
-        self.config().get(&format!("games.{game_id}.overlay")) != Value::Bool(false)
     }
 
     // Starts a session for the running game when the overlay is turned on, or ends it when off.
     fn apply_enabled(self: &Arc<Self>) {
         let live = self.link.lock().is_some();
-        let owner_allowed = self.owner().is_none_or(|game_id| self.allowed_for(&game_id));
-        if !self.enabled() || !owner_allowed {
+        if !self.enabled() {
             if live || self.owner_game.lock().is_some() {
                 log::info!("overlay: turned off while a game runs, so the session ends now");
                 self.on_game_stopped();
@@ -1503,8 +1375,8 @@ impl OverlayManager {
         }
     }
 
-    // Returns the overlay status: helper state, hotkey problems, recording and pending readout feedback.
-    pub fn status(&self) -> Value {
+    // Returns the overlay status: helper state, hotkey problems, recording and when the game started.
+    pub fn status(&self) -> OverlayStatus {
         let state = *self.state.lock();
         let config = self.config();
         let (error, bits, game_pid) = {
@@ -1527,55 +1399,31 @@ impl OverlayManager {
             report.unregistered.clear();
         }
 
-        json!({
-            "state": state.label(),
-            "gameId": self.attached_game.lock().clone(),
-            "error": error,
-            "unregistered": report.unregistered,
-            "invalid": report.invalid,
-            "windowError": self.window_error.lock().clone(),
-            "recording": self.is_recording(),
-            "recordingSinceMs": self.recording_since_ms(),
-            "sessionStartedMs": process_started_ms(game_pid),
-            "hudFeedback": pending_feedback(),
-        })
+        OverlayStatus {
+            state: state.label(),
+            game_id: self.attached_game.lock().clone(),
+            error,
+            unregistered: report.unregistered,
+            invalid: report.invalid,
+            window_error: self.window_error.lock().clone(),
+            recording: self.is_recording(),
+            recording_since_ms: self.recording_since_ms(),
+            session_started_ms: process_started_ms(game_pid),
+        }
     }
 }
 
-// Answers with the overlay's current status.
-pub(in crate::backend) async fn get_overlay_status(app: &App) -> Result<Value, String> {
-    Ok(ok_with(app.backend().overlay.status()))
-}
-
-// Pauses or resumes the overlay hotkeys while the hotkey editor is open.
-pub(in crate::backend) async fn suspend_overlay_hotkeys(
-    app: &App,
-    args: &[Value],
-) -> Result<Value, String> {
-    let on = args.first().and_then(Value::as_bool).unwrap_or(false);
-    app.backend().overlay.suspend_hotkeys(on);
-    Ok(ok_with(json!({ "suspended": on })))
-}
-
-// Starts or stops a clip recording, answering that the change is pending.
-pub(in crate::backend) async fn overlay_record(app: &App) -> Result<Value, String> {
-    let overlay = app.backend().overlay.clone();
-    Ok(match overlay.toggle_recording() {
-        Ok(()) => ok_with(json!({ "pending": true })),
-        Err(e) => err_response(e),
-    })
-}
-
-// Saves the instant replay's last half minute as a clip; the readout tells how it went.
-pub(in crate::backend) async fn overlay_save_replay(app: &App) -> Result<Value, String> {
-    app.backend().overlay.save_replay();
-    Ok(super::ok_response())
-}
-
-// Closes the overlay drawer and gives focus back to the game.
-pub(in crate::backend) async fn overlay_toggle(app: &App, _args: &[Value]) -> Result<Value, String> {
-    app.backend().overlay.close_drawer(true);
-    Ok(ok_with(json!({})))
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlayStatus {
+    pub state: &'static str,
+    pub game_id: Option<String>,
+    pub error: String,
+    pub unregistered: Vec<String>,
+    pub invalid: Vec<String>,
+    pub window_error: Option<String>,
+    pub recording: bool,
+    pub recording_since_ms: u64,
+    pub session_started_ms: Option<i64>,
 }
 
 // ------------ Tests ------------
@@ -1585,18 +1433,25 @@ mod tests {
     use serde_json::{json, Value};
     use windows_sys::Win32::Foundation::HWND;
 
-    use crate::backend::overlay::windows::{
-        feedback_json, is_game_or_overlay, wait_ms, Feedback, DEBOUNCE_MS, RECONCILE_MS,
-    };
+    use crate::backend::overlay::windows::{is_game_or_overlay, wait_ms, went_away, DEBOUNCE_MS, RECONCILE_MS};
 
     use super::*;
 
     // ------------ Overlay Tests ------------
-    // Covers hotkey parsing, the clash report, replayed capture feedback, the tracker's wait, who owns the shortcuts,
+    // Covers hotkey parsing, the clash report, the tracker's wait, who owns the shortcuts,
     // the readout after every drawer move, a window that could not open, when a silent helper counts as unresponsive.
 
     fn storable(text: &str) -> bool {
         parse_accelerator(text).is_some()
+    }
+
+    #[test]
+    fn the_overlay_went_away_once_neither_the_drawer_nor_the_readout_is_up() {
+        assert!(went_away(Some((true, false)), (false, false)));
+        assert!(went_away(Some((false, true)), (false, false)));
+        assert!(!went_away(Some((true, true)), (false, true)), "the readout is still up");
+        assert!(!went_away(Some((false, false)), (false, false)) && !went_away(None, (false, false)));
+        assert!(!went_away(Some((false, false)), (true, false)));
     }
 
     #[test]
@@ -1674,26 +1529,6 @@ mod tests {
     }
 
     #[test]
-    fn a_late_readout_replays_only_recent_capture_feedback() {
-        let feedback = Feedback {
-            at_ms: 10_000,
-            event: "overlay-capture",
-            payload: r#"{"path":"C:\\shots\\a.png"}"#.to_string(),
-        };
-        let replay = feedback_json(&feedback, 10_000 + FEEDBACK_HOLD_MS).unwrap();
-        assert_eq!(replay["event"], "overlay-capture");
-        assert_eq!(replay["payload"]["path"], "C:\\shots\\a.png");
-        assert!(feedback_json(&feedback, 10_001 + FEEDBACK_HOLD_MS).is_none());
-
-        let empty = Feedback {
-            at_ms: 0,
-            event: "overlay-record-failed",
-            payload: String::new(),
-        };
-        assert_eq!(feedback_json(&empty, 0).unwrap()["payload"], serde_json::Value::Null);
-    }
-
-    #[test]
     fn the_tracker_sleeps_until_a_change_settles_or_the_next_tick() {
         use std::time::{Duration, Instant};
         let now = Instant::now() + Duration::from_secs(1);
@@ -1739,14 +1574,13 @@ mod tests {
         let above = &code[code.find("fn hud_above_drawer()").unwrap()..];
         let above = &above[..above.find("\n}\n").unwrap()];
         assert_eq!(above.trim_end(), "fn hud_above_drawer() {\n    hud::place(None, None, true);");
-        assert!(!code.contains("run_on_main_thread"));
     }
 
     #[test]
     fn a_window_that_could_not_open_is_reported_in_the_status_and_its_event() {
+        use super::super::BackendState;
         use crate::backend::system::config::LauncherConfig;
         use crate::backend::system::fs_util;
-        use super::super::BackendState;
 
         let dir = fs_util::TempDir::new("overlay-window-failed");
         let app = App::new();
@@ -1755,11 +1589,10 @@ mod tests {
         app.subscribe(move |event| log.lock().push((event.name.to_string(), event.payload.clone())));
         let config = LauncherConfig::load(dir.path());
         app.set_backend(BackendState::assemble(&app, dir.path().to_path_buf(), config));
-        app.backend().config.set("behavior.osNotifications", json!(false));
 
         app.backend().overlay.window_failed("no drawer".into());
 
-        assert_eq!(app.backend().overlay.status()["windowError"], json!("no drawer"));
+        assert_eq!(app.backend().overlay.status().window_error.as_deref(), Some("no drawer"));
         let told =
             seen.lock().iter().rev().find(|(name, _)| name == "overlay-status").map(|(_, payload)| payload.clone());
         assert_eq!(told, Some(json!({ "state": "idle", "error": "no drawer", "windowError": "no drawer" })));

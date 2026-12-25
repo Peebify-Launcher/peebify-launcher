@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use peebify_helpers::common::{json_escape, wide};
 use peebify_helpers::shaders::pack::{Key, Record};
 use peebify_helpers::shaders::warm_states::{
-    admitted, advance, after_hang, batch_len, first_unfinished, isolating, mark_every, outgrown, starved_alone, verdict,
-    AfterHang, Batch, Budget, Growth, Held, Reason, Replay, State, StatesFile, Step, Verdict, Watched, PASS_MS,
+    admitted, advance, after_hang, batch_len, first_unfinished, isolating, mark_every, outgrown, starved_alone,
+    verdict, AfterHang, Batch, Budget, Growth, Held, Reason, Replay, State, StatesFile, Step, Verdict, Watched,
+    PASS_MS,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -46,9 +47,7 @@ impl Signal {
     // Opens the launcher's named stop event, or nothing when it does not exist.
     pub fn event(name: &str) -> Option<Signal> {
         let name = wide(name);
-        unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) }
-            .ok()
-            .map(Signal)
+        unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) }.ok().map(Signal)
     }
 
     // Opens the parent process so its exit can be seen, or nothing when it is gone.

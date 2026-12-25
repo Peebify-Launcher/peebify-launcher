@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{Local, NaiveDate, TimeZone};
+use jiff::civil::Date;
 use peebify_ui::event::{Access, Cursor, Event, Focus, Hit, Input, LayerId, Role};
 use peebify_ui::image::{ImageLook, Source};
 use peebify_ui::layer::{self, Dismiss, Place};
@@ -21,7 +21,7 @@ use crate::views::actions::{
 };
 use crate::views::app::Cx;
 use crate::views::assets::{
-    self, icon_fallback, icon_src_for, rescaling, X, CHEVRON_DOWN, CHEVRON_UP, FLAME, HOVER_MS, TOOLTIP_BUD, TRASH_2,
+    self, icon_fallback, icon_src_for, rescaling, CHEVRON_DOWN, CHEVRON_UP, FLAME, HOVER_MS, TOOLTIP_BUD, TRASH_2, X,
 };
 use crate::views::data::{game, game_meta, GameId};
 use crate::views::ipc::{
@@ -153,7 +153,7 @@ fn takes(filter: GameFilter, id: &str) -> bool {
 
 // Works out everything the page shows from the data, the older sessions, the range and the filter.
 fn derive(
-    today: NaiveDate,
+    today: Date,
     data: &PlaytimeDashboard,
     epoch: u32,
     older: Option<&Older>,
@@ -423,8 +423,7 @@ impl FilterChip {
 
 // Keeps the leading items whose keys still match, sets them again and plants the rest anew.
 fn follow<T, P>(
-    cx: &mut Cx,
-    parent: NodeId,
+    (cx, parent): (&mut Cx, NodeId),
     items: &mut Vec<T>,
     wanted: Vec<P>,
     same: impl Fn(&T, &P) -> bool,
@@ -433,7 +432,9 @@ fn follow<T, P>(
     remove: impl Fn(T, &mut Cx),
 ) {
     let kept = items.iter().zip(&wanted).take_while(|(item, props)| same(item, props)).count();
-    items.drain(kept..).collect::<Vec<_>>().into_iter().for_each(|gone| remove(gone, cx));
+    for gone in items.drain(kept..) {
+        remove(gone, cx);
+    }
     for (at, props) in wanted.into_iter().enumerate() {
         match items.get_mut(at) {
             Some(item) => set(item, cx, props),
@@ -564,7 +565,21 @@ impl PlaytimePage {
         let (rail, sessions, frame) = (RailSlot::Empty, Sessions::None, [body, aside, rail_box, section]);
         let (more, chip, wide, shown, scope) = ((more, More::Less), None, None, GROUPS_COLLAPSED, None);
         let mut page = PlaytimePage {
-            root, frame, title, title_row, line, list, rail, chip, sessions, more, wide, mount, shown, scope, recent,
+            root,
+            frame,
+            title,
+            title_row,
+            line,
+            list,
+            rail,
+            chip,
+            sessions,
+            more,
+            wide,
+            mount,
+            shown,
+            scope,
+            recent,
         };
         page.fit(cx, width);
         text::watch_now(cx.ui);
@@ -643,9 +658,7 @@ impl PlaytimePage {
         store::watch_live(cx, false);
         self.rail.clear(cx);
         self.clear_sessions(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.root);
-        }
+        cx.drop_node(self.root);
     }
 
     // Switches between the wide and narrow layouts when the width crosses the threshold.
@@ -797,7 +810,7 @@ impl PlaytimePage {
         }
         if let Sessions::Days(days) = &mut self.sessions {
             let same = |day: &DaySection, wanted: &DayProps| day.props.as_ref().is_some_and(|it| it.key == wanted.key);
-            follow(cx, self.list, days, wanted, same, DaySection::plant, DaySection::set, DaySection::remove);
+            follow((cx, self.list), days, wanted, same, DaySection::plant, DaySection::set, DaySection::remove);
         }
     }
 
@@ -1161,9 +1174,7 @@ impl SessionRow {
         if let Some(remove) = self.remove {
             remove.hint.remove(cx);
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -1225,7 +1236,7 @@ impl DaySection {
         }
         let same = |row: &SessionRow, wanted: &RowProps| row.props.key == wanted.key;
         let rows = props.rows.clone();
-        follow(cx, list, &mut self.rows, rows, same, SessionRow::plant, SessionRow::set, SessionRow::remove);
+        follow((cx, list), &mut self.rows, rows, same, SessionRow::plant, SessionRow::set, SessionRow::remove);
         self.props = Some(props);
     }
 
@@ -1246,9 +1257,7 @@ impl DaySection {
     fn remove(self, cx: &mut Cx) {
         self.rows.into_iter().for_each(|row| row.remove(cx));
         self.hint.remove(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -1335,7 +1344,7 @@ fn range_of(value: &str) -> Option<PlaytimeRange> {
 // average and longest session, the bars and the streaks), and each played game's share of the range, largest first.
 
 // Works out the rail's figures, bars and streaks for the filtered games.
-pub fn summary_of(today: NaiveDate, daily: &DailyMap, played: &[GameTotal], filter: GameFilter) -> Summary {
+pub fn summary_of(today: Date, daily: &DailyMap, played: &[GameTotal], filter: GameFilter) -> Summary {
     let chosen: Vec<&GameTotal> =
         played.iter().filter(|total| filter == GameFilter::All || filter == GameFilter::Game(total.id)).collect();
     let all_time: f64 = chosen.iter().map(|total| total.minutes).sum();
@@ -1354,7 +1363,7 @@ pub fn summary_of(today: NaiveDate, daily: &DailyMap, played: &[GameTotal], filt
 }
 
 // Returns each played game's share of the range, largest first, leaving out games with no time in it.
-pub fn share_of(today: NaiveDate, daily: &DailyMap, played: &[GameTotal], range: PlaytimeRange) -> Vec<ShareSlice> {
+pub fn share_of(today: Date, daily: &DailyMap, played: &[GameTotal], range: PlaytimeRange) -> Vec<ShareSlice> {
     let slice = |total: &GameTotal, minutes: f64| ShareSlice { id: total.id, name: total.name.clone(), minutes };
     if range.days() == 0 {
         return played.iter().map(|total| slice(total, total.minutes)).collect();
@@ -1397,9 +1406,9 @@ fn row(scene: &mut Scene, parent: NodeId, align: Align, gap: f32, top: f32) -> N
 }
 
 // Returns the time of local noon on the date in milliseconds.
-fn day_ms(date: NaiveDate) -> f64 {
-    let noon = date.and_hms_opt(12, 0, 0).and_then(|at| Local.from_local_datetime(&at).earliest());
-    noon.map_or(f64::NAN, |at| at.timestamp_millis() as f64)
+fn day_ms(date: Date) -> f64 {
+    let noon = crate::backend::local_timestamp(date.at(12, 0, 0, 0));
+    noon.map_or(f64::NAN, |at| at.as_millisecond() as f64)
 }
 
 // Sets or eases a node's opacity.
@@ -1908,7 +1917,18 @@ impl SummaryRail {
         let fit = row(scene, node, Align::Start, 0.0, 0.0);
         let range = SegmentedControl::plant(cx, fit, SegmentProps::default());
         let mut rail = SummaryRail {
-            node, header, stats, days_title, bars, flame, streak, best, share_title, share, range, props: None,
+            node,
+            header,
+            stats,
+            days_title,
+            bars,
+            flame,
+            streak,
+            best,
+            share_title,
+            share,
+            range,
+            props: None,
         };
         rail.set(cx, props);
         Some(rail)
@@ -1947,9 +1967,7 @@ impl SummaryRail {
     pub fn remove(mut self, cx: &mut Cx) {
         self.bars.tip.close(cx);
         self.share.tip.close(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Writes every text of the rail: title, big number, change, stats, streak and headings.
@@ -2012,7 +2030,7 @@ impl SummaryRail {
 pub enum RailSlot {
     Empty,
     Loading(NodeId),
-    Shown(SummaryRail),
+    Shown(Box<SummaryRail>),
 }
 
 // Plants a pulsing column of blocks, where a width of zero fills the row.
@@ -2038,7 +2056,7 @@ impl RailSlot {
             (Some(props), _) => {
                 self.clear(cx);
                 if let Some(rail) = SummaryRail::plant(cx, parent, props) {
-                    *self = RailSlot::Shown(rail);
+                    *self = RailSlot::Shown(Box::new(rail));
                 }
             }
             (None, RailSlot::Loading(_)) => {}
@@ -2324,7 +2342,7 @@ mod tests {
 
     fn day(by_game: &[(&str, f64)]) -> MiniDay {
         let by_game: HashMap<String, f64> = by_game.iter().map(|(id, min)| (id.to_string(), *min)).collect();
-        let (minutes, date) = (by_game.values().sum(), NaiveDate::from_ymd_opt(2026, 3, 15).unwrap());
+        let (minutes, date) = (by_game.values().sum(), jiff::civil::date(2026, 3, 15));
         MiniDay { key: "2026-03-15".into(), date, minutes, by_game }
     }
 
@@ -2338,7 +2356,7 @@ mod tests {
 
     #[test]
     fn the_figures_cover_the_filtered_games_and_the_share_keeps_games_played_in_the_range() {
-        let today = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
+        let today = jiff::civil::date(2026, 3, 15);
         let summary = summary_of(today, &DailyMap::new(), &played(), GameFilter::All);
         assert_eq!((summary.all_time, summary.sessions, summary.avg_session), (120.0, 4.0, 30.0));
         assert_eq!((summary.longest_session, summary.mini_days.len()), (45.0, MINI_DAYS as usize));
@@ -2402,7 +2420,6 @@ mod tests {
 
 #[cfg(test)]
 mod page_tests {
-    use chrono::{Local, TimeZone};
 
     use crate::views::ipc::DailyMap;
 
@@ -2413,15 +2430,16 @@ mod page_tests {
     // Also the button under the days, the wording, the two layouts and the superscript's lift.
 
     fn at(day: u32, hour: u32) -> f64 {
-        Local.with_ymd_and_hms(2026, 3, day, hour, 0, 0).earliest().unwrap().timestamp_millis() as f64
+        let wall = jiff::civil::datetime(2026, 3, day as i8, hour as i8, 0, 0, 0);
+        crate::backend::local_timestamp(wall).unwrap().as_millisecond() as f64
     }
 
     fn session(id: &str, start: f64, minutes: f64) -> SessionEntry {
         SessionEntry { game_id: id.into(), start, minutes, local: true, end: None, live: false }
     }
 
-    fn today() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 3, 15).unwrap()
+    fn today() -> Date {
+        jiff::civil::date(2026, 3, 15)
     }
 
     fn dashboard() -> PlaytimeDashboard {

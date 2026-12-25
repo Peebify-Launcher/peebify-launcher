@@ -116,7 +116,7 @@ fn sign(args: &[String]) {
     if !(1..=MAX_DAYS).contains(&days) {
         crate::fail(TAG, &format!("--days must be from 1 to {MAX_DAYS}"));
     }
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let serial = serial.unwrap_or(now as u64);
     if serial == 0 {
         crate::fail(TAG, "the serial must be above zero");
@@ -161,7 +161,7 @@ fn sign(args: &[String]) {
     std::fs::write(&body_path, &body).unwrap_or_else(|e| failed(&body_path, e));
     std::fs::write(&sig_path, format!("{signature}\n")).unwrap_or_else(|e| failed(&sig_path, e));
 
-    let expires = chrono::DateTime::from_timestamp(expires_at, 0).unwrap_or_default();
+    let expires = jiff::Timestamp::from_second(expires_at).unwrap_or_default();
     println!("[{TAG}] serial {serial}, expires {expires}");
     println!("[{TAG}] signed with {public}");
     println!("[{TAG}] wrote {}", body_path.display());
@@ -198,12 +198,13 @@ fn verifies(body: &str, signature: &str, public: &str) -> bool {
 // Returns the quoted strings of a constant's block in a source file, or an error naming the constant.
 fn quoted_block(source: &str, name: &str) -> Result<Vec<Vec<String>>, String> {
     let missing = || format!("could not find {name} in the launcher source");
-    let at = source.find(&format!("const {name}")).ok_or_else(missing)?;
-    let rest = &source[at..];
-    let open = rest.find("= [").or_else(|| rest.find("= &[")).ok_or_else(missing)?;
-    let block = &rest[open..open + rest[open..].find("];").ok_or_else(missing)?];
+    let (_, declaration) = source.split_once(&format!("const {name}:")).ok_or_else(missing)?;
+    let (declaration, _) = declaration.split_once("];").ok_or_else(missing)?;
+    let (_, value) = declaration.split_once('=').ok_or_else(missing)?;
+    let value = value.trim_start();
+    let block = value.strip_prefix('&').unwrap_or(value).trim_start().strip_prefix('[').ok_or_else(missing)?;
     Ok(block
-        .lines()
+        .split(')')
         .map(|line| line.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<String>>())
         .filter(|quoted| !quoted.is_empty())
         .collect())
@@ -338,6 +339,14 @@ mod tests {
         ] {
             assert!(rules.check(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn constant_values_and_host_pairs_can_wrap_after_formatting() {
+        let input = "const KEYS: [&str; 2] =\n    [\"one\", \"two\"];\nconst OTHER: [&str; 1] = [\"other\"];";
+        assert_eq!(quoted_block(input, "KEYS").unwrap(), [vec!["one", "two"]]);
+        let pairs = "const HOSTS: &[(&str, &[&str])] = &[(\"a\",\n &[\"a.com\"]), (\"b\", &[\"b.com\"])];";
+        assert_eq!(quoted_block(pairs, "HOSTS").unwrap(), [vec!["a", "a.com"], vec!["b", "b.com"]]);
     }
 
     #[test]

@@ -6,12 +6,27 @@ use std::any::{Any, TypeId};
 use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 use std::f32::consts::PI;
-use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::time::Instant;
 
+use windows::core::{Interface, Ref, Result, HRESULT, HSTRING};
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D_RECT_F, D2D_SIZE_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry, ID2D1Image, ID2D1Layer,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+    D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+};
+use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
+use windows::Win32::System::WinRT::Graphics::Direct2D::{IGeometrySource2DInterop, IGeometrySource2DInterop_Impl};
 use windows::UI::Composition::{
     CompositionBorderMode, CompositionBrush, CompositionColorBrush, CompositionColorGradientStopCollection,
     CompositionEffectBrush, CompositionGeometry, CompositionGradientExtendMode, CompositionMappingMode,
@@ -19,22 +34,6 @@ use windows::UI::Composition::{
     CompositionSpriteShape, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual,
     ICompositionSurface, LayerVisual, ShapeVisual, SpriteVisual, Visual,
 };
-use windows::Win32::Foundation::{E_NOTIMPL, E_POINTER, POINT};
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D_RECT_F, D2D_SIZE_F,
-};
-use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry, ID2D1Image, ID2D1Layer, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_SMALL, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE,
-    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
-    D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-};
-use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
-use windows::Win32::System::WinRT::Graphics::Direct2D::{IGeometrySource2DInterop, IGeometrySource2DInterop_Impl};
-use windows::core::{Error, Interface, Ref, Result, GUID, HRESULT, HSTRING};
 use windows_core::implement;
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
@@ -46,7 +45,6 @@ use crate::motion::{self, Clock};
 use crate::scene::{resting, NodeId, Property};
 use crate::spring::{Leg, Motion};
 use crate::text::{Drawn, Text};
-use crate::thread::find_function;
 use crate::{clip, field, glass, image, path, scroll, video, Color, Px, Rect};
 
 const CHANNELS: usize = 15;
@@ -712,8 +710,8 @@ impl Canvas for Compose {
         Ok(())
     }
 
-    // Moves a node's container above a different sibling.
-    fn restack(&mut self, node: NodeId, above: Option<NodeId>) -> Result<()> {
+    // Moves a node's container above a different sibling under its parent.
+    fn restack(&mut self, node: NodeId, parent: Option<NodeId>, above: Option<NodeId>) -> Result<()> {
         let Some(root) = self.layers.get(&node.index).map(|layer| layer.root.clone()) else {
             return Ok(());
         };
@@ -721,7 +719,6 @@ impl Canvas for Compose {
             return Ok(());
         };
         home.Children()?.Remove(&root)?;
-        let parent = self.layers.values().find(|layer| layer.home() == home).map(|layer| layer.id);
         self.stack(&home, &root, parent, above)
     }
 
@@ -886,12 +883,6 @@ impl Canvas for Compose {
         }
         layer.apply(EVERY, self.scale)?;
         self.routed(node, GLASS | BLUR, false)
-    }
-
-    // Freezes every moving clip where it stands at an instant.
-    fn pose(&mut self, now: Instant) -> Result<()> {
-        clip::pose(self, now);
-        Ok(())
     }
 
     // Returns the nodes that show animated images.
@@ -1301,13 +1292,7 @@ fn linear(
 }
 
 // Makes the gradient brush for a fill, or nothing for no fill or a plain colour.
-fn painted(
-    compositor: &Compositor,
-    fill: &Fill,
-    wide: f32,
-    tall: f32,
-    scale: f32,
-) -> Result<Option<CompositionBrush>> {
+fn painted(compositor: &Compositor, fill: &Fill, wide: f32, tall: f32, scale: f32) -> Result<Option<CompositionBrush>> {
     match fill {
         Fill::None | Fill::Solid(_) => Ok(None),
         Fill::Linear { angle, stops } => {
@@ -1369,20 +1354,8 @@ fn factory() -> Result<ID2D1Factory> {
     if let Some(kept) = FACTORY.with(|kept| kept.try_borrow().ok().and_then(|kept| kept.clone())) {
         return Ok(kept);
     }
-    type CreateFactory = unsafe extern "system" fn(
-        D2D1_FACTORY_TYPE,
-        *const GUID,
-        *const D2D1_FACTORY_OPTIONS,
-        *mut *mut c_void,
-    ) -> HRESULT;
-    let found = find_function("d2d1.dll", "D2D1CreateFactory").ok_or_else(|| Error::from_hresult(E_NOTIMPL))?;
-    let create = unsafe { std::mem::transmute::<usize, CreateFactory>(found) };
-    let (options, mut raw) = (D2D1_FACTORY_OPTIONS::default(), std::ptr::null_mut());
-    unsafe { create(D2D1_FACTORY_TYPE_MULTI_THREADED, &ID2D1Factory::IID, &options, &mut raw) }.ok()?;
-    if raw.is_null() {
-        return Err(Error::from_hresult(E_POINTER));
-    }
-    let made = unsafe { ID2D1Factory::from_raw(raw) };
+    let options = D2D1_FACTORY_OPTIONS::default();
+    let made: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, Some(&options)) }?;
     FACTORY.with(|kept| {
         if let Ok(mut kept) = kept.try_borrow_mut() {
             *kept = Some(made.clone());
@@ -1466,8 +1439,9 @@ pub(crate) fn rimmed(compositor: &Compositor, shape: &CompositionSpriteShape, ri
     let ((wide, tall), thick) = (rim.size, rim.thick);
     let sides = rim.border.map_or(Sides::all(), |border| border.sides);
     let outline = Outline::of(wide, tall, rim.radii).inset(sides, thick / 2.0);
-    let figures = trace(&outline, sides);
     let rounded = rim.border.is_none() || (even(rim.radii) && sides == Sides::all());
+    let dashed = rim.border.is_some_and(|border| border.dashed);
+    let figures = if rounded && !dashed { Vec::new() } else { trace(&outline, sides) };
     if rounded {
         rim.inner.SetOffset(both(thick / 2.0))?;
         rim.inner.SetSize(Vector2 { X: (wide - thick).max(0.0), Y: (tall - thick).max(0.0) })?;
@@ -1479,7 +1453,6 @@ pub(crate) fn rimmed(compositor: &Compositor, shape: &CompositionSpriteShape, ri
     shape.SetStrokeThickness(thick)?;
     let pattern = shape.StrokeDashArray()?;
     pattern.Clear()?;
-    let dashed = rim.border.is_some_and(|border| border.dashed);
     let mut phase = 0.0;
     if let (true, Some(first)) = (dashed, figures.first()) {
         if let Some((dash, gap)) = dashes(length(first), thick, first.closed) {
@@ -1530,13 +1503,7 @@ impl Body {
     }
 
     // Fits the box's fill, gradient and border line to its look at this size and scale.
-    fn dress(
-        &mut self,
-        compositor: &Compositor,
-        look: &BoxLook,
-        size: (i32, i32),
-        scale: f32,
-    ) -> Result<()> {
+    fn dress(&mut self, compositor: &Compositor, look: &BoxLook, size: (i32, i32), scale: f32) -> Result<()> {
         let (wide, tall) = (size.0 as f32, size.1 as f32);
         let radii = fit(&look.radius, size, scale);
         (self.thick, self.colors.1) = match look.border {
@@ -2168,7 +2135,11 @@ mod tests {
             };
             let banded = Fill::Stripes { angle: 135.0, a: (5.0, white), b: (5.0, black) };
             let ring = vec![(0.38, CLEAR), (0.52, black), (0.68, CLEAR)];
-            let round = Fill::Radial { at: (0.5, 0.5), size: (0.7071, 0.7071), stops: ring };
+            let round = Fill::Radial {
+                at: (0.5, 0.5),
+                size: (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),
+                stops: ring,
+            };
             let group = scene.add(scene.root(), Content::Group);
             let pane = scene.add(group, Content::Glass(dialog.clone()));
             let knob = scene.add(group, Content::Glass(lens));

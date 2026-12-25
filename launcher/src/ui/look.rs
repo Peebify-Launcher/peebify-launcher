@@ -142,6 +142,15 @@ impl Content {
             _ => false,
         }
     }
+
+    // Tells whether the paint pass draws the content into a surface it tracks: text and shadowed boxes.
+    pub(crate) fn painted(&self) -> bool {
+        match self {
+            Content::Box(look) => look.shaded(),
+            Content::Text(_) => true,
+            _ => false,
+        }
+    }
 }
 
 // ------------ Layout Style ------------

@@ -169,27 +169,14 @@ fn key_at(payload: &[u8], at: usize) -> Option<Key> {
 // Decodes a record payload by its tag, refusing a known item of the wrong size and keeping unknown tags.
 fn decode(tag: u8, payload: &[u8]) -> Option<Record<'_>> {
     Some(match tag {
-        TAG_BLOB => Record::Blob {
-            key: key_at(payload, 0)?,
-            bytes: &payload[20..],
-        },
-        TAG_VERTEX if payload.len() == 20 => Record::Vertex {
-            vs: key_at(payload, 0)?,
-        },
-        TAG_PIXEL if payload.len() == 40 => Record::Pixel {
-            vs: key_at(payload, 0)?,
-            ps: key_at(payload, 20)?,
-        },
-        TAG_COMPUTE if payload.len() == 20 => Record::Compute {
-            cs: key_at(payload, 0)?,
-        },
-        TAG_GEOMETRY if payload.len() == 20 => Record::Geometry {
-            gs: key_at(payload, 0)?,
-        },
-        TAG_TESSELLATION if payload.len() == 40 => Record::Tessellation {
-            hs: key_at(payload, 0)?,
-            ds: key_at(payload, 20)?,
-        },
+        TAG_BLOB => Record::Blob { key: key_at(payload, 0)?, bytes: &payload[20..] },
+        TAG_VERTEX if payload.len() == 20 => Record::Vertex { vs: key_at(payload, 0)? },
+        TAG_PIXEL if payload.len() == 40 => Record::Pixel { vs: key_at(payload, 0)?, ps: key_at(payload, 20)? },
+        TAG_COMPUTE if payload.len() == 20 => Record::Compute { cs: key_at(payload, 0)? },
+        TAG_GEOMETRY if payload.len() == 20 => Record::Geometry { gs: key_at(payload, 0)? },
+        TAG_TESSELLATION if payload.len() == 40 => {
+            Record::Tessellation { hs: key_at(payload, 0)?, ds: key_at(payload, 20)? }
+        }
         TAG_GRAPHICS12 => Record::Graphics12(Box::new(GraphicsPso::decode(payload)?)),
         TAG_COMPUTE12 => Record::Compute12(ComputePso::decode(payload)?),
         TAG_STATE12 if 5 + payload.len() <= MAX_ITEM_BYTES => Record::State12(Box::new(StateObject::decode(payload)?)),
@@ -463,10 +450,7 @@ pub fn walk(mut reader: impl Read + Seek, item_limit: usize, mut found: impl FnM
     }
     let mut at = HEADER_LEN as u64;
     let mut good = at;
-    loop {
-        let Ok(zeros) = skip_zeros(&mut reader) else {
-            break;
-        };
+    while let Ok(zeros) = skip_zeros(&mut reader) {
         at += zeros;
         let mut record = [0u8; 5];
         if reader.read_exact(&mut record).is_err() {
@@ -988,9 +972,25 @@ mod tests {
         assert_eq!(
             raw.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             concat!(
-                "4c60000000", "0707070707070707070707070707070707070707", "02000000",
-                "08000000", "504f534954494f4e", "00000000", "06000000", "00000000", "00000000", "00000000", "00000000",
-                "08000000", "544558434f4f5244", "00000000", "10000000", "00000000", "ffffffff", "00000000", "00000000",
+                "4c60000000",
+                "0707070707070707070707070707070707070707",
+                "02000000",
+                "08000000",
+                "504f534954494f4e",
+                "00000000",
+                "06000000",
+                "00000000",
+                "00000000",
+                "00000000",
+                "00000000",
+                "08000000",
+                "544558434f4f5244",
+                "00000000",
+                "10000000",
+                "00000000",
+                "ffffffff",
+                "00000000",
+                "00000000",
             ),
             "the server checks the same bytes"
         );

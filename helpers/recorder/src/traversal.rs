@@ -1306,30 +1306,13 @@ unsafe fn picked<T: Copy>(list: *const T, kept: &[usize]) -> Vec<T> {
     kept.iter().map(|&at| *list.add(at)).collect()
 }
 
-// Makes the game's objects resident, leaving out the fix's placed resources.
-unsafe extern "system" fn make_resident<const T: usize>(
+// Makes the game's objects resident or evicts them, by the hooked slot, leaving out the fix's placed resources.
+unsafe extern "system" fn residency<const T: usize, const SLOT: usize>(
     this: *mut c_void,
     count: u32,
     objects: *const *mut c_void,
 ) -> i32 {
-    let original = device_original(T, SLOT_MAKE_RESIDENT);
-    if original == 0 {
-        return E_FAIL;
-    }
-    let original: Residency = core::mem::transmute(original);
-    match kept(count, objects) {
-        None => original(this, count, objects),
-        Some(kept) if kept.is_empty() => 0,
-        Some(kept) => {
-            let list = picked(objects, &kept);
-            original(this, list.len() as u32, list.as_ptr())
-        }
-    }
-}
-
-// Evicts the game's objects, leaving out the fix's placed resources.
-unsafe extern "system" fn evict<const T: usize>(this: *mut c_void, count: u32, objects: *const *mut c_void) -> i32 {
-    let original = device_original(T, SLOT_EVICT);
+    let original = device_original(T, SLOT);
     if original == 0 {
         return E_FAIL;
     }
@@ -1445,8 +1428,8 @@ unsafe extern "system" fn enqueue_resident<const T: usize>(
 fn detours_for<const T: usize>() -> [(usize, u32, usize); 8] {
     [
         (SLOT_COMMITTED, 0, committed::<T> as *const () as usize),
-        (SLOT_MAKE_RESIDENT, 0, make_resident::<T> as *const () as usize),
-        (SLOT_EVICT, 0, evict::<T> as *const () as usize),
+        (SLOT_MAKE_RESIDENT, 0, residency::<T, SLOT_MAKE_RESIDENT> as *const () as usize),
+        (SLOT_EVICT, 0, residency::<T, SLOT_EVICT> as *const () as usize),
         (SLOT_RESIDENCY_PRIORITY, 1, priority::<T> as *const () as usize),
         (SLOT_ENQUEUE_RESIDENT, 3, enqueue_resident::<T> as *const () as usize),
         (SLOT_COMMITTED1, 4, committed1::<T> as *const () as usize),

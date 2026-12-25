@@ -2,15 +2,17 @@
 // The shared logic behind a game's buttons and the download queue's jobs, the latest-wins loader with the reads
 // and preloads the pages open with, and the math behind the Playtime page.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use jiff::civil::Date;
 use peebify_ui::image::{self, ImageLook, Source};
 use peebify_ui::thread::Ui;
 use peebify_ui::window;
+#[cfg(test)]
 use serde_json::{json, Value};
 
 use crate::views::app::{Cx, Screens};
@@ -22,18 +24,18 @@ use crate::views::dialogs::pictures;
 use crate::views::gallery::tile_picture;
 use crate::views::ipc::{
     self, check_game_update, check_resource_quality, clean_game_files, download_cancel, download_enqueue,
-    game_config_keys, get_content_packs, get_default_install_path, get_disk_space, get_install_preview, get_mods_status,
-    get_resource_quality, get_shader_overview, get_steam_install, last_repair_mode, list_mods, loader_settings_args,
-    locate_game_install, mods_status, move_game, predownload_enqueue, preview_cleanup, repair_game, resource_quality,
-    resume_install, steam_install, uninstall_game, whole_download_enqueue, ContentPack, DailyMap, DefaultInstallPath,
-    DiskSpace, InstallPreview, QualityCheck, QualitySize, QueueJob, RepairMode, Reply, ResourceQualityInfo,
-    SessionEntry, SteamInstall, DEFAULT_RESOURCE_QUALITY, ENDED_PHASES, RESOURCE_QUALITY_OPTIONS,
+    get_content_packs, get_default_install_path, get_disk_space, get_install_preview, get_mods_status,
+    get_resource_quality, get_shader_overview, get_steam_install, last_repair_mode, list_mods, locate_game_install,
+    move_game, predownload_enqueue, preview_cleanup, repair_game, resource_quality, resume_install, steam_install,
+    uninstall_game, whole_download_enqueue, ContentPack, DailyMap, DefaultInstallPath, DiskSpace, InstallPathHealth,
+    InstallPreview, QualityCheck, QualitySize, QueueJob, RepairMode, ResourceQualities, ResourceQualityInfo,
+    SessionEntry, SteamCopy, SteamInstall, DEFAULT_RESOURCE_QUALITY, ENDED_PHASES, RESOURCE_QUALITY_OPTIONS,
 };
 use crate::views::menus::SelectProps;
 use crate::views::settings::{self, artwork_pictures};
 use crate::views::settings_games::game_sources;
 use crate::views::store::{self, refresh, refresh_profiles, Changed, Confirm, Notice, NotifType, Stores};
-use crate::views::text::{fmt_bytes, fmt_clock_time, fmt_date, now_ms, pinned, t, tv, Arg, DateParts, TimeFormat};
+use crate::views::text::{fmt_bytes, fmt_clock_time, fmt_date, now_ms, t, tv, Arg, DateParts, TimeFormat};
 use crate::views::{assets, layout, settings_games};
 
 // ------------ Game Actions ------------
@@ -190,7 +192,8 @@ pub fn quality_state(
     initial: Option<&ResourceQualityInfo>,
 ) -> QualityState {
     let chosen = cx.stores.customization.resource_quality.get(&id).copied().unwrap_or(DEFAULT_RESOURCE_QUALITY);
-    let recalled = recall(cx.ui, &reads::resource_quality(id, with_sizes)).map(|raw| resource_quality(Some(raw)));
+    let read = reads::resource_quality(id, with_sizes);
+    let recalled = recall_typed::<ResourceQualities>(cx.ui, &read).map(|raw| resource_quality(Some(raw)));
     let info = if cx.ui.slot::<Answered>().0.contains(&(id, with_sizes)) {
         recalled.or_else(|| initial.cloned())
     } else {
@@ -206,7 +209,7 @@ pub fn load_quality(cx: &mut Cx<'_>, id: GameId, with_sizes: bool) {
         return;
     }
     cx.ui.slot::<Answered>().0.remove(&(id, with_sizes));
-    fetch_remembered(cx, &reads::resource_quality(id, with_sizes), move |cx, _, _| {
+    fetch_typed::<ResourceQualities>(cx, &reads::resource_quality(id, with_sizes), move |cx, _, _| {
         cx.ui.slot::<Answered>().0.insert((id, with_sizes));
         cx.stores.changed.insert(Changed::GAMES);
     });
@@ -260,13 +263,14 @@ pub fn check_quality(cx: &mut Cx<'_>, id: GameId, with_sizes: bool) {
 
 // Tells whether the game's mods are on and force it to run in DirectX 11.
 pub fn mods_force_dx11(ui: &mut Ui, id: GameId) -> bool {
-    let status = recall(ui, &reads::mods_status(id)).map(|raw| mods_status(Some(raw)));
-    status.is_some_and(|s| s.master_enabled && s.game_enabled && s.forces_dx11)
+    let status = recall_typed::<ipc::ModsStatus>(ui, &reads::mods_status(id));
+    status.is_some_and(|s| s.master_enabled && s.loads_mods() && s.forces_dx11)
 }
 
 // Reads the game's mods status again so its DirectX 11 rule stays current.
 pub fn load_mods_force_dx11(cx: &mut Cx<'_>, id: GameId) {
-    fetch_remembered(cx, &reads::mods_status(id), |cx, _, _| cx.stores.changed.insert(Changed::MODS));
+    let read = reads::mods_status(id);
+    fetch_typed::<ipc::ModsStatus>(cx, &read, |cx, _, _| cx.stores.changed.insert(Changed::MODS));
 }
 
 // ------------ Steam Install ------------
@@ -280,13 +284,16 @@ pub fn steam_of(ui: &mut Ui, id: GameId) -> Option<SteamInstall> {
     if let Some(known) = ui.slot::<SteamInstalls>().0.get(&id) {
         return Some(known.clone());
     }
-    recall(ui, &reads::steam_install(id)).map(|raw| steam_install(Some(raw), true))
+    recall_typed::<SteamCopy>(ui, &reads::steam_install(id)).map(|raw| steam_install(Some(raw), true))
 }
 
-// Keeps a game's Steam install answer and marks the games as changed.
+// Keeps a game's Steam install answer and redraws when its details change.
 pub fn set_steam(cx: &mut Cx<'_>, id: GameId, info: SteamInstall) {
-    cx.ui.slot::<SteamInstalls>().0.insert(id, info);
-    cx.stores.changed.insert(Changed::GAMES);
+    let installs = &mut cx.ui.slot::<SteamInstalls>().0;
+    if installs.get(&id) != Some(&info) {
+        installs.insert(id, info);
+        cx.stores.changed.insert(Changed::GAMES);
+    }
 }
 
 // Asks the backend whether a game is a Steam copy and keeps the answer.
@@ -404,7 +411,7 @@ impl GameActions {
             partial: !installed && games.pending_installs.contains_key(&id),
             running,
             job_active,
-            steam_copy: installed && steam.as_ref().is_some_and(|steam| steam.is_steam_install),
+            steam_copy: installed && steam.as_ref().is_some_and(|steam| steam.in_library),
             steam,
             uninstall_blocker,
         }
@@ -469,7 +476,8 @@ impl GameActions {
                 return;
             }
             store::hydrate_customization(cx, |_, _| {});
-            fetch_remembered(cx, &reads::install_path_health(id), |cx, _, _| cx.stores.changed.insert(Changed::GAMES));
+            let read = reads::install_path_health(id);
+            fetch_typed::<InstallPathHealth>(cx, &read, |cx, _, _| cx.stores.changed.insert(Changed::GAMES));
             if !cx.stores.games.installed.contains(&id) {
                 let mut installed = cx.stores.games.installed.clone();
                 installed.push(id);
@@ -581,7 +589,12 @@ const LISTED_MOST: usize = 200;
 // Lists what a clean-up of the game would remove and asks first, or says there is nothing to remove.
 pub fn confirm_clean_up(cx: &mut Cx<'_>, id: GameId) {
     let name = game(id).name;
-    toast(cx.stores, NotifType::Progress, tv("actions.game.cleanUp.title", &named(name)), t("actions.game.cleanUp.checking"));
+    toast(
+        cx.stores,
+        NotifType::Progress,
+        tv("actions.game.cleanUp.title", &named(name)),
+        t("actions.game.cleanUp.checking"),
+    );
     preview_cleanup(cx, id, move |cx, _, preview| {
         let Some(preview) = preview else {
             return;
@@ -613,23 +626,33 @@ pub fn confirm_whole_download(cx: &mut Cx<'_>, id: GameId, bytes: f64) {
 }
 
 // ------------ Add to Steam ------------
-// The game menu's Add to Steam action, answered with a passing notice.
+// Settings, Games' Add to Steam action, answered with a passing notice.
 
 // Adds the game to each Steam library on this PC, saying whether it was added or already there.
 pub fn add_to_steam(cx: &mut Cx<'_>, id: GameId) {
-    let args = vec![serde_json::json!(id.as_str())];
-    let label = Some("actions.failed.addToSteam");
-    super::ipc::action(cx, label, "add-to-steam", args, move |cx, _, reply| {
-        if !reply.ok() {
+    ipc::add_game_to_steam(cx, id, move |cx, _, added| {
+        let Some(added) = added else {
             return;
-        }
+        };
         let name = named(game(id).name);
-        let (title, text) = match reply.get::<u64>("added") {
-            Some(0) => (t("home.quickSettings.steamAlready"), tv("home.quickSettings.steamAlreadyText", &name)),
-            _ => (t("home.quickSettings.steamAdded"), tv("home.quickSettings.steamAddedText", &name)),
+        let (title, text) = match added {
+            0 => (t("maintenance.addToSteam.already"), tv("maintenance.addToSteam.alreadyText", &name)),
+            _ => (t("maintenance.addToSteam.added"), tv("maintenance.addToSteam.addedText", &name)),
         };
         toast(cx.stores, NotifType::Success, title, text);
     });
+}
+
+// ------------ Kill Game ------------
+// The game menu's Kill game action, which asks first since the game closes without saving.
+
+// Asks first, then force-stops the running game.
+pub fn confirm_kill_game(cx: &mut Cx<'_>, id: GameId) {
+    let title = tv("actions.game.kill.title", &named(game(id).name));
+    let ask = confirm(title, t("actions.game.kill.message"), t("actions.game.kill.confirm"), true, move |cx| {
+        ipc::kill_game(cx, id);
+    });
+    store::open_confirm(cx.stores, ask);
 }
 
 // ------------ Download Jobs ------------
@@ -924,64 +947,57 @@ pub fn request_cancel_job(cx: &mut Cx<'_>, job: &QueueJob) {
 }
 
 // ------------ Loaders ------------
-// The latest-wins loader, the remembered reads pages open with, and the preloads that fetch and decode what the
-// pages and the install dialog show ahead of time, so each opens at its final size.
-
-// ------------ Screen Loaders ------------
-// The latest-wins loader a screen keeps for a value it reads, and the remembered reads pages open with: each read's
-// last answer kept under a key, so a page opens at its final size and quietly takes the fresh answer.
-
-// ------------ Latest-Wins Loader ------------
-// Each ask takes a number; only the answer to the newest ask is kept, and nothing is shown until it is in.
-
-pub struct Load<T> {
-    asked: u64,
-    value: Option<(u64, T)>,
-}
-
-impl<T> Default for Load<T> {
-    // Returns a loader that has not been asked anything yet.
-    fn default() -> Self {
-        Load { asked: 0, value: None }
-    }
-}
-
-impl<T> Load<T> {
-    // Starts a new ask and returns its number, hiding any older answer.
-    pub fn ask(&mut self) -> u64 {
-        self.asked += 1;
-        self.asked
-    }
-
-    // Keeps the answer only when it belongs to the newest ask, and tells whether it did.
-    pub fn answer(&mut self, asked: u64, value: T) -> bool {
-        let newest = asked == self.asked;
-        if newest {
-            self.value = Some((asked, value));
-        }
-        newest
-    }
-
-    // Returns the answer to the newest ask, or none while it is still out.
-    pub fn get(&self) -> Option<&T> {
-        self.value.as_ref().filter(|(asked, _)| *asked == self.asked).map(|(_, value)| value)
-    }
-}
+// The remembered reads pages open with, and the preloads that fetch and decode what the pages and the install dialog
+// show ahead of time, so each opens at its final size.
 
 // ------------ Remembered Reads ------------
-// A read is a key, a channel and its arguments, and its raw reply is kept for the ipc readers.
+// A remembered read pairs a cache key with what to fetch and keeps its typed answer for the readers.
 // Only a key's newest fetch replaces its answer, and a failed read keeps the last good one.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fetch {
+    GameConfig(GameId),
+    SteamInstall(GameId),
+    InstallPathHealth(GameId),
+    AppliedVoicePacks(GameId),
+    ResourceQuality(GameId, bool),
+    ContentPacks(GameId),
+    FpsUnlock(GameId),
+    Upscalers(GameId, bool),
+    ModsStatus(GameId),
+    SharedLoaderSettings,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Remembered {
     pub key: String,
-    pub channel: &'static str,
-    pub args: Vec<Value>,
+    pub fetch: Fetch,
 }
+
+trait Kept: Any {
+    // Returns the answer as a value that can be looked at as its own type.
+    fn as_any(&self) -> &dyn Any;
+    // Tells whether another kept answer is the same type and equal to this one.
+    fn same(&self, other: &dyn Kept) -> bool;
+}
+
+impl<T: Any + PartialEq> Kept for T {
+    // Returns the answer as a value that can be looked at as its own type.
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    // Tells whether another kept answer is the same type and equal to this one.
+    fn same(&self, other: &dyn Kept) -> bool {
+        other.as_any().downcast_ref::<T>() == Some(self)
+    }
+}
+
+type Answer = Rc<dyn Kept>;
 
 #[derive(Default)]
 struct Answers {
-    answers: HashMap<String, Value>,
+    answers: HashMap<String, Answer>,
     latest: HashMap<String, u64>,
     warming: HashSet<String>,
     seq: u64,
@@ -996,9 +1012,9 @@ impl Answers {
     }
 
     // Keeps a fetch's answer only if it is the key's newest and did not fail.
-    fn settle(&mut self, key: &str, seq: u64, answer: Option<&Value>) {
+    fn settle(&mut self, key: &str, seq: u64, answer: Option<&Answer>) {
         if let Some(answer) = answer.filter(|_| self.latest.get(key) == Some(&seq)) {
-            self.answers.insert(key.to_string(), answer.clone());
+            self.answers.insert(key.to_string(), Rc::clone(answer));
         }
     }
 
@@ -1011,31 +1027,103 @@ impl Answers {
     fn refreshes(&mut self, key: &str) -> bool {
         self.warming.insert(key.to_string())
     }
+
+    // Returns the key's kept answer as the wanted type, or none when there is none of that type.
+    fn get<T: Any>(&self, key: &str) -> Option<&T> {
+        self.answers.get(key).and_then(|answer| answer.as_any().downcast_ref::<T>())
+    }
 }
 
-// Reads the remembered read afresh, keeps a good newest answer, and hands the reply back.
-pub fn fetch_remembered(
+// Wraps a typed read's answer for keeping, or none when it failed.
+fn keep<T: Any + PartialEq>(answer: Option<T>) -> Option<Answer> {
+    answer.map(|answer| Rc::new(answer) as Answer)
+}
+
+// Fetches what a remembered read names and hands back its answer, or none when the read failed.
+fn fetch_answer(cx: &mut Cx<'_>, fetch: Fetch, then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<Answer>) + 'static) {
+    match fetch {
+        Fetch::GameConfig(id) => {
+            ipc::read_game_config(cx, id, move |cx, screens, config| then(cx, screens, keep(config)));
+        }
+        Fetch::SteamInstall(id) => ipc::read_steam_copy(cx, id, move |cx, screens, copy| then(cx, screens, keep(copy))),
+        Fetch::InstallPathHealth(id) => {
+            ipc::read_install_path_health(cx, id, move |cx, screens, health| then(cx, screens, keep(health)));
+        }
+        Fetch::AppliedVoicePacks(id) => {
+            ipc::read_applied_voice_packs(cx, id, move |cx, screens, packs| then(cx, screens, keep(packs)));
+        }
+        Fetch::ResourceQuality(id, with_sizes) => {
+            ipc::read_resource_quality(cx, id, with_sizes, move |cx, screens, info| then(cx, screens, keep(info)));
+        }
+        Fetch::ContentPacks(id) => {
+            ipc::read_content_packs(cx, id, move |cx, screens, packs| then(cx, screens, keep(packs)));
+        }
+        Fetch::FpsUnlock(id) => ipc::read_fps_unlock(cx, id, move |cx, screens, fps| then(cx, screens, keep(fps))),
+        Fetch::Upscalers(id, fresh) => {
+            ipc::read_upscalers(cx, id, fresh, move |cx, screens, answer| then(cx, screens, keep(answer)));
+        }
+        Fetch::ModsStatus(id) => {
+            ipc::read_mods_status(cx, id, move |cx, screens, status| then(cx, screens, keep(status)));
+        }
+        Fetch::SharedLoaderSettings => {
+            ipc::read_loader_settings(cx, None, move |cx, screens, settings| then(cx, screens, keep(settings)));
+        }
+    }
+}
+
+// Reads the remembered read afresh, keeps a good newest answer, and hands its answer back.
+fn fetch_kept(
     cx: &mut Cx<'_>,
     read: &Remembered,
-    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<Value>) + 'static,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<Answer>) + 'static,
 ) {
     let key = read.key.clone();
     let seq = cx.ui.slot::<Answers>().begin(&key);
-    ipc::read(cx, read.channel, read.args.clone(), move |cx, screens, reply| {
-        let answer = reply.map(Reply::into_value);
+    fetch_answer(cx, read.fetch.clone(), move |cx, screens, answer| {
         cx.ui.slot::<Answers>().settle(&key, seq, answer.as_ref());
         then(cx, screens, answer);
     });
 }
 
-// Returns the last kept answer of a remembered read, without fetching.
-pub fn recall<'u>(ui: &'u mut Ui, read: &Remembered) -> Option<&'u Value> {
-    ui.slot::<Answers>().answers.get(&read.key)
+// Reads the remembered typed read afresh, keeps a good newest answer, and hands it back.
+pub fn fetch_typed<T: Any + Clone>(
+    cx: &mut Cx<'_>,
+    read: &Remembered,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<T>) + 'static,
+) {
+    fetch_kept(cx, read, move |cx, screens, answer| {
+        then(cx, screens, answer.and_then(|answer| answer.as_any().downcast_ref::<T>().cloned()));
+    });
+}
+
+// Refreshes a Settings row and redraws only for a new answer to the selected game's latest request.
+pub fn refresh_detail(cx: &mut Cx<'_>, id: GameId, read: Remembered) {
+    let Remembered { key, fetch } = read;
+    let seq = cx.ui.slot::<Answers>().begin(&key);
+    fetch_answer(cx, fetch, move |cx, _, answer| {
+        let Some(answer) = answer else {
+            return;
+        };
+        let answers = cx.ui.slot::<Answers>();
+        let same = answers.answers.get(&key).is_some_and(|kept| kept.same(&*answer));
+        if answers.latest.get(&key) != Some(&seq) || same {
+            return;
+        }
+        answers.answers.insert(key, answer);
+        if cx.stores.session.settings_game == id {
+            cx.stores.changed.insert(Changed::GAMES);
+        }
+    });
+}
+
+// Returns the last kept answer of a remembered typed read, without fetching.
+pub fn recall_typed<'u, T: Any>(ui: &'u mut Ui, read: &Remembered) -> Option<&'u T> {
+    ui.slot::<Answers>().get::<T>(&read.key)
 }
 
 // Stores an answer for a remembered read, as if it had just been fetched.
-pub fn remember_answer(ui: &mut Ui, read: &Remembered, value: Value) {
-    ui.slot::<Answers>().answers.insert(read.key.clone(), value);
+pub fn remember_answer<T: Any + PartialEq>(ui: &mut Ui, read: &Remembered, value: T) {
+    ui.slot::<Answers>().answers.insert(read.key.clone(), Rc::new(value));
 }
 
 // Fetches a remembered read in the background unless it already has an answer or is running.
@@ -1055,7 +1143,7 @@ pub fn refresh_remembered(cx: &mut Cx<'_>, read: &Remembered) {
 // Fetches a remembered read and clears its running mark once it answers.
 fn fetch_warming(cx: &mut Cx<'_>, read: &Remembered) {
     let key = read.key.clone();
-    fetch_remembered(cx, read, move |cx, _, _| {
+    fetch_kept(cx, read, move |cx, _, _| {
         cx.ui.slot::<Answers>().warming.remove(&key);
     });
 }
@@ -1066,73 +1154,60 @@ fn fetch_warming(cx: &mut Cx<'_>, read: &Remembered) {
 pub mod reads {
     use super::*;
 
-    // Builds a remembered read for one game, keyed by the prefix and the game id.
-    fn per_game(prefix: &str, channel: &'static str, id: GameId) -> Remembered {
-        Remembered { key: format!("{prefix}:{}", id.as_str()), channel, args: vec![json!(id.as_str())] }
+    // Builds a remembered typed read for one game, keyed by the prefix and the game id.
+    fn typed_per_game(prefix: &str, id: GameId, fetch: Fetch) -> Remembered {
+        Remembered { key: format!("{prefix}:{}", id.as_str()), fetch }
     }
 
     // Returns the remembered read of whether the game is a Steam install.
     pub fn steam_install(id: GameId) -> Remembered {
-        per_game("steam-install", "get-steam-install", id)
+        typed_per_game("steam-install", id, Fetch::SteamInstall(id))
     }
 
     // Returns the remembered read of the game's install folder check.
     pub fn install_path_health(id: GameId) -> Remembered {
-        per_game("install-path-health", "get-install-path-health", id)
+        typed_per_game("install-path-health", id, Fetch::InstallPathHealth(id))
     }
 
     // Returns the remembered read of the game's applied voice packs.
     pub fn applied_voice_packs(id: GameId) -> Remembered {
-        per_game("applied-voice-packs", "get-applied-voice-packs", id)
+        typed_per_game("applied-voice-packs", id, Fetch::AppliedVoicePacks(id))
     }
 
     // Returns the remembered read of the game's resource quality, with or without sizes.
     pub fn resource_quality(id: GameId, with_sizes: bool) -> Remembered {
-        Remembered {
-            key: format!("resource-quality:{}:{with_sizes}", id.as_str()),
-            channel: "get-resource-quality",
-            args: vec![json!(id.as_str()), json!(with_sizes)],
-        }
+        let key = format!("resource-quality:{}:{with_sizes}", id.as_str());
+        Remembered { key, fetch: Fetch::ResourceQuality(id, with_sizes) }
     }
 
     // Returns the remembered read of the game's update and launch preferences.
     pub fn game_config(id: GameId) -> Remembered {
-        Remembered {
-            key: format!("game-config:{}", id.as_str()),
-            channel: "get-config",
-            args: vec![json!(game_config_keys(id))],
-        }
+        typed_per_game("game-config", id, Fetch::GameConfig(id))
     }
 
     // Returns the remembered read of the game's content packs.
     pub fn content_packs(id: GameId) -> Remembered {
-        per_game("content-packs", "get-content-packs", id)
+        typed_per_game("content-packs", id, Fetch::ContentPacks(id))
     }
 
     // Returns the remembered read of the game's FPS unlock settings.
     pub fn fps_unlock(id: GameId) -> Remembered {
-        per_game("fps-unlock", "get-fps-unlock", id)
+        typed_per_game("fps-unlock", id, Fetch::FpsUnlock(id))
+    }
+
+    // Returns the remembered read of the game's upscaler files, fetching the version list again when fresh.
+    pub fn upscalers(id: GameId, fresh: bool) -> Remembered {
+        Remembered { key: format!("upscalers:{}", id.as_str()), fetch: Fetch::Upscalers(id, fresh) }
     }
 
     // Returns the remembered read of the game's mod status.
     pub fn mods_status(id: GameId) -> Remembered {
-        per_game("mods-status", "mods-status", id)
-    }
-
-    // Returns the remembered read of the overlay's config.
-    pub fn overlay_config() -> Remembered {
-        Remembered { key: "overlay-config".to_string(), channel: "get-overlay-config", args: Vec::new() }
-    }
-
-    // Returns the remembered read of the overlay's status.
-    pub fn overlay_status() -> Remembered {
-        Remembered { key: "overlay-status".to_string(), channel: "get-overlay-status", args: Vec::new() }
+        typed_per_game("mods-status", id, Fetch::ModsStatus(id))
     }
 
     // Returns the remembered read of the loader's shared settings the overlay shows.
     pub fn overlay_loader_settings() -> Remembered {
-        let args = loader_settings_args(None);
-        Remembered { key: "overlay-loader-settings".to_string(), channel: "mod-ini-settings", args }
+        Remembered { key: "overlay-loader-settings".to_string(), fetch: Fetch::SharedLoaderSettings }
     }
 }
 
@@ -1188,7 +1263,7 @@ pub fn warm_picture(cx: &mut Cx<'_>, source: Source, area: (f32, f32)) {
 // Gives the look to warm for a media source, a video by its first frame, or none for a gradient.
 pub fn media_look(src: &MediaSrc) -> Option<ImageLook> {
     match src {
-        MediaSrc::Image(source) => Some(ImageLook::of(source.clone())),
+        MediaSrc::Image(source) => Some(assets::media_image(source.clone())),
         MediaSrc::Video(path) => Some(ImageLook::of(Source::Frame { path: path.clone(), at_ms: 0 })),
         MediaSrc::Gradient { .. } => None,
     }
@@ -1233,9 +1308,9 @@ pub fn warm_banners(cx: &mut Cx<'_>) {
 
 // Warms the banner art, icon and animation first frame of every sidebar game and the one Settings shows.
 pub fn warm_banners_at(cx: &mut Cx<'_>, art: (f32, f32)) {
-    let mut listed = cx.stores.library.visible.clone();
-    listed.push(cx.stores.session.settings_game);
-    for id in listed {
+    let selected = cx.stores.session.settings_game;
+    let listed = cx.stores.library.visible.clone();
+    for id in std::iter::once(selected).chain(listed.into_iter().filter(|id| *id != selected)) {
         let (still, icon, moving) = game_sources(cx.stores, id, &[]);
         warm_media(cx, &still, art);
         warm_media(cx, &icon, (72.0, 72.0));
@@ -1428,9 +1503,7 @@ fn remember(fresh: bool) -> Read {
 fn launcher_steps(cx: &mut Cx<'_>, fresh: bool) -> Vec<Step> {
     let read = remember(fresh);
     let mut steps: Vec<Step> = vec![
-        Box::new(move |cx| read(cx, &reads::overlay_config())),
         Box::new(move |cx| read(cx, &reads::overlay_loader_settings())),
-        Box::new(move |cx| read(cx, &reads::overlay_status())),
         Box::new(|cx| {
             if !cx.stores.media.hydrated {
                 store::load(cx);
@@ -1614,7 +1687,7 @@ pub fn returning(cx: &mut Cx<'_>, screens: &mut Screens, held: bool, show: Shown
 // Tells whether the wallpaper's picture is not yet ready to draw at the window's scale.
 fn waits(cx: &mut Cx<'_>, screens: &mut Screens) -> bool {
     let scale = window::scale(cx.ui, cx.window);
-    screens.wallpaper_still().is_some_and(|still| !image::ready_now(&still, scale))
+    screens.wallpaper_still(cx.stores).is_some_and(|still| !image::ready_now(&still, scale))
 }
 
 // Keeps decoding the wallpaper and sidebar icons until they are ready or the deadline passes, then shows.
@@ -1626,7 +1699,7 @@ fn hold(cx: &mut Cx<'_>, screens: &mut Screens, show: Box<dyn FnOnce()>, until: 
     }
     peebify_ui::devices::wanted(cx.ui);
     let client = window::client(cx.ui, cx.window);
-    if let Some(still) = screens.wallpaper_still() {
+    if let Some(still) = screens.wallpaper_still(cx.stores) {
         warm_look(cx, &still, (client.w, client.h));
     }
     for id in cx.stores.library.visible.clone() {
@@ -1926,6 +1999,16 @@ pub fn peek_install(ui: &mut Ui, id: GameId) -> Option<InstallSnapshot> {
     ui.slot::<Preloads>().peek(id, now_ms()).cloned()
 }
 
+// Tells whether the game's kept snapshot read its disk space less than a minute ago.
+pub fn install_disk_fresh(ui: &mut Ui, id: GameId) -> bool {
+    let preloads = ui.slot::<Preloads>();
+    let Some(entry) = preloads.entries.get(&id) else {
+        return false;
+    };
+    let read = entry.value.as_ref().is_some_and(|value| value.total > 0.0);
+    read && now_ms() - entry.value_at < FRESH_MS
+}
+
 // Drops the game's kept snapshot and loads it again along with the dialog's pictures.
 pub fn refresh_install(cx: &mut Cx<'_>, id: GameId) {
     cx.ui.slot::<Preloads>().entries.remove(&id);
@@ -2025,46 +2108,37 @@ pub const MINI_DAYS: u32 = 14;
 // ------------ Days ------------
 // Days are local calendar days keyed YYYY-MM-DD, counted back from the day the caller passes as today.
 
-// Returns today's local date, or the held clock's day during a snapshot run.
-pub fn today() -> NaiveDate {
-    if pinned() {
-        return local_day(now_ms()).unwrap_or_default();
-    }
-    Local::now().date_naive()
+// Returns today's local date.
+pub fn today() -> Date {
+    jiff::ZonedDateTime::now().date()
 }
 
 // Formats a day as its YYYY-MM-DD key in the daily playtime map.
-fn date_key(day: NaiveDate) -> String {
+fn date_key(day: Date) -> String {
     format!("{:04}-{:02}-{:02}", day.year(), day.month(), day.day())
 }
 
 // Returns the day the given number of days before today, or today if that cannot be counted.
-fn days_ago(today: NaiveDate, n: u32) -> NaiveDate {
-    today.checked_sub_days(Days::new(u64::from(n))).unwrap_or(today)
+fn days_ago(today: Date, n: u32) -> Date {
+    jiff::Span::new().try_days(n).and_then(|span| today.checked_sub(span)).unwrap_or(today)
 }
 
 // Returns the moment a local day and time fall at in milliseconds, or NaN when the time does not exist.
-fn local_ms(day: NaiveDate, time: NaiveTime) -> f64 {
-    if pinned() {
-        return Utc.from_utc_datetime(&day.and_time(time)).timestamp_millis() as f64;
-    }
-    Local.from_local_datetime(&day.and_time(time)).earliest().map_or(f64::NAN, |at| at.timestamp_millis() as f64)
+fn local_ms(day: Date, time: jiff::civil::Time) -> f64 {
+    crate::backend::local_timestamp(day.to_datetime(time)).map_or(f64::NAN, |at| at.as_millisecond() as f64)
 }
 
 // Returns the moment of noon on a local day in milliseconds.
-fn noon(day: NaiveDate) -> f64 {
-    local_ms(day, NaiveTime::from_hms_opt(12, 0, 0).unwrap_or_default())
+fn noon(day: Date) -> f64 {
+    local_ms(day, jiff::civil::time(12, 0, 0, 0))
 }
 
 // Returns the local day a moment in milliseconds falls on, or none for a non-finite moment.
-fn local_day(ms: f64) -> Option<NaiveDate> {
+fn local_day(ms: f64) -> Option<Date> {
     if !ms.is_finite() {
         return None;
     }
-    if pinned() {
-        return Utc.timestamp_millis_opt(ms as i64).single().map(|at| at.date_naive());
-    }
-    Local.timestamp_millis_opt(ms as i64).single().map(|at| at.date_naive())
+    crate::backend::local_time(ms as i64).map(|at| at.date())
 }
 
 // Tells whether a game id passes the filter, which every game does when all are shown.
@@ -2088,12 +2162,12 @@ fn day_minutes(daily: &DailyMap, key: &str, filter: GameFilter) -> f64 {
 // and longest runs of days played over the last year.
 
 // Adds up the filtered minutes over a run of days that starts the given number of days back.
-pub fn range_total(today: NaiveDate, daily: &DailyMap, days: u32, filter: GameFilter, offset_days: u32) -> f64 {
+pub fn range_total(today: Date, daily: &DailyMap, days: u32, filter: GameFilter, offset_days: u32) -> f64 {
     (offset_days..offset_days + days).map(|i| day_minutes(daily, &date_key(days_ago(today, i)), filter)).sum()
 }
 
 // Adds up each game's minutes over the last given number of days, today included.
-pub fn totals_by_game(today: NaiveDate, daily: &DailyMap, days: u32) -> HashMap<String, f64> {
+pub fn totals_by_game(today: Date, daily: &DailyMap, days: u32) -> HashMap<String, f64> {
     let mut out = HashMap::new();
     for i in 0..days {
         for (id, minutes) in daily.get(&date_key(days_ago(today, i))).into_iter().flatten() {
@@ -2115,13 +2189,13 @@ pub fn pct_change(current: f64, previous: f64) -> Option<f64> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MiniDay {
     pub key: String,
-    pub date: NaiveDate,
+    pub date: Date,
     pub minutes: f64,
     pub by_game: HashMap<String, f64>,
 }
 
 // Builds the mini chart's days, oldest first, each with its filtered minutes per game and in total.
-pub fn build_mini_days(today: NaiveDate, daily: &DailyMap, days: u32, filter: GameFilter) -> Vec<MiniDay> {
+pub fn build_mini_days(today: Date, daily: &DailyMap, days: u32, filter: GameFilter) -> Vec<MiniDay> {
     (0..days)
         .map(|i| {
             let date = days_ago(today, days - 1 - i);
@@ -2142,7 +2216,7 @@ pub struct Streaks {
 }
 
 // Counts the current run of played days and the longest run over the last year.
-pub fn compute_streaks(today: NaiveDate, daily: &DailyMap, filter: GameFilter) -> Streaks {
+pub fn compute_streaks(today: Date, daily: &DailyMap, filter: GameFilter) -> Streaks {
     let active_at = |i: u32| day_minutes(daily, &date_key(days_ago(today, i)), filter) > 0.0;
     let (mut longest, mut run) = (0, 0);
     for i in (0..365).rev() {
@@ -2155,10 +2229,10 @@ pub fn compute_streaks(today: NaiveDate, daily: &DailyMap, filter: GameFilter) -
 }
 
 // Returns the moment a range starts at, the start of its first day, or no limit for all time.
-pub fn range_cutoff(today: NaiveDate, range: PlaytimeRange) -> f64 {
+pub fn range_cutoff(today: Date, range: PlaytimeRange) -> f64 {
     match range.days() {
         0 => f64::NEG_INFINITY,
-        days => local_ms(days_ago(today, days - 1), NaiveTime::MIN),
+        days => local_ms(days_ago(today, days - 1), jiff::civil::Time::MIN),
     }
 }
 
@@ -2169,7 +2243,7 @@ pub fn range_cutoff(today: NaiveDate, range: PlaytimeRange) -> f64 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DayGroup<T> {
     pub key: String,
-    pub date: NaiveDate,
+    pub date: Date,
     pub items: Vec<T>,
 }
 
@@ -2194,7 +2268,7 @@ pub fn group_by_day<T>(items: impl IntoIterator<Item = T>, at: impl Fn(&T) -> f6
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionDay {
     pub key: String,
-    pub date: NaiveDate,
+    pub date: Date,
     pub items: Vec<SessionEntry>,
     pub minutes: f64,
 }
@@ -2223,7 +2297,7 @@ pub fn session_end(session: &SessionEntry) -> f64 {
 // Counts how many days after its start day a session ended, never less than zero.
 pub fn end_day_offset(start_ms: f64, end_ms: f64) -> i64 {
     match (local_day(start_ms), local_day(end_ms)) {
-        (Some(start), Some(end)) => (end - start).num_days().max(0),
+        (Some(start), Some(end)) => (end.duration_since(start).as_hours() / 24).max(0),
         _ => 0,
     }
 }
@@ -2245,14 +2319,14 @@ pub fn fmt_hours_short(min: f64) -> String {
 }
 
 // Formats a day for its chart tooltip with weekday, day and month.
-pub fn fmt_day_tip(date: NaiveDate) -> String {
+pub fn fmt_day_tip(date: Date) -> String {
     fmt_date(noon(date), DateParts { weekday: true, day: true, month: true, year: false })
 }
 
 // Formats a day's heading, naming today and yesterday and adding the year for another year.
-pub fn fmt_day_heading(today: NaiveDate, date: NaiveDate) -> String {
+pub fn fmt_day_heading(today: Date, date: Date) -> String {
     let tip = || Arg::Text(fmt_day_tip(date));
-    match (today - date).num_days() {
+    match today.duration_since(date).as_hours() / 24 {
         0 => tv("games.playtime.todayHeading", &[("date", tip())]),
         1 => tv("games.playtime.yesterdayHeading", &[("date", tip())]),
         _ if date.year() != today.year() => {
@@ -2273,7 +2347,7 @@ pub fn fmt_time_range(start_ms: f64, end_ms: f64, fmt: TimeFormat) -> String {
 #[cfg(test)]
 mod tests {
     use crate::views::data::ResourceQuality::{Hd, Sd, Uhd};
-    use crate::views::ipc::{game_config, GameConfig, PendingInstall, QualityFiles, QueueJob};
+    use crate::views::ipc::{GameConfig, PendingInstall, QualityFiles, QueueJob};
 
     use super::*;
 
@@ -2410,12 +2484,20 @@ mod tests {
         let mut stores = Stores::default();
         let pending = PendingInstall { path: "D:/Games".into(), version_type: "default".into() };
         stores.games.pending_installs.insert(GameId::Zzz, pending);
-        let steam = SteamInstall { is_steam_install: true, steam_found: true, launch_via_steam: true };
+        let steam = SteamInstall {
+            is_steam_install: true,
+            steam_found: true,
+            in_library: true,
+            takeover: true,
+            launch_via_steam: true,
+        };
         let partial = GameActions::read(&stores, GameId::Zzz, Some(steam.clone()));
         assert!(partial.partial && !partial.steam_copy);
         stores.games.installed.push(GameId::Zzz);
-        let installed = GameActions::read(&stores, GameId::Zzz, Some(steam));
+        let installed = GameActions::read(&stores, GameId::Zzz, Some(steam.clone()));
         assert!(!installed.partial && installed.steam_copy);
+        let taken_over = SteamInstall { in_library: false, ..steam };
+        assert!(!GameActions::read(&stores, GameId::Zzz, Some(taken_over)).steam_copy);
         assert!(!GameActions::read(&stores, GameId::Zzz, None).steam_copy);
     }
 
@@ -2629,35 +2711,19 @@ mod tests {
     }
 
     // ------------ Loaders Tests ------------
-    // The loader keeps only the newest answer, and a remembered read keeps its last good answer through a failed one
-    // and through an older fetch that answers late.
-
-    #[test]
-    fn the_loader_shows_only_the_answer_to_its_newest_ask() {
-        let mut load = Load::default();
-        let first = load.ask();
-        assert_eq!(load.get(), None);
-        let second = load.ask();
-        assert!(!load.answer(first, "old"));
-        assert_eq!(load.get(), None);
-        assert!(load.answer(second, "new"));
-        assert_eq!(load.get(), Some(&"new"));
-        load.ask();
-        assert_eq!(load.get(), None);
-    }
+    // A remembered read keeps its last good answer through a failed one and through an older fetch that answers late.
 
     #[test]
     fn keeps_the_last_good_game_settings_when_a_later_read_fails() {
         let read = reads::game_config(GameId::Wuwa);
         let mut answers = Answers::default();
-        let good = json!({ "success": true, "values": { "games.wuwa.launchArgs": "-dx11" } });
+        let good = GameConfig { launch_args: "-dx11".to_string(), ..GameConfig::default() };
         let first = answers.begin(&read.key);
-        answers.settle(&read.key, first, Some(&good));
+        answers.settle(&read.key, first, keep(Some(good)).as_ref());
         let second = answers.begin(&read.key);
         answers.settle(&read.key, second, None);
-        let kept = answers.answers.get(&read.key).and_then(|reply| reply["values"].as_object()).unwrap();
-        let config: GameConfig = game_config(GameId::Wuwa, kept);
-        assert_eq!(config.launch_args, "-dx11");
+        assert_eq!(answers.get::<GameConfig>(&read.key).unwrap().launch_args, "-dx11");
+        assert_eq!(read.fetch, Fetch::GameConfig(GameId::Wuwa));
     }
 
     #[test]
@@ -2665,9 +2731,21 @@ mod tests {
         let mut answers = Answers::default();
         let old = answers.begin("k");
         let new = answers.begin("k");
-        answers.settle("k", new, Some(&json!(2)));
-        answers.settle("k", old, Some(&json!(1)));
-        assert_eq!(answers.answers["k"], json!(2));
+        answers.settle("k", new, keep(Some(json!(2))).as_ref());
+        answers.settle("k", old, keep(Some(json!(1))).as_ref());
+        assert_eq!(answers.get::<Value>("k"), Some(&json!(2)));
+    }
+
+    #[test]
+    fn a_typed_answer_is_read_back_as_its_own_type_and_compared_by_value() {
+        let mut answers = Answers::default();
+        let health = InstallPathHealth { too_deep: true, ..InstallPathHealth::default() };
+        let first = answers.begin("h");
+        answers.settle("h", first, keep(Some(health.clone())).as_ref());
+        assert_eq!(answers.get::<InstallPathHealth>("h"), Some(&health));
+        assert_eq!(answers.get::<Value>("h"), None);
+        let kept = Rc::clone(&answers.answers["h"]);
+        assert!(kept.same(&health) && !kept.same(&InstallPathHealth::default()) && !kept.same(&json!(true)));
     }
 
     #[test]
@@ -2675,7 +2753,7 @@ mod tests {
         let mut answers = Answers::default();
         assert!(answers.warms("a"));
         assert!(!answers.warms("a"));
-        answers.answers.insert("b".to_string(), json!(true));
+        answers.answers.insert("b".to_string(), Rc::new(json!(true)));
         assert!(!answers.warms("b"));
         assert!(answers.refreshes("b"), "a refresh reads over a kept answer");
         assert!(!answers.refreshes("b") && !answers.refreshes("a"), "but never over a read still running");
@@ -2693,8 +2771,6 @@ mod tests {
             reads::content_packs(GameId::Zzz),
             reads::fps_unlock(GameId::Zzz),
             reads::mods_status(GameId::Zzz),
-            reads::overlay_config(),
-            reads::overlay_status(),
             reads::overlay_loader_settings(),
         ];
         let keys: HashSet<&str> = all.iter().map(|read| read.key.as_str()).collect();
@@ -2704,11 +2780,12 @@ mod tests {
             all[3],
             Remembered {
                 key: "resource-quality:zzz:true".to_string(),
-                channel: "get-resource-quality",
-                args: vec![json!("zzz"), json!(true)],
+                fetch: Fetch::ResourceQuality(GameId::Zzz, true)
             }
         );
-        assert!(all[11].args.is_empty());
+        assert_eq!(all[all.len() - 1].fetch, Fetch::SharedLoaderSettings);
+        assert_eq!(all[all.len() - 2].fetch, Fetch::ModsStatus(GameId::Zzz));
+        assert_eq!(reads::upscalers(GameId::Zzz, true).key, reads::upscalers(GameId::Zzz, false).key);
     }
 
     // ------------ Page Preload Tests ------------
@@ -2839,8 +2916,8 @@ mod tests {
     // ------------ Playtime Stats Tests ------------
     // Range totals, streaks and grouping by day, against a fixed local "today".
 
-    fn today() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 3, 15).unwrap()
+    fn today() -> Date {
+        jiff::civil::date(2026, 3, 15)
     }
 
     fn key(days_back: u32) -> String {
@@ -2854,7 +2931,8 @@ mod tests {
     }
 
     fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> f64 {
-        Local.with_ymd_and_hms(y, m, d, h, min, 0).earliest().unwrap().timestamp_millis() as f64
+        let wall = jiff::civil::datetime(y as i16, m as i8, d as i8, h as i8, min as i8, 0, 0);
+        crate::backend::local_timestamp(wall).unwrap().as_millisecond() as f64
     }
 
     fn wuwa() -> GameFilter {
@@ -2951,7 +3029,7 @@ mod tests {
     fn dates_each_group_on_its_day() {
         let groups = group_by_day([at(2026, 1, 1, 0, 1)], |ms| *ms);
         assert_eq!(groups[0].key, "2026-01-01");
-        assert_eq!(groups[0].date, NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        assert_eq!(groups[0].date, jiff::civil::date(2026, 1, 1));
         assert_eq!(noon(groups[0].date), at(2026, 1, 1, 12, 0));
     }
 

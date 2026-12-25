@@ -1,9 +1,11 @@
+#![windows_subsystem = "windows"]
+
 // ------------ Mod Loader ------------
-// Runs as administrator to get the 3DMigoto loader library into a game, by Windows hook or by injection.
-// The loader library and the module are pinned and checked against their expected SHA-256 before use.
+// peebify-mods.exe: gets the 3DMigoto loader library into a game, by Windows hook or by injection, with the launcher's
+// own rights. The loader library and the module are pinned and checked against their expected SHA-256 before use.
 
 #[cfg(windows)]
-pub mod host {
+mod host {
     use std::fs::File;
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
@@ -11,28 +13,26 @@ pub mod host {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_BAD_LENGTH, ERROR_PARTIAL_COPY, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, ERROR_BAD_LENGTH, ERROR_PARTIAL_COPY, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
-        TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
     };
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, OpenEventW, SetEvent, Sleep, WaitForSingleObject,
-        SYNCHRONIZATION_SYNCHRONIZE,
+        CreateEventW, OpenEventW, SetEvent, Sleep, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::HHOOK;
 
     use peebify_helpers::common::process::{
-        create_log_file, find_processes_under, process_alive, root_forms, visible_windows_of, PinnedLibrary,
+        create_log_file, find_processes_under, process_alive, root_forms, visible_windows_of, Owned, PinnedLibrary,
     };
     use peebify_helpers::common::wide;
     use peebify_helpers::mods::*;
     use peebify_helpers::overlay::section::watchdog;
 
     const POLL: Duration = Duration::from_millis(100);
+    const MAPPED_POLL: Duration = Duration::from_millis(250);
     const HANDOFF_LIMIT: Duration = Duration::from_secs(10 * 60);
     const MAPPED_TIMEOUT: Duration = Duration::from_secs(180);
     const UNREADABLE_GRACE: Duration = Duration::from_secs(15);
@@ -85,7 +85,7 @@ pub mod host {
         own: HANDLE,
         all: HANDLE,
         launched: HANDLE,
-        launcher: Option<watchdog::Launcher>,
+        launcher: Option<Owned>,
     }
 
     impl Stop {
@@ -128,10 +128,15 @@ pub mod host {
         Unreadable(u32),
     }
 
+    // Returns the path's characters in lower case, collected once to compare many module paths against.
+    fn folded_path(path: &Path) -> Vec<char> {
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        folded(&units).collect()
+    }
+
     // Tells whether the module is loaded in the process, or that its module list cannot be read yet.
     fn module_mapped(pid: u32, module: &Path) -> Mapped {
-        let snapshot =
-            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
         if snapshot == INVALID_HANDLE_VALUE {
             let error = unsafe { GetLastError() };
             return if error == ERROR_BAD_LENGTH || error == ERROR_PARTIAL_COPY {
@@ -140,29 +145,16 @@ pub mod host {
                 Mapped::Unreadable(error)
             };
         }
-        let wanted = module.to_string_lossy().to_lowercase();
-        let wanted_name = module
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        let wanted_dir = module
-            .parent()
-            .map(|p| p.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+        let wanted = folded_path(module);
+        let wanted_name = module.file_name().map(|n| folded_path(Path::new(n))).unwrap_or_default();
+        let wanted_dir = module.parent().map(folded_path).unwrap_or_default();
         let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
         entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
         let mut mapped = false;
         if unsafe { Module32FirstW(snapshot, &mut entry) } != 0 {
             loop {
-                let end = entry
-                    .szExePath
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExePath.len());
-                let path = String::from_utf16_lossy(&entry.szExePath[..end]).to_lowercase();
-                if path == wanted
-                    || (path.ends_with(&wanted_name) && path.starts_with(&wanted_dir))
-                {
+                let end = entry.szExePath.iter().position(|&c| c == 0).unwrap_or(entry.szExePath.len());
+                if module_path_matches(&entry.szExePath[..end], &wanted, &wanted_name, &wanted_dir) {
                     mapped = true;
                     break;
                 }
@@ -197,11 +189,7 @@ pub mod host {
                 deadline = Some(Instant::now() + options.timeout);
             }
             if deadline.map_or(started.elapsed() >= HANDOFF_LIMIT, |deadline| Instant::now() >= deadline) {
-                log.line(&format!(
-                    "target {} did not appear within {} s",
-                    options.target,
-                    options.timeout.as_secs()
-                ));
+                log.line(&format!("target {} did not appear within {} s", options.target, options.timeout.as_secs()));
                 return Err(EXIT_TARGET_TIMEOUT);
             }
             unsafe { Sleep(POLL.as_millis() as u32) };
@@ -209,13 +197,7 @@ pub mod host {
     }
 
     // Waits until the module is mapped into a target process, following the game through a quick relaunch.
-    fn wait_until_mapped(
-        options: &Options,
-        module: &Path,
-        first: u32,
-        stop: &Stop,
-        log: &mut Log,
-    ) -> Result<u32, i32> {
+    fn wait_until_mapped(options: &Options, module: &Path, first: u32, stop: &Stop, log: &mut Log) -> Result<u32, i32> {
         let started = Instant::now();
         let deadline = started + MAPPED_TIMEOUT;
         let mut watch = TargetWatch::new(RELAUNCH_GRACE, first, started);
@@ -250,8 +232,7 @@ pub mod host {
                         return Ok(pid);
                     }
                     Mapped::Unreadable(error)
-                        if watch.seen_for(pid, now) >= UNREADABLE_GRACE
-                            && !visible_windows_of(pid).is_empty() =>
+                        if watch.seen_for(pid, now) >= UNREADABLE_GRACE && !visible_windows_of(pid).is_empty() =>
                     {
                         log.line(&format!(
                             "the module list of pid {pid} cannot be read (error {error}) but its window is up, so the hook is assumed to have landed"
@@ -266,13 +247,10 @@ pub mod host {
                 return Err(EXIT_STOPPED);
             }
             if Instant::now() >= deadline {
-                log.line(&format!(
-                    "the module was not mapped within {} s",
-                    MAPPED_TIMEOUT.as_secs()
-                ));
+                log.line(&format!("the module was not mapped within {} s", MAPPED_TIMEOUT.as_secs()));
                 return Err(EXIT_NOT_MAPPED);
             }
-            unsafe { Sleep(POLL.as_millis() as u32) };
+            unsafe { Sleep(MAPPED_POLL.as_millis() as u32) };
         }
     }
 
@@ -355,66 +333,25 @@ pub mod host {
         inject: InjectFn,
     }
 
-    // Opens and pins the library file and checks its SHA-256, loading it unchecked when no hash was passed.
-    fn pin_checked(
-        path: &Path,
-        expected: Option<[u8; 32]>,
-        log: &mut Log,
-    ) -> Option<PinnedLibrary> {
-        let pinned = match PinnedLibrary::open(path) {
-            Ok(pinned) => pinned,
-            Err(error) => {
-                log.line(&format!("could not open {} ({error})", path.display()));
-                return None;
-            }
-        };
-        let Some(expected) = expected else {
-            log.line(&format!(
-                "no checksum was passed for {}, so it is loaded unchecked",
-                pinned.path().display()
-            ));
-            return Some(pinned);
-        };
-        match pinned.sha256() {
-            Ok(found) if found == expected => Some(pinned),
-            Ok(found) => {
-                log.line(&format!(
-                    "{} does not match the copy the launcher checked (expected {}, found {})",
-                    pinned.path().display(),
-                    sha256_hex(&expected),
-                    sha256_hex(&found)
-                ));
-                None
-            }
-            Err(error) => {
-                log.line(&format!(
-                    "could not read {} to check it ({error})",
-                    pinned.path().display()
-                ));
-                None
-            }
-        }
+    // Opens and pins the library file, refusing it unless it has the SHA-256 the launcher passed.
+    fn pin_checked(path: &Path, expected: Option<[u8; 32]>, log: &mut Log) -> Option<PinnedLibrary> {
+        let missing = || format!("no checksum was passed for {}, so it is not loaded", path.display());
+        let pinned = expected.ok_or_else(missing).and_then(|expected| PinnedLibrary::open_checked(path, &expected));
+        pinned.inspect_err(|error| log.line(error)).ok()
     }
 
     // Loads the checked 3DMigoto loader and finds its hook, unhook and inject exports.
     fn load_library(options: &Options, log: &mut Log) -> Result<Library, i32> {
         let pinned = pin_checked(&options.dll, options.dll_sha256, log).ok_or(EXIT_DLL_LOAD)?;
         let module = pinned.load().map_err(|error| {
-            log.line(&format!(
-                "could not load {} ({error})",
-                pinned.path().display()
-            ));
+            log.line(&format!("could not load {} ({error})", pinned.path().display()));
             EXIT_DLL_LOAD
         })?;
         drop(pinned);
-        let export = |name: &std::ffi::CStr| unsafe {
-            GetProcAddress(module, name.as_ptr() as *const u8)
-        };
-        let (Some(hook), Some(unhook), Some(inject)) = (
-            export(c"HookLibrary"),
-            export(c"UnhookLibrary"),
-            export(c"Inject"),
-        ) else {
+        let export = |name: &std::ffi::CStr| unsafe { GetProcAddress(module, name.as_ptr() as *const u8) };
+        let (Some(hook), Some(unhook), Some(inject)) =
+            (export(c"HookLibrary"), export(c"UnhookLibrary"), export(c"Inject"))
+        else {
             log.line("3dmloader.dll is missing HookLibrary, UnhookLibrary or Inject");
             return Err(EXIT_DLL_EXPORTS);
         };
@@ -429,21 +366,11 @@ pub mod host {
 
     // Returns the path as a null-terminated wide string.
     fn wide_path(path: &Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
     }
 
     // Installs the loader's hook, signals ready, holds it until the module lands, then removes it.
-    fn run_hook(
-        options: &Options,
-        library: &Library,
-        module: &Path,
-        ready: HANDLE,
-        stop: &Stop,
-        log: &mut Log,
-    ) -> i32 {
+    fn run_hook(options: &Options, library: &Library, module: &Path, ready: HANDLE, stop: &Stop, log: &mut Log) -> i32 {
         let path = wide_path(module);
         let mut hook: HHOOK = std::ptr::null_mut();
         let mut mutex: HANDLE = std::ptr::null_mut();
@@ -492,9 +419,7 @@ pub mod host {
                 log.line("the target exited before injection");
                 return EXIT_TARGET_EXITED;
             };
-            log.line(&format!(
-                "pid {pid} exited before injection, so the module goes into pid {next}"
-            ));
+            log.line(&format!("pid {pid} exited before injection, so the module goes into pid {next}"));
             pid = next;
         }
         let path = wide_path(module);
@@ -514,17 +439,14 @@ pub mod host {
     // Reads the options, sets up the stop events and log, and runs hook or inject mode to an exit code.
     pub fn main() -> i32 {
         let _running = open_event(RUNNING_EVENT);
-        let arguments: Vec<String> = std::env::args().skip(crate::JOB_ARGUMENTS).collect();
+        let arguments: Vec<String> = std::env::args().skip(1).collect();
         let options = match parse_options(&arguments) {
             Ok(options) => options,
             Err(error) => {
                 let mut log = Log::open(log_argument(&arguments).as_deref());
                 log.line(&format!("bad arguments: {error}"));
                 log.line(&format!("arguments: {}", arguments.join(" ")));
-                log.line(&format!(
-                    "exit {EXIT_BAD_ARGUMENTS}: {}",
-                    describe_exit(EXIT_BAD_ARGUMENTS)
-                ));
+                log.line(&format!("exit {EXIT_BAD_ARGUMENTS}: {}", describe_exit(EXIT_BAD_ARGUMENTS)));
                 return EXIT_BAD_ARGUMENTS;
             }
         };
@@ -583,5 +505,18 @@ pub mod host {
         }
         code
     }
+}
+
+// Runs the mod loader and exits with its code.
+#[cfg(windows)]
+fn main() {
+    peebify_helpers::common::limit_dll_search();
+    std::process::exit(host::main());
+}
+
+// Exits with the bad-arguments code, since the mod loader only works on Windows.
+#[cfg(not(windows))]
+fn main() {
+    std::process::exit(peebify_helpers::mods::EXIT_BAD_ARGUMENTS);
 }
 

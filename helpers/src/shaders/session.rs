@@ -232,8 +232,7 @@ impl Session {
 
     // Tells whether the section was set up by a helper of this same layout version.
     pub fn is_valid(&self) -> bool {
-        self.magic.load(Ordering::Acquire) == MAGIC
-            && self.layout_version.load(Ordering::Relaxed) == LAYOUT_VERSION
+        self.magic.load(Ordering::Acquire) == MAGIC && self.layout_version.load(Ordering::Relaxed) == LAYOUT_VERSION
     }
 
     // Hands the game's process, start time and recording path to the DLL, refusing an empty or too long path.
@@ -259,9 +258,7 @@ impl Session {
 
     // Clears the published game only if it is still the one given, telling whether it was.
     pub fn finish(&self, game_pid: u32) -> bool {
-        if game_pid == 0
-            || self.game_pid.compare_exchange(game_pid, 0, Ordering::AcqRel, Ordering::Acquire).is_err()
-        {
+        if game_pid == 0 || self.game_pid.compare_exchange(game_pid, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
         self.game_created.store(0, Ordering::Relaxed);
@@ -441,6 +438,12 @@ pub fn unregister_vk_layers(machine: bool) -> Result<usize, u32> {
     unregister_layers_in(vk_layer_hive(machine), VK_LAYER_KEY, &|name| !vk_layer_held(name))
 }
 
+// Removes each registration of Peebify's layer manifest no running helper holds under a user's own registry root.
+#[cfg(windows)]
+pub fn unregister_vk_layers_under(user: windows_sys::Win32::System::Registry::HKEY) -> Result<usize, u32> {
+    unregister_layers_in(user, VK_LAYER_KEY, &|name| !vk_layer_held(name))
+}
+
 // Removes this one manifest's registration, leaving every other game's, and gives how many went.
 #[cfg(windows)]
 pub fn unregister_vk_layer(machine: bool, manifest: &str) -> Result<usize, u32> {
@@ -567,7 +570,7 @@ const VK_COPIES_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1
 pub fn vk_copies_dir() -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_ProgramData};
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
     let mut text: windows_sys::core::PWSTR = core::ptr::null_mut();
     let result = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, core::ptr::null_mut(), &mut text) };
     if result < 0 || text.is_null() {
@@ -638,7 +641,7 @@ pub fn make_vk_layer_copy(game: &str, dll: &[u8], expected: &[u8; 32]) -> Result
 fn secure_dir(path: &std::path::Path, descriptor: &crate::common::section::Access) -> Result<std::fs::File, String> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -856,7 +859,9 @@ mod tests {
         session.dll_stage.store(STAGE_HOOKED, Ordering::Relaxed);
         let base = core::ptr::from_ref(&*session) as usize;
         let at = |field: usize| field - base;
-        assert!(at(core::ptr::from_ref(&session.layouts) as usize) > at(core::ptr::from_ref(&session.skipped) as usize));
+        assert!(
+            at(core::ptr::from_ref(&session.layouts) as usize) > at(core::ptr::from_ref(&session.skipped) as usize)
+        );
         assert!(at(core::ptr::from_ref(&session.reuse) as usize) > at(core::ptr::from_ref(&session.layouts) as usize));
         let helper = at(core::ptr::from_ref(&session.vk_layer_helper) as usize);
         assert!(helper > at(core::ptr::from_ref(&session.reuse) as usize), "so an older helper leaves it at zero");
@@ -1019,9 +1024,7 @@ mod tests {
         let present = |name: &str| {
             let (sub, name) = (crate::common::wide(&sub), crate::common::wide(name));
             let (hive, none) = (HKEY_CURRENT_USER, core::ptr::null_mut());
-            let read = unsafe {
-                RegGetValueW(hive, sub.as_ptr(), name.as_ptr(), RRF_RT_ANY, none, none.cast(), none)
-            };
+            let read = unsafe { RegGetValueW(hive, sub.as_ptr(), name.as_ptr(), RRF_RT_ANY, none, none.cast(), none) };
             read == 0
         };
         let sweep = |sub: &str| unregister_layers_in(HKEY_CURRENT_USER, sub, &|name| !vk_layer_held(name));

@@ -17,14 +17,15 @@ fn main() {
     use peebify_helpers::overlay::shared::{
         HELPER_PROTOCOL, SIGNAL_TO_HELPER, SIGNAL_TO_LAUNCHER, STATUS_RUNNING, STATUS_STARTING,
     };
-    use peebify_helpers::overlay::telemetry::{log_line, rotate_log};
+    use peebify_helpers::overlay::telemetry::{log_line, rotate_log, use_dir};
 
     const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
 
-    let launcher_pid: u32 = std::env::args()
-        .nth(1)
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(0);
+    peebify_helpers::common::limit_dll_search();
+    let launcher_pid: u32 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(0);
+    if let Some(logs) = std::env::args_os().nth(2) {
+        use_dir(std::path::PathBuf::from(logs));
+    }
 
     rotate_log();
     log_line(&format!(
@@ -36,9 +37,7 @@ fn main() {
     let section = match SectionView::open() {
         Ok(section) => section,
         Err(code) => {
-            log_line(&format!(
-                "the launcher's shared section is gone (error {code}), so the session already ended"
-            ));
+            log_line(&format!("the launcher's shared section is gone (error {code}), so the session already ended"));
             std::process::exit(2);
         }
     };
@@ -47,9 +46,7 @@ fn main() {
         log_line("the launcher already ended this session");
         std::process::exit(2);
     }
-    shared
-        .helper_protocol
-        .store(HELPER_PROTOCOL, Ordering::Release);
+    shared.helper_protocol.store(HELPER_PROTOCOL, Ordering::Release);
     shared.status.store(STATUS_STARTING, Ordering::Release);
 
     let to_launcher = match Signal::open_or_create(SIGNAL_TO_LAUNCHER) {
@@ -68,11 +65,7 @@ fn main() {
     shared.status.store(STATUS_RUNNING, Ordering::Release);
     log_line(&format!(
         "running (launcher pid {launcher_pid}, hotkeys {})",
-        if registrations.any_registered() {
-            "registered"
-        } else {
-            "none bound yet"
-        }
+        if registrations.any_registered() { "registered" } else { "none bound yet" }
     ));
 
     let launcher = watchdog::open(launcher_pid);

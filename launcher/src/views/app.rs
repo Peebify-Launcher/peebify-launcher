@@ -18,19 +18,19 @@ use serde_json::Value;
 use crate::views::assets::{fade, frame_style, Phase, ScaleTransition, PAGE_DISSOLVE};
 use crate::views::data::GameId;
 use crate::views::downloads::DownloadsPage;
+use crate::views::flyout::Flyout;
 use crate::views::gallery::CapturesTab;
 use crate::views::home::Home;
 use crate::views::layout::{
     self, report, Banners, FirstRunSetup, NotificationPanel, PageError, PageErrorOut, Reveal, Sidebar, ToastLayer,
     WallpaperLayer, WindowControls,
 };
-use crate::views::flyout::Flyout;
 use crate::views::mods::ModsPage;
 use crate::views::overlay::{self, OverlayApp};
 use crate::views::playtime::PlaytimePage;
 use crate::views::settings::SettingsPage;
 use crate::views::store::{self, seen, Changed, Notifications, Stores, View};
-use crate::views::widgets::{self, ModalRoot};
+use crate::views::widgets::{self, filled, ModalRoot};
 use crate::views::{actions, events, text, Recipe, RADIUS_UI, Z_PANEL, Z_TOAST};
 
 const SHEET_IN: u32 = 140;
@@ -52,6 +52,13 @@ impl Cx<'_> {
     // Returns the scene of this turn's window, or nothing once the window is gone.
     pub fn scene(&mut self) -> Option<&mut Scene> {
         Stage::of(self.ui).scene(self.window)
+    }
+
+    // Removes a node from this turn's window, doing nothing once the window is gone.
+    pub fn drop_node(&mut self, node: NodeId) {
+        if let Some(scene) = self.scene() {
+            scene.remove(node);
+        }
     }
 
     // Runs a views job on this window after the given delay, as a turn of its own.
@@ -92,12 +99,12 @@ fn next_timer(last: u32) -> u32 {
 // gives its reason, and the page error stands in for it.
 
 pub enum Page {
-    Home(Home),
-    Playtime(PlaytimePage),
-    Gallery(CapturesTab),
-    Mods(ModsPage),
-    Settings(SettingsPage),
-    Downloads(DownloadsPage),
+    Home(Box<Home>),
+    Playtime(Box<PlaytimePage>),
+    Gallery(Box<CapturesTab>),
+    Mods(Box<ModsPage>),
+    Settings(Box<SettingsPage>),
+    Downloads(Box<DownloadsPage>),
 }
 
 impl Page {
@@ -141,12 +148,12 @@ impl Page {
 // Plants the page for a view under the parent, or gives the reason its data could not be built.
 fn page_for(cx: &mut Cx, view: View, parent: NodeId) -> Option<Result<Page, String>> {
     match view {
-        View::Home => Some(Home::plant(cx, parent).map(Page::Home)),
-        View::Playtime => Some(PlaytimePage::plant(cx, parent).map(Page::Playtime)),
-        View::Gallery => Some(CapturesTab::plant(cx, parent).map(Page::Gallery)),
-        View::Mods => Some(ModsPage::plant(cx, parent).map(Page::Mods)),
-        View::Settings => Some(SettingsPage::plant(cx, parent).map(Page::Settings)),
-        View::Downloads => Some(DownloadsPage::plant(cx, parent).map(Page::Downloads)),
+        View::Home => Some(Home::plant(cx, parent).map(Box::new).map(Page::Home)),
+        View::Playtime => Some(PlaytimePage::plant(cx, parent).map(Box::new).map(Page::Playtime)),
+        View::Gallery => Some(CapturesTab::plant(cx, parent).map(Box::new).map(Page::Gallery)),
+        View::Mods => Some(ModsPage::plant(cx, parent).map(Box::new).map(Page::Mods)),
+        View::Settings => Some(SettingsPage::plant(cx, parent).map(Box::new).map(Page::Settings)),
+        View::Downloads => Some(DownloadsPage::plant(cx, parent).map(Box::new).map(Page::Downloads)),
     }
 }
 
@@ -162,14 +169,7 @@ fn gone(cx: &mut Cx, node: NodeId, page: Option<Page>) {
     if let Some(page) = page {
         page.remove(cx);
     }
-    if let Some(scene) = cx.scene() {
-        scene.remove(node);
-    }
-}
-
-// Returns a style that fills its parent from edge to edge.
-fn filled() -> Style {
-    Style { position: Position::Absolute, inset: Edges::all(Dim::Px(0.0)), ..Style::default() }
+    cx.drop_node(node);
 }
 
 // Opens a layer at the given height that fills the window and passes clicks to its children.
@@ -359,12 +359,6 @@ impl Shell {
         Some(shell)
     }
 
-    // Returns where the notification bell is, or nothing when the controls have none.
-    fn bell(&mut self, cx: &mut Cx) -> Option<peebify_ui::Rect> {
-        let bell = self.controls.as_ref().and_then(|controls| controls.bell.as_ref()).map(|bell| bell.node)?;
-        cx.scene().and_then(|scene| scene.bounds(bell))
-    }
-
     // Returns the window controls' node, or the banner column while setup hides the controls.
     fn controls_node(&self) -> NodeId {
         self.controls.as_ref().map_or(self.notices, |controls| controls.node)
@@ -378,7 +372,7 @@ impl Shell {
         }
         if changed.meets(layout::sidebar_reads()) {
             if let Some(sidebar) = self.sidebar.as_mut() {
-                sidebar.update(cx);
+                sidebar.update(cx, changed);
             }
         }
         let view = cx.stores.ui.active_view;
@@ -421,7 +415,7 @@ impl Shell {
             self.banners.update(cx);
         }
         if changed.meets(layout::notifications_reads()) {
-            let bell = self.bell(cx);
+            let bell = self.controls.as_ref().and_then(|controls| controls.bell.as_ref()).map(|bell| bell.node);
             self.toasts.update(cx, bell);
         }
         if changed.meets(layout::panel_reads()) {
@@ -770,8 +764,8 @@ impl Screens {
     }
 
     // Returns the wallpaper's current still, or nothing when no shell is planted.
-    pub fn wallpaper_still(&self) -> Option<ImageLook> {
-        self.shell.as_ref().and_then(|shell| shell.wallpaper.still())
+    pub fn wallpaper_still(&self, stores: &Stores) -> Option<ImageLook> {
+        self.shell.as_ref().and_then(|shell| shell.wallpaper.still(stores))
     }
 }
 
@@ -869,16 +863,16 @@ fn settle(cx: &mut Cx, screens: &mut Screens, first: Changed) -> Changed {
 
 // Runs a views turn for the window with its own notifications lent in.
 pub fn with(ui: &mut Ui, window: WindowId, f: impl FnOnce(&mut Cx<'_>, &mut Screens)) {
-    turn(ui, window, true, f);
+    turn(ui, window, true, Box::new(f));
 }
 
 // Runs a backend event's turn for the window with the main window's notifications.
 pub fn heard(ui: &mut Ui, window: WindowId, f: impl FnOnce(&mut Cx<'_>, &mut Screens)) {
-    turn(ui, window, false, f);
+    turn(ui, window, false, Box::new(f));
 }
 
 // Runs one views turn, then lets every other open window redraw what it changed, refusing a nested turn.
-fn turn(ui: &mut Ui, window: WindowId, own: bool, f: impl FnOnce(&mut Cx<'_>, &mut Screens)) {
+fn turn(ui: &mut Ui, window: WindowId, own: bool, f: Box<dyn FnOnce(&mut Cx<'_>, &mut Screens) + '_>) {
     if ui.slot::<Turn>().busy {
         log::error!("a views turn was started inside another one, so it was dropped");
         return;
@@ -930,6 +924,11 @@ mod tests {
     // ------------ App Tests ------------
     // Timer ids count up from 1 and skip 0; a window's clip and first run follow the stores; only the drawer's screens
     // hold notifications of their own.
+
+    #[test]
+    fn switching_pages_moves_only_a_tag_and_a_pointer() {
+        assert!(std::mem::size_of::<Page>() <= 2 * std::mem::size_of::<usize>());
+    }
 
     #[test]
     fn timer_ids_start_at_one_and_never_give_zero() {

@@ -18,7 +18,7 @@ use crate::backend::downloads::install::Steps;
 use crate::backend::downloads::manifest::{self, Cx, Entry, Manifest, Source, Store};
 use crate::backend::downloads::queue::{Phase, Update};
 use crate::backend::downloads::validator::{Record, PATCH_SUFFIX, PENDING_SUFFIX};
-use crate::backend::library::game_profiles;
+use crate::backend::library::game_profiles::{self, GameProfile};
 use crate::backend::system::fs_util::{finalize_replace, is_version_newer, list_files, manifest_key, safe_join};
 use crate::backend::system::host::{self, App};
 use crate::backend::system::http;
@@ -56,18 +56,17 @@ pub(super) const READ_BACK_SHARE: f64 = 30.0;
 // ------------ Error Wording ------------
 // Turns raw network and server errors into plain advice; anything else is shown as it is.
 
-// Turns HTTP and network errors into plain advice, or gives nothing so the error is shown as it is.
+// Turns HTTP and network errors that reach the job only as text, from publishers, into plain advice, or gives nothing.
 pub(super) fn user_facing_error(error: &str) -> Option<String> {
     if let Some(code) = http::http_status(error) {
         return Some(format!(
             "The download server answered with HTTP {code}. Press Retry, or try again later if it keeps happening."
         ));
     }
-    (crate::backend::system::fs_util::classify(error) == crate::backend::system::fs_util::FailureKind::Network)
-        .then(|| {
-            "Lost the connection to the download server. Check your internet connection and press Retry."
-                .to_string()
-        })
+    use crate::backend::system::fs_util::{classify_text, FailureKind};
+    (classify_text(error) == FailureKind::Network).then(|| {
+        "Lost the connection to the download server. Check your internet connection and press Retry.".to_string()
+    })
 }
 
 // ------------ Disk Space ------------
@@ -78,15 +77,9 @@ pub(super) const SPLIT_ARCHIVE_MULTIPLIER: f64 = 2.1;
 
 // Returns the space replacing files needs: their growth plus old copies still held beside them.
 pub(super) fn replacement_bytes(files: &[(u64, u64)], in_flight: usize, waiting_cap: u64) -> u64 {
-    let growth: u64 = files
-        .iter()
-        .map(|(size, on_disk)| size.saturating_sub(*on_disk))
-        .sum();
-    let mut overlaps: Vec<u64> = files
-        .iter()
-        .map(|(size, on_disk)| (*size).min(*on_disk))
-        .filter(|overlap| *overlap > 0)
-        .collect();
+    let growth: u64 = files.iter().map(|(size, on_disk)| size.saturating_sub(*on_disk)).sum();
+    let mut overlaps: Vec<u64> =
+        files.iter().map(|(size, on_disk)| (*size).min(*on_disk)).filter(|overlap| *overlap > 0).collect();
     overlaps.sort_unstable_by(|a, b| b.cmp(a));
     let flying: u64 = overlaps.iter().take(in_flight).sum();
     let waiting: u64 = overlaps.iter().skip(in_flight).sum::<u64>().min(waiting_cap);
@@ -171,7 +164,7 @@ pub struct JobCore {
     pub(super) kind: JobKind,
     pub tracker: Arc<ProgressTracker>,
     pub(crate) gate: RunGate,
-    profile: Mutex<&'static Value>,
+    profile: Mutex<&'static GameProfile>,
     running: AtomicBool,
     starting: AtomicBool,
     power: Mutex<Weak<TransferGuard>>,
@@ -217,12 +210,12 @@ impl StageSpan {
 
 impl JobCore {
     // Creates a job core of the given kind for the game profile with a fresh run gate.
-    pub(super) fn new(app: App, kind: JobKind, profile: &'static Value) -> Arc<Self> {
+    pub(super) fn new(app: App, kind: JobKind, profile: &'static GameProfile) -> Arc<Self> {
         Self::with_gate(app, kind, profile, RunGate::new())
     }
 
     // Builds the job core around the given run gate with its progress spans reset.
-    fn with_gate(app: App, kind: JobKind, profile: &'static Value, gate: RunGate) -> Arc<Self> {
+    fn with_gate(app: App, kind: JobKind, profile: &'static GameProfile, gate: RunGate) -> Arc<Self> {
         Arc::new(Self {
             app,
             kind,
@@ -241,12 +234,12 @@ impl JobCore {
     }
 
     // Switches the game profile the job reports and works for.
-    pub fn set_profile(&self, profile: &'static Value) {
+    pub fn set_profile(&self, profile: &'static GameProfile) {
         *self.profile.lock() = profile;
     }
 
     // Returns the game profile the job currently works for.
-    pub(crate) fn profile(&self) -> &'static Value {
+    pub(crate) fn profile(&self) -> &'static GameProfile {
         *self.profile.lock()
     }
 
@@ -405,7 +398,8 @@ impl JobCore {
         self.tracker.force_next_update();
         let (job, archive) = (Arc::clone(self), archive.to_path_buf());
         let extraction = Mutex::new(ExtractionProgress::new(1, std::collections::HashMap::new()));
-        let report = move |percent: f64| job.emit_extraction_progress(&extraction, &archive, percent, total as f64, &label);
+        let report =
+            move |percent: f64| job.emit_extraction_progress(&extraction, &archive, percent, total as f64, &label);
         report(0.0);
         Arc::new(report)
     }
@@ -448,10 +442,7 @@ impl JobCore {
     // Drops the game's cached update and pre-download information so both are fetched again.
     pub(in crate::backend) fn clear_update_cache(&self) {
         forget_offer(&self.profile_id());
-        self.app
-            .backend()
-            .game
-            .clear_update_cache(&self.profile_id());
+        self.app.backend().game.clear_update_cache(&self.profile_id());
     }
 
     // ------------ Progress ------------
@@ -468,7 +459,7 @@ impl JobCore {
     // Sends an update to the queue tagged with the game's id, reading Paused while the job is paused.
     pub(crate) fn publish(&self, update: impl Into<Update>, payload: Value) {
         let update = update.into();
-        let order = super::queue::in_order();
+        let order = super::queue::in_order(&self.app);
         let paused = self.gate.is_paused() && !update.phase().is_terminal();
         let mut payload = payload;
         if let Some(map) = payload.as_object_mut() {
@@ -645,15 +636,10 @@ impl JobCore {
         let parked = self.network.load(Ordering::SeqCst) == NET_PARKED;
         let update = Update::new(self.transfer_phase()).waiting_network(true).network_parked(parked);
         match self.kind {
-            JobKind::Repair => self.publish(
-                update,
-                json!({ "status": status::REPAIRING, "speed": 0, "subStatus": message }),
-            ),
-            _ => self.send_progress(
-                update,
-                status::WAITING_NETWORK,
-                json!({ "speed": 0, "subStatus": message }),
-            ),
+            JobKind::Repair => {
+                self.publish(update, json!({ "status": status::REPAIRING, "speed": 0, "subStatus": message }))
+            }
+            _ => self.send_progress(update, status::WAITING_NETWORK, json!({ "speed": 0, "subStatus": message })),
         }
     }
 
@@ -666,10 +652,7 @@ impl JobCore {
                 if me.gate.is_held() {
                     let update = Update::new(me.transfer_phase()).held_for_game(true);
                     match me.kind {
-                        JobKind::Repair => me.publish(
-                            update,
-                            json!({ "status": status::HELD_FOR_GAME, "speed": 0 }),
-                        ),
+                        JobKind::Repair => me.publish(update, json!({ "status": status::HELD_FOR_GAME, "speed": 0 })),
                         _ => me.send_progress(update, status::HELD_FOR_GAME, json!({ "speed": 0 })),
                     }
                 } else if !me.gate.is_paused() {
@@ -693,18 +676,14 @@ impl JobCore {
         }
         log::error!("{noun} failed ({}): {error}", self.profile_id());
         let shown = user_facing_error(error).unwrap_or_else(|| error.to_string());
-        self.send_progress(
-            Phase::Error,
-            status::ERROR,
-            json!({ "error": shown, "detail": error, "errorCode": code }),
-        );
+        self.send_progress(Phase::Error, status::ERROR, json!({ "error": shown, "detail": error, "errorCode": code }));
         json!({ "success": false, "cancelled": false, "error": shown, "detail": error })
     }
 }
 
 // ------------ Mirrors ------------
 // The servers one job may fetch from. URLs on any of them move onto the active one; a server that is down hands over
-// to the next one not tried yet, and a refused file alone moves on until one server refuses several.
+// to the next one not tried yet, and a refused file alone moves on until one server refuses several. `mirrors` ranks.
 
 // Returns the scheme, host and port of a URL, or nothing when it does not parse.
 pub(crate) fn url_origin(url: &str) -> Option<String> {
@@ -794,6 +773,23 @@ impl MirrorSet {
     pub(crate) fn reset(&self, bases: Vec<String>, active: Option<usize>) {
         let active = active.map(|i| if i < bases.len() { i } else { 0 });
         *self.state.lock() = MirrorState { bases, active, ..MirrorState::default() };
+    }
+
+    // Returns a copy of the mirror bases.
+    pub(crate) fn bases(&self) -> Vec<String> {
+        self.state.lock().bases.clone()
+    }
+
+    // Returns the active server's base, or the first base when none is active.
+    pub(crate) fn active_or_first(&self) -> Option<String> {
+        let state = self.state.lock();
+        state.active.and_then(|i| state.bases.get(i)).or_else(|| state.bases.first()).cloned()
+    }
+
+    // Makes the given server active and bumps the epoch so transfers reroute.
+    pub(crate) fn move_to(&self, index: usize) {
+        self.state.lock().active = Some(index);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     // Returns how many times the hold has been engaged.
@@ -893,12 +889,7 @@ pub(super) struct TransferJob {
 impl TransferJob {
     // Creates the transfer hooks for a job writing into the folder, with optional mirrors.
     pub(super) fn new(core: &Arc<JobCore>, install_dir: &Path, mirrors: Option<Arc<MirrorSet>>) -> Self {
-        Self {
-            core: Arc::clone(core),
-            install_dir: install_dir.to_path_buf(),
-            mirrors,
-            verified: None,
-        }
+        Self { core: Arc::clone(core), install_dir: install_dir.to_path_buf(), mirrors, verified: None }
     }
 
     // Makes the hooks record each file id the transfer verifies into the shared set.
@@ -989,12 +980,12 @@ impl peebify_transfer::JobHooks for TransferJob {
     }
 
     // Checks whether the internet itself can be reached.
-    fn reaches_home(&self) -> futures::future::BoxFuture<'static, bool> {
+    fn reaches_home(&self) -> futures_util::future::BoxFuture<'static, bool> {
         Box::pin(http::reaches_home())
     }
 
     // Checks whether the server behind the URL can be reached.
-    fn can_reach(&self, url: &str) -> futures::future::BoxFuture<'static, bool> {
+    fn can_reach(&self, url: &str) -> futures_util::future::BoxFuture<'static, bool> {
         let url = url.to_string();
         Box::pin(async move { http::can_reach(&url).await })
     }
@@ -1035,22 +1026,12 @@ impl peebify_transfer::JobHooks for TransferJob {
 
 pub(super) struct FileProgress {
     core: Arc<JobCore>,
-    mirrors: Option<Arc<MirrorSet>>,
 }
 
 impl FileProgress {
-    // Creates file progress hooks for the job with no mirrors.
+    // Creates file progress hooks for the job.
     pub(super) fn transfer(core: &Arc<JobCore>) -> Self {
-        Self {
-            core: Arc::clone(core),
-            mirrors: None,
-        }
-    }
-
-    // Makes the file progress hooks reroute URLs through the mirror set.
-    pub(super) fn on(mut self, mirrors: &Arc<MirrorSet>) -> Self {
-        self.mirrors = Some(Arc::clone(mirrors));
-        self
+        Self { core: Arc::clone(core) }
     }
 }
 
@@ -1085,17 +1066,6 @@ impl control::FileHooks for FileProgress {
                 }
             }
         }
-    }
-
-    // Returns the URL moved onto the active mirror, or nothing when it stays the same.
-    fn rebase_url(&self, url: &str) -> Option<String> {
-        let moved = self.mirrors.as_ref()?.route(url);
-        (moved != url).then_some(moved)
-    }
-
-    // Passes a network status message on as the job's offline status.
-    fn status(&self, message: &str) {
-        self.core.report_offline(message);
     }
 }
 
@@ -1376,8 +1346,8 @@ pub(super) async fn place_files<S: Steps + ?Sized>(
 // are kept a while, an open one for hours per version. A look removes only stagings the installed game reached.
 
 // Returns roughly what a pre-download fetches from the install record alone, or nothing when the record is empty.
-pub(super) fn estimate(dir: &Path, manifest: &Manifest) -> Option<u64> {
-    let record = Record::load(dir);
+pub(super) fn estimate(dir: &Path, kept_index: Option<&str>, manifest: &Manifest) -> Option<u64> {
+    let record = Record::load_with(dir, kept_index);
     if record.is_empty() || record.held() {
         return None;
     }
@@ -1427,19 +1397,22 @@ async fn tagged_offer(profile_id: &str, tag: &str, dir: &Path) -> Option<Value> 
 }
 
 // Returns the pre-download open for the installed game, with its version, size and whether it is staged, or null.
-pub(in crate::backend) async fn offer(app: &App, profile: &'static Value, dir: &Path, live: &str) -> Value {
+pub(in crate::backend) async fn offer(app: &App, profile: &'static GameProfile, dir: &Path, live: &str) -> Value {
     let profile_id = game_profiles::profile_id(profile).to_string();
     if let Some(known) = OFFERS.get(&profile_id) {
         return known;
     }
     let publisher = manifest::publisher(profile);
-    let tag = format!("{}>{live}", publisher.installed_version(dir).unwrap_or_default());
+    let (asked, path) = (Arc::clone(&publisher), dir.to_path_buf());
+    let installed = host::spawn_blocking(move || asked.installed_version(&path)).await.ok().flatten();
+    let tag = format!("{}>{live}", installed.as_deref().unwrap_or_default());
     if let Some(known) = tagged_offer(&profile_id, &tag, dir).await {
         OFFERS.set(&profile_id, known.clone());
         return known;
     }
     let core = JobCore::new(app.clone(), JobKind::Install, profile);
-    let cx = Cx { app, profile, dir, purpose: JobKind::Install, job: TransferJob::new(&core, dir, None).shared() };
+    let job = TransferJob::new(&core, dir, None).shared();
+    let cx = Cx { app, profile, dir, purpose: JobKind::Install, job, record: None };
     let found = match publisher.predownload(&cx).await {
         Ok(found) => found,
         Err(e) => {
@@ -1447,13 +1420,15 @@ pub(in crate::backend) async fn offer(app: &App, profile: &'static Value, dir: &
             return Value::Null;
         }
     };
-    let (path, installed) = (dir.to_path_buf(), publisher.installed_version(dir));
+    let path = dir.to_path_buf();
     let ahead = |next: &Manifest| installed.as_deref().is_some_and(|known| is_version_newer(&next.version, known));
     let answer = match found.filter(ahead) {
         Some(next) => {
             drop_reached(dir, installed.clone()).await;
             let version = next.version.clone();
-            let sized = move || (estimate(&path, &next), Stage::at(&path, &next.version).is_done(&next.version));
+            let kept = manifest::kept_index(publisher.as_ref());
+            let sized =
+                move || (estimate(&path, kept, &next), Stage::at(&path, &next.version).is_done(&next.version));
             let (bytes, done) = host::spawn_blocking(sized).await.unwrap_or((None, false));
             let answer = json!({ "version": version, "downloadBytes": bytes, "done": done });
             TAGGED.set(&profile_id, (tag, answer.clone()));
@@ -1473,14 +1448,15 @@ pub(in crate::backend) async fn offer(app: &App, profile: &'static Value, dir: &
 // again, is named with its size, so it is confirmed first and auto update leaves it to the user.
 
 // Returns the version and download size of an update too old to patch that fetches most of the game, or null.
-pub(in crate::backend) async fn patch_gap(app: &App, profile: &'static Value, dir: &Path) -> Value {
+pub(in crate::backend) async fn patch_gap(app: &App, profile: &'static GameProfile, dir: &Path) -> Value {
     let profile_id = game_profiles::profile_id(profile).to_string();
     if let Some(known) = GAPS.get(&profile_id) {
         return known;
     }
     let publisher = manifest::publisher(profile);
     let core = JobCore::new(app.clone(), JobKind::Install, profile);
-    let cx = Cx { app, profile, dir, purpose: JobKind::Install, job: TransferJob::new(&core, dir, None).shared() };
+    let job = TransferJob::new(&core, dir, None).shared();
+    let cx = Cx { app, profile, dir, purpose: JobKind::Install, job, record: None };
     let next = match publisher.manifest(&cx).await {
         Ok(next) => next,
         Err(e) => {
@@ -1491,9 +1467,12 @@ pub(in crate::backend) async fn patch_gap(app: &App, profile: &'static Value, di
     PACKAGED.set(&profile_id, !next.containers.is_empty());
     let answer = if next.unpatched {
         let (path, version) = (dir.to_path_buf(), next.version.clone());
-        match host::spawn_blocking(move || whole_share(&path, &next)).await.ok().flatten() {
+        let kept = manifest::kept_index(publisher.as_ref());
+        match host::spawn_blocking(move || whole_share(&path, kept, &next)).await.ok().flatten() {
             Some(bytes) => {
-                log::info!("{profile_id}: no patch leads from the installed version to {version}; {bytes} bytes to fetch.");
+                log::info!(
+                    "{profile_id}: no patch leads from the installed version to {version}; {bytes} bytes to fetch."
+                );
                 json!({ "version": version, "downloadBytes": bytes })
             }
             None => Value::Null,
@@ -1511,9 +1490,9 @@ pub(in crate::backend) fn packaged_update(profile_id: &str) -> Option<bool> {
 }
 
 // Returns what an unpatched update fetches when that is at least half of the whole game, or nothing.
-pub(super) fn whole_share(dir: &Path, manifest: &Manifest) -> Option<u64> {
+pub(super) fn whole_share(dir: &Path, kept_index: Option<&str>, manifest: &Manifest) -> Option<u64> {
     let whole: u64 = manifest.files().map(Entry::fetch_size).sum();
-    let fetched = estimate(dir, manifest).unwrap_or(whole);
+    let fetched = estimate(dir, kept_index, manifest).unwrap_or(whole);
     (whole > 0 && fetched.saturating_mul(2) >= whole).then_some(fetched)
 }
 
@@ -1522,8 +1501,10 @@ pub(super) fn whole_share(dir: &Path, manifest: &Manifest) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use crate::backend::downloads::manifest::{Base, Chunk, Delta, Hash, Patch, Publisher};
+    use crate::backend::downloads::queue::QueueJob;
     use crate::backend::games::{bd2, bluepoch, hypergryph, sophon, yostar};
     use crate::backend::system::fs_util::TempDir;
+    use crate::backend::system::host::TypedEvent;
 
     use super::*;
 
@@ -1532,9 +1513,7 @@ mod tests {
 
     #[test]
     fn raw_transfer_errors_reach_the_user_as_plain_advice() {
-        let http =
-            user_facing_error("HTTP Error: 404 Not Found for URL https://cdn.example.com/a.pak")
-                .unwrap();
+        let http = user_facing_error("HTTP Error: 404 Not Found for URL https://cdn.example.com/a.pak").unwrap();
         assert!(http.contains("HTTP 404"), "{http}");
         assert!(!http.contains("cdn.example.com"), "{http}");
         let short = user_facing_error("HTTP 404 for https://x/y").unwrap();
@@ -1555,23 +1534,13 @@ mod tests {
     }
 
     #[test]
-    fn a_host_outage_is_passed_on_as_it_is_and_never_read_as_a_network_blip() {
-        let message = peebify_transfer::files::host_unreachable_message("cdn.example.com");
-        assert_ne!(
-            crate::backend::system::fs_util::classify(&message),
-            crate::backend::system::fs_util::FailureKind::Network
-        );
-        assert_eq!(user_facing_error(&message), None);
-    }
-
-    #[test]
-    fn a_full_disk_is_recognized_from_the_os_and_from_the_space_check() {
-        use crate::backend::system::fs_util::is_disk_full;
-        assert!(is_disk_full(
-            "Not enough disk space in D:\\Games. This needs about 3.0 GB free but only 1.0 GB is available. Free up space and try again."
-        ));
-        assert!(is_disk_full("Write error: x (os error 112)"));
-        assert!(!is_disk_full("range request failed: connection reset"));
+    fn a_full_disk_is_recognized_from_the_os_code() {
+        use crate::backend::system::fs_util::{FailureKind, TransferError};
+        let full = TransferError::io("Write error: x", &std::io::Error::from_raw_os_error(112));
+        assert_eq!(full.kind, FailureKind::DiskFull);
+        assert_ne!(TransferError::network("range request failed: connection reset").kind, FailureKind::DiskFull);
+        let named = TransferError::from("Could not open D:\\There is not enough space on the disk\\a.pak");
+        assert_ne!(named.kind, FailureKind::DiskFull, "a folder name is not a full disk");
     }
 
     #[test]
@@ -1648,10 +1617,8 @@ mod tests {
     #[test]
     fn a_mirror_set_routes_to_the_active_server_and_moves_on_when_one_fails() {
         let moved = |switch: Switch| !matches!(switch, Switch::Stuck);
-        let mirrors = MirrorSet::new(
-            vec!["https://a.example.com/game".into(), "https://b.example.com/game".into()],
-            Some(1),
-        );
+        let mirrors =
+            MirrorSet::new(vec!["https://a.example.com/game".into(), "https://b.example.com/game".into()], Some(1));
         assert_eq!(mirrors.route("https://a.example.com/game/x.pak"), "https://b.example.com/game/x.pak");
         assert_eq!(mirrors.route("https://other.example.com/x.pak"), "https://other.example.com/x.pak");
 
@@ -1750,7 +1717,7 @@ mod tests {
             assert_eq!(status(other), None, "{other}");
         }
         assert_eq!(
-            crate::backend::system::fs_util::classify(refused),
+            crate::backend::system::fs_util::classify_text(refused),
             crate::backend::system::fs_util::FailureKind::Other
         );
         assert!(status("HTTP Error: 404 for URL https://cdn/a.pak").is_some());
@@ -1759,13 +1726,11 @@ mod tests {
     #[test]
     fn a_download_whose_bytes_are_all_in_but_still_hashing_shows_as_checking_with_no_speed() {
         let app = App::new();
-        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::new(Mutex::new(Vec::<QueueJob>::new()));
         let log = Arc::clone(&seen);
-        app.subscribe(move |event| {
-            if let Some(job) =
-                event.payload["jobs"].as_array().and_then(|jobs| jobs.iter().find(|j| j["gameId"] == "pgr"))
-            {
-                log.lock().push(job.clone());
+        app.subscribe_typed(move |event| {
+            if let TypedEvent::Queue(jobs) = event {
+                log.lock().extend(jobs.iter().find(|j| j.game_id == "pgr").cloned());
             }
         });
         let latest = || seen.lock().last().cloned().unwrap();
@@ -1777,36 +1742,27 @@ mod tests {
             tracker.add_bytes("a.pak", 600);
             tracker.add_network(600);
             core.report_transfer();
-            assert_eq!(latest()["phase"], core.transfer_phase().as_str(), "bytes are still coming");
+            assert_eq!(latest().phase, core.transfer_phase().as_str(), "bytes are still coming");
 
             tracker.add_bytes("a.pak", 400);
             tracker.read_back(200);
             core.report_transfer();
             let job = latest();
-            assert_eq!((job["speed"].as_f64(), job["networkSpeed"].as_f64()), (Some(0.0), Some(0.0)));
+            assert_eq!((job.speed, job.network_speed), (0.0, 0.0));
             match kind {
-                JobKind::Repair => assert_eq!(job["phase"], "repairing", "a repair stays on its replace stage"),
-                _ => assert_eq!(
-                    (job["phase"].as_str(), job["percent"].as_f64()),
-                    (Some("verifying"), Some(READ_BACK_SHARE / 4.0))
-                ),
+                JobKind::Repair => assert_eq!(job.phase, "repairing", "a repair stays on its replace stage"),
+                _ => assert_eq!((job.phase.as_str(), job.percent), ("verifying", READ_BACK_SHARE / 4.0)),
             }
 
             core.gate.pause();
             core.publish(Phase::Downloading, json!({ "status": status::PAUSED }));
-            assert_eq!(
-                (latest()["phase"].as_str(), latest()["paused"].as_bool()),
-                (Some(job["phase"].as_str().unwrap()), Some(true))
-            );
+            assert_eq!((latest().phase, latest().paused), (job.phase.clone(), true));
             core.gate.resume();
 
             tracker.read_back(600);
             core.report_transfer();
             if kind == JobKind::Install {
-                assert_eq!(
-                    (latest()["phase"].as_str(), latest()["percent"].as_f64()),
-                    (Some("verifying"), Some(READ_BACK_SHARE))
-                );
+                assert_eq!((latest().phase.as_str(), latest().percent), ("verifying", READ_BACK_SHARE));
             }
             core.publish(Phase::Cancelled, json!({ "status": status::CANCELLED }));
         }
@@ -1815,13 +1771,11 @@ mod tests {
     #[test]
     fn patching_shows_its_own_phase_with_no_speed_and_stays_put_while_paused() {
         let app = App::new();
-        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::new(Mutex::new(Vec::<QueueJob>::new()));
         let log = Arc::clone(&seen);
-        app.subscribe(move |event| {
-            if let Some(job) =
-                event.payload["jobs"].as_array().and_then(|jobs| jobs.iter().find(|j| j["gameId"] == "hsr"))
-            {
-                log.lock().push(job.clone());
+        app.subscribe_typed(move |event| {
+            if let TypedEvent::Queue(jobs) = event {
+                log.lock().extend(jobs.iter().find(|j| j.game_id == "hsr").cloned());
             }
         });
         let latest = || seen.lock().last().cloned().unwrap();
@@ -1830,43 +1784,37 @@ mod tests {
         core.tracker.update_validation_progress(100.0);
         core.report_patching();
         let job = latest();
-        assert_eq!((job["phase"].as_str(), job["percent"].as_f64()), (Some("patching"), Some(25.0)));
-        assert_eq!(
-            (job["speed"].as_f64(), job["networkSpeed"].as_f64(), job["etaSecs"].as_f64()),
-            (Some(0.0), Some(0.0), Some(0.0))
-        );
+        assert_eq!((job.phase.as_str(), job.percent), ("patching", 25.0));
+        assert_eq!((job.speed, job.network_speed, job.eta_secs), (0.0, 0.0, 0.0));
 
         core.gate.pause();
         core.send_progress(Phase::Downloading, status::PAUSED, json!({}));
-        assert_eq!((latest()["phase"].as_str(), latest()["paused"].as_bool()), (Some("patching"), Some(true)));
+        assert_eq!((latest().phase.as_str(), latest().paused), ("patching", true));
         core.gate.resume();
         core.send_progress(Update::new(Phase::Downloading).resumed(), &core.transfer_status(), json!({}));
-        assert_eq!((latest()["phase"].as_str(), latest()["paused"].as_bool()), (Some("patching"), Some(false)));
+        assert_eq!((latest().phase.as_str(), latest().paused), ("patching", false));
 
         let done =
             json!({ "percentage": 100, "freedBytes": 4096, "freedFiles": 3, "unknownBytes": 10, "unknownFiles": 1 });
         core.send_progress(Phase::Done, status::COMPLETED, done);
-        let ended = seen.lock().iter().rev().find(|job| job["phase"] == "done").cloned().unwrap();
-        assert_eq!((ended["freedBytes"].as_f64(), ended["freedFiles"].as_f64()), (Some(4096.0), Some(3.0)));
-        assert_eq!((ended["unknownBytes"].as_f64(), ended["unknownFiles"].as_f64()), (Some(10.0), Some(1.0)));
-        assert_eq!(job["freedBytes"].as_f64(), Some(0.0), "a job that is still running has freed nothing yet");
+        let ended = seen.lock().iter().rev().find(|job| job.phase == "done").cloned().unwrap();
+        assert_eq!((ended.freed_bytes, ended.freed_files), (4096.0, 3.0));
+        assert_eq!(job.freed_bytes, 0.0, "a job that is still running has freed nothing yet");
     }
 
     #[test]
     fn the_rounds_of_a_patched_update_report_one_download_stage() {
         let app = App::new();
-        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::new(Mutex::new(Vec::<QueueJob>::new()));
         let log = Arc::clone(&seen);
-        app.subscribe(move |event| {
-            if let Some(job) =
-                event.payload["jobs"].as_array().and_then(|jobs| jobs.iter().find(|j| j["gameId"] == "hsr"))
-            {
-                log.lock().push(job.clone());
+        app.subscribe_typed(move |event| {
+            if let TypedEvent::Queue(jobs) = event {
+                log.lock().extend(jobs.iter().find(|j| j.game_id == "hsr").cloned());
             }
         });
         let latest = || {
             let job = seen.lock().last().cloned().unwrap();
-            (job["phase"].as_str().unwrap().to_string(), job["percent"].as_f64().unwrap())
+            (job.phase, job.percent)
         };
         let at = |phase: &str, percent: f64| (phase.to_string(), percent);
         let core = JobCore::new(app.clone(), JobKind::Install, game_profiles::profile("hsr"));
@@ -1880,7 +1828,7 @@ mod tests {
         core.tracker.add_bytes("p", 500);
         core.report_transfer();
         assert_eq!(latest(), at("downloading", 20.0), "fetched patches are checked inside the download stage");
-        assert_eq!(seen.lock().last().unwrap()["speed"].as_f64(), Some(0.0));
+        assert_eq!(seen.lock().last().unwrap().speed, 0.0);
 
         core.stage_round(Some(60.0));
         core.tracker.begin("patching", 400.0, 2, None);
@@ -1917,9 +1865,7 @@ mod tests {
     #[test]
     fn checksum_failures_classify_as_validation() {
         assert_eq!(
-            crate::backend::system::fs_util::classify(
-                "failed verification after re-download (got a, expected b)"
-            ),
+            crate::backend::system::fs_util::classify_text("failed verification after re-download (got a, expected b)"),
             crate::backend::system::fs_util::FailureKind::Validation
         );
     }
@@ -2003,16 +1949,18 @@ mod tests {
             deltas,
             ..Manifest::default()
         };
-        assert_eq!(estimate(dir.path(), &next(Vec::new())), Some(15));
+        assert_eq!(estimate(dir.path(), None, &next(Vec::new())), Some(15));
         let patch = |base_hash| {
             let patcher = crate::backend::downloads::extract::hpatchz_patcher();
             Delta::single(Patch::whole("u", 3, Hash::None), Base::new("b.bin", 6, base_hash), "b.bin", patcher)
         };
-        assert_eq!(estimate(dir.path(), &next(vec![patch(old)])), Some(8));
-        assert_eq!(estimate(dir.path(), &next(vec![patch(new)])), Some(15), "a patch for other old files counts not");
-        assert_eq!(estimate(&dir.path().join("missing"), &next(Vec::new())), None);
-        assert_eq!(whole_share(dir.path(), &next(Vec::new())), Some(15), "15 of 19 bytes is most of the game");
-        assert_eq!(whole_share(dir.path(), &next(vec![patch(old)])), None, "8 of 19 bytes is not");
-        assert_eq!(whole_share(&dir.path().join("missing"), &next(Vec::new())), Some(19), "no record fetches it all");
+        assert_eq!(estimate(dir.path(), None, &next(vec![patch(old)])), Some(8));
+        let other = estimate(dir.path(), None, &next(vec![patch(new)]));
+        assert_eq!(other, Some(15), "a patch for other old files counts not");
+        assert_eq!(estimate(&dir.path().join("missing"), None, &next(Vec::new())), None);
+        assert_eq!(whole_share(dir.path(), None, &next(Vec::new())), Some(15), "15 of 19 bytes is most of the game");
+        assert_eq!(whole_share(dir.path(), None, &next(vec![patch(old)])), None, "8 of 19 bytes is not");
+        let unrecorded = whole_share(&dir.path().join("missing"), None, &next(Vec::new()));
+        assert_eq!(unrecorded, Some(19), "no record fetches it all");
     }
 }

@@ -1,6 +1,6 @@
 // ------------ Rust Flags ------------
 // The release build's compiler settings: a static vcruntime on Windows' own UCRT, this machine's paths remapped out of
-// the binaries, a trimmed bundled SQLite, and the check that no local user or folder is left in what ships.
+// the binaries, and the check that no local user or folder is left in what ships.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,21 +8,6 @@ use std::process::Command;
 const FLAG_SEPARATOR: char = '\x1f';
 
 const SYSTEM_UCRT_FLAGS: &[&str] = &["-C", "link-arg=/NODEFAULTLIB:libucrt.lib", "-C", "link-arg=/DEFAULTLIB:ucrt.lib"];
-
-const SQLITE_TRIM_FLAGS: &[&str] = &[
-    "-USQLITE_ENABLE_COLUMN_METADATA",
-    "-USQLITE_ENABLE_DBSTAT_VTAB",
-    "-USQLITE_ENABLE_FTS3",
-    "-USQLITE_ENABLE_FTS3_PARENTHESIS",
-    "-USQLITE_ENABLE_FTS5",
-    "-USQLITE_ENABLE_JSON1",
-    "-USQLITE_ENABLE_LOAD_EXTENSION",
-    "-USQLITE_ENABLE_RTREE",
-    "-USQLITE_ENABLE_STAT4",
-    "-USQLITE_SOUNDEX",
-    "-DSQLITE_OMIT_JSON",
-    "-DSQLITE_OMIT_LOAD_EXTENSION",
-];
 
 // Returns cargo's home folder, CARGO_HOME when set, else .cargo in the user's home.
 pub fn cargo_home() -> PathBuf {
@@ -54,13 +39,12 @@ fn encoded_rustflags(encoded: Option<&str>, plain: Option<&str>, remap: Vec<Stri
     flags.join(&FLAG_SEPARATOR.to_string())
 }
 
-// Gives a cargo command the release compiler flags and the trimmed SQLite build.
+// Gives a cargo command the release compiler flags.
 pub fn apply(cmd: &mut Command, root: &Path) {
     let encoded = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
     let plain = std::env::var("RUSTFLAGS").ok();
     let remap = remap_flags(&crate::home_dir(), &cargo_home(), root);
     cmd.env("CARGO_ENCODED_RUSTFLAGS", encoded_rustflags(encoded.as_deref(), plain.as_deref(), remap));
-    cmd.env("LIBSQLITE3_FLAGS", SQLITE_TRIM_FLAGS.join(" "));
     cmd.env_remove("RUSTFLAGS");
 }
 
@@ -129,7 +113,8 @@ mod tests {
 
     #[test]
     fn release_flags_come_first_then_the_remaps_then_what_was_inherited() {
-        let remap = remap_flags(Path::new(r"C:\Users\me"), Path::new(r"C:\Users\me\.cargo"), Path::new(r"D:\src\peebify"));
+        let remap =
+            remap_flags(Path::new(r"C:\Users\me"), Path::new(r"C:\Users\me\.cargo"), Path::new(r"D:\src\peebify"));
         let flags = encoded_rustflags(None, Some("  -C debuginfo=0   -Dwarnings "), remap);
         assert_eq!(
             split(&flags),
@@ -169,20 +154,21 @@ mod tests {
     }
 
     #[test]
-    fn the_sqlite_trim_drops_fts_json_rtree_and_extension_loading() {
-        let flags = SQLITE_TRIM_FLAGS.join(" ");
-        for wanted in ["-USQLITE_ENABLE_FTS5", "-DSQLITE_OMIT_JSON", "-USQLITE_ENABLE_RTREE", "-DSQLITE_OMIT_LOAD_EXTENSION"] {
-            assert!(flags.contains(wanted), "{wanted}");
-        }
-    }
-
-    #[test]
     fn needles_cover_both_slashes_and_the_user_folder() {
         let needles =
             local_path_needles(Path::new(r"C:\Users\me"), Path::new(r"C:\Users\me\src"), Path::new("C:"), Some("me"));
         assert_eq!(
             needles,
-            [r"C:\Users\me", "C:/Users/me", r"C:\Users\me\src", "C:/Users/me/src", r"\Users\me", "/Users/me", r"\Documents and Settings\me", "/Documents and Settings/me"]
+            [
+                r"C:\Users\me",
+                "C:/Users/me",
+                r"C:\Users\me\src",
+                "C:/Users/me/src",
+                r"\Users\me",
+                "/Users/me",
+                r"\Documents and Settings\me",
+                "/Documents and Settings/me"
+            ]
         );
     }
 

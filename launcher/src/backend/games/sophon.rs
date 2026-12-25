@@ -6,21 +6,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY};
+use winreg::enums::{KEY_READ, KEY_SET_VALUE, REG_BINARY};
 use winreg::{RegKey, RegValue};
 
 use crate::backend::downloads::engine::JobKind;
 use crate::backend::downloads::install::{merge_parts, Preview};
 use crate::backend::downloads::manifest::{
-    Base, Before, Chunk, Cx, Delta, Entry, Hash, Leftovers, Manifest, OfficialLauncher, Patch, Policy, Publisher,
-    Source, Store, MAX_CHUNK_BYTES,
+    json_u64, md5_from_hex, Base, Before, Chunk, Cx, Delta, Entry, Hash, Leftovers, Manifest, OfficialLauncher, Patch,
+    Policy, Publisher, Source, Store, MAX_CHUNK_BYTES,
 };
-use crate::backend::downloads::validator::{self, Record, Triage};
+use crate::backend::downloads::validator::{Record, Triage};
 use crate::backend::downloads::{engine, extract};
-use crate::backend::library::game_profiles;
+use crate::backend::library::game_profiles::{self, Endpoint, GameProfile, Install, InstallMode};
 use crate::backend::library::launch::local_game_version_at;
 use crate::backend::system::fs_util::safe_join;
 use crate::backend::system::host::{self, App};
@@ -38,8 +38,7 @@ const DX_SETUP: &str = "DXSETUP";
 const CONTROL_MAX_RETRIES: u32 = 3;
 const CONTROL_RETRY_BASE_MS: u64 = 1000;
 
-static BRANCHES_CACHE: http::TtlCache<Value> =
-    http::TtlCache::new(std::time::Duration::from_secs(120), 3);
+static BRANCHES_CACHE: http::TtlCache<Value> = http::TtlCache::new(std::time::Duration::from_secs(120), 3);
 
 // ------------ Manifest Parsing ------------
 // Sophon manifests are protobuf. This is a tiny hand-written reader for them, so we do
@@ -67,9 +66,7 @@ impl<'a> Reader<'a> {
         loop {
             let b = *self.buf.get(self.pos).ok_or("protobuf: truncated varint")?;
             self.pos += 1;
-            out |= u64::from(b & 0x7f)
-                .checked_shl(shift)
-                .ok_or("protobuf: varint too long")?;
+            out |= u64::from(b & 0x7f).checked_shl(shift).ok_or("protobuf: varint too long")?;
             if b & 0x80 == 0 {
                 return Ok(out);
             }
@@ -104,13 +101,21 @@ impl<'a> Reader<'a> {
             0 => {
                 self.varint()?;
             }
-            1 => self.pos = self.pos.saturating_add(8),
+            1 => self.fixed(8)?,
             2 => {
                 self.slice()?;
             }
-            5 => self.pos = self.pos.saturating_add(4),
+            5 => self.fixed(4)?,
             other => return Err(format!("protobuf: unsupported wire type {other}")),
         }
+        Ok(())
+    }
+
+    // Steps over a fixed-width field, failing when the buffer ends inside it.
+    fn fixed(&mut self, width: usize) -> Result<(), String> {
+        let end =
+            self.pos.checked_add(width).filter(|e| *e <= self.buf.len()).ok_or("protobuf: truncated fixed field")?;
+        self.pos = end;
         Ok(())
     }
 }
@@ -139,9 +144,7 @@ fn parse_chunk(buf: &[u8]) -> Result<Chunk, String> {
         let key = r.varint()?;
         match (key >> 3, key & 7) {
             (1, 2) => c.name = r.string()?.into(),
-            (2, 2) => {
-                let _ = hex::decode_to_slice(r.string()?.trim(), &mut c.md5);
-            }
+            (2, 2) => c.md5 = md5_from_hex(&r.string()?).ok_or("chunk md5 is not 32 hex characters")?,
             (3, 0) => c.offset = r.varint()?,
             (4, 0) => c.compressed_size = r.varint()?,
             (5, 0) => c.size = r.varint()?,
@@ -169,18 +172,23 @@ fn parse_asset(buf: &[u8]) -> Result<Asset, String> {
     Ok(a)
 }
 
-// Reads every asset out of a Sophon manifest.
-pub fn parse_manifest(buf: &[u8]) -> Result<Vec<Asset>, String> {
+// Reads every item out of a Sophon list, such as a manifest or a patch list, skipping fields it does not know.
+fn parse_list<T>(buf: &[u8], item: fn(&[u8]) -> Result<T, String>) -> Result<Vec<T>, String> {
     let mut r = Reader::new(buf);
-    let mut assets = Vec::new();
+    let mut items = Vec::new();
     while !r.eof() {
         let key = r.varint()?;
         match (key >> 3, key & 7) {
-            (1, 2) => assets.push(parse_asset(r.slice()?)?),
+            (1, 2) => items.push(item(r.slice()?)?),
             (_, w) => r.skip(w)?,
         }
     }
-    Ok(assets)
+    Ok(items)
+}
+
+// Reads every asset out of a Sophon manifest.
+pub fn parse_manifest(buf: &[u8]) -> Result<Vec<Asset>, String> {
+    parse_list(buf, parse_asset)
 }
 
 // Checks an asset's chunks are within the size limit and cover the file end to end.
@@ -202,10 +210,7 @@ pub fn validate_asset(asset: &Asset) -> Result<(), String> {
         expected += c.size;
     }
     if expected != asset.size {
-        return Err(format!(
-            "{}: chunks cover {expected} bytes but the file is {}",
-            asset.name, asset.size
-        ));
+        return Err(format!("{}: chunks cover {expected} bytes but the file is {}", asset.name, asset.size));
     }
     Ok(())
 }
@@ -218,13 +223,9 @@ pub fn validate_asset(asset: &Asset) -> Result<(), String> {
 fn decode_capped(bytes: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut out = Vec::new();
-    zstd::stream::read::Decoder::new(bytes)?
-        .take(limit + 1)
-        .read_to_end(&mut out)?;
+    zstd::stream::read::Decoder::new(bytes)?.take(limit + 1).read_to_end(&mut out)?;
     if out.len() as u64 > limit {
-        return Err(std::io::Error::other(format!(
-            "it unpacks to more than {limit} bytes"
-        )));
+        return Err(std::io::Error::other(format!("it unpacks to more than {limit} bytes")));
     }
     Ok(out)
 }
@@ -233,24 +234,16 @@ fn decode_capped(bytes: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
 fn decode_manifest(category: &Category, bytes: &[u8]) -> Result<Vec<Asset>, String> {
     let decoded;
     let raw = if category.manifest_compressed {
-        decoded = decode_capped(bytes, MAX_MANIFEST_BYTES).map_err(|e| {
-            format!(
-                "sophon: manifest {} is not valid zstd: {e}",
-                category.manifest_id
-            )
-        })?;
+        decoded = decode_capped(bytes, MAX_MANIFEST_BYTES)
+            .map_err(|e| format!("sophon: manifest {} is not valid zstd: {e}", category.manifest_id))?;
         &decoded[..]
     } else {
         bytes
     };
-    let assets = parse_manifest(raw)?;
+    let assets =
+        parse_manifest(raw).map_err(|e| format!("sophon: manifest {} is malformed: {e}", category.manifest_id))?;
     for asset in &assets {
-        validate_asset(asset).map_err(|e| {
-            format!(
-                "sophon: manifest {} is malformed: {e}",
-                category.manifest_id
-            )
-        })?;
+        validate_asset(asset).map_err(|e| format!("sophon: manifest {} is malformed: {e}", category.manifest_id))?;
     }
     if assets.iter().all(Asset::is_dir) {
         return Err(format!("sophon: manifest {} lists no files", category.manifest_id));
@@ -261,12 +254,9 @@ fn decode_manifest(category: &Category, bytes: &[u8]) -> Result<Vec<Asset>, Stri
 
 // Logs how many empty assets the manifest has of each kind.
 fn log_empty_assets(manifest_id: &str, assets: &[Asset]) {
-    let mut histogram: std::collections::BTreeMap<(i32, bool), usize> =
-        std::collections::BTreeMap::new();
+    let mut histogram: std::collections::BTreeMap<(i32, bool), usize> = std::collections::BTreeMap::new();
     for asset in assets.iter().filter(|a| a.chunks.is_empty() && a.size == 0) {
-        *histogram
-            .entry((asset.asset_type, asset.md5.is_empty()))
-            .or_default() += 1;
+        *histogram.entry((asset.asset_type, asset.md5.is_empty())).or_default() += 1;
     }
     if histogram.is_empty() {
         return;
@@ -278,10 +268,7 @@ fn log_empty_assets(manifest_id: &str, assets: &[Asset]) {
             format!("type {kind} md5 {md5}: {count}")
         })
         .collect();
-    log::info!(
-        "sophon: manifest {manifest_id} zero size assets by kind ({})",
-        summary.join(", ")
-    );
+    log::info!("sophon: manifest {manifest_id} zero size assets by kind ({})", summary.join(", "));
 }
 
 // Decodes a manifest from the disk cache, else downloads, decodes and caches it.
@@ -337,13 +324,9 @@ pub async fn fetch_manifest(category: &Category) -> Result<Vec<Asset>, String> {
 
 // Fetches several categories' file lists at once, eight at a time, in order.
 pub async fn fetch_manifests(categories: &[&Category]) -> Result<Vec<Vec<Asset>>, String> {
-    use futures::stream::{self, StreamExt, TryStreamExt};
+    use futures_util::stream::{self, StreamExt, TryStreamExt};
     let owned: Vec<Category> = categories.iter().map(|c| (*c).clone()).collect();
-    stream::iter(owned)
-        .map(|c| async move { fetch_manifest(&c).await })
-        .buffered(8)
-        .try_collect()
-        .await
+    stream::iter(owned).map(|c| async move { fetch_manifest(&c).await }).buffered(8).try_collect().await
 }
 
 // ------------ Installed State ------------
@@ -352,9 +335,7 @@ pub async fn fetch_manifests(categories: &[&Category]) -> Result<Vec<Vec<Asset>>
 // Returns the version from the install record, else from HoYoPlay's config.ini.
 fn installed_version(install_dir: &Path) -> Option<String> {
     Record::version_at(install_dir).or_else(|| {
-        std::fs::read_to_string(install_dir.join("config.ini"))
-            .ok()
-            .and_then(|text| hoyoplay_game_version(&text))
+        std::fs::read_to_string(install_dir.join("config.ini")).ok().and_then(|text| hoyoplay_game_version(&text))
     })
 }
 
@@ -366,9 +347,9 @@ fn hoyoplay_game_version(ini: &str) -> Option<String> {
         .map(|(_, _, value)| value.to_string())
 }
 
-// Returns the latest build tag from the branch, fetching the build when the branch has none.
-pub(super) async fn latest_tag(profile: &Value) -> Result<String, String> {
-    let auth = cached_branch_auth_for_profile(profile).await?;
+// Returns the latest build tag, reading the branch list fresh when asked and the build when the branch has none.
+pub(super) async fn latest_tag(profile: &GameProfile, fresh: bool) -> Result<String, String> {
+    let auth = branch_auth_for_profile(profile, !fresh).await?;
     if !auth.tag.is_empty() {
         return Ok(auth.tag);
     }
@@ -406,10 +387,7 @@ pub async fn detect_voice_language(
     build: &Build,
     languages: &[&str],
 ) -> Result<Option<String>, String> {
-    let categories: Vec<&Category> = languages
-        .iter()
-        .filter_map(|lang| build.category(lang))
-        .collect();
+    let categories: Vec<&Category> = languages.iter().filter_map(|lang| build.category(lang)).collect();
     if categories.is_empty() {
         return Ok(None);
     }
@@ -453,17 +431,10 @@ pub fn set_manifest_cache_dir(dir: PathBuf) {
 
 // Returns the cache path for a manifest id, or None for an unsafe id or no cache folder.
 fn manifest_cache_path(manifest_id: &str) -> Option<PathBuf> {
-    if manifest_id.is_empty()
-        || !manifest_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    if manifest_id.is_empty() || !manifest_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return None;
     }
-    MANIFEST_CACHE_DIR
-        .lock()
-        .as_ref()
-        .map(|d| d.join(manifest_id))
+    MANIFEST_CACHE_DIR.lock().as_ref().map(|d| d.join(manifest_id))
 }
 
 // Deletes cached manifests older than the given age.
@@ -492,23 +463,18 @@ pub fn sweep_manifest_cache(max_age: std::time::Duration) {
 // ------------ Applied Voice Packs ------------
 // The get-applied-voice-packs command: which voice languages an installed Hoyoverse game has.
 
-// Returns the voice languages the install record holds, or null when unknown.
-pub(in crate::backend) async fn get_applied_voice_packs(
-    app: &App,
-    args: &[Value],
-) -> Result<Value, String> {
-    let profile = match crate::backend::known_profile_or_error(app, crate::backend::arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
-    if crate::backend::library::game_profiles::install_mode(profile) != Some("sophon") {
-        return Ok(crate::backend::ok_with(json!({ "languages": Value::Null })));
+// Returns the voice languages the install record holds, or none when unknown.
+pub(crate) async fn get_applied_voice_packs(app: &App, game_id: &str) -> Result<Option<Vec<String>>, String> {
+    let profile = crate::backend::known_profile_or_error(app, Some(game_id))
+        .map_err(|refusal| crate::backend::refusal_text(&refusal))?;
+    if InstallMode::of(profile) != InstallMode::Sophon {
+        return Ok(None);
     }
     let key = format!("games.{}.gamePath", crate::backend::library::game_profiles::profile_id(profile));
     let game_path = crate::backend::backend(app).config.get(key.as_str());
     let game_path = game_path.as_str().unwrap_or("").to_string();
     if game_path.is_empty() {
-        return Ok(crate::backend::ok_with(json!({ "languages": Value::Null })));
+        return Ok(None);
     }
     let languages = host::spawn_blocking(move || {
         let record = Record::load(Path::new(&game_path));
@@ -516,7 +482,7 @@ pub(in crate::backend) async fn get_applied_voice_packs(
     })
     .await
     .unwrap_or(None);
-    Ok(crate::backend::ok_with(json!({ "languages": languages })))
+    Ok(languages)
 }
 
 // ------------ Install Preview ------------
@@ -535,7 +501,7 @@ async fn cached_build(auth: &BranchAuth) -> Result<Build, String> {
 }
 
 // Returns the download and install size per category of the current build.
-pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
+pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
     let auth = cached_branch_auth_for_profile(profile).await?;
     let build = cached_build(&auth).await?;
     let audio_language = game_profiles::audio_language(game_profiles::profile_id(profile));
@@ -543,21 +509,13 @@ pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
 
     let entries: Vec<(String, String, u64, u64)> = categories
         .iter()
-        .map(|c| {
-            (
-                c.matching_field.clone(),
-                category_label(&c.matching_field),
-                c.total_bytes,
-                c.file_count,
-            )
-        })
+        .map(|c| (c.matching_field.clone(), category_label(&c.matching_field), c.total_bytes, c.file_count))
         .collect();
 
     Ok(Preview {
         version: build.tag.clone(),
         download_bytes: categories.iter().map(|c| c.compressed_bytes).sum(),
         install_bytes: categories.iter().map(|c| c.total_bytes).sum(),
-        file_count: categories.iter().map(|c| c.file_count).sum(),
         approximate: false,
         parts: merge_parts(&entries),
     })
@@ -569,24 +527,31 @@ pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
 pub(in crate::backend) struct Sophon;
 
 impl Publisher for Sophon {
-    // Builds the manifest for the chosen or installed voice pack, with patches for an update.
+    // Builds the manifest for the chosen or installed voice pack, with patches for an update, from a recent build.
     fn manifest<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Manifest, String>> {
         Box::pin(async move {
-            let auth = fetch_branch_auth_for_profile(cx.profile).await?;
-            let build = fetch_build(&auth).await?;
+            let auth = cached_branch_auth_for_profile(cx.profile).await?;
+            let build = cached_build(&auth).await?;
             let audio_language = match cx.purpose {
-                JobKind::Install => game_profiles::resolve_audio_language(cx.app, cx.profile, cx.dir, Some(&build)).await,
-                JobKind::Repair | JobKind::Cleanup => installed_audio_language(cx.app, cx.profile, cx.dir, &build).await,
+                JobKind::Install => {
+                    game_profiles::resolve_audio_language(cx.app, cx.profile, cx.dir, Some(&build)).await
+                }
+                JobKind::Repair | JobKind::Cleanup => {
+                    installed_audio_language(cx, &build).await
+                }
             };
             let categories = selected_categories(&build, &audio_language)?;
             if categories.is_empty() {
-                return Err(format!("{}: sophon build has no usable categories.", game_profiles::display_name(cx.profile)));
+                return Err(format!(
+                    "{}: sophon build has no usable categories.",
+                    game_profiles::display_name(cx.profile)
+                ));
             }
             let assets = fetch_manifests(&categories).await?;
             let (deltas, unpatched) = match cx.purpose {
                 JobKind::Install => {
                     let installed = Publisher::installed_version(self, cx.dir);
-                    let recorded = validator::recorded(cx.dir).await.groups;
+                    let recorded = cx.install_record().await.groups.clone();
                     let older = installed.as_deref().is_some_and(|tag| !tag.is_empty() && tag != build.tag);
                     let unpatched = older && patch_source(&auth, installed.as_deref(), &build.tag).is_none();
                     let deltas =
@@ -602,7 +567,11 @@ impl Publisher for Sophon {
     // Returns the files of the installed build, failing when the build cannot be fetched by its tag.
     fn previous_files<'a>(&'a self, cx: &'a Cx<'a>, before: &'a Before) -> BoxFuture<'a, Result<Vec<Entry>, String>> {
         Box::pin(async move {
-            let tag = before.version.as_deref().filter(|v| !v.is_empty()).ok_or("sophon: the installed version is unknown")?;
+            let tag = before
+                .version
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .ok_or("sophon: the installed version is unknown")?;
             let auth = cached_branch_auth_for_profile(cx.profile).await?;
             let build = fetch_build_at(&auth, Some(tag)).await?;
             if build.tag != tag {
@@ -622,32 +591,35 @@ impl Publisher for Sophon {
                 return Ok(None);
             };
             let build = cached_build(&auth).await?;
-            let audio_language = installed_audio_language(cx.app, cx.profile, cx.dir, &build).await;
+            let audio_language = installed_audio_language(cx, &build).await;
             let categories = selected_categories(&build, &audio_language)?;
             if categories.is_empty() {
                 return Ok(None);
             }
             let assets = fetch_manifests(&categories).await?;
             let installed = Publisher::installed_version(self, cx.dir);
-            let recorded = validator::recorded(cx.dir).await.groups;
-            let deltas =
-                update_deltas(&auth, &build.tag, installed.as_deref(), &recorded, &categories, &assets).await;
+            let recorded = cx.install_record().await.groups.clone();
+            let deltas = update_deltas(&auth, &build.tag, installed.as_deref(), &recorded, &categories, &assets).await;
             Ok(Some(Manifest { deltas, ..manifest_of(build.tag.clone(), &categories, assets) }))
         })
     }
 
     // Trusts the files the install record vouches for.
-    fn triage(&self, dir: &Path, files: &[Entry]) -> Triage {
-        Triage { trusted: Record::load(dir).vouches(dir, files), ..Triage::default() }
+    fn triage(&self, record: &Record, dir: &Path, files: &[Entry]) -> Triage {
+        Triage { trusted: record.vouches(dir, files), ..Triage::default() }
     }
 
     // Returns the latest build tag.
-    fn latest<'a>(&'a self, profile: &'a Value, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async move { Ok(json!({ "version": latest_tag(profile).await? })) })
+    fn latest<'a>(&'a self, profile: &'a GameProfile, fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { Ok(json!({ "version": latest_tag(profile, fresh).await? })) })
     }
 
-    // Sizes the Arknights download and install for the preview.
-    fn preview<'a>(&'a self, profile: &'a Value, _quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+    // Sizes the game's download and install for the preview.
+    fn preview<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        _quality: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Preview, String>> {
         Box::pin(preview(profile))
     }
 
@@ -658,17 +630,12 @@ impl Publisher for Sophon {
 
     // Wants the latest build, checks checksums, and keeps records and nested files.
     fn policy(&self, _dir: &Path) -> Policy {
-        Policy { latest: true, checksums: true, records: true, nested: true, ..Policy::default() }
+        Policy { latest: true, checksums: true, records: true, nested: true }
     }
 
     // Raises the frame-rate option in the game's registry settings where its profile names one.
-    fn set_frame_rate(&self, profile: &Value, _root: &Path) -> Result<(), String> {
+    fn set_frame_rate(&self, profile: &GameProfile, _root: &Path) -> Result<(), String> {
         set_frame_rate(profile)
-    }
-
-    // Writes the window size and mode into the game's registry settings where its profile names them.
-    fn set_display(&self, profile: &Value, size: Option<(u32, u32)>, windowed: bool) -> Result<(), String> {
-        set_display(profile, size, windowed)
     }
 
     // Names HoYoPlay, which updates the games it knows wherever they are while it runs, even from the tray.
@@ -677,7 +644,12 @@ impl Publisher for Sophon {
     }
 
     // Names the DirectX setup folder some installs ship, which the games' integrity checks flag as tampering.
-    fn leftovers<'a>(&'a self, _cx: &'a Cx<'a>, _manifest: &'a Manifest, _before: &'a Before) -> BoxFuture<'a, Leftovers> {
+    fn leftovers<'a>(
+        &'a self,
+        _cx: &'a Cx<'a>,
+        _manifest: &'a Manifest,
+        _before: &'a Before,
+    ) -> BoxFuture<'a, Leftovers> {
         Box::pin(async { Leftovers { dirs: vec![DX_SETUP.into()], ..Leftovers::default() } })
     }
 }
@@ -731,17 +703,13 @@ fn installed_language(selected: String, groups: &[String]) -> String {
     if recorded.is_empty() || recorded.contains(&selected) {
         return selected;
     }
-    recorded
-        .into_iter()
-        .find(|lang| game_profiles::VOICE_LANGUAGES.contains(&lang.as_str()))
-        .unwrap_or(selected)
+    recorded.into_iter().find(|lang| game_profiles::VOICE_LANGUAGES.contains(&lang.as_str())).unwrap_or(selected)
 }
 
 // Returns the voice language the install holds, which repair and clean-up check.
-async fn installed_audio_language(app: &App, profile: &Value, game_path: &Path, build: &Build) -> String {
-    let dir = game_path.to_path_buf();
-    let groups = host::spawn_blocking(move || Record::load(&dir).groups).await.unwrap_or_default();
-    let selected = game_profiles::resolve_audio_language(app, profile, game_path, Some(build)).await;
+async fn installed_audio_language(cx: &Cx<'_>, build: &Build) -> String {
+    let (profile, groups) = (cx.profile, cx.install_record().await.groups.clone());
+    let selected = game_profiles::resolve_audio_language(cx.app, profile, cx.dir, Some(build)).await;
     let installed = installed_language(selected.clone(), &groups);
     if installed != selected {
         log::info!(
@@ -781,9 +749,7 @@ pub struct Build {
 impl Build {
     // Returns the category with the given matching field, or None.
     pub fn category(&self, matching_field: &str) -> Option<&Category> {
-        self.categories
-            .iter()
-            .find(|c| c.matching_field == matching_field)
+        self.categories.iter().find(|c| c.matching_field == matching_field)
     }
 }
 
@@ -809,7 +775,9 @@ pub fn install_categories<'a>(build: &'a Build, audio_language: &str) -> Vec<&'a
 
 // Returns the categories to install, failing when a needed one has no readable file list.
 pub fn selected_categories<'a>(build: &'a Build, audio_language: &str) -> Result<Vec<&'a Category>, String> {
-    let selected = |field: &str| field.is_empty() || field == audio_language || !(is_language_field(field) || field.starts_with("mini-"));
+    let selected = |field: &str| {
+        field.is_empty() || field == audio_language || !(is_language_field(field) || field.starts_with("mini-"))
+    };
     match build.unusable.iter().find(|field| selected(field)) {
         Some(field) => Err(format!(
             "sophon: build {} lists the {} but its file list cannot be read, so nothing is installed from a partial list.",
@@ -837,26 +805,13 @@ fn join_url(prefix: &str, name: &str, suffix: &str) -> String {
     format!("{prefix}/{name}{suffix}")
 }
 
-// Reads a number or numeric string as an integer, or zero.
-fn num(v: &Value) -> u64 {
-    crate::backend::downloads::manifest::json_u64(Some(v)).unwrap_or(0)
-}
-
 // Reads a getBuild reply into its tag and categories, noting the ones without a usable download.
 pub fn parse_build(body: &Value) -> Result<Build, String> {
     let data = body.get("data").ok_or_else(|| {
-        format!(
-            "sophon getBuild failed: {}",
-            body.get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("no data")
-        )
+        format!("sophon getBuild failed: {}", body.get("message").and_then(|v| v.as_str()).unwrap_or("no data"))
     })?;
 
-    let listed = data
-        .get("manifests")
-        .and_then(|v| v.as_array())
-        .ok_or("sophon getBuild returned no manifests")?;
+    let listed = data.get("manifests").and_then(|v| v.as_array()).ok_or("sophon getBuild returned no manifests")?;
     let read = |m: &Value| {
         let manifest = m.get("manifest")?;
         let id = manifest.get("id")?.as_str()?.to_string();
@@ -872,20 +827,11 @@ pub fn parse_build(body: &Value) -> Result<Build, String> {
             ),
             manifest_id: id,
             chunk_prefix: cd.get("url_prefix")?.as_str()?.to_string(),
-            chunk_compressed: cd.get("compression").map(num).unwrap_or(0) != 0,
-            manifest_compressed: md.get("compression").map(num).unwrap_or(0) != 0,
-            total_bytes: stats
-                .and_then(|s| s.get("uncompressed_size"))
-                .map(num)
-                .unwrap_or(0),
-            compressed_bytes: stats
-                .and_then(|s| s.get("compressed_size"))
-                .map(num)
-                .unwrap_or(0),
-            file_count: stats
-                .and_then(|s| s.get("file_count"))
-                .map(num)
-                .unwrap_or(0),
+            chunk_compressed: json_u64(cd.get("compression")).unwrap_or(0) != 0,
+            manifest_compressed: json_u64(md.get("compression")).unwrap_or(0) != 0,
+            total_bytes: json_u64(stats.and_then(|s| s.get("uncompressed_size"))).unwrap_or(0),
+            compressed_bytes: json_u64(stats.and_then(|s| s.get("compressed_size"))).unwrap_or(0),
+            file_count: json_u64(stats.and_then(|s| s.get("file_count"))).unwrap_or(0),
         })
     };
     let (mut categories, mut unusable) = (Vec::new(), Vec::new());
@@ -894,7 +840,10 @@ pub fn parse_build(body: &Value) -> Result<Build, String> {
             Some(category) => categories.push(category),
             None => {
                 let field = m.get("matching_field").and_then(Value::as_str).unwrap_or_default().to_string();
-                log::warn!("sophon getBuild lists a manifest it gives no usable download for ({}).", if field.is_empty() { "unnamed" } else { &field });
+                log::warn!(
+                    "sophon getBuild lists a manifest it gives no usable download for ({}).",
+                    if field.is_empty() { "unnamed" } else { &field }
+                );
                 unusable.push(field);
             }
         }
@@ -904,15 +853,7 @@ pub fn parse_build(body: &Value) -> Result<Build, String> {
         return Err("sophon getBuild returned no usable manifests".into());
     }
 
-    Ok(Build {
-        tag: data
-            .get("tag")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        categories,
-        unusable,
-    })
+    Ok(Build { tag: data.get("tag").and_then(|v| v.as_str()).unwrap_or_default().to_string(), categories, unusable })
 }
 
 pub const BRANCH_MAIN: &str = "main";
@@ -932,19 +873,15 @@ pub struct BranchAuth {
 }
 
 // Finds the game's branch entry by game id, else by biz while only one game has that biz, as HI3's regions share one.
-fn find_branch_entry<'a>(
-    body: &'a Value,
-    biz: &str,
-    game_id: Option<&str>,
-) -> Result<Option<&'a Value>, String> {
+fn find_branch_entry<'a>(body: &'a Value, biz: &str, game_id: Option<&str>) -> Result<Option<&'a Value>, String> {
     let branches = body
         .get("data")
         .and_then(|d| d.get("game_branches"))
         .and_then(|v| v.as_array())
         .ok_or("sophon getGameBranches returned no branches")?;
 
-    let by_id = game_id
-        .and_then(|id| branches.iter().find(|b| b.pointer("/game/id").and_then(Value::as_str) == Some(id)));
+    let by_id =
+        game_id.and_then(|id| branches.iter().find(|b| b.pointer("/game/id").and_then(Value::as_str) == Some(id)));
     let mut by_biz = branches.iter().filter(|b| b.pointer("/game/biz").and_then(Value::as_str) == Some(biz));
     Ok(by_id.or_else(|| match (by_biz.next(), by_biz.next(), game_id) {
         (Some(only), None, _) => Some(only),
@@ -954,30 +891,17 @@ fn find_branch_entry<'a>(
 }
 
 // Reads the package id, password, tag, branch name and diff tags of one branch.
-pub fn parse_branch(
-    body: &Value,
-    biz: &str,
-    game_id: Option<&str>,
-    key: &str,
-) -> Result<BranchAuth, String> {
+pub fn parse_branch(body: &Value, biz: &str, game_id: Option<&str>, key: &str) -> Result<BranchAuth, String> {
     let entry = find_branch_entry(body, biz, game_id)?
         .and_then(|b| b.get(key))
         .filter(|v| v.is_object())
         .ok_or_else(|| format!("sophon: no {key} branch for biz {biz}"))?;
 
-    let field = |k: &str| {
-        entry
-            .get(k)
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
+    let field = |k: &str| entry.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
 
     Ok(BranchAuth {
-        package_id: field("package_id")
-            .ok_or_else(|| format!("sophon: {key} branch for {biz} has no package_id"))?,
-        password: field("password")
-            .ok_or_else(|| format!("sophon: {key} branch for {biz} has no password"))?,
+        package_id: field("package_id").ok_or_else(|| format!("sophon: {key} branch for {biz} has no package_id"))?,
+        password: field("password").ok_or_else(|| format!("sophon: {key} branch for {biz} has no password"))?,
         tag: field("tag").unwrap_or_default(),
         branch: field("branch")
             .or_else(|| (key == BRANCH_MAIN).then(|| BRANCH_MAIN.to_string()))
@@ -1006,27 +930,18 @@ fn pre_download_log_key(body: &Value, biz: &str, game_id: Option<&str>) -> Optio
     let entry = pre_download_entry(body, biz, game_id)?;
     Some(match parse_branch(body, biz, game_id, BRANCH_PRE_DOWNLOAD) {
         Ok(auth) => {
-            let tag = if auth.tag.is_empty() {
-                "an untagged build".to_string()
-            } else {
-                auth.tag
-            };
+            let tag = if auth.tag.is_empty() { "an untagged build".to_string() } else { auth.tag };
             (
                 format!("{biz}:{}:{tag}", auth.branch),
                 format!("sophon: {biz} pre-download is open for {tag} on branch {}", auth.branch),
             )
         }
         Err(e) => {
-            let fields: Vec<&str> = entry
-                .as_object()
-                .map(|o| o.keys().map(String::as_str).collect())
-                .unwrap_or_default();
+            let fields: Vec<&str> =
+                entry.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
             (
                 format!("{biz}:unreadable"),
-                format!(
-                    "sophon: {biz} pre-download entry could not be read ({e}); fields: {}",
-                    fields.join(", ")
-                ),
+                format!("sophon: {biz} pre-download entry could not be read ({e}); fields: {}", fields.join(", ")),
             )
         }
     })
@@ -1047,31 +962,35 @@ fn note_pre_download(body: &Value, biz: &str, game_id: Option<&str>) {
 }
 
 // Returns a HoYoPlay setting of the profile's region: the region's own value, then the global default.
-fn hoyoplay(profile: &Value, key: &str, fallback: &str) -> Option<String> {
-    let family = game_profiles::profile_str(profile, "overrideFamily");
+fn hoyoplay(profile: &GameProfile, field: Endpoint, fallback: &str) -> Option<String> {
+    let family = match profile.install {
+        Install::Sophon(hoyo) => hoyo.override_family.unwrap_or(""),
+        _ => "",
+    };
     let global = family.is_empty() || family == HOYOPLAY;
-    game_profiles::endpoint(profile, key).or_else(|| global.then(|| fallback.to_string()))
+    game_profiles::endpoint(profile, field).or_else(|| global.then(|| fallback.to_string()))
 }
 
 // Returns a HoYoPlay setting the profile's region needs, or an error naming the one not known yet.
-fn required(profile: &Value, key: &str, fallback: &str) -> Result<String, String> {
-    hoyoplay(profile, key, fallback)
-        .ok_or_else(|| format!("{} is missing its {key} setting.", game_profiles::display_name(profile)))
+fn required(profile: &GameProfile, field: Endpoint, fallback: &str) -> Result<String, String> {
+    hoyoplay(profile, field, fallback)
+        .ok_or_else(|| format!("{} is missing its {} setting.", game_profiles::display_name(profile), field.key()))
 }
 
 // Builds a HoYoPlay API URL of the profile's region with its launcher id, language and extra parameters.
 pub(in crate::backend) fn build_url(
-    profile: &Value,
+    profile: &GameProfile,
     endpoint: &str,
     params: &[(&str, &str)],
 ) -> Result<String, String> {
-    let api = required(profile, "hypApiUrl", HYP_API_URL)?;
+    let api = required(profile, Endpoint::HypApiUrl, HYP_API_URL)?;
     let mut url = url::Url::parse(&format!("{}/{endpoint}", api.trim_end_matches('/')))
         .map_err(|e| format!("sophon: the HoYoPlay address {api} is not valid: {e}"))?;
     {
         let mut query = url.query_pairs_mut();
-        query.append_pair("launcher_id", &required(profile, "hypLauncherId", HYP_LAUNCHER_ID)?);
-        query.append_pair("language", &hoyoplay(profile, "hypLanguage", HYP_LANG).unwrap_or_else(|| HYP_LANG.into()));
+        query.append_pair("launcher_id", &required(profile, Endpoint::HypLauncherId, HYP_LAUNCHER_ID)?);
+        let language = hoyoplay(profile, Endpoint::HypLanguage, HYP_LANG).unwrap_or_else(|| HYP_LANG.into());
+        query.append_pair("language", &language);
         for (k, v) in params {
             query.append_pair(k, v);
         }
@@ -1080,41 +999,37 @@ pub(in crate::backend) fn build_url(
 }
 
 // Fetches the game branches of the profile's region with retries, reusing a two-minute cached copy when allowed.
-async fn fetch_branches(profile: &Value, allow_cached: bool) -> Result<Value, String> {
+async fn fetch_branches(profile: &GameProfile, allow_cached: bool) -> Result<Value, String> {
     let url = build_url(profile, "getGameBranches", &[])?;
     if allow_cached {
         if let Some(body) = BRANCHES_CACHE.get(&url) {
             return Ok(body);
         }
     }
-    let body = http::with_retry(
-        || http::get_json(&url),
-        CONTROL_MAX_RETRIES,
-        CONTROL_RETRY_BASE_MS,
-        "sophon getGameBranches",
-    )
-    .await?;
+    let body =
+        http::with_retry(|| http::get_json(&url), CONTROL_MAX_RETRIES, CONTROL_RETRY_BASE_MS, "sophon getGameBranches")
+            .await?;
     BRANCHES_CACHE.set(&url, body.clone());
     Ok(body)
 }
 
 // Returns the profile's HoYoPlay biz and game id.
-fn biz_of(profile: &Value) -> Result<(String, Option<String>), String> {
-    let biz = game_profiles::endpoint(profile, "hoyoBiz").ok_or("no hoyoBiz for sophon profile")?;
-    Ok((biz, game_profiles::endpoint(profile, "hoyoGameId")))
+fn biz_of(profile: &GameProfile) -> Result<(String, Option<String>), String> {
+    let biz = game_profiles::endpoint(profile, Endpoint::HoyoBiz).ok_or("no hoyoBiz for sophon profile")?;
+    Ok((biz, game_profiles::endpoint(profile, Endpoint::HoyoGameId)))
 }
 
 // Fills in the build and patch addresses of the profile's region, left empty when the region has none yet.
-fn with_downloads(profile: &Value, auth: BranchAuth) -> BranchAuth {
+fn with_downloads(profile: &GameProfile, auth: BranchAuth) -> BranchAuth {
     BranchAuth {
-        build_url: hoyoplay(profile, "buildUrl", BUILD_URL).unwrap_or_default(),
-        patch_url: hoyoplay(profile, "patchBuildUrl", PATCH_BUILD_URL).unwrap_or_default(),
+        build_url: hoyoplay(profile, Endpoint::BuildUrl, BUILD_URL).unwrap_or_default(),
+        patch_url: hoyoplay(profile, Endpoint::PatchBuildUrl, PATCH_BUILD_URL).unwrap_or_default(),
         ..auth
     }
 }
 
 // Returns the main branch credentials for the profile's game, noting any open pre-download.
-async fn branch_auth_for_profile(profile: &Value, allow_cached: bool) -> Result<BranchAuth, String> {
+async fn branch_auth_for_profile(profile: &GameProfile, allow_cached: bool) -> Result<BranchAuth, String> {
     let (biz, game_id) = biz_of(profile)?;
     let body = fetch_branches(profile, allow_cached).await?;
     note_pre_download(&body, &biz, game_id.as_deref());
@@ -1130,19 +1045,14 @@ fn open_pre_download(body: &Value, biz: &str, game_id: Option<&str>) -> Result<O
 }
 
 // Returns the pre-download branch credentials for the profile's game, or nothing when none is open.
-async fn pre_download_auth_for_profile(profile: &Value) -> Result<Option<BranchAuth>, String> {
+async fn pre_download_auth_for_profile(profile: &GameProfile) -> Result<Option<BranchAuth>, String> {
     let (biz, game_id) = biz_of(profile)?;
     let open = open_pre_download(&fetch_branches(profile, true).await?, &biz, game_id.as_deref())?;
     Ok(open.map(|auth| with_downloads(profile, auth)))
 }
 
-// Returns the main branch credentials from a fresh branch list.
-pub async fn fetch_branch_auth_for_profile(profile: &Value) -> Result<BranchAuth, String> {
-    branch_auth_for_profile(profile, false).await
-}
-
 // Returns the main branch credentials, reusing a recent branch list.
-pub async fn cached_branch_auth_for_profile(profile: &Value) -> Result<BranchAuth, String> {
+pub async fn cached_branch_auth_for_profile(profile: &GameProfile) -> Result<BranchAuth, String> {
     branch_auth_for_profile(profile, true).await
 }
 
@@ -1173,76 +1083,43 @@ async fn fetch_build_at(auth: &BranchAuth, tag: Option<&str>) -> Result<Build, S
         return Err("sophon: this region's build address is not known yet".into());
     }
     let url = build_query(&auth.build_url, auth, tag)?;
-    let body = http::with_retry(
-        || http::get_json(&url),
-        CONTROL_MAX_RETRIES,
-        CONTROL_RETRY_BASE_MS,
-        "sophon getBuild",
-    )
-    .await?;
+    let body = http::with_retry(|| http::get_json(&url), CONTROL_MAX_RETRIES, CONTROL_RETRY_BASE_MS, "sophon getBuild")
+        .await?;
     parse_build(&body)
 }
 
 const MAX_MANIFEST_BYTES: u64 = 1 << 30;
 
 // ------------ HoYoverse Local Settings ------------
-// What the HoYoverse games keep on this PC: the frame-rate and window settings in the game's registry key, which each
-// profile names under unitySettings.
+// What the HoYoverse games keep on this PC: the frame-rate setting in the game's registry key, which each profile
+// names under unitySettings.
 
-const WIDTH_VALUE: &str = "Screenmanager Resolution Width_h182942802";
-const HEIGHT_VALUE: &str = "Screenmanager Resolution Height_h2627697771";
-const IS_FULLSCREEN_VALUE: &str = "Screenmanager Is Fullscreen mode_h3981298716";
-const FULLSCREEN_MODE_VALUE: &str = "Screenmanager Fullscreen mode_h3630240806";
 const GRAPHICS_MODEL_VALUE: &str = "GraphicsSettings_Model_h2986158309";
 
 // ------------ Registry Settings ------------
-// Unity keeps the window size and mode as plain numbers; Star Rail keeps its graphics choices as JSON text.
+// Star Rail keeps its graphics choices as JSON text.
 
-// Opens the game's settings key for reading and writing, or tells why it cannot.
-fn settings_key(profile: &Value) -> Result<RegKey, String> {
-    let path = unity_settings(profile, "registry").ok_or("This game has no known settings key.")?;
-    RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(path, KEY_READ | KEY_SET_VALUE).map_err(|_| {
+// Opens the game's settings key in the desktop user's registry for reading and writing, or tells why it cannot.
+fn settings_key(profile: &GameProfile) -> Result<RegKey, String> {
+    let path = profile.unity_settings.map(|unity| unity.registry).ok_or("This game has no known settings key.")?;
+    let user = crate::backend::system::platform::user_registry();
+    user.and_then(|user| user.open_subkey_with_flags(path, KEY_READ | KEY_SET_VALUE)).map_err(|_| {
         format!("{} has no saved settings yet. Start it once first.", game_profiles::display_name(profile))
     })
 }
 
-// Returns one field of the profile's unitySettings, or nothing when it is not set.
-fn unity_settings<'a>(profile: &'a Value, field: &str) -> Option<&'a str> {
-    profile.get("unitySettings")?.get(field)?.as_str()
-}
-
-// Writes the window size and windowed mode the game reads on its next start.
-fn set_display(profile: &Value, size: Option<(u32, u32)>, windowed: bool) -> Result<(), String> {
-    let Some(screen) = unity_settings(profile, "screen") else {
-        return Ok(());
-    };
-    let key = settings_key(profile)?;
-    let failed = |e: std::io::Error| format!("Could not save the window settings ({e}).");
-    if let Some((width, height)) = size {
-        key.set_value(WIDTH_VALUE, &width).map_err(failed)?;
-        key.set_value(HEIGHT_VALUE, &height).map_err(failed)?;
-    }
-    if windowed {
-        match screen {
-            "isFullscreen" => key.set_value(IS_FULLSCREEN_VALUE, &0u32).map_err(failed)?,
-            "fullscreenMode" => key.set_value(FULLSCREEN_MODE_VALUE, &3u32).map_err(failed)?,
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 // Raises the frame-rate field of the game's graphics settings to the profile's rate, keeping every other field.
-fn set_frame_rate(profile: &Value) -> Result<(), String> {
+fn set_frame_rate(profile: &GameProfile) -> Result<(), String> {
     let (Some("graphicsModel"), Some(fps)) =
-        (unity_settings(profile, "fps"), game_profiles::frame_rate_setting(profile))
+        (profile.unity_settings.and_then(|unity| unity.fps), game_profiles::frame_rate_setting(profile))
     else {
         return Ok(());
     };
     let key = settings_key(profile)?;
     let name = game_profiles::display_name(profile);
     let unknown = || format!("{name}'s graphics settings are in a format Peebify doesn't know.");
-    let raw = key.get_raw_value(GRAPHICS_MODEL_VALUE).map_err(|_| format!("{name} has no saved graphics settings yet."))?;
+    let raw =
+        key.get_raw_value(GRAPHICS_MODEL_VALUE).map_err(|_| format!("{name} has no saved graphics settings yet."))?;
     if raw.vtype != REG_BINARY {
         return Err(unknown());
     }
@@ -1301,7 +1178,7 @@ struct DiffFile {
 
 impl DiffFile {
     // Returns this file's patch from the given source version, or nothing when it has none.
-    fn from_tag(&self, tag: &str) -> Option<&DiffChunk> {
+    fn find_tag(&self, tag: &str) -> Option<&DiffChunk> {
         self.chunks.iter().find(|(from, _)| from == tag).map(|(_, chunk)| chunk)
     }
 }
@@ -1358,28 +1235,14 @@ fn parse_diff_file(buf: &[u8]) -> Result<DiffFile, String> {
     Ok(f)
 }
 
-// Reads a whole patch list into its files, skipping fields it does not know.
-fn parse_diff(buf: &[u8]) -> Result<Vec<DiffFile>, String> {
-    let mut r = Reader::new(buf);
-    let mut files = Vec::new();
-    while !r.eof() {
-        let key = r.varint()?;
-        match (key >> 3, key & 7) {
-            (1, 2) => files.push(parse_diff_file(r.slice()?)?),
-            (_, w) => r.skip(w)?,
-        }
-    }
-    Ok(files)
-}
-
 // Turns a downloaded patch list into its files, unpacking zstd first when it is compressed.
 fn decode_diff(manifest_id: &str, compressed: bool, bytes: &[u8]) -> Result<Vec<DiffFile>, String> {
     if !compressed {
-        return parse_diff(bytes);
+        return parse_list(bytes, parse_diff_file);
     }
     let raw = decode_capped(bytes, MAX_MANIFEST_BYTES)
         .map_err(|e| format!("sophon: patch list {manifest_id} is not valid zstd: {e}"))?;
-    parse_diff(&raw)
+    parse_list(&raw, parse_diff_file)
 }
 
 // ------------ Patch Builds ------------
@@ -1405,10 +1268,7 @@ struct PatchBuild {
 // Reads a getPatchBuild answer into its target build and per-category patch lists.
 fn parse_patch_build(body: &Value) -> Result<PatchBuild, String> {
     let data = body.get("data").filter(|d| d.is_object()).ok_or_else(|| {
-        format!(
-            "sophon getPatchBuild failed: {}",
-            body.get("message").and_then(|v| v.as_str()).unwrap_or("no data")
-        )
+        format!("sophon getPatchBuild failed: {}", body.get("message").and_then(|v| v.as_str()).unwrap_or("no data"))
     })?;
     let text = |v: Option<&Value>| v.and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let categories = data
@@ -1424,7 +1284,7 @@ fn parse_patch_build(body: &Value) -> Result<PatchBuild, String> {
                         matching_field: m.get("matching_field")?.as_str()?.to_string(),
                         manifest_url: join_url(md.get("url_prefix")?.as_str()?, &id, &text(md.get("url_suffix"))),
                         manifest_id: id,
-                        manifest_compressed: md.get("compression").map(num).unwrap_or(0) != 0,
+                        manifest_compressed: json_u64(md.get("compression")).unwrap_or(0) != 0,
                         diff_prefix: dd.get("url_prefix")?.as_str()?.to_string(),
                         diff_suffix: text(dd.get("url_suffix")),
                         from: m
@@ -1442,12 +1302,7 @@ fn parse_patch_build(body: &Value) -> Result<PatchBuild, String> {
 
 // Posts an empty request to getPatchBuild and returns its JSON, failing on anything but 200.
 async fn post_json(url: &str) -> Result<Value, String> {
-    let response = http::client()
-        .post(url)
-        .body("")
-        .send()
-        .await
-        .map_err(|e| format!("Request error: {e}"))?;
+    let response = http::client().post(url).body("").send().await.map_err(|e| format!("Request error: {e}"))?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(format!("HTTP {status} from getPatchBuild"));
@@ -1462,7 +1317,8 @@ async fn fetch_patch_build(auth: &BranchAuth) -> Result<PatchBuild, String> {
         return Err("sophon: this region's patch address is not known yet".into());
     }
     let url = build_query(&auth.patch_url, auth, None)?;
-    let body = http::with_retry(|| post_json(&url), CONTROL_MAX_RETRIES, CONTROL_RETRY_BASE_MS, "sophon getPatchBuild").await?;
+    let body = http::with_retry(|| post_json(&url), CONTROL_MAX_RETRIES, CONTROL_RETRY_BASE_MS, "sophon getPatchBuild")
+        .await?;
     parse_patch_build(&body)
 }
 
@@ -1504,12 +1360,11 @@ fn patched_categories(
 
 // Builds the deltas for one category, keeping only files whose patch and old file check out.
 fn deltas_from(assets: &[Asset], files: &[DiffFile], from: &str, category: &PatchCategory) -> Vec<Delta> {
-    let by_name: HashMap<&str, &Asset> =
-        assets.iter().filter(|a| !a.is_dir()).map(|a| (a.name.as_str(), a)).collect();
+    let by_name: HashMap<&str, &Asset> = assets.iter().filter(|a| !a.is_dir()).map(|a| (a.name.as_str(), a)).collect();
     files
         .iter()
         .filter_map(|file| {
-            let chunk = file.from_tag(from)?;
+            let chunk = file.find_tag(from)?;
             if chunk.original_filename.is_empty() || chunk.patch_name.is_empty() || chunk.patch_length == 0 {
                 return None;
             }
@@ -1549,7 +1404,7 @@ async fn update_deltas(
     categories: &[&Category],
     assets: &[Vec<Asset>],
 ) -> Vec<Delta> {
-    use futures::stream::{self, StreamExt};
+    use futures_util::stream::{self, StreamExt};
 
     let Some(from) = patch_source(auth, installed, target) else {
         if let Some(tag) = installed.filter(|tag| *tag != target) {
@@ -1581,8 +1436,13 @@ async fn update_deltas(
     let mut deltas = Vec::new();
     for (i, category, list) in lists {
         match list {
-            Ok(files) => deltas.extend(deltas_from(assets.get(i).map_or(&[][..], Vec::as_slice), &files, from, &category)),
-            Err(e) => log::warn!("sophon: the {} patch list is unreadable, downloading its files instead: {e}", category.matching_field),
+            Ok(files) => {
+                deltas.extend(deltas_from(assets.get(i).map_or(&[][..], Vec::as_slice), &files, from, &category))
+            }
+            Err(e) => log::warn!(
+                "sophon: the {} patch list is unreadable, downloading its files instead: {e}",
+                category.matching_field
+            ),
         }
     }
     let bytes: u64 = deltas.iter().map(|d| d.patch.size).sum();
@@ -1615,7 +1475,7 @@ mod sophon_tests {
     use crate::backend::system::fs_util::{md5_hex, TempDir};
 
     use super::{
-        decode_diff, deltas_from, open_pre_download, parse_branch, parse_build, parse_diff, parse_patch_build,
+        decode_diff, deltas_from, open_pre_download, parse_branch, parse_build, parse_diff_file, parse_patch_build,
         patch_source, patched_categories, pre_download_log_key, DiffChunk, DiffFile, PatchBuild, PatchCategory,
         BRANCH_MAIN, BRANCH_PRE_DOWNLOAD, PATCH_BUILD_URL, *,
     };
@@ -1785,6 +1645,23 @@ mod sophon_tests {
         assert_eq!(&*chunk.name, "a");
         assert_eq!(chunk.offset, 0);
         assert_eq!(chunk.size, 7);
+    }
+
+    #[test]
+    fn a_chunk_md5_that_does_not_decode_rejects_the_manifest() {
+        let mut bad = vec![0x0a, 1, b'a', 0x12, 4];
+        bad.extend_from_slice(b"zzzz");
+        assert!(parse_chunk(&bad).unwrap_err().contains("md5"));
+        let mut good = vec![0x0a, 1, b'a', 0x12, 32];
+        good.extend_from_slice(md5_hex(b"a").as_bytes());
+        assert_eq!(hex::encode(parse_chunk(&good).unwrap().md5), md5_hex(b"a"));
+    }
+
+    #[test]
+    fn a_fixed_field_cut_short_is_refused() {
+        assert!(parse_chunk(&[0x31, 1, 2, 3]).unwrap_err().contains("truncated"));
+        assert!(parse_chunk(&[0x35, 1, 2, 3]).unwrap_err().contains("truncated"));
+        assert!(parse_chunk(&[0x35, 1, 2, 3, 4, 0x28, 7]).is_ok_and(|c| c.size == 7));
     }
 
     #[test]
@@ -2068,12 +1945,12 @@ mod sophon_tests {
             DiffFile { name: "untouched.dat".to_string(), size: 7, md5: md5_hex(b"x"), chunks: Vec::new() },
         ];
         let raw = encode_diff(&files);
-        assert_eq!(parse_diff(&raw).unwrap(), files);
+        assert_eq!(parse_list(&raw, parse_diff_file).unwrap(), files);
         let packed = zstd::encode_all(&raw[..], 3).unwrap();
         assert_eq!(decode_diff("m", true, &packed).unwrap(), files);
         assert_eq!(decode_diff("m", false, &raw).unwrap(), files);
         assert!(decode_diff("m", true, b"not zstd").is_err());
-        assert!(parse_diff(&raw[..raw.len() - 3]).is_err());
+        assert!(parse_list(&raw[..raw.len() - 3], parse_diff_file).is_err());
     }
 
     fn patch_category(field: &str, from: &[&str]) -> PatchCategory {
@@ -2210,24 +2087,25 @@ mod sophon_tests {
 
     #[test]
     fn a_region_reads_its_own_hoyoplay_and_never_falls_back_to_the_global_one() {
-        use crate::backend::library::game_profiles::profile;
+        use crate::backend::library::game_profiles::{profile, HoyoPlay};
         let global = profile("genshin");
-        let launcher = super::hoyoplay(global, "hypLauncherId", "VYTpXlbWo8");
+        let launcher = super::hoyoplay(global, Endpoint::HypLauncherId, "VYTpXlbWo8");
         assert_eq!(launcher.as_deref(), Some("VYTpXlbWo8"));
         let china = profile("genshin-cn");
         assert_eq!(
-            super::hoyoplay(china, "hypApiUrl", "https://global.example").as_deref(),
+            super::hoyoplay(china, Endpoint::HypApiUrl, "https://global.example").as_deref(),
             Some("https://hyp-api.mihoyo.com/hyp/hyp-connect/api")
         );
-        assert_eq!(super::hoyoplay(china, "hypLauncherId", "VYTpXlbWo8").as_deref(), Some("jGHBHlcOq1"));
-        let build = super::hoyoplay(china, "buildUrl", BUILD_URL).unwrap();
+        assert_eq!(super::hoyoplay(china, Endpoint::HypLauncherId, "VYTpXlbWo8").as_deref(), Some("jGHBHlcOq1"));
+        let build = super::hoyoplay(china, Endpoint::BuildUrl, BUILD_URL).unwrap();
         assert_eq!(build, "https://downloader-api.mihoyo.com/downloader/sophon_chunk/api/getBuild");
-        let unfilled = serde_json::json!({ "id": "test-cn", "overrideFamily": "hoyoplay-cn" });
-        assert_eq!(super::hoyoplay(&unfilled, "hypLauncherId", "VYTpXlbWo8"), None);
-        assert_eq!(super::hoyoplay(&unfilled, "buildUrl", BUILD_URL), None);
+        let china_only = HoyoPlay { override_family: Some("hoyoplay-cn"), ..HoyoPlay::GLOBAL };
+        let unfilled = GameProfile { id: "test-cn", install: Install::Sophon(china_only), ..GameProfile::BLANK };
+        assert_eq!(super::hoyoplay(&unfilled, Endpoint::HypLauncherId, "VYTpXlbWo8"), None);
+        assert_eq!(super::hoyoplay(&unfilled, Endpoint::BuildUrl, BUILD_URL), None);
         let sea = profile("hi3-sea");
-        assert_eq!(super::hoyoplay(sea, "buildUrl", BUILD_URL).as_deref(), Some(BUILD_URL));
-        assert_eq!(super::hoyoplay(sea, "hypLauncherId", "VYTpXlbWo8").as_deref(), Some("VYTpXlbWo8"));
+        assert_eq!(super::hoyoplay(sea, Endpoint::BuildUrl, BUILD_URL).as_deref(), Some(BUILD_URL));
+        assert_eq!(super::hoyoplay(sea, Endpoint::HypLauncherId, "VYTpXlbWo8").as_deref(), Some("VYTpXlbWo8"));
     }
 
     #[test]

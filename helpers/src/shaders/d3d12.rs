@@ -277,8 +277,8 @@ mod state_objects {
         }
     }
 }
-pub use state_objects::{state, Export, HitGroup, StateObject, Subobject};
 use state_objects::NO_TEXT;
+pub use state_objects::{state, Export, HitGroup, StateObject, Subobject};
 
 pub const NONE: Key = [0; 20];
 
@@ -829,10 +829,7 @@ pub fn stage_unit(stage: u8, shader: &Key, root_signature: &Key) -> Key {
 impl GraphicsPso {
     // Returns the root signature and shader keys the graphics pipeline uses, leaving out empty ones.
     pub fn keys(&self) -> Vec<Key> {
-        std::iter::once(self.root_signature)
-            .chain(self.shaders)
-            .filter(|k| *k != NONE)
-            .collect()
+        std::iter::once(self.root_signature).chain(self.shaders).filter(|k| *k != NONE).collect()
     }
 
     // Returns one driver cache unit per non-empty stage of the graphics pipeline.
@@ -940,10 +937,7 @@ impl GraphicsPso {
 impl ComputePso {
     // Returns the root signature and shader keys the compute pipeline uses, leaving out empty ones.
     pub fn keys(&self) -> Vec<Key> {
-        [self.root_signature, self.shader]
-            .into_iter()
-            .filter(|k| *k != NONE)
-            .collect()
+        [self.root_signature, self.shader].into_iter().filter(|k| *k != NONE).collect()
     }
 
     // Returns the compute pipeline's single driver cache unit, or none without a shader.
@@ -967,12 +961,7 @@ impl ComputePso {
     // Reads a compute pipeline record, or none when it is cut or has bytes left over.
     pub fn decode(bytes: &[u8]) -> Option<ComputePso> {
         let mut r = Reader(bytes);
-        let pso = ComputePso {
-            root_signature: r.key()?,
-            shader: r.key()?,
-            node_mask: r.u32()?,
-            flags: r.u32()?,
-        };
+        let pso = ComputePso { root_signature: r.key()?, shader: r.key()?, node_mask: r.u32()?, flags: r.u32()? };
         r.0.is_empty().then_some(pso)
     }
 }
@@ -987,8 +976,24 @@ pub fn sample_graphics() -> GraphicsPso {
         rasterizer: [8; RASTERIZER_BYTES],
         depth_stencil: [9; DEPTH_STENCIL_BYTES],
         input: vec![
-            InputElement { name: "POSITION".into(), semantic_index: 0, format: 6, slot: 0, offset: 0, class: 0, step: 0 },
-            InputElement { name: "TEXCOORD".into(), semantic_index: 1, format: 16, slot: 1, offset: 12, class: 1, step: 1 },
+            InputElement {
+                name: "POSITION".into(),
+                semantic_index: 0,
+                format: 6,
+                slot: 0,
+                offset: 0,
+                class: 0,
+                step: 0,
+            },
+            InputElement {
+                name: "TEXCOORD".into(),
+                semantic_index: 1,
+                format: 16,
+                slot: 1,
+                offset: 12,
+                class: 1,
+                step: 1,
+            },
         ],
         ib_strip_cut: 0,
         topology: 3,
@@ -1120,52 +1125,162 @@ mod layout_check {
                 $(assert_eq!(offset_of!($real, $a), offset_of!($mine, $b), stringify!($b));)+
             };
         }
-        same!(D3D12_GRAPHICS_PIPELINE_STATE_DESC, raw::GraphicsDesc,
-            pRootSignature = root_signature, VS = vs, PS = ps, DS = ds, HS = hs, GS = gs,
-            StreamOutput = stream_output, BlendState = blend, SampleMask = sample_mask,
-            RasterizerState = rasterizer, DepthStencilState = depth_stencil, InputLayout = input_layout,
-            IBStripCutValue = ib_strip_cut, PrimitiveTopologyType = topology, NumRenderTargets = num_render_targets,
-            RTVFormats = rtv_formats, DSVFormat = dsv_format, SampleDesc = sample_count, NodeMask = node_mask,
-            CachedPSO = cached, Flags = flags);
-        same!(D3D12_COMPUTE_PIPELINE_STATE_DESC, raw::ComputeDesc,
-            pRootSignature = root_signature, CS = cs, NodeMask = node_mask, CachedPSO = cached, Flags = flags);
-        same!(D3D12_PIPELINE_STATE_STREAM_DESC, raw::StreamDesc,
-            SizeInBytes = size, pPipelineStateSubobjectStream = stream);
-        same!(D3D12_INPUT_ELEMENT_DESC, raw::InputElementDesc,
-            SemanticName = name, SemanticIndex = semantic_index, Format = format, InputSlot = slot,
-            AlignedByteOffset = offset, InputSlotClass = class, InstanceDataStepRate = step);
+        same!(
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+            raw::GraphicsDesc,
+            pRootSignature = root_signature,
+            VS = vs,
+            PS = ps,
+            DS = ds,
+            HS = hs,
+            GS = gs,
+            StreamOutput = stream_output,
+            BlendState = blend,
+            SampleMask = sample_mask,
+            RasterizerState = rasterizer,
+            DepthStencilState = depth_stencil,
+            InputLayout = input_layout,
+            IBStripCutValue = ib_strip_cut,
+            PrimitiveTopologyType = topology,
+            NumRenderTargets = num_render_targets,
+            RTVFormats = rtv_formats,
+            DSVFormat = dsv_format,
+            SampleDesc = sample_count,
+            NodeMask = node_mask,
+            CachedPSO = cached,
+            Flags = flags
+        );
+        same!(
+            D3D12_COMPUTE_PIPELINE_STATE_DESC,
+            raw::ComputeDesc,
+            pRootSignature = root_signature,
+            CS = cs,
+            NodeMask = node_mask,
+            CachedPSO = cached,
+            Flags = flags
+        );
+        same!(
+            D3D12_PIPELINE_STATE_STREAM_DESC,
+            raw::StreamDesc,
+            SizeInBytes = size,
+            pPipelineStateSubobjectStream = stream
+        );
+        same!(
+            D3D12_INPUT_ELEMENT_DESC,
+            raw::InputElementDesc,
+            SemanticName = name,
+            SemanticIndex = semantic_index,
+            Format = format,
+            InputSlot = slot,
+            AlignedByteOffset = offset,
+            InputSlotClass = class,
+            InstanceDataStepRate = step
+        );
         same!(D3D12_INPUT_LAYOUT_DESC, raw::InputLayout, pInputElementDescs = elements, NumElements = count);
         same!(D3D12_SHADER_BYTECODE, raw::Bytecode, pShaderBytecode = data, BytecodeLength = length);
         same!(D3D12_STREAM_OUTPUT_DESC, raw::StreamOutput, NumEntries = num_entries, RasterizedStream = rasterized);
-        assert_eq!(offset_of!(D3D12_GRAPHICS_PIPELINE_STATE_DESC, SampleDesc) + 4, offset_of!(raw::GraphicsDesc, sample_quality));
-        same!(D3D12_STATE_OBJECT_DESC, raw::StateObjectDesc, Type = kind, NumSubobjects = count, pSubobjects = subobjects);
+        assert_eq!(
+            offset_of!(D3D12_GRAPHICS_PIPELINE_STATE_DESC, SampleDesc) + 4,
+            offset_of!(raw::GraphicsDesc, sample_quality)
+        );
+        same!(
+            D3D12_STATE_OBJECT_DESC,
+            raw::StateObjectDesc,
+            Type = kind,
+            NumSubobjects = count,
+            pSubobjects = subobjects
+        );
         same!(D3D12_STATE_SUBOBJECT, raw::StateSubobject, Type = kind, pDesc = desc);
         same!(D3D12_EXPORT_DESC, raw::ExportDesc, Name = name, ExportToRename = rename, Flags = flags);
         same!(D3D12_DXIL_LIBRARY_DESC, raw::LibraryDesc, DXILLibrary = library, NumExports = count, pExports = exports);
-        same!(D3D12_EXISTING_COLLECTION_DESC, raw::CollectionDesc,
-            pExistingCollection = collection, NumExports = count, pExports = exports);
-        same!(D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION, raw::AssociationDesc,
-            pSubobjectToAssociate = subobject, NumExports = count, pExports = exports);
-        same!(D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION, raw::DxilAssociationDesc,
-            SubobjectToAssociate = subobject, NumExports = count, pExports = exports);
-        same!(D3D12_HIT_GROUP_DESC, raw::HitGroupDesc, Type = kind, HitGroupExport = export,
-            AnyHitShaderImport = any_hit, ClosestHitShaderImport = closest_hit, IntersectionShaderImport = intersection);
+        same!(
+            D3D12_EXISTING_COLLECTION_DESC,
+            raw::CollectionDesc,
+            pExistingCollection = collection,
+            NumExports = count,
+            pExports = exports
+        );
+        same!(
+            D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION,
+            raw::AssociationDesc,
+            pSubobjectToAssociate = subobject,
+            NumExports = count,
+            pExports = exports
+        );
+        same!(
+            D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION,
+            raw::DxilAssociationDesc,
+            SubobjectToAssociate = subobject,
+            NumExports = count,
+            pExports = exports
+        );
+        same!(
+            D3D12_HIT_GROUP_DESC,
+            raw::HitGroupDesc,
+            Type = kind,
+            HitGroupExport = export,
+            AnyHitShaderImport = any_hit,
+            ClosestHitShaderImport = closest_hit,
+            IntersectionShaderImport = intersection
+        );
         assert_eq!(size_of::<D3D12_STATE_SUBOBJECT>(), size_of::<raw::StateSubobject>());
         assert_eq!(size_of::<D3D12_EXPORT_DESC>(), size_of::<raw::ExportDesc>());
-        same!(D3D12_HEAP_PROPERTIES, raw::HeapProperties, Type = kind, CPUPageProperty = cpu_page,
-            MemoryPoolPreference = memory_pool, CreationNodeMask = creation_nodes, VisibleNodeMask = visible_nodes);
-        same!(D3D12_RESOURCE_DESC, raw::ResourceDesc, Dimension = dimension, Alignment = alignment, Width = width,
-            Height = height, DepthOrArraySize = depth_or_array_size, MipLevels = mip_levels, Format = format,
-            SampleDesc = sample_count, Layout = layout, Flags = flags);
-        same!(D3D12_RESOURCE_DESC1, raw::ResourceDesc1, Dimension = dimension, Alignment = alignment, Width = width,
-            Height = height, DepthOrArraySize = depth_or_array_size, MipLevels = mip_levels, Format = format,
-            SampleDesc = sample_count, Layout = layout, Flags = flags, SamplerFeedbackMipRegion = feedback_mip_region);
+        same!(
+            D3D12_HEAP_PROPERTIES,
+            raw::HeapProperties,
+            Type = kind,
+            CPUPageProperty = cpu_page,
+            MemoryPoolPreference = memory_pool,
+            CreationNodeMask = creation_nodes,
+            VisibleNodeMask = visible_nodes
+        );
+        same!(
+            D3D12_RESOURCE_DESC,
+            raw::ResourceDesc,
+            Dimension = dimension,
+            Alignment = alignment,
+            Width = width,
+            Height = height,
+            DepthOrArraySize = depth_or_array_size,
+            MipLevels = mip_levels,
+            Format = format,
+            SampleDesc = sample_count,
+            Layout = layout,
+            Flags = flags
+        );
+        same!(
+            D3D12_RESOURCE_DESC1,
+            raw::ResourceDesc1,
+            Dimension = dimension,
+            Alignment = alignment,
+            Width = width,
+            Height = height,
+            DepthOrArraySize = depth_or_array_size,
+            MipLevels = mip_levels,
+            Format = format,
+            SampleDesc = sample_count,
+            Layout = layout,
+            Flags = flags,
+            SamplerFeedbackMipRegion = feedback_mip_region
+        );
         assert_eq!(offset_of!(D3D12_RESOURCE_DESC, SampleDesc) + 4, offset_of!(raw::ResourceDesc, sample_quality));
         same!(D3D12_RESOURCE_ALLOCATION_INFO, raw::AllocationInfo, SizeInBytes = size, Alignment = alignment);
-        same!(D3D12_HEAP_DESC, raw::HeapDesc, SizeInBytes = size, Properties = properties, Alignment = alignment,
-            Flags = flags);
-        same!(D3D12_COMMAND_QUEUE_DESC, raw::QueueDesc, Type = kind, Priority = priority, Flags = flags,
-            NodeMask = node_mask);
+        same!(
+            D3D12_HEAP_DESC,
+            raw::HeapDesc,
+            SizeInBytes = size,
+            Properties = properties,
+            Alignment = alignment,
+            Flags = flags
+        );
+        same!(
+            D3D12_COMMAND_QUEUE_DESC,
+            raw::QueueDesc,
+            Type = kind,
+            Priority = priority,
+            Flags = flags,
+            NodeMask = node_mask
+        );
         for (real, mine) in [
             (size_of::<D3D12_HEAP_PROPERTIES>(), size_of::<raw::HeapProperties>()),
             (size_of::<D3D12_RESOURCE_DESC>(), size_of::<raw::ResourceDesc>()),

@@ -30,13 +30,21 @@ const REPLY_BUDGET: Duration = Duration::from_millis(1500);
 const SCAN_BUDGET: Duration = Duration::from_millis(2500);
 const SCAN_TTL: Duration = Duration::from_secs(20);
 
-static SCAN_CACHE: TtlCache<Vec<Value>> = TtlCache::new(SCAN_TTL, 1);
+static SCAN_CACHE: TtlCache<Vec<DiscordClient>> = TtlCache::new(SCAN_TTL, 1);
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(90);
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
 const OP_CLOSE: u32 = 2;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiscordClient {
+    pub id: String,
+    pub name: String,
+    pub tag: String,
+    pub avatar: String,
+}
 
 struct Client {
     pipe: File,
@@ -66,11 +74,7 @@ fn lock() -> MutexGuard<'static, Option<Client>> {
 // Returns a fresh nonce that is unique within this launcher process.
 fn nonce() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "peebify-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    )
+    format!("peebify-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
 // Writes one framed message with its opcode and length header to the Discord pipe.
@@ -137,19 +141,13 @@ fn read_frame(pipe: &mut File, deadline: Instant) -> Result<Value, String> {
 
 // Returns the Discord user's avatar link, or the default avatar Discord picks when they have none.
 fn avatar_url(user: &Value, user_id: &str) -> String {
-    let hash = user
-        .get("avatar")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let hash = user.get("avatar").and_then(Value::as_str).unwrap_or_default();
     if !hash.is_empty() {
         let ext = if hash.starts_with("a_") { "gif" } else { "png" };
         return format!("https://cdn.discordapp.com/avatars/{user_id}/{hash}.{ext}?size=128");
     }
-    let legacy = user
-        .get("discriminator")
-        .and_then(Value::as_str)
-        .and_then(|d| d.parse::<u64>().ok())
-        .filter(|d| *d > 0);
+    let legacy =
+        user.get("discriminator").and_then(Value::as_str).and_then(|d| d.parse::<u64>().ok()).filter(|d| *d > 0);
     let index = match legacy {
         Some(d) => d % 5,
         None => user_id.parse::<u64>().map(|id| (id >> 22) % 6).unwrap_or(0),
@@ -160,32 +158,17 @@ fn avatar_url(user: &Value, user_id: &str) -> String {
 // Opens one Discord pipe, does the handshake and returns the client with the signed in user's details.
 fn open_client(index: u32, deadline: Instant) -> Result<Client, String> {
     let path = format!(r"\\?\pipe\discord-ipc-{index}");
-    let mut pipe = OpenOptions::new()
-        .access_mode(PIPE_READ_WRITE)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
+    let mut pipe = OpenOptions::new().access_mode(PIPE_READ_WRITE).open(&path).map_err(|e| e.to_string())?;
 
-    write_frame(
-        &mut pipe,
-        OP_HANDSHAKE,
-        &json!({ "v": 1, "client_id": APP_ID }),
-    )?;
+    write_frame(&mut pipe, OP_HANDSHAKE, &json!({ "v": 1, "client_id": APP_ID }))?;
     let reply = read_frame(&mut pipe, deadline)?;
     if reply.get("evt").and_then(Value::as_str) != Some("READY") {
         return Err(format!("handshake rejected: {reply}"));
     }
 
     let user = reply.pointer("/data/user").cloned().unwrap_or(Value::Null);
-    let user_id = user
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let user_tag = user
-        .get("username")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let user_id = user.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let user_tag = user.get("username").and_then(Value::as_str).unwrap_or_default().to_string();
     let user_name = user
         .get("global_name")
         .and_then(Value::as_str)
@@ -197,14 +180,7 @@ fn open_client(index: u32, deadline: Instant) -> Result<Client, String> {
         });
     let avatar = avatar_url(&user, &user_id);
 
-    Ok(Client {
-        pipe,
-        pipe_index: index,
-        user_id,
-        user_name,
-        user_tag,
-        avatar,
-    })
+    Ok(Client { pipe, pipe_index: index, user_id, user_name, user_tag, avatar })
 }
 
 // Connects to the Discord app signed in to the chosen account, or any account when none is chosen.
@@ -252,17 +228,12 @@ fn total_playtime_line(total_minutes: i64) -> String {
 // Tells whether Discord accepted the activity, logging the reason when it rejected it.
 fn report_reply(reply: &Value) -> Published {
     if reply.get("evt").and_then(Value::as_str) == Some("ERROR") {
-        let message = reply
-            .pointer("/data/message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown error");
+        let message = reply.pointer("/data/message").and_then(Value::as_str).unwrap_or("unknown error");
         log::warn!("Discord rejected the activity: {message}");
         return Published::Rejected;
     }
     if reply.pointer("/data/assets/large_image").is_none() {
-        log::debug!(
-            "Discord dropped the presence artwork: no matching art asset on the Discord app."
-        );
+        log::debug!("Discord dropped the presence artwork: no matching art asset on the Discord app.");
     }
     Published::Ok
 }
@@ -288,10 +259,7 @@ impl Published {
 // Describes which pipe the presence went over and whether the connection was new, for the log.
 fn connection_summary(pipe_index: Option<u32>, fresh: bool) -> String {
     match pipe_index {
-        Some(index) => format!(
-            "pipe {index}, {} connection",
-            if fresh { "new" } else { "reused" }
-        ),
+        Some(index) => format!("pipe {index}, {} connection", if fresh { "new" } else { "reused" }),
         None => "not connected".to_string(),
     }
 }
@@ -317,15 +285,8 @@ fn playing_activity(game_name: &str, icon_key: &str, started_unix: i64, total_mi
 }
 
 // Sends an activity, reconnecting once if a reused pipe was closed, and tells whether the link is new.
-fn publish(
-    state: &mut Option<Client>,
-    preferred: &str,
-    activity: Value,
-    quiet: bool,
-) -> (Published, bool) {
-    let stale = state
-        .as_ref()
-        .is_some_and(|client| !preferred.is_empty() && client.user_id != preferred);
+fn publish(state: &mut Option<Client>, preferred: &str, activity: Value, quiet: bool) -> (Published, bool) {
+    let stale = state.as_ref().is_some_and(|client| !preferred.is_empty() && client.user_id != preferred);
     if stale {
         *state = None;
     }
@@ -359,13 +320,7 @@ fn session() -> u64 {
 }
 
 // Shows the game as playing on Discord and tells whether the update reached Discord.
-fn set_playing(
-    preferred: &str,
-    game_name: &str,
-    icon_key: &str,
-    started_unix: i64,
-    total_minutes: i64,
-) -> bool {
+fn set_playing(preferred: &str, game_name: &str, icon_key: &str, started_unix: i64, total_minutes: i64) -> bool {
     let mut state = lock();
     let activity = playing_activity(game_name, icon_key, started_unix, total_minutes);
     let (outcome, fresh) = publish(&mut state, preferred, activity, false);
@@ -387,9 +342,7 @@ fn retry_playing(
     total_minutes: i64,
 ) -> bool {
     let mut state = lock();
-    let connected = state
-        .as_ref()
-        .is_some_and(|client| preferred.is_empty() || client.user_id == preferred);
+    let connected = state.as_ref().is_some_and(|client| preferred.is_empty() || client.user_id == preferred);
     if SESSION.load(Ordering::SeqCst) != session || connected {
         return true;
     }
@@ -417,8 +370,7 @@ pub(crate) fn shutdown() {
     }
 }
 
-static WORKER: parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>> =
-    parking_lot::Mutex::new(None);
+static WORKER: parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>> = parking_lot::Mutex::new(None);
 
 // Tells whether Discord presence is on, which it is unless the player turned it off.
 fn presence_enabled(app: &App) -> bool {
@@ -427,12 +379,7 @@ fn presence_enabled(app: &App) -> bool {
 
 // Returns the Discord account the player chose to show presence on, or empty for any.
 fn discord_account(app: &App) -> String {
-    app.backend()
-        .config
-        .get("behavior.discordAccount")
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    app.backend().config.get("behavior.discordAccount").as_str().unwrap_or_default().to_string()
 }
 
 // Returns the game the presence should show and when it started, or nothing when none runs.
@@ -468,22 +415,14 @@ async fn show_running_game(app: &App) {
     let name = game_profiles::display_name(game_profiles::profile(&id)).to_string();
     let icon = game_profiles::base_id(game_profiles::profile(&id)).to_string();
     let preferred = discord_account(app);
-    let total_minutes = (app
-        .backend()
-        .config
-        .get(&format!("games.{id}.playtime.totalPlaytime"))
-        .as_f64()
-        .unwrap_or(0.0)
-        / 60000.0)
-        .round() as i64;
+    let total_minutes =
+        (app.backend().config.get(&format!("games.{id}.playtime.totalPlaytime")).as_f64().unwrap_or(0.0) / 60000.0)
+            .round() as i64;
     let started_unix = started_ms / 1000;
     let session = session();
     let (p, n, i) = (preferred.clone(), name.clone(), icon.clone());
-    let delivered = host::spawn_blocking(move || {
-        set_playing(&p, &n, &i, started_unix, total_minutes)
-    })
-    .await
-    .unwrap_or(true);
+    let delivered =
+        host::spawn_blocking(move || set_playing(&p, &n, &i, started_unix, total_minutes)).await.unwrap_or(true);
     if delivered {
         return;
     }
@@ -497,11 +436,10 @@ async fn show_running_game(app: &App) {
                 break;
             }
             let (p, n, i) = (preferred.clone(), name.clone(), icon.clone());
-            let delivered = host::spawn_blocking(move || {
-                retry_playing(session, &p, &n, &i, started_unix, total_minutes)
-            })
-            .await
-            .unwrap_or(true);
+            let delivered =
+                host::spawn_blocking(move || retry_playing(session, &p, &n, &i, started_unix, total_minutes))
+                    .await
+                    .unwrap_or(true);
             if delivered {
                 break;
             }
@@ -511,9 +449,7 @@ async fn show_running_game(app: &App) {
 
 // Tells whether a settings change touched the presence switch or the chosen Discord account.
 pub(in crate::backend) fn settings_changed(before: &Value, after: &Value) -> bool {
-    ["discordPresence", "discordAccount"]
-        .iter()
-        .any(|k| after[*k] != before[*k])
+    ["discordPresence", "discordAccount"].iter().any(|k| after[*k] != before[*k])
 }
 
 // Sends an activity over the open connection and returns Discord's reply, or nothing when not connected.
@@ -525,14 +461,11 @@ fn exchange(state: &mut Option<Client>, activity: Value) -> Option<Result<Value,
         "nonce": nonce(),
     });
     let deadline = Instant::now() + REPLY_BUDGET;
-    Some(
-        write_frame(&mut client.pipe, OP_FRAME, &payload)
-            .and_then(|()| read_frame(&mut client.pipe, deadline)),
-    )
+    Some(write_frame(&mut client.pipe, OP_FRAME, &payload).and_then(|()| read_frame(&mut client.pipe, deadline)))
 }
 
 // Lists the distinct Discord accounts signed in on this PC by opening every pipe.
-fn scan_clients() -> Vec<Value> {
+fn scan_clients() -> Vec<DiscordClient> {
     let started = Instant::now();
     let deadline = started + SCAN_BUDGET;
     let mut seen: Vec<String> = Vec::new();
@@ -547,34 +480,27 @@ fn scan_clients() -> Vec<Value> {
             continue;
         }
         seen.push(client.user_id.clone());
-        clients.push(json!({
-            "id": client.user_id,
-            "name": client.user_name,
-            "tag": client.user_tag,
-            "avatar": client.avatar,
-        }));
+        clients.push(DiscordClient {
+            id: client.user_id.clone(),
+            name: client.user_name.clone(),
+            tag: client.user_tag.clone(),
+            avatar: client.avatar.clone(),
+        });
     }
-    log::debug!(
-        "Discord client scan found {} account(s) in {} ms.",
-        clients.len(),
-        started.elapsed().as_millis()
-    );
+    log::debug!("Discord client scan found {} account(s) in {} ms.", clients.len(), started.elapsed().as_millis());
     clients
 }
 
 // Returns the signed in Discord accounts, from a short lived cache unless a fresh scan is forced.
-pub(in crate::backend) async fn list_clients(args: &[Value]) -> Result<Value, String> {
-    let force = args.first().and_then(Value::as_bool).unwrap_or(false);
+pub(crate) async fn list_clients(force: bool) -> Result<Vec<DiscordClient>, String> {
     if !force {
         if let Some(cached) = SCAN_CACHE.get("clients") {
-            return Ok(crate::backend::ok_with(json!({ "clients": cached })));
+            return Ok(cached);
         }
     }
-    let clients = host::spawn_blocking(scan_clients)
-        .await
-        .unwrap_or_default();
+    let clients = host::spawn_blocking(scan_clients).await.unwrap_or_default();
     SCAN_CACHE.set("clients", clients.clone());
-    Ok(crate::backend::ok_with(json!({ "clients": clients })))
+    Ok(clients)
 }
 
 // ------------ Tests ------------

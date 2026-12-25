@@ -7,19 +7,20 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use peebify_helpers::common::MODE_MODS;
-use peebify_helpers::mods::{describe_exit, Mode, EXE_NAME, EXIT_OK, EXIT_STOPPED, RUNNING_EVENT, STOP_ALL_EVENT};
+use peebify_helpers::common::section::Signal;
+use peebify_helpers::mods::{
+    describe_exit, Mode, EXE_NAME, EXIT_OK, EXIT_STOPPED, RUNNING_EVENT, STOP_ALL_EVENT, TOOLS_MENU,
+};
 use serde_json::{json, Value};
 
-use crate::backend::library::game_profiles;
+use crate::backend::library::game_profiles::{self, GameProfile};
 use crate::backend::mods::xxmi_tools::{
     apply_ini_overrides, apply_managed_ini, ensure_variant, lock_variant_when_free, run_update_commands, screen_size,
     start_background, stored_overrides, try_lock_variant, verify_off_thread, xcmd_path, IniOptions, IntegrityError,
     DEFAULT_RELOAD_KEY, DEFAULT_TOGGLE_INPUT, HUNTING_KEYBINDS_ONLY, UPDATE_LOCK,
 };
 use crate::backend::system::host::{self, App};
-use crate::backend::system::{fs_util, process};
-use crate::backend::{arg_str, err_response, ok_with, resolve_profile};
+use crate::backend::system::{fs_util, http, process};
 
 pub const LOADER_DLL: &str = "3dmloader.dll";
 pub const CORE_KEY: &str = "xxmi";
@@ -39,6 +40,7 @@ pub(super) const D3DX_BACKUP: &str = "d3dx.ini.bak";
 pub(super) const COPY_RETRIES: u32 = 4;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
+const FETCH_PATIENCE: Duration = Duration::from_secs(45);
 const STOP_GRACE: Duration = Duration::from_millis(1500);
 const WATCH_SLACK: Duration = Duration::from_secs(240);
 
@@ -57,10 +59,7 @@ const PACKAGES: [(&str, &str); 7] = [
 
 // Returns the GitHub repo a toolchain package is downloaded from, or nothing for an unknown one.
 pub fn repo_for(package: &str) -> Option<&'static str> {
-    PACKAGES
-        .iter()
-        .find(|(key, _)| *key == package)
-        .map(|(_, repo)| *repo)
+    PACKAGES.iter().find(|(key, _)| *key == package).map(|(_, repo)| *repo)
 }
 
 // Tells whether the name is a known per-game loader package rather than the shared core.
@@ -187,7 +186,6 @@ pub struct IniSetting {
     pub description: &'static str,
     pub kind: Kind,
     pub shipped: &'static str,
-    pub mirrors: &'static [(&'static str, &'static str)],
 }
 
 pub const SETTINGS: &[IniSetting] = &[
@@ -200,7 +198,6 @@ pub const SETTINGS: &[IniSetting] = &[
             "The mod loader's own shortcut. It re-reads every enabled mod without restarting the game.",
         kind: Kind::Key,
         shipped: "no_modifiers VK_F10",
-        mirrors: &[("Hunting", "reload_config")],
     },
     IniSetting {
         id: "showWarnings",
@@ -211,7 +208,6 @@ pub const SETTINGS: &[IniSetting] = &[
             "Red text the mod loader prints on screen when a mod's ini has a problem. Off by default, because nearly all of it comes from the mods themselves.",
         kind: Kind::Bool,
         shipped: "0",
-        mirrors: &[],
     },
     IniSetting {
         id: "injectionDelay",
@@ -222,7 +218,6 @@ pub const SETTINGS: &[IniSetting] = &[
             "How long the mod library waits inside the game before it starts, in milliseconds. Raise it if the game crashes on launch with mods on.",
         kind: Kind::Millis { min: 0, max: 10000 },
         shipped: "0",
-        mirrors: &[],
     },
     IniSetting {
         id: "toggleInput",
@@ -233,7 +228,6 @@ pub const SETTINGS: &[IniSetting] = &[
             "The mod loader's own shortcut for switching mod hotkeys off when they clash with the game's keys, and back on.",
         kind: Kind::Key,
         shipped: DEFAULT_TOGGLE_INPUT,
-        mirrors: &[],
     },
     IniSetting {
         id: "inputOnStart",
@@ -244,7 +238,6 @@ pub const SETTINGS: &[IniSetting] = &[
             "Whether mod hotkeys work as soon as the game starts. Turn this off if they clash with the game's keys, then use the toggle shortcut to switch them on.",
         kind: Kind::Bool,
         shipped: "1",
-        mirrors: &[],
     },
     IniSetting {
         id: "inputDisableMode",
@@ -255,7 +248,6 @@ pub const SETTINGS: &[IniSetting] = &[
             "What the toggle shortcut switches off: only the keys mods define, or every mod loader key except the toggle itself.",
         kind: Kind::Choice(&[("mods", "Mod keys"), ("all", "All loader keys")]),
         shipped: "mods",
-        mirrors: &[],
     },
     IniSetting {
         id: "clearUnknown",
@@ -266,7 +258,6 @@ pub const SETTINGS: &[IniSetting] = &[
             "Lets the mod loader drop the saved toggles of mods you removed, on the second reload after they are gone, so d3dx_user.ini stops growing.",
         kind: Kind::Bool,
         shipped: "1",
-        mirrors: &[],
     },
     IniSetting {
         id: "logLevel",
@@ -277,7 +268,6 @@ pub const SETTINGS: &[IniSetting] = &[
             "How much the mod loader writes to its own log in the mod tools folder. Leave it off unless you are tracking down a problem.",
         kind: Kind::Choice(&[("disabled", "Off"), ("warning", "Warnings"), ("info", "Info"), ("debug", "Debug")]),
         shipped: "disabled",
-        mirrors: &[],
     },
 ];
 
@@ -319,18 +309,12 @@ pub fn ini_text_is_safe(text: &str) -> bool {
 }
 
 // Checks a saved loader value, giving its ini section, key and clean value, or nothing if not allowed.
-pub fn sanitize_stored(
-    compound: &str,
-    value: &Value,
-) -> Option<(&'static str, &'static str, String)> {
+pub fn sanitize_stored(compound: &str, value: &Value) -> Option<(&'static str, &'static str, String)> {
     let (section, key) = compound.split_once('/')?;
     let (section, key) = (section.trim(), key.trim());
-    let (spec, target) = SETTINGS.iter().find_map(|spec| {
-        std::iter::once((spec.section, spec.key))
-            .chain(spec.mirrors.iter().copied())
-            .find(|(s, k)| s.eq_ignore_ascii_case(section) && k.eq_ignore_ascii_case(key))
-            .map(|target| (spec, target))
-    })?;
+    let spec = SETTINGS
+        .iter()
+        .find(|spec| spec.section.eq_ignore_ascii_case(section) && spec.key.eq_ignore_ascii_case(key))?;
     let raw = match value {
         Value::String(s) => s.clone(),
         Value::Bool(b) => u8::from(*b).to_string(),
@@ -344,7 +328,7 @@ pub fn sanitize_stored(
         Kind::Key => accelerator_to_ini(&ini_to_accelerator(&raw))?,
         _ => validate(spec, &raw).ok()?,
     };
-    Some((target.0, target.1, normalized))
+    Some((spec.section, spec.key, normalized))
 }
 
 const KEY_MODIFIERS: [(&str, &str); 3] = [("ctrl", "Ctrl"), ("alt", "Alt"), ("shift", "Shift")];
@@ -368,11 +352,7 @@ const NAMED_KEYS: [(&str, &str); 14] = [
 
 // Turns a shortcut like Ctrl+F5 into the loader's key format, or nothing for keys it cannot take.
 pub fn accelerator_to_ini(text: &str) -> Option<String> {
-    let parts: Vec<&str> = text
-        .split('+')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts: Vec<&str> = text.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
     let (key, mods) = parts.split_last()?;
     let mut out: Vec<String> = Vec::new();
     for m in mods {
@@ -386,11 +366,7 @@ pub fn accelerator_to_ini(text: &str) -> Option<String> {
         out.push("no_modifiers".to_string());
     }
     let named = key.to_uppercase();
-    let key = if named.starts_with('F')
-        && named[1..]
-            .parse::<u8>()
-            .is_ok_and(|n| (1..=24).contains(&n))
-    {
+    let key = if named.starts_with('F') && named[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) {
         format!("VK_{named}")
     } else if named.len() == 1 && named.chars().all(|c| c.is_ascii_alphanumeric()) {
         named
@@ -415,10 +391,7 @@ pub fn ini_to_accelerator(text: &str) -> String {
             None => {
                 key = match NAMED_KEYS.iter().find(|(_, code)| code.eq_ignore_ascii_case(token)) {
                     Some((name, _)) => name.to_string(),
-                    None => token
-                        .trim_start_matches("VK_")
-                        .trim_start_matches("vk_")
-                        .to_string(),
+                    None => token.trim_start_matches("VK_").trim_start_matches("vk_").to_string(),
                 }
             }
         }
@@ -447,7 +420,7 @@ pub fn loader_key_using(
 ) -> Option<(&'static str, &'static str)> {
     game_profiles::GAME_IDS
         .iter()
-        .filter(|id| game_profiles::mod_variant(game_profiles::profile(id)).is_some())
+        .filter(|id| game_profiles::mod_kind(game_profiles::profile(id)) == Some(game_profiles::ModKind::Xxmi))
         .filter(|id| config.get(&format!("games.{id}.modsEnabled")) == Value::Bool(true))
         .find_map(|id| {
             SETTINGS
@@ -458,129 +431,144 @@ pub fn loader_key_using(
         })
 }
 
-// Returns the game's loader package name and folder, or nothing when it has no mods.
+// Returns the game's loader package name and folder, or nothing when it has no mod loader.
 fn variant_for(app: &App, game_id: &str) -> Option<(String, std::path::PathBuf)> {
     let state = app.backend();
     let profile = game_profiles::profile(game_id);
+    if game_profiles::mod_kind(profile) != Some(game_profiles::ModKind::Xxmi) {
+        return None;
+    }
     let variant = game_profiles::mod_variant(profile)?.to_string();
     let root = root(&state.config, &state.user_data);
     Some((variant.clone(), root.join(&variant)))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoaderSettingKind {
+    #[default]
+    Bool,
+    Millis,
+    Key,
+    Choice,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoaderOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoaderSetting {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub kind: LoaderSettingKind,
+    pub options: Option<Vec<LoaderOption>>,
+    pub value: String,
+    pub accelerator: Option<String>,
+    pub default_accelerator: Option<String>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoaderSettings {
+    pub game_id: Option<String>,
+    pub rows: Vec<LoaderSetting>,
+}
+
 // Lists the game's loader settings with their current values, choices and limits for the page.
-pub(in crate::backend) async fn mod_ini_settings(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn mod_ini_settings(app: &App, game_id: Option<String>) -> Result<LoaderSettings, String> {
+    let profile = super::game_profile(app, game_id.as_deref())?;
     let game_id = game_profiles::profile_id(profile).to_string();
     let state = app.backend();
 
-    let Some((variant, dir)) = variant_for(app, &game_id) else {
-        return Ok(ok_with(json!({
-            "gameId": game_id,
-            "supported": false,
-            "toolchainInstalled": false,
-            "settings": Vec::<Value>::new(),
-        })));
+    let Some((_, dir)) = variant_for(app, &game_id) else {
+        return Ok(LoaderSettings { game_id: Some(game_id), rows: Vec::new() });
     };
 
-    let installed = variant_installed(&root(&state.config, &state.user_data), &variant);
     let text = std::fs::read_to_string(dir.join("d3dx.ini")).unwrap_or_default();
     let defaults = game_profiles::mod_ini_defaults(profile);
 
-    let rows: Vec<Value> = SETTINGS
+    let rows = SETTINGS
         .iter()
         .map(|s| {
             let shipped = defaults
                 .iter()
-                .find(|(section, key, _)| {
-                    section.eq_ignore_ascii_case(s.section) && key.eq_ignore_ascii_case(s.key)
-                })
+                .find(|(section, key, _)| section.eq_ignore_ascii_case(s.section) && key.eq_ignore_ascii_case(s.key))
                 .map(|(_, _, value)| value.as_str())
                 .unwrap_or(s.shipped);
             let compound = format!("{}/{}", s.section, s.key);
-            let stored = state
-                .config
-                .get(&format!("games.{game_id}.modIni.{compound}"));
+            let stored = state.config.get(&format!("games.{game_id}.modIni.{compound}"));
             let stored = sanitize_stored(&compound, &stored).map(|(_, _, v)| v);
-            let value = stored
-                .or_else(|| fs_util::ini_value(&text, s.section, s.key))
-                .unwrap_or_else(|| shipped.to_string());
-            json!({
-                "id": s.id,
-                "label": s.label,
-                "description": s.description,
-                "kind": match s.kind {
-                    Kind::Bool => "bool",
-                    Kind::Millis { .. } => "millis",
-                    Kind::Key => "key",
-                    Kind::Choice(_) => "choice",
+            let value =
+                stored.or_else(|| fs_util::ini_value(&text, s.section, s.key)).unwrap_or_else(|| shipped.to_string());
+            let key = matches!(s.kind, Kind::Key);
+            let option =
+                |(value, label): &(&str, &str)| LoaderOption { value: value.to_string(), label: label.to_string() };
+            LoaderSetting {
+                id: s.id.to_string(),
+                label: s.label.to_string(),
+                description: s.description.to_string(),
+                kind: match s.kind {
+                    Kind::Bool => LoaderSettingKind::Bool,
+                    Kind::Millis { .. } => LoaderSettingKind::Millis,
+                    Kind::Key => LoaderSettingKind::Key,
+                    Kind::Choice(_) => LoaderSettingKind::Choice,
                 },
-                "options": match s.kind {
-                    Kind::Choice(options) => Some(
-                        options
-                            .iter()
-                            .map(|(value, label)| json!({ "value": value, "label": label }))
-                            .collect::<Vec<_>>(),
-                    ),
+                options: match s.kind {
+                    Kind::Choice(options) => Some(options.iter().map(option).collect()),
                     _ => None,
                 },
-                "accelerator": matches!(s.kind, Kind::Key).then(|| ini_to_accelerator(&value)),
-                "defaultAccelerator": matches!(s.kind, Kind::Key)
-                    .then(|| ini_to_accelerator(shipped)),
-                "min": match s.kind { Kind::Millis { min, .. } => Some(min), _ => None },
-                "max": match s.kind { Kind::Millis { max, .. } => Some(max), _ => None },
-                "value": value,
-            })
+                accelerator: key.then(|| ini_to_accelerator(&value)),
+                default_accelerator: key.then(|| ini_to_accelerator(shipped)),
+                min: match s.kind {
+                    Kind::Millis { min, .. } => Some(f64::from(min)),
+                    _ => None,
+                },
+                max: match s.kind {
+                    Kind::Millis { max, .. } => Some(f64::from(max)),
+                    _ => None,
+                },
+                value,
+            }
         })
         .collect();
 
-    Ok(ok_with(json!({
-        "gameId": game_id,
-        "supported": true,
-        "toolchainInstalled": installed,
-        "settings": rows,
-    })))
+    Ok(LoaderSettings { game_id: Some(game_id), rows })
 }
 
 // Saves one loader setting and writes it into the loader's ini when the package is installed.
-pub(in crate::backend) async fn set_mod_ini_setting(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn set_mod_ini_setting(
+    app: &App,
+    game_id: Option<String>,
+    id: String,
+    raw: String,
+) -> Result<(), String> {
+    let profile = super::game_profile(app, game_id.as_deref())?;
     let game_id = game_profiles::profile_id(profile).to_string();
 
-    let Some(id) = arg_str(args, 1) else {
-        return Ok(err_response("No setting was given."));
+    if id.is_empty() {
+        return Err("No setting was given.".to_string());
+    }
+    let Some(spec) = setting(&id) else {
+        return Err("That is not a mod loader setting.".to_string());
     };
-    let Some(spec) = setting(id) else {
-        return Ok(err_response("That is not a mod loader setting."));
-    };
-    let Some(raw) = arg_str(args, 2) else {
-        return Ok(err_response("No value was given."));
-    };
+    if raw.is_empty() {
+        return Err("No value was given.".to_string());
+    }
 
-    let value = match validate(spec, raw) {
-        Ok(value) => value,
-        Err(message) => return Ok(err_response(message)),
-    };
+    let value = validate(spec, &raw).map_err(str::to_string)?;
     if matches!(spec.kind, Kind::Key) {
         if let Some(label) = crate::backend::overlay::hotkey_using(&app.backend().config, &ini_to_accelerator(&value)) {
-            return Ok(err_response(format!("The overlay's \"{label}\" already uses that shortcut.")));
+            return Err(format!("The overlay's \"{label}\" already uses that shortcut."));
         }
     }
 
-    let config = &app.backend().config;
-    for (section, key) in
-        std::iter::once((spec.section, spec.key)).chain(spec.mirrors.iter().copied())
-    {
-        config.set(
-            &format!("games.{game_id}.modIni.{section}/{key}"),
-            Value::String(value.clone()),
-        );
-    }
+    app.backend()
+        .config
+        .set(&format!("games.{game_id}.modIni.{}/{}", spec.section, spec.key), Value::String(value.clone()));
 
     let applied = match variant_for(app, &game_id) {
         Some((variant, dir)) => {
@@ -601,11 +589,7 @@ pub(in crate::backend) async fn set_mod_ini_setting(app: &App, args: &[Value]) -
         json!({ "gameId": game_id, "settingId": spec.id, "value": value, "applied": applied }),
     );
 
-    Ok(ok_with(json!({
-        "settingId": spec.id,
-        "value": value,
-        "applied": applied,
-    })))
+    Ok(())
 }
 
 // ------------ Running The Loader ------------
@@ -614,28 +598,24 @@ pub(in crate::backend) async fn set_mod_ini_setting(app: &App, args: &[Value]) -
 
 struct ActiveLoader {
     game_id: String,
-    stop: process::NamedEvent,
-    launched: process::NamedEvent,
+    stop: Signal,
+    launched: Signal,
     process: std::sync::Arc<process::ProcessHandle>,
 }
 
 static ACTIVE_LOADER: Mutex<Option<ActiveLoader>> = Mutex::new(None);
 static IN_GAME: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static LOADER_SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static STOP_ALL: std::sync::OnceLock<Option<process::NamedEvent>> = std::sync::OnceLock::new();
+static STOP_ALL: std::sync::OnceLock<Option<Signal>> = std::sync::OnceLock::new();
 
 // Returns the shared event that tells every running loader to stop, creating it once.
-pub(super) fn stop_all_event() -> Option<&'static process::NamedEvent> {
-    STOP_ALL
-        .get_or_init(|| process::NamedEvent::create(STOP_ALL_EVENT))
-        .as_ref()
+pub(super) fn stop_all_event() -> Option<&'static Signal> {
+    STOP_ALL.get_or_init(|| Signal::manual(STOP_ALL_EVENT).ok()).as_ref()
 }
 
 // Returns the path of the mod loader's log in the launcher's logs folder.
 fn loader_log_path(app: &App) -> PathBuf {
-    app.backend()
-        .logs_dir
-        .join("mod-loader.log")
+    app.backend().logs_dir.join("mod-loader.log")
 }
 
 // Returns the last lines of the loader log joined on one line, or nothing when it is unreadable.
@@ -693,24 +673,18 @@ fn announce_tools_busy(app: &App, game_id: &str, announced: &mut bool) {
 
 // Tells whether a mod loader is still running for any game.
 pub fn loader_active() -> bool {
-    ACTIVE_LOADER
-        .lock()
-        .as_ref()
-        .is_some_and(|a| a.process.exit_code().is_none())
+    ACTIVE_LOADER.lock().as_ref().is_some_and(|a| a.process.exit_code().is_none())
 }
 
 // Tells whether the running mod loader belongs to the given game.
 pub fn loader_active_for(game_id: &str) -> bool {
-    ACTIVE_LOADER
-        .lock()
-        .as_ref()
-        .is_some_and(|a| a.game_id == game_id && a.process.exit_code().is_none())
+    ACTIVE_LOADER.lock().as_ref().is_some_and(|a| a.game_id == game_id && a.process.exit_code().is_none())
 }
 
 // Signals the game's loader that the game has been launched.
 pub fn handed_off(game_id: &str) {
     if let Some(active) = ACTIVE_LOADER.lock().as_ref().filter(|a| a.game_id == game_id) {
-        active.launched.set();
+        active.launched.raise();
     }
 }
 
@@ -744,18 +718,11 @@ pub fn forget_in_game(app: &App, game_id: &str) {
     set_in_game(app, game_id, false);
 }
 
-// Returns the checksum option for a loader file, or nothing with a warning when no valid hash is known.
-fn checksum_arg(integrity: &BTreeMap<String, String>, option: &str, name: &str) -> Vec<String> {
-    match integrity
-        .get(name)
-        .filter(|digest| peebify_helpers::mods::parse_sha256(digest).is_some())
-    {
-        Some(digest) => vec![option.to_string(), digest.clone()],
-        None => {
-            log::warn!("xxmi: no checksum is on hand for {name}, so the mod loader will not check it");
-            Vec::new()
-        }
-    }
+// Returns the checksum option for a loader file, failing when no valid hash is known.
+fn checksum_arg(integrity: &BTreeMap<String, String>, option: &str, name: &str) -> Result<[String; 2], String> {
+    let digest = integrity.get(name).filter(|digest| peebify_helpers::mods::parse_sha256(digest).is_some());
+    let digest = digest.ok_or_else(|| IntegrityError::Unrecorded(name.to_string()).message())?;
+    Ok([option.to_string(), digest.clone()])
 }
 
 const TIDY_RECORD_FILE: &str = "tidy-record.json";
@@ -787,17 +754,46 @@ fn tidy_since_last(
     report
 }
 
+// Gets a game's missing mod tools before it starts, letting a slow download finish on its own while the game starts.
+pub async fn fetch_missing(app: &App, root: &Path, profile: &GameProfile) -> Result<(), String> {
+    let variant = game_profiles::mod_variant(profile).ok_or("This game does not support mods.")?.to_string();
+    if !http::is_online_cached() {
+        return Err("The mod tools are missing, and getting them needs an internet connection.".to_string());
+    }
+    announce_tools_busy(app, game_profiles::profile_id(profile), &mut false);
+    let fetch = {
+        let (app, root, variant) = (app.clone(), root.to_path_buf(), variant.clone());
+        host::spawn(async move {
+            let guard = lock_variant_when_free(&variant, FETCH_PATIENCE).await;
+            let _guard = guard.ok_or("The mod tools are still installing. Try again in a moment.")?;
+            let _update = UPDATE_LOCK.lock().await;
+            let fetched = ensure_variant(&root, &variant, |_, _| {}).await;
+            let _ = app.emit("mods-status-changed", json!({}));
+            fetched
+        })
+    };
+    let Ok(fetched) = tokio::time::timeout(FETCH_PATIENCE, fetch).await else {
+        return Err("The mod tools are still downloading, so mods load the next time you start it.".to_string());
+    };
+    fetched.map_err(|e| format!("Could not get the mod tools: {e}"))??;
+    if variant_installed(root, &variant) {
+        return Ok(());
+    }
+    Err(format!(
+        "The mod tools went missing again right after they were installed. Security software may be removing them. \
+         Allow the mod tools folder (shown under {TOOLS_MENU}) in it and launch again."
+    ))
+}
+
 // Installs and checks the mod tools, writes the ini and starts the loader armed for the game.
 pub async fn prepare_and_spawn(
     app: &App,
     root: &Path,
     game_root: &Path,
-    profile: &Value,
+    profile: &GameProfile,
     confirm_timeout: Duration,
 ) -> Result<(), String> {
-    let variant = game_profiles::mod_variant(profile)
-        .ok_or("This game does not support mods.")?
-        .to_string();
+    let variant = game_profiles::mod_variant(profile).ok_or("This game does not support mods.")?.to_string();
     let profile_id = game_profiles::profile_id(profile).to_string();
     let target = game_profiles::client_process_name(profile).to_string();
     forget_in_game(app, &profile_id);
@@ -812,9 +808,7 @@ pub async fn prepare_and_spawn(
             }
         };
         let Some(_guard) = guard else {
-            return Err(format!(
-                "The mod tools for {variant} are still installing. Try again in a moment."
-            ));
+            return Err(format!("The mod tools for {variant} are still installing. Try again in a moment."));
         };
         let _update = match UPDATE_LOCK.try_lock() {
             Ok(update) => update,
@@ -838,9 +832,7 @@ pub async fn prepare_and_spawn(
     };
 
     let state = app.try_backend();
-    let overrides = state
-        .map(|state| stored_overrides(&state.config, &profile_id))
-        .unwrap_or_default();
+    let overrides = state.map(|state| stored_overrides(&state.config, &profile_id)).unwrap_or_default();
     let reload_key = overrides
         .iter()
         .find(|(s, k, _)| s.eq_ignore_ascii_case("Hunting") && k.eq_ignore_ascii_case("reload_fixes"))
@@ -863,10 +855,7 @@ pub async fn prepare_and_spawn(
     )?;
 
     let tidied = {
-        let (mods, rules) = (
-            mods_dir(root, &variant),
-            super::game_settings::Rules::of(profile, &dir),
-        );
+        let (mods, rules) = (mods_dir(root, &variant), super::game_settings::Rules::of(profile, &dir));
         let record_file = state.map(|state| state.user_data.join("mods").join(TIDY_RECORD_FILE));
         let tidy_variant = variant.clone();
         host::spawn_blocking(move || tidy_since_last(&mods, &rules, record_file.as_deref(), &tidy_variant))
@@ -880,8 +869,7 @@ pub async fn prepare_and_spawn(
     }
 
     let host = fs_util::resource(EXE_NAME).ok_or_else(|| {
-        "The mod loader is missing from this Peebify install. Reinstall Peebify to restore it."
-            .to_string()
+        "The mod loader is missing from this Peebify install. Reinstall Peebify to restore it.".to_string()
     })?;
     let mode = Mode::parse(game_profiles::mod_loader_mode(profile)).unwrap_or(Mode::Hook);
 
@@ -893,34 +881,22 @@ pub async fn prepare_and_spawn(
 
     let serial = LOADER_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let event = format!("Local\\PeebifyModLoader-{}-{serial}", std::process::id());
-    let ready = process::NamedEvent::create(&format!(
-        "{event}{}",
-        peebify_helpers::mods::READY_EVENT_SUFFIX
-    ))
-    .ok_or("Could not create the mod loader's handshake event.")?;
-    let stop = process::NamedEvent::create(&format!(
-        "{event}{}",
-        peebify_helpers::mods::STOP_EVENT_SUFFIX
-    ))
-    .ok_or("Could not create the mod loader's stop event.")?;
-    let launched = process::NamedEvent::create(&format!(
-        "{event}{}",
-        peebify_helpers::mods::LAUNCHED_EVENT_SUFFIX
-    ))
-    .ok_or("Could not create the mod loader's launch event.")?;
+    let ready = Signal::manual(&format!("{event}{}", peebify_helpers::mods::READY_EVENT_SUFFIX))
+        .map_err(|_| "Could not create the mod loader's handshake event.")?;
+    let ready = std::sync::Arc::new(ready);
+    let stop = Signal::manual(&format!("{event}{}", peebify_helpers::mods::STOP_EVENT_SUFFIX))
+        .map_err(|_| "Could not create the mod loader's stop event.")?;
+    let launched = Signal::manual(&format!("{event}{}", peebify_helpers::mods::LAUNCHED_EVENT_SUFFIX))
+        .map_err(|_| "Could not create the mod loader's launch event.")?;
 
     let log_path = loader_log_path(app);
-    let elevated = |path: &Path| {
-        process::resolve_subst(path)
-            .to_string_lossy()
-            .to_string()
-    };
-    let mut args = vec![MODE_MODS.to_string(), "--dll".to_string(), elevated(&root.join(LOADER_DLL))];
-    args.extend(checksum_arg(&integrity, "--dll-sha256", LOADER_DLL));
+    let elevated = |path: &Path| process::resolve_subst(path).to_string_lossy().to_string();
+    let mut args = vec!["--dll".to_string(), elevated(&root.join(LOADER_DLL))];
+    args.extend(checksum_arg(&integrity, "--dll-sha256", LOADER_DLL)?);
     args.extend(["--module".to_string(), elevated(&dir.join("d3d11.dll"))]);
-    args.extend(checksum_arg(&integrity, "--module-sha256", "d3d11.dll"));
+    args.extend(checksum_arg(&integrity, "--module-sha256", "d3d11.dll")?);
     args.extend(["--compiler".to_string(), elevated(&dir.join("d3dcompiler_47.dll"))]);
-    args.extend(checksum_arg(&integrity, "--compiler-sha256", "d3dcompiler_47.dll"));
+    args.extend(checksum_arg(&integrity, "--compiler-sha256", "d3dcompiler_47.dll")?);
     args.extend([
         "--target".to_string(),
         target.clone(),
@@ -953,29 +929,19 @@ pub async fn prepare_and_spawn(
     }
     let process = {
         let (host, args, root) = (host.clone(), args.clone(), root.to_path_buf());
-        host::spawn_blocking(move || {
-            process::spawn_tool_elevated_handle(&host, &args, &root)
-        })
-        .await
-        .map_err(|e| format!("The mod loader could not be started: {e}"))?
+        host::spawn_blocking(move || process::start_helper(&host, &args, &root))
+            .await
+            .map_err(|e| format!("The mod loader could not be started: {e}"))?
     }
-    .map_err(|e| {
-        if e.declined {
-            "You declined the Windows prompt, so the game is starting without mods.".to_string()
-        } else {
-            format!("The mod loader could not be started: {}", e.message)
-        }
-    })?;
+    .map_err(|e| format!("The mod loader could not be started: {}", e.message))?;
     let process = std::sync::Arc::new(process);
 
     let outcome = {
         let ready = ready.clone();
         let process = process.clone();
-        host::spawn_blocking(move || {
-            process::wait_ready_or_exit(&ready, &process, READY_TIMEOUT)
-        })
-        .await
-        .map_err(|e| format!("The mod loader wait failed: {e}"))?
+        host::spawn_blocking(move || process::wait_ready_or_exit(&ready, &process, READY_TIMEOUT))
+            .await
+            .map_err(|e| format!("The mod loader wait failed: {e}"))?
     };
 
     match outcome {
@@ -989,21 +955,15 @@ pub async fn prepare_and_spawn(
             return Err(format!("The mod loader stopped before the game started: {reason}"));
         }
         process::ReadyOutcome::TimedOut => {
-            stop.set();
-            return Err(
-                "The mod loader started but never reported ready. Security software may be \
+            stop.raise();
+            return Err("The mod loader started but never reported ready. Security software may be \
                  scanning it. Try launching again."
-                    .to_string(),
-            );
+                .to_string());
         }
     }
 
-    *ACTIVE_LOADER.lock() = Some(ActiveLoader {
-        game_id: profile_id.clone(),
-        stop,
-        launched,
-        process: process.clone(),
-    });
+    *ACTIVE_LOADER.lock() =
+        Some(ActiveLoader { game_id: profile_id.clone(), stop, launched, process: process.clone() });
     set_in_game(app, &profile_id, true);
     watch_loader(app.clone(), profile_id, log_path, process, confirm_timeout);
     log::info!("The mod loader is armed for {target} — starting the game");
@@ -1033,10 +993,7 @@ fn watch_loader(
 
         {
             let mut active = ACTIVE_LOADER.lock();
-            if active
-                .as_ref()
-                .is_some_and(|a| std::sync::Arc::ptr_eq(&a.process, &process))
-            {
+            if active.as_ref().is_some_and(|a| std::sync::Arc::ptr_eq(&a.process, &process)) {
                 *active = None;
             }
         }
@@ -1057,14 +1014,9 @@ fn watch_loader(
                 let detail = loader_log_tail(&log_path, 4);
                 log::error!("xxmi: mod loader failed for {game_id}: {error} {detail}");
                 let display = game_profiles::display_name(game_profiles::profile(&game_id));
-                let game_running = app
-                    .try_backend()
-                    .is_some_and(|state| state.game.is_game_running_id(&game_id));
+                let game_running = app.try_backend().is_some_and(|state| state.game.is_game_running_id(&game_id));
                 let message = loader_failure_message(display, code, game_running);
-                let _ = app.emit(
-                    "mods-load-failed",
-                    json!({ "gameId": game_id, "error": error, "message": message }),
-                );
+                let _ = app.emit("mods-load-failed", json!({ "gameId": game_id, "error": error, "message": message }));
             }
             None => log::warn!("xxmi: the mod loader for {game_id} is still running after its window"),
         }
@@ -1080,7 +1032,7 @@ async fn stop_active_loader() {
     if active.process.exit_code().is_some() {
         return;
     }
-    active.stop.set();
+    active.stop.raise();
     let process = active.process.clone();
     let _ = host::spawn_blocking(move || process.wait(STOP_GRACE)).await;
 }
@@ -1100,10 +1052,7 @@ async fn displace_active_loader(app: &App, game_id: &str) {
     let error = "Another game with mods was launched before it finished starting.".to_string();
     log::warn!("xxmi: stopped the mod loader for {other} because {game_id} launched with mods");
     let message = format!("{display} will run without mods. {error}");
-    let _ = app.emit(
-        "mods-load-failed",
-        json!({ "gameId": other, "error": error, "message": message }),
-    );
+    let _ = app.emit("mods-load-failed", json!({ "gameId": other, "error": error, "message": message }));
 }
 
 // Stops a loader left over from an earlier run, waiting a few seconds for it to exit.
@@ -1116,7 +1065,7 @@ pub async fn kill_orphan_loader() {
         log::warn!("An orphaned mod loader is still running. It exits on its own once its wait runs out.");
         return;
     };
-    stop_all.set();
+    stop_all.raise();
     let deadline = tokio::time::Instant::now() + ORPHAN_GRACE;
     let mut running = true;
     while running && tokio::time::Instant::now() < deadline {
@@ -1153,11 +1102,9 @@ pub(super) mod tests {
 
     #[test]
     fn stored_values_outside_the_declared_settings_are_dropped() {
-        assert_eq!(
-            sanitize_stored("System/proxy_d3d11", &json!(r"\\host\share\x.dll")),
-            None
-        );
+        assert_eq!(sanitize_stored("System/proxy_d3d11", &json!(r"\\host\share\x.dll")), None);
         assert_eq!(sanitize_stored("Loader/target", &json!("Evil.exe")), None);
+        assert_eq!(sanitize_stored("hunting/RELOAD_CONFIG", &json!("ctrl alt VK_F5")), None);
         assert_eq!(sanitize_stored("no compound", &json!("1")), None);
     }
 
@@ -1166,10 +1113,6 @@ pub(super) mod tests {
         assert_eq!(
             sanitize_stored("Hunting/reload_fixes", &json!("no_modifiers VK_F10")),
             Some(("Hunting", "reload_fixes", "no_modifiers VK_F10".to_string()))
-        );
-        assert_eq!(
-            sanitize_stored("hunting/RELOAD_CONFIG", &json!("ctrl alt VK_F5")),
-            Some(("Hunting", "reload_config", "ctrl alt VK_F5".to_string()))
         );
         assert_eq!(
             sanitize_stored("Logging/show_warnings", &json!(true)),
@@ -1185,28 +1128,16 @@ pub(super) mod tests {
     #[test]
     fn stored_values_cannot_smuggle_lines_or_sections() {
         assert_eq!(
-            sanitize_stored(
-                "Hunting/reload_fixes",
-                &json!("no_modifiers VK_F10\r\n[System]\nproxy_d3d11 = x.dll")
-            ),
+            sanitize_stored("Hunting/reload_fixes", &json!("no_modifiers VK_F10\r\n[System]\nproxy_d3d11 = x.dll")),
             None
         );
-        assert_eq!(
-            sanitize_stored("Hunting/reload_fixes", &json!(r"no_modifiers \\host\x.dll")),
-            None
-        );
-        assert_eq!(
-            sanitize_stored("System/dll_initialization_delay", &json!("5\n[x]")),
-            None
-        );
+        assert_eq!(sanitize_stored("Hunting/reload_fixes", &json!(r"no_modifiers \\host\x.dll")), None);
+        assert_eq!(sanitize_stored("System/dll_initialization_delay", &json!("5\n[x]")), None);
     }
 
     #[test]
     fn named_keys_round_trip_through_the_loader_format() {
-        assert_eq!(
-            accelerator_to_ini("Ctrl+Alt+Shift+End").as_deref(),
-            Some("ctrl alt shift VK_END")
-        );
+        assert_eq!(accelerator_to_ini("Ctrl+Alt+Shift+End").as_deref(), Some("ctrl alt shift VK_END"));
         assert_eq!(accelerator_to_ini("Ctrl+PageUp").as_deref(), Some("ctrl VK_PRIOR"));
         assert_eq!(ini_to_accelerator(DEFAULT_TOGGLE_INPUT), "Ctrl+Alt+Shift+End");
         assert_eq!(ini_to_accelerator("no_modifiers VK_F10"), "F10");
@@ -1261,9 +1192,9 @@ pub(super) mod tests {
         link_core_libs(&dir, "zzmi", false).unwrap();
         let module = dir.join("zzmi").join("d3d11.dll");
         let mut args = vec!["--dll".to_string(), dir.join(LOADER_DLL).display().to_string()];
-        args.extend(checksum_arg(&integrity, "--dll-sha256", LOADER_DLL));
+        args.extend(checksum_arg(&integrity, "--dll-sha256", LOADER_DLL).unwrap());
         args.extend(["--module".to_string(), module.display().to_string()]);
-        args.extend(checksum_arg(&integrity, "--module-sha256", "d3d11.dll"));
+        args.extend(checksum_arg(&integrity, "--module-sha256", "d3d11.dll").unwrap());
         args.extend(
             ["--target", "ZenlessZoneZero.exe", "--mode", "hook", "--timeout", "30", "--event", "Local\\E"]
                 .map(String::from),
@@ -1280,7 +1211,7 @@ pub(super) mod tests {
         let mut partial = integrity.clone();
         partial.remove("d3d11.dll");
         partial.insert(LOADER_DLL.to_string(), "not a digest".to_string());
-        assert!(checksum_arg(&partial, "--dll-sha256", LOADER_DLL).is_empty());
-        assert!(checksum_arg(&partial, "--module-sha256", "d3d11.dll").is_empty());
+        assert!(checksum_arg(&partial, "--dll-sha256", LOADER_DLL).is_err());
+        assert!(checksum_arg(&partial, "--module-sha256", "d3d11.dll").is_err());
     }
 }

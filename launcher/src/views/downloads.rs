@@ -22,8 +22,8 @@ use crate::views::actions::{
 };
 use crate::views::app::Cx;
 use crate::views::assets::{
-    icon_fallback, icon_src_for, list_in, list_out, Change, X, CHECK_CIRCLE_2, CHEVRONS_UP, DOWNLOAD, FAST_FORWARD,
-    MINUS_CIRCLE, PACKAGE_OPEN, PAUSE, PLAY, ROTATE_CCW, X_CIRCLE,
+    icon_fallback, icon_src_for, list_in, list_out, Change, CHECK_CIRCLE_2, CHEVRONS_UP, DOWNLOAD, FAST_FORWARD,
+    MINUS_CIRCLE, PACKAGE_OPEN, PAUSE, PLAY, ROTATE_CCW, X, X_CIRCLE,
 };
 use crate::views::data::{game_meta, GameId};
 use crate::views::home::{staged_progress, BadgeProps, KindBadge, StageBars};
@@ -37,8 +37,8 @@ use crate::views::store::{
 };
 use crate::views::text::{fmt_bytes, fmt_eta, fmt_rel_time, fmt_speed, has, t, tv, Arg};
 use crate::views::widgets::{
-    activated, flow, ink_to, label, lit, pad, plain_box, plain_text, plant_icon, plate, pressable, GlassPage, Icon, Ink,
-    PageProps,
+    activated, flow, ink_to, label, lit, pad, plain_box, plain_text, plant_icon, plate, pressable, GlassPage, Icon,
+    Ink, PageProps,
 };
 use crate::views::{
     black, hairline, text, white, CLEAR, DANGER, DANGER_SOFT, DOWNLOADS_GRAPHS, JOB_CARD, JOB_ICON, RADIUS_SMALL,
@@ -131,8 +131,7 @@ fn card_stats(job: &QueueJob) -> String {
     let sizes = [("done", Arg::Text(fmt_bytes(job.downloaded))), ("total", Arg::Text(fmt_bytes(job.total)))];
     let network_idle = job.network_speed < NETWORK_IDLE_BYTES;
     let speed = if network_idle { job.disk_speed } else { job.network_speed };
-    let resumes =
-        if job.network_parked { "downloads.job.parkedOffline" } else { "downloads.job.resumesAutomatically" };
+    let resumes = if job.network_parked { "downloads.job.parkedOffline" } else { "downloads.job.resumesAutomatically" };
     let parts = [
         (job.total > 0.0 && !patching).then(|| tv("downloads.job.progress", &sizes)),
         (!waiting && (!patching || network_idle)).then(|| fmt_speed(speed)),
@@ -500,9 +499,7 @@ fn gone(
 ) {
     buttons.into_iter().for_each(|button| button.remove(cx));
     hints.into_iter().for_each(|hint| hint.remove(cx));
-    if let Some(scene) = cx.scene() {
-        scene.remove(node);
-    }
+    cx.drop_node(node);
 }
 
 // ------------ Lists ------------
@@ -738,9 +735,7 @@ impl<R: Row> Section<R> {
     fn hide(&mut self, cx: &mut Cx) {
         if let Some((node, _, mut list)) = self.shown.take() {
             list.clear(cx);
-            if let Some(scene) = cx.scene() {
-                scene.remove(node);
-            }
+            cx.drop_node(node);
         }
     }
 
@@ -1061,7 +1056,11 @@ impl Row for JobCard {
         if self.icon.event(cx, event) || self.bars.event(cx, event) {
             return true;
         }
-        if self.lines.iter_mut().fold(false, |took, line| line.event(cx, event) || took) {
+        let mut handled = false;
+        for line in &mut self.lines {
+            handled |= line.event(cx, event);
+        }
+        if handled {
             return true;
         }
         let Some(props) = self.props.as_ref() else {
@@ -1367,8 +1366,11 @@ impl Row for HistoryRow {
         let when = put(scene, node, plain_text(), kept(flow()));
         plant_mark(scene, node, entry.phase);
         let detail = detail_of(entry).and_then(|(text, color)| {
-            let hint =
-                Hint::plant(cx, column, HintProps { tip: Some(text.clone()), wrap: Some(WRAPPED), ..HintProps::default() });
+            let hint = Hint::plant(
+                cx,
+                column,
+                HintProps { tip: Some(text.clone()), wrap: Some(WRAPPED), ..HintProps::default() },
+            );
             let scene = cx.scene()?;
             scene.set_style(hint.node, words_style(2.0));
             put(scene, hint.node, line(&text, 11.5, 400, color), shrinking(Style { grow: 1.0, ..flow() }));
@@ -1628,11 +1630,9 @@ impl SpeedGraphs {
         self.dress(scene, samples);
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the two graphs off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Redraws the network graph and the disk graph from their samples.

@@ -8,21 +8,31 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use windows::core::{w, Interface, Ref, HRESULT, PCWSTR, PWSTR};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GENERIC_READ, GENERIC_WRITE, HWND};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat24bppRGB,
+    IWICBitmapDecoder, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand, WICJpegYCrCbSubsampling444,
+};
+use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::Shell::{IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem};
-use windows::core::{Interface, Ref, HRESULT, PCWSTR};
 use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -30,8 +40,7 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 
 use crate::backend::system::fs_util;
-use crate::backend::system::host::{self, App};
-use crate::backend::{arg_str, err_response, ok_response, ok_with};
+use crate::backend::system::host::{self, App, TypedEvent};
 
 const FRAME_POOL_DEPTH: i32 = 3;
 
@@ -42,11 +51,82 @@ pub fn is_supported() -> bool {
     windows::Graphics::Capture::GraphicsCaptureSession::IsSupported().unwrap_or(false)
 }
 
+// ------------ Capture Replies And Events ------------
+// What the gallery and the overlay read: one capture, the whole listing, whether captures work, and the events that
+// tell the views and the readout a capture was saved, cut, deleted or failed, or how a recording went.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MediaKind {
+    #[default]
+    Screenshot,
+    Clip,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaItem {
+    pub path: String,
+    pub kind: MediaKind,
+    pub game_id: Option<String>,
+    pub name: String,
+    pub size_bytes: f64,
+    pub taken_at: f64,
+    pub thumb_path: Option<String>,
+    pub favourite: bool,
+    pub duration_ms: Option<f64>,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CaptureList {
+    pub items: Vec<MediaItem>,
+    pub folder: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureSupport {
+    pub supported: bool,
+    pub recording_supported: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaptureEvent {
+    Saved { path: String, item: Option<MediaItem> },
+    Failed(String),
+    Busy,
+    Added(Option<MediaItem>),
+    Deleted(String),
+    ThumbsReady,
+    RecordStarting,
+    RecordStarted { warnings: Vec<String> },
+    RecordStopped { path: String, duration_ms: u64, reason: Option<String>, item: Option<MediaItem> },
+    RecordFailed(String),
+    RecordCancelled,
+    ReplaySaved { path: String, duration_ms: u64, item: Option<MediaItem> },
+    ReplayFailed(String),
+}
+
+// Sends a capture event to the views and the readout.
+pub(crate) fn tell(app: &App, event: CaptureEvent) {
+    app.emit_typed(TypedEvent::Capture(std::sync::Arc::new(event)));
+}
+
+// Tells whether screenshots and recording work here.
+pub(crate) fn capture_support() -> CaptureSupport {
+    CaptureSupport { supported: is_supported(), recording_supported: super::recorder::recording_supported() }
+}
+
 // ------------ Saving Screenshots ------------
 // Writes the frame out as PNG or JPEG. The overlay hotkey calls this, and a press is skipped while the last one is still being saved.
 
+pub(in crate::backend::overlay) struct Rgb {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
 // Saves the image to a partial file first and only then puts it in place.
-fn encode(image: &image::RgbImage, path: &Path, format: &str, quality: u8) -> Result<(), String> {
+fn encode(image: &Rgb, path: &Path, format: &str, quality: u8) -> Result<(), String> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".partial");
     let partial = path.with_file_name(name);
@@ -59,87 +139,155 @@ fn encode(image: &image::RgbImage, path: &Path, format: &str, quality: u8) -> Re
 }
 
 // Encodes the image as JPEG at the given quality or as a fast PNG into the file.
-fn encode_to(image: &image::RgbImage, path: &Path, format: &str, quality: u8) -> Result<(), String> {
-    let (width, height) = image.dimensions();
-    let file = std::fs::File::create(path).map_err(|e| {
-        save_error(
-            "Could not save the screenshot",
-            path.parent().unwrap_or(path),
-            &e,
-        )
-    })?;
-    let mut writer = std::io::BufWriter::new(file);
-
-    match format {
-        "jpeg" => {
-            let mut encoder =
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality);
-            encoder
-                .encode_image(image)
-                .map_err(|e| format!("Could not save the screenshot: {e}"))?;
-        }
-        _ => {
-            let encoder = image::codecs::png::PngEncoder::new_with_quality(
-                &mut writer,
-                image::codecs::png::CompressionType::Fast,
-                image::codecs::png::FilterType::Up,
-            );
-            use image::ImageEncoder;
-            encoder
-                .write_image(image, width, height, image::ExtendedColorType::Rgb8)
-                .map_err(|e| format!("Could not save the screenshot: {e}"))?;
-        }
+fn encode_to(image: &Rgb, path: &Path, format: &str, quality: u8) -> Result<(), String> {
+    let file = std::fs::File::create(path)
+        .map_err(|e| save_error("Could not save the screenshot", path.parent().unwrap_or(path), &e))?;
+    if format == "jpeg" {
+        drop(file);
+        return write_jpeg(image, path, quality).map_err(|e| format!("Could not save the screenshot: {e}"));
     }
+    let mut writer = std::io::BufWriter::new(file);
+    write_png(image, &mut writer).map_err(|e| format!("Could not save the screenshot: {e}"))?;
     writer
         .into_inner()
         .map_err(|e| crate::backend::system::fs_util::fmt_io("Could not save the screenshot", e.error()))?;
     Ok(())
 }
 
+// ------------ Picture Files ------------
+// PNG goes through the png crate with fast compression and the Up filter; JPEG through Windows Imaging at 4:4:4, the
+// quality out of 100 mapped onto its 0 to 1 scale. Both carry no colour profile, so pixels stay as captured (sRGB).
+
+const JPEG_STRIP_ROWS: usize = 64;
+
+const LARGEST_PICTURE: u64 = 512 * 1024 * 1024;
+
+// Writes the image as an 8-bit RGB PNG with fast compression and the Up filter on every row.
+fn write_png(image: &Rgb, out: impl std::io::Write) -> Result<(), png::EncodingError> {
+    let mut encoder = png::Encoder::new(out, image.width, image.height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Up);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&image.pixels)?;
+    writer.finish()
+}
+
+// Runs the work with COM joined on this thread, leaving it again afterwards when this call was the one that joined.
+fn with_com<T>(work: impl FnOnce() -> T) -> T {
+    let joined = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let done = work();
+    if joined {
+        unsafe { CoUninitialize() };
+    }
+    done
+}
+
+// Makes a Windows Imaging factory for the calling thread.
+fn imaging() -> windows::core::Result<IWICImagingFactory> {
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+}
+
+// Writes the image into the file as a JPEG at the quality out of 100, keeping every pixel's colour detail (4:4:4).
+fn write_jpeg(image: &Rgb, path: &Path, quality: u8) -> windows::core::Result<()> {
+    with_com(|| unsafe {
+        let factory = imaging()?;
+        let stream = factory.CreateStream()?;
+        let wide = crate::backend::system::process::wide_path(path);
+        stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)?;
+        let encoder = factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let (mut frame, mut options) = (None, None);
+        encoder.CreateNewFrame(&mut frame, &mut options)?;
+        let (frame, options) = (frame.ok_or(E_POINTER)?, options.ok_or(E_POINTER)?);
+        let names = [w!("ImageQuality"), w!("JpegYCrCbSubsampling")];
+        let bag = names.map(|name| PROPBAG2 { pstrName: PWSTR(name.as_ptr().cast_mut()), ..Default::default() });
+        let values = [VARIANT::from(f32::from(quality) / 100.0), VARIANT::from(WICJpegYCrCbSubsampling444.0 as u8)];
+        options.Write(2, bag.as_ptr(), values.as_ptr())?;
+        frame.Initialize(&options)?;
+        frame.SetSize(image.width, image.height)?;
+        let mut format = GUID_WICPixelFormat24bppBGR;
+        frame.SetPixelFormat(&mut format)?;
+        if format != GUID_WICPixelFormat24bppBGR {
+            return Err(E_NOTIMPL.into());
+        }
+        let row = (image.width as usize * 3).max(1);
+        let mut strip = Vec::with_capacity(row * JPEG_STRIP_ROWS);
+        for rows in image.pixels.chunks(row * JPEG_STRIP_ROWS) {
+            strip.clear();
+            strip.extend(rows.as_chunks::<3>().0.iter().flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]));
+            frame.WritePixels((rows.len() / row) as u32, row as u32, &strip)?;
+        }
+        frame.Commit()?;
+        encoder.Commit()
+    })
+}
+
+// Decodes a picture's first frame from Windows Imaging into RGB, dropping any alpha as it is.
+unsafe fn decoded_rgb(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -> windows::core::Result<Rgb> {
+    let frame: IWICBitmapSource = decoder.GetFrame(0)?.cast()?;
+    let (mut width, mut height) = (0, 0);
+    frame.GetSize(&mut width, &mut height)?;
+    if u64::from(width) * u64::from(height) * 3 > LARGEST_PICTURE {
+        return Err(E_OUTOFMEMORY.into());
+    }
+    let converter = factory.CreateFormatConverter()?;
+    let format = &GUID_WICPixelFormat24bppRGB;
+    converter.Initialize(&frame, format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+    let mut pixels = vec![0u8; width as usize * height as usize * 3];
+    converter.CopyPixels(std::ptr::null(), width * 3, &mut pixels)?;
+    Ok(Rgb { width, height, pixels })
+}
+
+// Tells from a file's first bytes whether it is a WebP, which Windows only reads with an optional Store codec.
+fn is_webp(head: &[u8]) -> bool {
+    head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP"
+}
+
+// Decodes a WebP's first frame into RGB, dropping any alpha as it is.
+fn webp_rgb(reader: impl std::io::BufRead + Seek) -> Result<Rgb, String> {
+    let mut decoder = image_webp::WebPDecoder::new(reader).map_err(|e| e.to_string())?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) * 3 > LARGEST_PICTURE {
+        return Err(format!("a WebP of {width} x {height} is too large"));
+    }
+    let size = decoder.output_buffer_size().ok_or("the WebP's size overflows")?;
+    let mut pixels = vec![0u8; size];
+    decoder.read_image(&mut pixels).map_err(|e| e.to_string())?;
+    let pixels = if decoder.has_alpha() { into_rgb(pixels, [0, 1, 2]) } else { pixels };
+    Ok(Rgb { width, height, pixels })
+}
+
 static SHOOTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // Takes a screenshot, skipping the press while one is still saving, and announces a failure.
-pub(in crate::backend) async fn take_screenshot(app: &App, args: &[Value]) -> Result<Value, String> {
+pub(crate) async fn take_screenshot(app: &App, game_id: Option<&str>) -> Result<(), String> {
     if SHOOTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         log::debug!("capture: a screenshot is already being saved, so this press was skipped");
-        let _ = app.emit("overlay-shot-busy", json!({}));
-        return Ok(ok_with(json!({ "skipped": true })));
+        tell(app, CaptureEvent::Busy);
+        return Ok(());
     }
-    let outcome = take_screenshot_inner(app, args).await;
+    let outcome = take_screenshot_inner(app, game_id).await;
     SHOOTING.store(false, std::sync::atomic::Ordering::Release);
-    let failed = match &outcome {
-        Ok(value) if value.get("success") == Some(&Value::Bool(false)) => Some(
-            value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("The screenshot failed."),
-        ),
-        Err(e) => Some(e.as_str()),
-        _ => None,
-    };
-    if let Some(error) = failed {
-        let _ = app.emit("overlay-capture-failed", json!({ "error": error }));
+    if let Err(error) = &outcome {
+        tell(app, CaptureEvent::Failed(error.clone()));
     }
     outcome
 }
 
 // Captures the game window and saves it with its thumbnail into the game's capture folder.
-async fn take_screenshot_inner(app: &App, args: &[Value]) -> Result<Value, String> {
+async fn take_screenshot_inner(app: &App, game_id: Option<&str>) -> Result<(), String> {
     let Some(raw_hwnd) = super::windows::game_hwnd().map(|h| h as i64) else {
-        return Ok(err_response("No game is running."));
+        return Err("No game is running.".into());
     };
 
     let state = app.backend();
-    let game_id = arg_str(args, 0)
+    let game_id = game_id
         .filter(|id| crate::backend::library::game_profiles::is_known_game_id(id))
         .map(str::to_string)
         .unwrap_or_else(|| state.overlay.capture_game_id());
-    let format = state
-        .config
-        .get("behavior.overlayShotFormat")
-        .as_str()
-        .unwrap_or("png")
-        .to_string();
+    let format = state.config.get("behavior.overlayShotFormat").as_str().unwrap_or("png").to_string();
     let quality = state
         .config
         .get("behavior.overlayShotQuality")
@@ -151,25 +299,18 @@ async fn take_screenshot_inner(app: &App, args: &[Value]) -> Result<Value, Strin
     let root = super::capture_dir(app);
     let directory = root.join(game_folder(&game_id));
     if let Err(e) = std::fs::create_dir_all(&directory) {
-        return Ok(err_response(save_error(
-            "Could not create the captures folder",
-            &directory,
-            &e,
-        )));
+        return Err(save_error("Could not create the captures folder", &directory, &e));
     }
 
     let extension = if format == "jpeg" { "jpg" } else { "png" };
     let path: PathBuf = capture_path(&directory, &game_id, extension);
 
-    let thumb = screenshot_thumb(&root, &path);
+    let thumb = thumb_path(&root, &path);
     let outcome = host::spawn_blocking({
         let path = path.clone();
         move || -> Result<(), String> {
             let _ = unsafe {
-                windows::Win32::System::Com::CoInitializeEx(
-                    None,
-                    windows::Win32::System::Com::COINIT_MULTITHREADED,
-                )
+                windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
             };
             let frame = capture_window(HWND(raw_hwnd as *mut core::ffi::c_void))?;
             let image = frame_to_rgb(frame)?;
@@ -187,13 +328,12 @@ async fn take_screenshot_inner(app: &App, args: &[Value]) -> Result<Value, Strin
         Ok(()) => {
             log::info!("capture: saved {}", path.display());
             let item = capture_entry(&root, &path, None);
-            let payload = json!({ "path": path.to_string_lossy(), "gameId": game_id, "item": item });
-            let _ = app.emit("overlay-capture", payload.clone());
-            Ok(ok_with(payload))
+            tell(app, CaptureEvent::Saved { path: path.to_string_lossy().to_string(), item });
+            Ok(())
         }
         Err(e) => {
             log::warn!("capture: {e}");
-            Ok(err_response(e))
+            Err(e)
         }
     }
 }
@@ -225,8 +365,8 @@ fn drop_list(names: &[String]) -> Vec<u8> {
 }
 
 // Encodes the image as a bottom-up 24-bit DIB with rows padded to four bytes.
-fn dib(image: &image::RgbImage) -> Vec<u8> {
-    let (width, height) = image.dimensions();
+fn dib(image: &Rgb) -> Vec<u8> {
+    let (width, height) = (image.width, image.height);
     let row = width as usize * 3;
     let stride = (row + 3) & !3;
     let mut out = Vec::with_capacity(40 + stride * height as usize);
@@ -238,8 +378,8 @@ fn dib(image: &image::RgbImage) -> Vec<u8> {
     out.extend(0u32.to_le_bytes());
     out.extend(((stride * height as usize) as u32).to_le_bytes());
     out.extend([0u8; 16]);
-    for line in image.as_raw().chunks_exact(row.max(1)).rev() {
-        for pixel in line.chunks_exact(3) {
+    for line in image.pixels.chunks_exact(row.max(1)).rev() {
+        for pixel in line.as_chunks::<3>().0 {
             out.extend([pixel[2], pixel[1], pixel[0]]);
         }
         out.resize(out.len() + stride - row, 0);
@@ -256,8 +396,8 @@ fn registered(name: &str) -> u32 {
 // Reads a screenshot as a DIB picture, adding its own bytes too when it is a PNG.
 fn picture(path: &Path) -> Result<Vec<(u32, Vec<u8>)>, String> {
     let bytes = std::fs::read(path).map_err(|e| fs_util::fmt_io("Could not read the screenshot", &e))?;
-    let image = image::load_from_memory(&bytes).map_err(|e| format!("Could not read the screenshot: {e}"))?;
-    let mut formats = vec![(CF_DIB, dib(&image.to_rgb8()))];
+    let image = rgb_of_bytes(&bytes).map_err(|e| format!("Could not read the screenshot: {e}"))?;
+    let mut formats = vec![(CF_DIB, dib(&image))];
     let png = registered("PNG");
     if png != 0 && bytes.starts_with(b"\x89PNG") {
         formats.push((png, bytes));
@@ -323,22 +463,19 @@ fn place(files: &[PathBuf]) -> Result<(), String> {
 }
 
 // Copies the given captures to the clipboard, refusing paths outside the captures folder.
-pub(in crate::backend) async fn copy_captures(app: &App, args: &[Value]) -> Result<Value, String> {
-    let given: Vec<&str> =
-        args.first().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+pub(crate) async fn copy_captures(app: &App, given: Vec<String>) -> Result<(), String> {
     if given.is_empty() {
-        return Ok(err_response("No file was given."));
+        return Err("No file was given.".into());
     }
     let mut files = Vec::with_capacity(given.len());
-    for raw in given {
+    for raw in &given {
         match inside_capture_dir(app, raw) {
             Some(Located::Present(path)) => files.push(path),
-            Some(Located::Missing(_)) => return Ok(missing_response(app, raw)),
-            None => return Ok(err_response("That file is not in the captures folder.")),
+            Some(Located::Missing(_)) => return Err(missing(app, raw)),
+            None => return Err("That file is not in the captures folder.".into()),
         }
     }
-    let placed = host::spawn_blocking(move || place(&files)).await.map_err(|e| format!("the copy task failed: {e}"))?;
-    Ok(placed.map_or_else(err_response, |()| ok_response()))
+    host::spawn_blocking(move || place(&files)).await.map_err(|e| format!("the copy task failed: {e}"))?
 }
 
 // ------------ Window Frame Grab ------------
@@ -374,19 +511,13 @@ pub(in crate::backend::overlay) fn create_device(flags: D3D11_CREATE_DEVICE_FLAG
     let device = device.ok_or("Direct3D returned no device")?;
     let context = context.ok_or("Direct3D returned no context")?;
 
-    let dxgi: IDXGIDevice = device
-        .cast()
-        .map_err(|e| format!("could not get the DXGI device: {e}"))?;
+    let dxgi: IDXGIDevice = device.cast().map_err(|e| format!("could not get the DXGI device: {e}"))?;
     let winrt = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
         .map_err(|e| format!("could not wrap the Direct3D device: {e}"))?
         .cast()
         .map_err(|e| format!("could not cast the Direct3D device: {e}"))?;
 
-    Ok(Device {
-        device,
-        context,
-        winrt,
-    })
+    Ok(Device { device, context, winrt })
 }
 
 // Makes the capture item for a window and returns its size, refusing a window with no size.
@@ -398,11 +529,9 @@ pub(in crate::backend::overlay) fn window_item(
     let interop: IGraphicsCaptureItemInterop =
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| format!("Windows would not provide the capture factory. {e}"))?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
-        .map_err(|e| format!("That window cannot be {done}. {e}"))?;
-    let size = item
-        .Size()
-        .map_err(|e| format!("could not read the window size: {e}"))?;
+    let item: GraphicsCaptureItem =
+        unsafe { interop.CreateForWindow(hwnd) }.map_err(|e| format!("That window cannot be {done}. {e}"))?;
+    let size = item.Size().map_err(|e| format!("could not read the window size: {e}"))?;
     if size.Width <= 0 || size.Height <= 0 {
         return Err(format!("The window has no size to {what}."));
     }
@@ -427,12 +556,7 @@ pub(in crate::backend::overlay) struct Region {
 pub(in crate::backend::overlay) fn client_region(hwnd: HWND) -> Option<Region> {
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     let client = super::windows::client_rect(hwnd.0)?;
-    let mut bounds = windows_sys::Win32::Foundation::RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+    let mut bounds = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let code = unsafe {
         DwmGetWindowAttribute(
             hwnd.0,
@@ -454,12 +578,7 @@ pub(in crate::backend::overlay) fn client_region(hwnd: HWND) -> Option<Region> {
 
 // Clips the wanted region to the frame, falling back to the whole frame when it falls outside.
 pub(in crate::backend::overlay) fn visible_region(wanted: Option<Region>, width: u32, height: u32) -> Region {
-    let full = Region {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let full = Region { x: 0, y: 0, width, height };
     let Some(wanted) = wanted else {
         return full;
     };
@@ -502,15 +621,11 @@ pub fn capture_window(hwnd: HWND) -> Result<Frame, String> {
     )
     .map_err(|e| format!("could not create the capture pool: {e}"))?;
 
-    let session = pool
-        .CreateCaptureSession(&item)
-        .map_err(|e| format!("could not start capturing: {e}"))?;
+    let session = pool.CreateCaptureSession(&item).map_err(|e| format!("could not start capturing: {e}"))?;
     let _ = session.SetIsBorderRequired(false);
     let _ = session.SetIsCursorCaptureEnabled(false);
     let region = client_region(hwnd);
-    session
-        .StartCapture()
-        .map_err(|e| format!("could not start capturing: {e}"))?;
+    session.StartCapture().map_err(|e| format!("could not start capturing: {e}"))?;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(FRAME_TIMEOUT_MS);
     let frame = loop {
@@ -525,9 +640,7 @@ pub fn capture_window(hwnd: HWND) -> Result<Frame, String> {
 
     let result = match frame {
         Some(frame) => read_frame(&device, &frame, region),
-        None => {
-            Err("The game did not draw a frame in time. It may be paused or minimised.".to_string())
-        }
+        None => Err("The game did not draw a frame in time. It may be paused or minimised.".to_string()),
     };
 
     let _ = session.Close();
@@ -541,14 +654,11 @@ fn read_frame(
     frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
     wanted: Option<Region>,
 ) -> Result<Frame, String> {
-    let surface = frame
-        .Surface()
-        .map_err(|e| format!("the frame had no surface: {e}"))?;
-    let access: IDirect3DDxgiInterfaceAccess = surface
-        .cast()
-        .map_err(|e| format!("could not reach the frame's texture: {e}"))?;
-    let texture: ID3D11Texture2D = unsafe { access.GetInterface() }
-        .map_err(|e| format!("could not reach the frame's texture: {e}"))?;
+    let surface = frame.Surface().map_err(|e| format!("the frame had no surface: {e}"))?;
+    let access: IDirect3DDxgiInterfaceAccess =
+        surface.cast().map_err(|e| format!("could not reach the frame's texture: {e}"))?;
+    let texture: ID3D11Texture2D =
+        unsafe { access.GetInterface() }.map_err(|e| format!("could not reach the frame's texture: {e}"))?;
     let content = frame
         .ContentSize()
         .ok()
@@ -589,14 +699,9 @@ pub(in crate::backend::overlay) fn read_texture(
         return Err("Direct3D mapped no frame data".to_string());
     }
 
-    let (content_width, content_height) = content
-        .filter(|(w, h)| *w > 0 && *h > 0)
-        .unwrap_or((desc.Width, desc.Height));
-    let region = visible_region(
-        wanted,
-        content_width.min(desc.Width),
-        content_height.min(desc.Height),
-    );
+    let (content_width, content_height) =
+        content.filter(|(w, h)| *w > 0 && *h > 0).unwrap_or((desc.Width, desc.Height));
+    let region = visible_region(wanted, content_width.min(desc.Width), content_height.min(desc.Height));
     let width = region.width;
     let height = region.height;
     let row_bytes = (width * 4) as usize;
@@ -606,8 +711,7 @@ pub(in crate::backend::overlay) fn read_texture(
     for row in 0..height as usize {
         let source = unsafe {
             std::slice::from_raw_parts(
-                (mapped.pData as *const u8)
-                    .add((region.y as usize + row) * mapped.RowPitch as usize + column_offset),
+                (mapped.pData as *const u8).add((region.y as usize + row) * mapped.RowPitch as usize + column_offset),
                 row_bytes,
             )
         };
@@ -616,35 +720,30 @@ pub(in crate::backend::overlay) fn read_texture(
 
     unsafe { context.Unmap(&staging, 0) };
 
-    Ok(Frame {
-        width,
-        height,
-        bgra,
-    })
+    Ok(Frame { width, height, bgra })
 }
 
-// Turns BGRA pixels into RGB in place, reusing the same buffer.
-fn bgra_into_rgb(mut pixels: Vec<u8>) -> Vec<u8> {
+// Packs four-byte pixels into three-byte RGB in place, taking the channels in the given order and dropping the fourth.
+fn into_rgb(mut pixels: Vec<u8>, order: [usize; 3]) -> Vec<u8> {
     let count = pixels.len() / 4;
     for i in 0..count {
-        let (b, g, r) = (pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2]);
-        pixels[i * 3] = r;
-        pixels[i * 3 + 1] = g;
-        pixels[i * 3 + 2] = b;
+        let channels = order.map(|channel| pixels[i * 4 + channel]);
+        pixels[i * 3..i * 3 + 3].copy_from_slice(&channels);
     }
     pixels.truncate(count * 3);
     pixels
 }
 
 // Turns a captured frame into an RGB image ready to encode.
-pub(in crate::backend::overlay) fn frame_to_rgb(frame: Frame) -> Result<image::RgbImage, String> {
-    let Frame {
-        width,
-        height,
-        bgra,
-    } = frame;
-    image::RgbImage::from_raw(width, height, bgra_into_rgb(bgra))
-        .ok_or_else(|| "the captured frame was the wrong size".to_string())
+pub(in crate::backend::overlay) fn frame_to_rgb(frame: Frame) -> Result<Rgb, String> {
+    let Frame { width, height, bgra } = frame;
+    let mut pixels = into_rgb(bgra, [2, 1, 0]);
+    let wanted = width as usize * height as usize * 3;
+    if pixels.len() < wanted {
+        return Err("the captured frame was the wrong size".to_string());
+    }
+    pixels.truncate(wanted);
+    Ok(Rgb { width, height, pixels })
 }
 
 // ------------ Capture Files And Gallery ------------
@@ -656,7 +755,7 @@ pub(in crate::backend::overlay) fn frame_to_rgb(frame: Frame) -> Result<image::R
 
 // Builds a capture file name from the game's prefix and the local date and time.
 pub fn timestamped_name(game_id: &str, extension: &str) -> String {
-    let now = chrono::Local::now().format("%Y-%m-%d %H-%M-%S");
+    let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H-%M-%S").to_string();
     format!("{} {now}.{extension}", name_prefix(game_id))
 }
 
@@ -694,21 +793,16 @@ pub(in crate::backend::overlay) fn unique_path(dir: &Path, file_name: &str) -> P
             return candidate;
         }
     }
-    dir.join(format!("{stem} ({}){ext}", chrono::Utc::now().timestamp()))
+    dir.join(format!("{stem} ({}){ext}", jiff::Timestamp::now().as_second()))
 }
 
 // Reads the moment a capture was taken from its file name, or nothing for other names.
 fn taken_at_from_name(name: &str) -> Option<i64> {
-    use chrono::TimeZone;
     let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
     let (_, rest) = stem.split_once(' ')?;
     let stamp = rest.get(..19)?;
-    let naive = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H-%M-%S").ok()?;
-    let local = chrono::Local.from_local_datetime(&naive);
-    local
-        .single()
-        .or_else(|| local.earliest())
-        .map(|t| t.timestamp_millis())
+    let naive = jiff::civil::DateTime::strptime("%Y-%m-%d %H-%M-%S", stamp).ok()?;
+    crate::backend::local_timestamp(naive).map(|t| t.as_millisecond())
 }
 
 // Tells whether a file is a screenshot or a clip by its extension, or nothing otherwise.
@@ -726,25 +820,18 @@ pub(in crate::backend::overlay) const THUMB_DIR: &str = ".thumbs";
 // Returns a capture's thumbnail path, named from a hash of its path under the captures folder or else its full path.
 pub(in crate::backend::overlay) fn thumb_path(root: &Path, capture: &Path) -> PathBuf {
     let named = key(root, capture).unwrap_or_else(|| capture.to_string_lossy().to_string());
-    let hash = named.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
+    let hash = named
+        .to_lowercase()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
     root.join(THUMB_DIR).join(format!("{THUMB_PREFIX}{hash:016x}.jpg"))
 }
 
 const THUMB_PREFIX: &str = "t-";
 
-// Returns the thumbnail path of a screenshot, which is named the way a clip's is.
-fn screenshot_thumb(root: &Path, capture: &Path) -> PathBuf {
-    thumb_path(root, capture)
-}
-
-// Returns the thumbnail path that fits the capture's kind, or nothing for other files.
+// Returns a capture's thumbnail path, or nothing for files that are not captures.
 fn capture_thumb(root: &Path, capture: &Path) -> Option<PathBuf> {
-    match capture_kind(capture)? {
-        "clip" => Some(thumb_path(root, capture)),
-        _ => Some(screenshot_thumb(root, capture)),
-    }
+    capture_kind(capture).map(|_| thumb_path(root, capture))
 }
 
 const THUMB_WIDTH: u32 = 480;
@@ -775,12 +862,11 @@ fn thumb_size(width: u32, height: u32) -> (u32, u32) {
 }
 
 // Writes a small JPEG thumbnail of the image, replacing the old one only once it is whole.
-pub(in crate::backend::overlay) fn write_thumbnail(image: &image::RgbImage, dest: &Path) -> Result<(), String> {
-    let (width, height) = image.dimensions();
-    let (thumb_width, thumb_height) = thumb_size(width, height);
+pub(in crate::backend::overlay) fn write_thumbnail(image: &Rgb, dest: &Path) -> Result<(), String> {
+    let (thumb_width, thumb_height) = thumb_size(image.width, image.height);
     let scaled;
-    let small = if thumb_width < width {
-        scaled = image::imageops::thumbnail(image, thumb_width, thumb_height);
+    let small = if thumb_width < image.width {
+        scaled = shrink(image, thumb_width, thumb_height);
         &scaled
     } else {
         image
@@ -792,15 +878,9 @@ pub(in crate::backend::overlay) fn write_thumbnail(image: &image::RgbImage, dest
     }
     let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
     let written = (|| {
-        let file = std::fs::File::create(&tmp)
+        std::fs::File::create(&tmp)
             .map_err(|e| crate::backend::system::fs_util::fmt_io("Could not write the thumbnail", &e))?;
-        let mut writer = std::io::BufWriter::new(file);
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, THUMB_QUALITY)
-            .encode_image(small)
-            .map_err(|e| format!("Could not encode the thumbnail: {e}"))?;
-        writer
-            .into_inner()
-            .map_err(|e| crate::backend::system::fs_util::fmt_io("Could not write the thumbnail", e.error()))?;
+        write_jpeg(small, &tmp, THUMB_QUALITY).map_err(|e| format!("Could not encode the thumbnail: {e}"))?;
         crate::backend::system::fs_util::finalize_replace(&tmp, dest)
     })();
     if written.is_err() {
@@ -814,29 +894,16 @@ const BACKFILL_PAUSE: std::time::Duration = std::time::Duration::from_millis(150
 
 static BACKFILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-static BACKFILL_FAILED: parking_lot::Mutex<Option<std::collections::HashSet<PathBuf>>> =
-    parking_lot::Mutex::new(None);
+static BACKFILL_FAILED: parking_lot::Mutex<Option<std::collections::HashSet<PathBuf>>> = parking_lot::Mutex::new(None);
 
 // Tells whether a thumbnail can be made for the capture and has not failed before.
 fn can_backfill(capture: &Path) -> bool {
-    let decodable = capture
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "mp4" | "mkv" | "webm")
-        });
-    decodable
-        && !BACKFILL_FAILED
-            .lock()
-            .as_ref()
-            .is_some_and(|failed| failed.contains(capture))
+    capture_kind(capture).is_some() && !BACKFILL_FAILED.lock().as_ref().is_some_and(|failed| failed.contains(capture))
 }
 
 // Returns where a missing thumbnail should be made, or nothing when none is needed.
 fn backfill_target(root: &Path, capture: &Path, has_thumb: bool) -> Option<PathBuf> {
-    (!has_thumb && can_backfill(capture))
-        .then(|| capture_thumb(root, capture))
-        .flatten()
+    (!has_thumb && can_backfill(capture)).then(|| capture_thumb(root, capture)).flatten()
 }
 
 // Makes one missing thumbnail from a screenshot or a clip's frame, doing nothing if it exists.
@@ -848,19 +915,71 @@ fn backfill_one(capture: &Path, thumb: &Path) -> Result<(), String> {
         let frame = super::recorder::clip_frame(capture)?;
         return write_thumbnail(&frame_to_rgb(frame)?, thumb);
     }
-    let decoded = image::ImageReader::open(capture)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| e.to_string())?;
-    let (width, height) = thumb_size(decoded.width(), decoded.height());
-    let small = if width < decoded.width() {
-        decoded.thumbnail_exact(width, height)
-    } else {
-        decoded
+    write_thumbnail(&read_rgb(capture)?, thumb)
+}
+
+// Shrinks an RGB image by averaging, for each output pixel, the whole block of source pixels it covers.
+fn shrink(image: &Rgb, width: u32, height: u32) -> Rgb {
+    let span = |at: u32, ratio: f32, size: u32| {
+        let from = at as f32 * ratio;
+        let start = (from.ceil() as u32).min(size - 1);
+        (start, ((from + ratio).ceil() as u32).clamp(start + 1, size))
     };
-    write_thumbnail(&small.to_rgb8(), thumb)
+    let x_ratio = image.width as f32 / width as f32;
+    let y_ratio = image.height as f32 / height as f32;
+    let columns: Vec<(u32, u32)> = (0..width).map(|x| span(x, x_ratio, image.width)).collect();
+    let mut pixels = Vec::with_capacity(width as usize * height as usize * 3);
+    for y in 0..height {
+        let (top, bottom) = span(y, y_ratio, image.height);
+        for &(left, right) in &columns {
+            let mut sum = [0u64; 3];
+            for row in top..bottom {
+                let start = (row as usize * image.width as usize + left as usize) * 3;
+                let end = start + (right - left) as usize * 3;
+                for pixel in image.pixels[start..end].as_chunks::<3>().0 {
+                    (0..3).for_each(|channel| sum[channel] += u64::from(pixel[channel]));
+                }
+            }
+            let count = u64::from(right - left) * u64::from(bottom - top);
+            pixels.extend(sum.map(|total| ((total + count / 2) / count).min(255) as u8));
+        }
+    }
+    Rgb { width, height, pixels }
+}
+
+// Reads a picture file as RGB by its content, a WebP in Rust and anything else through Windows Imaging.
+fn read_rgb(path: &Path) -> Result<Rgb, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut head = Vec::with_capacity(12);
+    (&mut file).take(12).read_to_end(&mut head).map_err(|e| e.to_string())?;
+    if is_webp(&head) {
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        return webp_rgb(std::io::BufReader::new(file));
+    }
+    drop(file);
+    let wide = crate::backend::system::process::wide_path(path);
+    with_com(|| unsafe {
+        let factory = imaging()?;
+        let name = PCWSTR(wide.as_ptr());
+        let decoder = factory.CreateDecoderFromFilename(name, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        decoded_rgb(&factory, &decoder)
+    })
+    .map_err(|e| e.to_string())
+}
+
+// Reads a picture held in memory as RGB by its content, a WebP in Rust and anything else through Windows Imaging.
+fn rgb_of_bytes(bytes: &[u8]) -> Result<Rgb, String> {
+    if is_webp(bytes) {
+        return webp_rgb(std::io::Cursor::new(bytes));
+    }
+    with_com(|| unsafe {
+        let factory = imaging()?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        decoded_rgb(&factory, &decoder)
+    })
+    .map_err(|e| e.to_string())
 }
 
 // Makes the thumbnail of a capture saved outside the recorder, such as a saved replay or a trimmed clip.
@@ -869,49 +988,41 @@ pub(in crate::backend::overlay) fn make_thumbnail(root: &Path, capture: &Path) -
     backfill_one(capture, &thumb)
 }
 
-// Tells whether the overlay is recording a clip right now.
-fn recording(app: &App) -> bool {
-    app.try_backend()
-        .is_some_and(|state| state.overlay.active_recording_path().is_some())
-}
-
 // Makes every missing thumbnail on a low-priority thread in batches, telling the gallery after each batch.
 fn backfill_thumbs(app: App, missing: Vec<(PathBuf, PathBuf)>) {
     use std::sync::atomic::Ordering;
     if missing.is_empty() || BACKFILLING.swap(true, Ordering::AcqRel) {
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("capture-thumbs".into())
-        .spawn(move || {
-            use windows_sys::Win32::System::Threading::{
-                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
-            };
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
-            let mut made = 0usize;
-            for batch in missing.chunks(BACKFILL_BATCH) {
-                let mut batch_made = 0usize;
-                for (capture, thumb) in batch {
-                    if capture_kind(capture) == Some("clip") && recording(&app) {
-                        continue;
-                    }
-                    match backfill_one(capture, thumb) {
-                        Ok(()) => batch_made += 1,
-                        Err(e) => {
-                            log::debug!("capture: no thumbnail for {}: {e}", capture.display());
-                            BACKFILL_FAILED.lock().get_or_insert_with(Default::default).insert(capture.clone());
-                        }
-                    }
-                    std::thread::sleep(BACKFILL_PAUSE);
+    let spawned = std::thread::Builder::new().name("capture-thumbs".into()).spawn(move || {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        };
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+        let mut made = 0usize;
+        for batch in missing.chunks(BACKFILL_BATCH) {
+            let mut batch_made = 0usize;
+            for (capture, thumb) in batch {
+                if capture_kind(capture) == Some("clip") && recording_path(&app).is_some() {
+                    continue;
                 }
-                made += batch_made;
-                if batch_made > 0 {
-                    let _ = app.emit("overlay-thumbs-ready", json!({ "made": batch_made }));
+                match backfill_one(capture, thumb) {
+                    Ok(()) => batch_made += 1,
+                    Err(e) => {
+                        log::debug!("capture: no thumbnail for {}: {e}", capture.display());
+                        BACKFILL_FAILED.lock().get_or_insert_with(Default::default).insert(capture.clone());
+                    }
                 }
+                std::thread::sleep(BACKFILL_PAUSE);
             }
-            log::debug!("capture: made {made} capture thumbnail(s)");
-            BACKFILLING.store(false, Ordering::Release);
-        });
+            made += batch_made;
+            if batch_made > 0 {
+                tell(&app, CaptureEvent::ThumbsReady);
+            }
+        }
+        log::debug!("capture: made {made} capture thumbnail(s)");
+        BACKFILLING.store(false, Ordering::Release);
+    });
     if let Err(e) = spawned {
         log::warn!("capture: could not start making thumbnails: {e}");
         BACKFILLING.store(false, Ordering::Release);
@@ -922,9 +1033,9 @@ fn backfill_thumbs(app: App, missing: Vec<(PathBuf, PathBuf)>) {
 pub(in crate::backend) fn game_folder(game_id: &str) -> String {
     if crate::backend::library::game_profiles::is_known_game_id(game_id) {
         let pretty = crate::backend::system::fs_util::sanitize_folder_name(
-            crate::backend::library::game_profiles::display_name(
-                crate::backend::library::game_profiles::profile(game_id),
-            ),
+            crate::backend::library::game_profiles::display_name(crate::backend::library::game_profiles::profile(
+                game_id,
+            )),
         );
         if !pretty.is_empty() {
             return pretty;
@@ -967,10 +1078,7 @@ pub(in crate::backend::overlay) fn save_error(context: &str, folder: &Path, e: &
 // safely when you show, copy or delete it, and opens a game's screenshot folder.
 
 // Adds every non-empty screenshot and clip in one folder to the list.
-fn collect_captures(
-    dir: &Path,
-    out: &mut Vec<(std::time::SystemTime, PathBuf, u64, bool)>,
-) {
+fn collect_captures(dir: &Path, out: &mut Vec<(std::time::SystemTime, PathBuf, u64, bool)>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         let Some(kind) = capture_kind(&path) else {
@@ -1009,7 +1117,7 @@ fn taken_at_ms(path: &Path, modified: std::time::SystemTime) -> i64 {
     path.file_name()
         .and_then(|name| name.to_str())
         .and_then(taken_at_from_name)
-        .unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from(modified).timestamp_millis())
+        .unwrap_or_else(|| jiff::Timestamp::try_from(modified).map_or(0, |t| t.as_millisecond()))
 }
 
 // Sorts captures by when they were taken, newest first, and keeps at most the given number.
@@ -1030,8 +1138,9 @@ const MAX_LISTED: usize = 5000;
 const GAME_FOLDERS_FOR: std::time::Duration = std::time::Duration::from_secs(600);
 const PRUNE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
 
-static GAME_FOLDERS: parking_lot::Mutex<Option<(std::time::Instant, Vec<(String, PathBuf)>)>> =
-    parking_lot::Mutex::new(None);
+type GameFolders = (std::time::Instant, Vec<(String, PathBuf)>);
+
+static GAME_FOLDERS: parking_lot::Mutex<Option<GameFolders>> = parking_lot::Mutex::new(None);
 
 // Returns the screenshot folders the installed games keep in their own folders, found again every ten minutes.
 fn game_screenshot_folders(app: &App) -> Vec<(String, PathBuf)> {
@@ -1105,42 +1214,45 @@ fn is_thumb_name(name: &str) -> bool {
 }
 
 // Builds the listing entry of one capture, the shape the gallery reads.
-fn entry_json(
+fn entry(
     taken: i64,
     path: &Path,
     size: u64,
     clip: bool,
     thumb: Option<PathBuf>,
     notes: (bool, Option<u64>),
-    game: Option<String>,
-    read_only: bool,
-) -> Value {
-    json!({
-        "path": path.to_string_lossy(),
-        "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-        "sizeBytes": size,
-        "kind": if clip { "clip" } else { "screenshot" },
-        "takenAt": chrono::DateTime::<chrono::Utc>::from_timestamp_millis(taken).map(|t| t.to_rfc3339()),
-        "gameId": game,
-        "thumbPath": thumb.map(|t| t.to_string_lossy().to_string()),
-        "favourite": notes.0,
-        "durationMs": notes.1,
-        "readOnly": read_only,
-    })
+    (game, read_only): (Option<String>, bool),
+) -> MediaItem {
+    MediaItem {
+        path: path.to_string_lossy().to_string(),
+        kind: if clip { MediaKind::Clip } else { MediaKind::Screenshot },
+        game_id: game.filter(|game| !game.is_empty()),
+        name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        size_bytes: size as f64,
+        taken_at: jiff::Timestamp::from_millisecond(taken).map_or(0.0, |at| at.as_millisecond() as f64),
+        thumb_path: thumb.map(|t| t.to_string_lossy().to_string()),
+        favourite: notes.0,
+        duration_ms: notes.1.filter(|ms| *ms > 0).map(|ms| ms as f64),
+        read_only,
+    }
 }
 
 // Builds the listing entry of a capture just saved, so the gallery can add it without reading the folder again.
-pub(in crate::backend::overlay) fn capture_entry(root: &Path, path: &Path, duration_ms: Option<u64>) -> Option<Value> {
+pub(in crate::backend::overlay) fn capture_entry(
+    root: &Path,
+    path: &Path,
+    duration_ms: Option<u64>,
+) -> Option<MediaItem> {
     let meta = std::fs::metadata(path).ok()?;
     let clip = capture_kind(path)? == "clip";
     let taken = taken_at_ms(path, meta.modified().ok()?);
     let thumb = capture_thumb(root, path).filter(|thumb| thumb.is_file());
     let notes = (false, duration_ms.filter(|ms| *ms > 0));
-    Some(entry_json(taken, path, meta.len(), clip, thumb, notes, game_id_of(path), false))
+    Some(entry(taken, path, meta.len(), clip, thumb, notes, (game_id_of(path), false)))
 }
 
 // Lists captures and the games' own screenshots newest first, tidies unused thumbnails and makes missing ones.
-pub(in crate::backend) async fn list_captures(app: &App) -> Result<Value, String> {
+pub(crate) async fn list_captures(app: &App) -> Result<CaptureList, String> {
     let directory = super::capture_dir(app);
 
     let root = directory.clone();
@@ -1154,17 +1266,13 @@ pub(in crate::backend) async fn list_captures(app: &App) -> Result<Value, String
         found.extend(theirs.into_iter().map(|(modified, path, size, clip, _)| (modified, path, size, clip)));
         let listed = newest_first(found, MAX_LISTED);
         let whole = total + owners.len() <= MAX_LISTED;
-        let thumbs: std::collections::HashSet<std::ffi::OsString> =
-            std::fs::read_dir(root.join(THUMB_DIR))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.file_name())
-                .collect();
-        let keys: Vec<Option<String>> = listed
-            .iter()
-            .map(|(_, path, _, _)| key(&root, path))
+        let thumbs: std::collections::HashSet<std::ffi::OsString> = std::fs::read_dir(root.join(THUMB_DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name())
             .collect();
+        let keys: Vec<Option<String>> = listed.iter().map(|(_, path, _, _)| key(&root, path)).collect();
         let clips: Vec<(&str, &Path)> = listed
             .iter()
             .zip(&keys)
@@ -1182,10 +1290,8 @@ pub(in crate::backend) async fn list_captures(app: &App) -> Result<Value, String
                 if let Some(name) = thumb_name.as_deref().and_then(Path::file_name) {
                     wanted.insert(name.to_os_string());
                 }
-                let has_thumb = thumb_name
-                    .as_deref()
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| thumbs.contains(name));
+                let has_thumb =
+                    thumb_name.as_deref().and_then(Path::file_name).is_some_and(|name| thumbs.contains(name));
                 let thumb = thumb_name.filter(|_| has_thumb);
                 if let Some(dest) = backfill_target(&root, path, has_thumb) {
                     missing.push((path.clone(), dest));
@@ -1196,9 +1302,9 @@ pub(in crate::backend) async fn list_captures(app: &App) -> Result<Value, String
                     key.as_deref().and_then(|key| notes.length(key)),
                 );
                 let game = owner.cloned().or_else(|| game_id_of(path));
-                entry_json(*taken, path, *size, *clip, thumb, noted, game, owner.is_some())
+                entry(*taken, path, *size, *clip, thumb, noted, (game, owner.is_some()))
             })
-            .collect::<Vec<Value>>();
+            .collect::<Vec<MediaItem>>();
         if whole {
             prune_thumbs(&root, &wanted);
         }
@@ -1208,11 +1314,7 @@ pub(in crate::backend) async fn list_captures(app: &App) -> Result<Value, String
     .await
     .map_err(|e| format!("the capture listing failed: {e}"))?;
 
-    Ok(ok_with(json!({
-        "captures": listing.0,
-        "truncated": listing.1,
-        "folder": directory.to_string_lossy(),
-    })))
+    Ok(CaptureList { items: listing.0, folder: directory.to_string_lossy().to_string(), truncated: listing.1 })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1233,12 +1335,11 @@ fn inside_capture_dir(app: &App, raw: &str) -> Option<Located> {
 
 // Tells whether a network path stays under the configured captures folder before touching it.
 fn lexically_local_to(configured: &Path, raw: &str) -> bool {
-    let norm = |text: &str| text.replace('/', "\\").trim_end_matches('\\').to_lowercase();
-    let raw = norm(raw);
+    let raw = fs_util::normalize_path(raw);
     if !raw.starts_with(r"\\") {
         return true;
     }
-    let dir = norm(&configured.to_string_lossy());
+    let dir = fs_util::normalize_path(&configured.to_string_lossy());
     !dir.is_empty() && raw.starts_with(&format!("{dir}\\"))
 }
 
@@ -1247,15 +1348,12 @@ fn locate_capture(root: &Path, raw: &Path) -> Option<Located> {
     use std::path::Component;
     if !raw.is_absolute()
         || capture_kind(raw).is_none()
-        || raw
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || raw.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return None;
     }
     match raw.canonicalize() {
-        Ok(path) => (path.starts_with(root) && capture_kind(&path).is_some())
-            .then_some(Located::Present(path)),
+        Ok(path) => (path.starts_with(root) && capture_kind(&path).is_some()).then_some(Located::Present(path)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut tail = Vec::new();
             let mut base = raw;
@@ -1277,29 +1375,23 @@ const MISSING_MSG: &str = "That capture no longer exists. It may have been moved
 
 // Announces that a capture is gone so the gallery and overlay drop it.
 fn emit_deleted(app: &App, raw: &str) {
-    let _ = app.emit("overlay-capture-deleted", json!({ "path": raw }));
+    tell(app, CaptureEvent::Deleted(raw.to_string()));
 }
 
 // Announces a vanished capture and returns the missing error for it.
-fn missing_response(app: &App, raw: &str) -> Value {
+fn missing(app: &App, raw: &str) -> String {
     emit_deleted(app, raw);
-    let mut response = err_response(MISSING_MSG);
-    response["code"] = json!("missing");
-    response
+    MISSING_MSG.to_string()
 }
 
 // Cuts a saved clip between two times into a new file beside it, without re-encoding, and announces the new clip.
-pub(in crate::backend) async fn trim_capture(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(raw) = arg_str(args, 0) else {
-        return Ok(err_response("No file was given."));
-    };
-    let millis = |index: usize| args.get(index).and_then(Value::as_f64).map(|ms| ms.max(0.0) as u64);
-    let (Some(start), Some(end)) = (millis(1), millis(2)) else {
-        return Ok(err_response("The cut needs a start and an end."));
-    };
-    let path = match inside_capture_dir(app, raw) {
+pub(crate) async fn trim_capture(app: &App, raw: String, start: u64, end: u64) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err("No file was given.".into());
+    }
+    let path = match inside_capture_dir(app, &raw) {
         Some(Located::Present(path)) if capture_kind(&path) == Some("clip") => path,
-        _ => return Ok(err_response("That clip is not in the captures folder.")),
+        _ => return Err("That clip is not in the captures folder.".into()),
     };
     let root = super::capture_dir(app);
     let cut = host::spawn_blocking(move || {
@@ -1314,23 +1406,23 @@ pub(in crate::backend) async fn trim_capture(app: &App, args: &[Value]) -> Resul
     match cut {
         Ok(made) => {
             log::info!("capture: cut {} into {}", raw, made.display());
-            let item = capture_entry(&super::capture_dir(app), &made, Some(end - start));
-            let payload = json!({ "path": made.to_string_lossy(), "durationMs": end - start, "item": item });
-            let _ = app.emit("overlay-capture-added", payload.clone());
-            Ok(ok_with(payload))
+            let item = capture_entry(&super::capture_dir(app), &made, Some(end.saturating_sub(start)));
+            tell(app, CaptureEvent::Added(item));
+            Ok(())
         }
         Err(e) => {
             log::warn!("capture: {e}");
-            Ok(err_response(e))
+            Err(e)
         }
     }
 }
 
 // Sends a capture to the Recycle Bin with its thumbnail and notes, never deleting it for good.
-pub(in crate::backend) async fn delete_capture(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(raw) = arg_str(args, 0) else {
-        return Ok(err_response("No file was given."));
-    };
+pub(crate) async fn delete_capture(app: &App, raw: String) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err("No file was given.".into());
+    }
+    let raw = raw.as_str();
     let root = super::capture_dir(app);
     let path = match inside_capture_dir(app, raw) {
         Some(Located::Present(path)) => path,
@@ -1341,17 +1433,15 @@ pub(in crate::backend) async fn delete_capture(app: &App, args: &[Value]) -> Res
             forget(&root, Path::new(raw));
             log::info!("capture: {} was already gone", path.display());
             emit_deleted(app, raw);
-            return Ok(crate::backend::ok_response());
+            return Ok(());
         }
-        None => return Ok(err_response("That file is not in the captures folder.")),
+        None => return Err("That file is not in the captures folder.".into()),
     };
     let thumb = capture_thumb(&root, &path);
     let target = path.clone();
     let stopped = || RecycleError::Io(std::io::Error::other("the delete task stopped"));
     let recycled = host::spawn_blocking(move || {
-        std::thread::spawn(move || recycle_file(&target))
-            .join()
-            .unwrap_or_else(|_| Err(stopped()))
+        std::thread::spawn(move || recycle_file(&target)).join().unwrap_or_else(|_| Err(stopped()))
     })
     .await
     .unwrap_or_else(|_| Err(stopped()));
@@ -1363,16 +1453,11 @@ pub(in crate::backend) async fn delete_capture(app: &App, args: &[Value]) -> Res
             forget(&root, Path::new(raw));
             log::info!("capture: moved {} to the Recycle Bin", path.display());
             emit_deleted(app, raw);
-            Ok(crate::backend::ok_response())
+            Ok(())
         }
         Err(RecycleError::NotRecyclable) => {
-            log::warn!(
-                "capture: kept {}, it cannot go to the Recycle Bin",
-                path.display()
-            );
-            let mut response = err_response(NOT_RECYCLABLE_MSG);
-            response["code"] = json!("not-recyclable");
-            Ok(response)
+            log::warn!("capture: kept {}, it cannot go to the Recycle Bin", path.display());
+            Err(NOT_RECYCLABLE_MSG.to_string())
         }
         Err(RecycleError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(thumb) = thumb {
@@ -1380,21 +1465,15 @@ pub(in crate::backend) async fn delete_capture(app: &App, args: &[Value]) -> Res
             }
             forget(&root, Path::new(raw));
             emit_deleted(app, raw);
-            Ok(crate::backend::ok_response())
+            Ok(())
         }
-        Err(RecycleError::Io(e)) => Ok(err_response(crate::backend::system::fs_util::fmt_io(
-            "Could not delete that capture",
-            &e,
-        ))),
+        Err(RecycleError::Io(e)) => Err(crate::backend::system::fs_util::fmt_io("Could not delete that capture", &e)),
     }
 }
 
 // Opens the game's capture folder, or the captures root when the game has none yet.
-pub(in crate::backend) async fn open_screenshot_folder(
-    app: &App,
-    args: &[Value],
-) -> Result<Value, String> {
-    let game_id = arg_str(args, 0)
+pub(crate) fn open_screenshot_folder(app: &App, game_id: &str) -> Result<(), String> {
+    let game_id = Some(game_id)
         .filter(|id| crate::backend::library::game_profiles::is_known_game_id(id))
         .map(str::to_string)
         .unwrap_or_else(|| crate::backend::active_game_id(app));
@@ -1402,10 +1481,9 @@ pub(in crate::backend) async fn open_screenshot_folder(
     let per_game = root.join(game_folder(&game_id));
     let dir = if per_game.is_dir() { per_game } else { root };
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Ok(err_response(format!("Could not open that folder: {e}")));
+        return Err(format!("Could not open that folder: {e}"));
     }
-    crate::backend::system::fs_util::dialog::open_folder(&dir)?;
-    Ok(crate::backend::ok_response())
+    crate::backend::system::fs_util::dialog::open_folder(&dir)
 }
 
 // ------------ Recycle Bin Delete ------------
@@ -1513,7 +1591,9 @@ pub(in crate::backend) async fn recycle_folder(path: PathBuf) -> Result<(), Recy
 
 // Starts COM on this thread for one shell recycle of an already checked path.
 fn recycle_item(path: &Path) -> Result<(), RecycleError> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
     let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     if let Err(e) = init.ok() {
         return Err(RecycleError::Io(shell_io_error(e)));
@@ -1534,64 +1614,34 @@ fn recycle_with_shell(path: &Path) -> Result<(), RecycleError> {
     let wide = peebify_helpers::common::wide(&crate::backend::system::fs_util::plain_path(path));
     let refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     unsafe {
-        let item: IShellItem =
-            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).map_err(io)?;
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).map_err(io)?;
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(io)?;
-        op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NO_UI | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE)
-            .map_err(io)?;
-        let sink: IFileOperationProgressSink = RecycleOnly {
-            refused: refused.clone(),
-        }
-        .into();
+        op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NO_UI | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE).map_err(io)?;
+        let sink: IFileOperationProgressSink = RecycleOnly { refused: refused.clone() }.into();
         op.DeleteItem(&item, &sink).map_err(io)?;
         let performed = op.PerformOperations();
         if refused.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(RecycleError::NotRecyclable);
         }
         performed.map_err(io)?;
-        if op
-            .GetAnyOperationsAborted()
-            .is_ok_and(|aborted| aborted.as_bool())
-        {
-            return Err(RecycleError::Io(std::io::Error::other(
-                "The Recycle Bin move was cancelled",
-            )));
+        if op.GetAnyOperationsAborted().is_ok_and(|aborted| aborted.as_bool()) {
+            return Err(RecycleError::Io(std::io::Error::other("The Recycle Bin move was cancelled")));
         }
     }
     Ok(())
 }
 
 // Shows a capture selected in Explorer, or reports it missing when it is gone.
-pub(in crate::backend) async fn reveal_capture(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(raw) = arg_str(args, 0) else {
-        return Ok(err_response("No file was given."));
-    };
+pub(crate) fn reveal_capture(app: &App, raw: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err("No file was given.".into());
+    }
     let path = match inside_capture_dir(app, raw) {
         Some(Located::Present(path)) => path,
-        Some(Located::Missing(_)) => return Ok(missing_response(app, raw)),
-        None => return Ok(err_response("That file is not in the captures folder.")),
+        Some(Located::Missing(_)) => return Err(missing(app, raw)),
+        None => return Err("That file is not in the captures folder.".into()),
     };
-    use std::os::windows::process::CommandExt;
-    let argument = format!("/select,\"{}\"", crate::backend::system::fs_util::plain_path(&path));
-    match std::process::Command::new("explorer.exe")
-        .raw_arg(argument)
-        .spawn()
-    {
-        Ok(_) => Ok(crate::backend::ok_response()),
-        Err(e) => Ok(err_response(crate::backend::system::fs_util::fmt_io(
-            "Could not show that file",
-            &e,
-        ))),
-    }
-}
-
-// Reports whether screenshots and recording work here and where captures are saved.
-pub(in crate::backend) async fn capture_status(app: &App) -> Result<Value, String> {
-    Ok(ok_with(json!({
-        "supported": is_supported(),
-        "recordingSupported": super::recorder::recording_supported(),
-        "folder": super::capture_dir(app).to_string_lossy(),
-    })))
+    crate::backend::system::process::reveal(&path).map_err(|e| format!("Could not show that file: {e}"))
 }
 
 // ------------ Keeping Clips ------------
@@ -1713,7 +1763,7 @@ fn favourites_for_keeping(root: &Path) -> Option<BTreeSet<String>> {
 // Returns when a clip was made at the latest, from its name, modified and created times.
 fn clip_time(path: &Path, meta: &std::fs::Metadata) -> i64 {
     let ms = |at: std::io::Result<std::time::SystemTime>| {
-        at.ok().map_or(i64::MIN, |at| chrono::DateTime::<chrono::Utc>::from(at).timestamp_millis())
+        at.ok().and_then(|at| jiff::Timestamp::try_from(at).ok()).map_or(i64::MIN, |t| t.as_millisecond())
     };
     let named = path.file_name().and_then(|name| name.to_str()).and_then(taken_at_from_name).unwrap_or(i64::MIN);
     named.max(ms(meta.modified())).max(ms(meta.created()))
@@ -1759,7 +1809,7 @@ fn let_go_clips(app: &App, root: &Path, rule: Keep) -> usize {
         log::warn!("capture: keep clips skipped, the favourites could not be read");
         return 0;
     };
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = crate::backend::now_ms();
     let clips: Vec<(i64, PathBuf, u64)> = walk_captures(root)
         .into_iter()
         .filter(|(_, path, _, clip)| *clip && peebify_clip(root, path))
@@ -1920,21 +1970,17 @@ fn mark(root: &Path, keys: &[String], on: bool) -> Result<(), String> {
 }
 
 // Marks or unmarks the given captures as favourites, ignoring paths outside the captures folder.
-pub(in crate::backend) async fn set_favourite(app: &App, args: &[Value]) -> Result<Value, String> {
+pub(crate) async fn set_favourite(app: &App, given: Vec<String>, on: bool) -> Result<(), String> {
     let root = crate::backend::overlay::capture_dir(app);
-    let given = args.first().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     let keys: Vec<String> = given
+        .iter()
         .filter(|path| capture_kind(Path::new(path)).is_some())
         .filter_map(|path| key(&root, Path::new(path)))
         .collect();
     if keys.is_empty() {
-        return Ok(err_response("Those captures are not in the captures folder."));
+        return Err("Those captures are not in the captures folder.".into());
     }
-    let on = args.get(1).and_then(Value::as_bool).unwrap_or(true);
-    let marked = host::spawn_blocking(move || mark(&root, &keys, on))
-        .await
-        .map_err(|e| format!("the favourite task failed: {e}"))?;
-    Ok(marked.map_or_else(err_response, |()| ok_response()))
+    host::spawn_blocking(move || mark(&root, &keys, on)).await.map_err(|e| format!("the favourite task failed: {e}"))?
 }
 
 // Forgets a deleted capture's favourite mark and clip length.
@@ -1959,7 +2005,7 @@ fn forget(root: &Path, path: &Path) {
 // `mvhd`, whose duration over its timescale gives the milliseconds (in either header version).
 
 // Finds the MP4 box of the given kind between two offsets and returns where its body starts and ends.
-fn find_box(file: &mut std::fs::File, mut at: u64, end: u64, kind: &[u8; 4]) -> Option<(u64, u64)> {
+pub(super) fn find_box(file: &mut std::fs::File, mut at: u64, end: u64, kind: &[u8; 4]) -> Option<(u64, u64)> {
     for _ in 0..BOX_STEPS {
         if at.checked_add(8)? > end {
             return None;
@@ -2027,17 +2073,14 @@ mod tests {
         let list = drop_list(&[r"C:\a.png".to_string(), "b".to_string()]);
         assert_eq!(&list[..4], &20u32.to_le_bytes());
         assert_eq!(&list[16..20], &1i32.to_le_bytes());
-        let units: Vec<u16> = list[20..].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = list[20..].as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         let want: Vec<u16> = r"C:\a.png".encode_utf16().chain([0]).chain("b".encode_utf16()).chain([0, 0]).collect();
         assert_eq!(units, want);
     }
 
     #[test]
     fn a_picture_is_bottom_up_bgr_with_padded_rows() {
-        let mut image = image::RgbImage::new(1, 2);
-        image.put_pixel(0, 0, image::Rgb([1, 2, 3]));
-        image.put_pixel(0, 1, image::Rgb([4, 5, 6]));
-        let out = dib(&image);
+        let out = dib(&Rgb { width: 1, height: 2, pixels: vec![1, 2, 3, 4, 5, 6] });
         assert_eq!(&out[..4], &40u32.to_le_bytes());
         assert_eq!((&out[4..8], &out[8..12]), (&1i32.to_le_bytes()[..], &2i32.to_le_bytes()[..]));
         assert_eq!(&out[14..16], &24u16.to_le_bytes());
@@ -2118,7 +2161,7 @@ mod tests {
         let listed = Notes::listed(&dir, &[(clip_key.as_str(), clip.as_path())], true);
         let (kept, measured) = (listed.favourite(&shot_key) && listed.favourite(&clip_key), listed.lengths.clone());
         let pruned = !listed.favourite(r"Game\gone.png");
-        mark(&dir, &[clip_key.clone()], false).unwrap();
+        mark(&dir, std::slice::from_ref(&clip_key), false).unwrap();
         forget(&dir, &shot);
         let after = Notes::listed(&dir, &[], true);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2152,41 +2195,24 @@ mod capture_tests {
     }
 
     fn region(x: u32, y: u32, width: u32, height: u32) -> Region {
-        Region {
-            x,
-            y,
-            width,
-            height,
-        }
+        Region { x, y, width, height }
     }
 
     #[test]
     fn visible_region_crops_to_the_client_area() {
-        assert_eq!(
-            visible_region(Some(region(8, 31, 1280, 720)), 1296, 759),
-            region(8, 31, 1280, 720)
-        );
+        assert_eq!(visible_region(Some(region(8, 31, 1280, 720)), 1296, 759), region(8, 31, 1280, 720));
     }
 
     #[test]
     fn visible_region_clamps_to_the_frame() {
-        assert_eq!(
-            visible_region(Some(region(8, 31, 1920, 1080)), 1296, 759),
-            region(8, 31, 1288, 728)
-        );
+        assert_eq!(visible_region(Some(region(8, 31, 1920, 1080)), 1296, 759), region(8, 31, 1288, 728));
     }
 
     #[test]
     fn visible_region_falls_back_to_the_whole_frame() {
         assert_eq!(visible_region(None, 1920, 1080), region(0, 0, 1920, 1080));
-        assert_eq!(
-            visible_region(Some(region(2000, 0, 100, 100)), 1920, 1080),
-            region(0, 0, 1920, 1080)
-        );
-        assert_eq!(
-            visible_region(Some(region(0, 0, 0, 1080)), 1920, 1080),
-            region(0, 0, 1920, 1080)
-        );
+        assert_eq!(visible_region(Some(region(2000, 0, 100, 100)), 1920, 1080), region(0, 0, 1920, 1080));
+        assert_eq!(visible_region(Some(region(0, 0, 0, 1080)), 1920, 1080), region(0, 0, 1920, 1080));
     }
 
     #[test]
@@ -2220,12 +2246,8 @@ mod capture_tests {
 
     #[test]
     fn taken_at_parses_the_capture_filename_as_local_time() {
-        use chrono::TimeZone;
-        let expected = chrono::Local
-            .with_ymd_and_hms(2026, 9, 17, 14, 3, 22)
-            .single()
-            .unwrap()
-            .timestamp_millis();
+        let stamped = jiff::civil::datetime(2026, 9, 17, 14, 3, 22, 0);
+        let expected = crate::backend::local_timestamp(stamped).unwrap().as_millisecond();
         assert_eq!(taken_at_from_name("wuwa 2026-09-17 14-03-22.png"), Some(expected));
         assert_eq!(taken_at_from_name("wuwa 2026-09-17 14-03-22.mp4"), Some(expected));
         assert_eq!(taken_at_from_name("wuwa 2026-09-17 14-03-22 (2).png"), Some(expected));
@@ -2265,7 +2287,7 @@ mod capture_tests {
         let shot = Path::new(r"C:\caps\Wuthering Waves\wuwa 2026-01-01 10-00-00.png");
         assert_eq!(backfill_target(root, clip, false), Some(thumb_path(root, clip)));
         assert_eq!(backfill_target(root, clip, true), None);
-        assert_eq!(backfill_target(root, shot, false), Some(screenshot_thumb(root, shot)));
+        assert_eq!(backfill_target(root, shot, false), Some(thumb_path(root, shot)));
         assert_eq!(backfill_target(root, shot, true), None);
         assert!(backfill_target(root, Path::new(r"C:\caps\a.webp"), false).is_some());
         assert_eq!(backfill_target(root, Path::new(r"C:\caps\a.gif"), false), None);
@@ -2274,11 +2296,7 @@ mod capture_tests {
 
     #[test]
     fn a_frame_with_too_few_pixels_is_refused() {
-        let short = Frame {
-            width: 2,
-            height: 2,
-            bgra: vec![0; 8],
-        };
+        let short = Frame { width: 2, height: 2, bgra: vec![0; 8] };
         assert!(frame_to_rgb(short).is_err());
     }
 
@@ -2290,11 +2308,11 @@ mod capture_tests {
 
         let dir = std::env::temp_dir().join(format!("peebify-thumb-{}", uuid::Uuid::new_v4()));
         let dest = dir.join(THUMB_DIR).join("shot-a.png.jpg");
-        let image = image::RgbImage::from_pixel(640, 360, image::Rgb([200, 10, 10]));
+        let image = Rgb { width: 640, height: 360, pixels: [200, 10, 10].repeat(640 * 360) };
         write_thumbnail(&image, &dest).unwrap();
-        let written = image::open(&dest).unwrap();
+        let written = read_rgb(&dest).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!((written.width(), written.height()), (THUMB_WIDTH, 270));
+        assert_eq!((written.width, written.height), (THUMB_WIDTH, 270));
     }
 
     #[test]
@@ -2349,10 +2367,8 @@ mod capture_tests {
         let gone = locate_capture(&canonical_root, &root.join("Game").join("b.png"));
         let gone_folder = locate_capture(&canonical_root, &root.join("Old").join("c.mp4"));
         let outside = locate_capture(&canonical_root, &base.join("elsewhere").join("d.png"));
-        let escaping = locate_capture(
-            &canonical_root,
-            &root.join("Game").join("..").join("..").join("elsewhere").join("e.png"),
-        );
+        let escaping =
+            locate_capture(&canonical_root, &root.join("Game").join("..").join("..").join("elsewhere").join("e.png"));
         let not_capture = locate_capture(&canonical_root, &root.join("Game").join("notes.txt"));
         let _ = std::fs::remove_dir_all(&base);
 
@@ -2395,10 +2411,7 @@ mod capture_tests {
         );
         let order: Vec<&PathBuf> = listed.iter().map(|(_, path, _, _)| path).collect();
         assert_eq!(order, vec![&newer_name, &named]);
-        assert_eq!(
-            listed[1].0,
-            taken_at_from_name("wuwa 2026-01-01 10-00-00.png").unwrap()
-        );
+        assert_eq!(listed[1].0, taken_at_from_name("wuwa 2026-01-01 10-00-00.png").unwrap());
         assert_eq!(taken_at_ms(&unnamed, old), 1_000_000);
     }
 
@@ -2411,19 +2424,300 @@ mod capture_tests {
         }
         let mut found: Vec<(String, bool)> = walk_captures(&dir)
             .into_iter()
-            .map(|(_, path, _, clip)| {
-                (path.file_name().unwrap().to_string_lossy().to_string(), clip)
-            })
+            .map(|(_, path, _, clip)| (path.file_name().unwrap().to_string_lossy().to_string(), clip))
             .collect();
         let _ = std::fs::remove_dir_all(&dir);
         found.sort();
         assert_eq!(
             found,
-            vec![
-                ("a.webp".to_string(), false),
-                ("b.webm".to_string(), true),
-                ("c.png".to_string(), false),
-            ]
+            vec![("a.webp".to_string(), false), ("b.webm".to_string(), true), ("c.png".to_string(), false),]
         );
+    }
+
+    // ------------ Picture Files Tests ------------
+    // Screenshots in each format read back at their size, PNG without loss or a colour profile, JPEG close at full
+    // colour detail with the quality's own tables, thumbnails, the backfill, the copied picture and broken files.
+
+    const LUMA: [u32; 64] = [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29,
+        51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121,
+        120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+    ];
+
+    const CHROMA_HEAD: [u32; 32] = [
+        17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99,
+        99, 99, 99, 99,
+    ];
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("peebify-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn noisy(width: u32, height: u32) -> Rgb {
+        let mut seed = 0x2545_f491u32;
+        let pixels = (0..width * height * 3)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        Rgb { width, height, pixels }
+    }
+
+    fn smooth(width: u32, height: u32) -> Rgb {
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                pixels.extend([(x * 255 / width) as u8, (y * 255 / height) as u8, ((x + y) * 2 % 256) as u8]);
+            }
+        }
+        Rgb { width, height, pixels }
+    }
+
+    fn halves(width: u32, height: u32) -> Rgb {
+        let row: Vec<u8> = (0..width).flat_map(|x| if x < width / 2 { [200, 10, 10] } else { [10, 10, 200] }).collect();
+        Rgb { width, height, pixels: row.repeat(height as usize) }
+    }
+
+    fn chunks(png: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut at = 8;
+        while at + 8 <= png.len() {
+            let length = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            names.push(String::from_utf8_lossy(&png[at + 4..at + 8]).to_string());
+            at += length + 12;
+        }
+        names
+    }
+
+    fn segments(jpeg: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut at = 2;
+        while at + 4 <= jpeg.len() && jpeg[at] == 0xFF {
+            let marker = jpeg[at + 1];
+            let length = u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]) as usize;
+            found.push((marker, jpeg[at + 4..at + 2 + length].to_vec()));
+            if marker == 0xDA {
+                break;
+            }
+            at += 2 + length;
+        }
+        found
+    }
+
+    fn tables(jpeg: &[u8]) -> Vec<Vec<u32>> {
+        let mut tables = BTreeMap::new();
+        for (_, body) in segments(jpeg).into_iter().filter(|(marker, _)| *marker == 0xDB) {
+            let mut at = 0;
+            while at < body.len() {
+                let wide = body[at] >> 4 == 1;
+                let values: Vec<u32> = match wide {
+                    true => body[at + 1..at + 129].chunks(2).map(|v| u32::from(v[0]) << 8 | u32::from(v[1])).collect(),
+                    false => body[at + 1..at + 65].iter().map(|v| u32::from(*v)).collect(),
+                };
+                tables.insert(body[at] & 15, values);
+                at += if wide { 129 } else { 65 };
+            }
+        }
+        tables
+            .into_values()
+            .map(|mut values| {
+                values.sort();
+                values
+            })
+            .collect()
+    }
+
+    fn scaled(table: &[u32], quality: u32) -> Vec<u32> {
+        let scale = if quality < 50 { 5000 / quality } else { 200 - quality * 2 };
+        let mut values: Vec<u32> = table.iter().map(|v| ((v * scale + 50) / 100).clamp(1, 255)).collect();
+        values.sort();
+        values
+    }
+
+    fn error(a: &Rgb, b: &Rgb) -> (f64, u8) {
+        let gaps: Vec<u8> = a.pixels.iter().zip(&b.pixels).map(|(x, y)| x.abs_diff(*y)).collect();
+        let mean = gaps.iter().map(|gap| f64::from(*gap)).sum::<f64>() / gaps.len() as f64;
+        (mean, gaps.into_iter().max().unwrap_or(0))
+    }
+
+    fn near(pixel: &[u8], want: [u8; 3], by: u8) -> bool {
+        pixel.iter().zip(want).all(|(have, want)| have.abs_diff(want) <= by)
+    }
+
+    #[test]
+    fn a_png_screenshot_keeps_every_pixel_and_carries_no_colour_profile() {
+        let dir = folder("png");
+        let path = dir.join("shot.png");
+        let image = noisy(37, 23);
+        encode(&image, &path, "png", 90).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let back = read_rgb(&path).unwrap();
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(leftovers, 1, "no partial file is left");
+        assert_eq!(&bytes[16..24], &[0, 0, 0, 37, 0, 0, 0, 23]);
+        assert_eq!((bytes[24], bytes[25]), (8, 2), "8-bit RGB, no alpha");
+        assert!(chunks(&bytes).iter().all(|name| ["IHDR", "IDAT", "IEND"].contains(&name.as_str())));
+        assert_eq!((back.width, back.height), (37, 23));
+        assert!(back.pixels == image.pixels);
+    }
+
+    #[test]
+    fn a_jpeg_screenshot_stays_close_at_full_colour_detail_with_its_quality_tables() {
+        let chroma: Vec<u32> = CHROMA_HEAD.iter().copied().chain([99; 32]).collect();
+        let dir = folder("jpeg");
+        for (quality, worst_mean) in [(40u8, 6.0), (90, 3.0), (100, 2.0)] {
+            let path = dir.join(format!("shot-{quality}.jpg"));
+            let image = smooth(64, 48);
+            encode(&image, &path, "jpeg", quality).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let back = read_rgb(&path).unwrap();
+            assert_eq!((back.width, back.height), (64, 48));
+            let (mean, max) = error(&image, &back);
+            assert!(mean <= worst_mean && max <= 16, "quality {quality}: mean error {mean}, largest {max}");
+            assert_eq!(tables(&bytes), vec![scaled(&LUMA, quality.into()), scaled(&chroma, quality.into())]);
+            let found = segments(&bytes);
+            let frame = &found.iter().find(|(marker, _)| *marker == 0xC0).unwrap().1;
+            assert_eq!(&frame[1..6], &[0, 48, 0, 64, 3]);
+            assert!([frame[7], frame[10], frame[13]].iter().all(|sampling| *sampling == 0x11), "4:4:4");
+            assert!(found.iter().all(|(marker, _)| *marker != 0xE2), "no colour profile");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_opaque_capture_stays_opaque_and_a_picture_s_alpha_is_dropped_as_is() {
+        let frame = Frame { width: 2, height: 1, bgra: vec![3, 2, 1, 0, 6, 5, 4, 128] };
+        assert_eq!(frame_to_rgb(frame).unwrap().pixels, vec![1, 2, 3, 4, 5, 6]);
+        let dir = folder("alpha");
+        let path = dir.join("see-through.png");
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[200, 100, 50, 0, 10, 20, 30, 255]).unwrap();
+        writer.finish().unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let back = read_rgb(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back.pixels, vec![200, 100, 50, 10, 20, 30]);
+        assert_eq!(rgb_of_bytes(&bytes).unwrap().pixels, vec![200, 100, 50, 10, 20, 30]);
+    }
+
+    #[test]
+    fn a_thumbnail_keeps_the_pattern_and_the_shrink_keeps_its_pixels() {
+        let dir = folder("pattern");
+        let dest = dir.join(THUMB_DIR).join("t-pattern.jpg");
+        write_thumbnail(&halves(960, 540), &dest).unwrap();
+        let bytes = std::fs::read(&dest).unwrap();
+        let back = read_rgb(&dest).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((back.width, back.height), (480, 270));
+        let at = |x: usize, y: usize| &back.pixels[(y * 480 + x) * 3..(y * 480 + x) * 3 + 3];
+        assert!(near(at(100, 135), [200, 10, 10], 8) && near(at(380, 135), [10, 10, 200], 8));
+        assert!(near(at(236, 10), [200, 10, 10], 8) && near(at(244, 260), [10, 10, 200], 8));
+        let chroma: Vec<u32> = CHROMA_HEAD.iter().copied().chain([99; 32]).collect();
+        assert_eq!(tables(&bytes), vec![scaled(&LUMA, 80), scaled(&chroma, 80)]);
+
+        let small = shrink(&noisy(1001, 333), 480, 159);
+        assert_eq!((small.width, small.height, small.pixels.len()), (480, 159, 480 * 159 * 3));
+        let hash = small
+            .pixels
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+        assert_eq!(hash, 0x0ae7_68a5_42ca_c5dd, "the block average the image crate's thumbnail gave");
+        let stripes = Rgb { width: 4, height: 2, pixels: [[0u8, 0, 0], [255, 255, 255]].concat().repeat(4) };
+        assert_eq!(shrink(&stripes, 2, 1).pixels, vec![128, 128, 128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn broken_pictures_give_an_error_and_never_a_panic() {
+        let dir = folder("broken");
+        let good_png = dir.join("good.png");
+        let good_jpeg = dir.join("good.jpg");
+        encode(&smooth(64, 48), &good_png, "png", 90).unwrap();
+        encode(&smooth(64, 48), &good_jpeg, "jpeg", 90).unwrap();
+        let png = std::fs::read(&good_png).unwrap();
+        let jpeg = std::fs::read(&good_jpeg).unwrap();
+        let cases: [(&str, &[u8]); 5] = [
+            ("garbage.png", b"this is not a picture at all"),
+            ("empty.png", b""),
+            ("signature.png", &png[..8]),
+            ("header.jpg", &jpeg[..20]),
+            ("riff.webp", b"RIFF\x10\0\0\0WEBPVP8 "),
+        ];
+        for (name, bytes) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(read_rgb(&path).is_err(), "{name}");
+            assert!(rgb_of_bytes(bytes).is_err(), "{name}");
+            let thumb = dir.join(format!("{name}.jpg"));
+            assert!(backfill_one(&path, &thumb).is_err(), "{name}");
+            assert!(!thumb.exists() && !dir.join(format!("{name}.jpg.tmp")).exists(), "{name}");
+        }
+        for (name, bytes) in [("half.png", &png[..png.len() / 2]), ("half.jpg", &jpeg[..jpeg.len() / 2])] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            if let Ok(read) = read_rgb(&path) {
+                assert_eq!((read.width, read.height), (64, 48), "{name}");
+            }
+            let _ = rgb_of_bytes(bytes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_backfill_makes_thumbnails_for_each_picture_format_and_keeps_existing_ones() {
+        let root = folder("backfill");
+        std::fs::create_dir_all(root.join("Game")).unwrap();
+        let big = smooth(960, 540);
+        let png = root.join("Game").join("wuwa 2026-01-01 10-00-00.png");
+        let jpeg = root.join("Game").join("wuwa 2026-01-01 10-00-01.jpg");
+        let webp = root.join("Game").join("wuwa 2026-01-01 10-00-02.webp");
+        let small = root.join("Game").join("wuwa 2026-01-01 10-00-03.png");
+        encode(&big, &png, "png", 90).unwrap();
+        encode(&big, &jpeg, "jpeg", 90).unwrap();
+        let mut lossless = Vec::new();
+        image_webp::WebPEncoder::new(&mut lossless).encode(&big.pixels, 960, 540, image_webp::ColorType::Rgb8).unwrap();
+        std::fs::write(&webp, &lossless).unwrap();
+        encode(&smooth(200, 100), &small, "png", 90).unwrap();
+        for (capture, size) in [(&png, (480, 270)), (&jpeg, (480, 270)), (&webp, (480, 270)), (&small, (200, 100))] {
+            let thumb = thumb_path(&root, capture);
+            assert_eq!(backfill_target(&root, capture, false).as_ref(), Some(&thumb));
+            make_thumbnail(&root, capture).unwrap();
+            let read = read_rgb(&thumb).unwrap();
+            assert_eq!((read.width, read.height), size, "{}", capture.display());
+            let corner = &read.pixels[..3];
+            assert!(near(corner, [0, 0, 0], 10), "{}: {corner:?}", capture.display());
+        }
+        assert_eq!(read_rgb(&webp).unwrap().pixels, big.pixels, "a lossless WebP reads back whole");
+        let kept = thumb_path(&root, &png);
+        std::fs::write(&kept, b"kept").unwrap();
+        backfill_one(&png, &kept).unwrap();
+        let after = std::fs::read(&kept).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(after, b"kept");
+    }
+
+    #[test]
+    fn a_copied_screenshot_gives_its_picture_and_a_png_its_own_bytes() {
+        let dir = folder("copy");
+        let png = dir.join("shot.png");
+        let jpeg = dir.join("shot.jpg");
+        encode(&smooth(5, 3), &png, "png", 90).unwrap();
+        encode(&smooth(5, 3), &jpeg, "jpeg", 90).unwrap();
+        let from_png = picture(&png).unwrap();
+        let from_jpeg = picture(&jpeg).unwrap();
+        let png_bytes = std::fs::read(&png).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(from_png[0].0, CF_DIB);
+        assert_eq!(from_png[0].1, dib(&smooth(5, 3)));
+        assert!(from_png.len() == 1 || from_png[1].1 == png_bytes);
+        assert_eq!(from_jpeg.len(), 1);
+        assert_eq!(&from_jpeg[0].1[4..12], &[5, 0, 0, 0, 3, 0, 0, 0]);
     }
 }

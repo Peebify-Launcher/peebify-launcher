@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime, TimeZone};
+use jiff::civil::Date;
 use peebify_ui::event::{Access, Cursor, Event, Focus, Hit, Input, Live, Role, States};
 use peebify_ui::glass::GlassLook;
 use peebify_ui::image::{Fit, ImageLook, Source};
@@ -23,26 +23,25 @@ use peebify_ui::text::{LineHeight, TextLook};
 use peebify_ui::{window, Color, Rect};
 
 use crate::views::actions::{
-    add_to_steam, build_mini_days, can_cancel_job, can_pause_job, current_job, fmt_day_tip, is_active_job,
+    build_mini_days, can_cancel_job, can_pause_job, confirm_kill_game, current_job, fmt_day_tip, is_active_job,
     is_job_downloading, is_patching, job_active_blocker, load_steam, overall_percent, phase_label, quality_label,
     range_total, request_cancel_job, stage_index_for, stage_label, stage_percent, stages_for, start_now_pauses, today,
-    warm_install,
-    warm_remote, with_kind, GameActions, GameFilter,
+    warm_install, warm_remote, with_kind, GameActions, GameFilter,
 };
 use crate::views::app::Cx;
 use crate::views::assets::{
-    brand, css, css_curve, fade, icon_fallback, icon_src_for, MediaSrc, X, ACTIVITY_BAR, BOOK_OPEN, CHECK_CIRCLE_2,
+    brand, css, css_curve, fade, icon_fallback, icon_src_for, MediaSrc, ACTIVITY_BAR, BOOK_OPEN, CHECK_CIRCLE_2,
     CHEVRONS_UP, CLOCK_4, DOWNLOAD, EASE_BUD, EASE_OUT, EASE_STANDARD, EXTERNAL_LINK, FADE_MS, FOLDER_INPUT,
-    FOLDER_OPEN, FOLDER_SEARCH, GAMEPAD_2, GLOBE, HAMMER, HOVER_MS, IMAGES, LINEAR, LINE_CHART, LOADER_2, MAP,
-    NEWSPAPER, PAUSE, PLAY, REFRESH_CW, SETTINGS, SHARE_2, SPRING_FLOW, SPRING_POUR, SPRING_START, TRASH_2, USERS,
-    WRENCH, ZAP,
+    FOLDER_OPEN, FOLDER_SEARCH, GLOBE, HAMMER, HOVER_MS, IMAGES, LINEAR, LINE_CHART, LOADER_2, MAP, NEWSPAPER, PAUSE,
+    PLAY, REFRESH_CW, SETTINGS, SHARE_2, SPRING_FLOW, SPRING_POUR, SPRING_START, TRASH_2, USERS, WRENCH, X, X_CIRCLE,
+    ZAP,
 };
 use crate::views::data::{game, game_meta, supports_quick_repair, GameId, ResourceQuality};
 use crate::views::ipc::{
-    download_enqueue, get_news_data, get_saved_news_data, launch_game, open_external,
-    open_game_folder, open_screenshot_folder, pause_job, predownload_enqueue, prioritize_download, resume_install,
-    resume_job, skip_shaders, GameUpdateVersions, NewsData, NewsEntry, NewsList, PendingInstall, PreDownload, QueueJob,
-    ShaderJob, ShaderPhase, Social,
+    download_enqueue, get_news_data, get_saved_news_data, launch_game, open_external, open_game_folder,
+    open_screenshot_folder, pause_job, predownload_enqueue, prioritize_download, resume_install, resume_job,
+    skip_shaders, GameUpdateVersions, NewsData, NewsEntry, NewsList, PendingInstall, PreDownload, QueueJob, ShaderJob,
+    ShaderPhase, Social,
 };
 use crate::views::layout::game_switch_wave;
 use crate::views::menus::{
@@ -54,12 +53,13 @@ use crate::views::text::{
     fmt_bytes, fmt_date, fmt_date_time, fmt_eta, fmt_hm, fmt_number, fmt_speed, t, tv, Arg, DateParts,
 };
 use crate::views::widgets::{
-    activated, flow, glyph, ink_to, label, lit, pad, plain_box, plain_text, plant_icon, plate, pressable, pulse,
+    activated, filled, flow, glyph, ink_to, label, lit, pad, plain_box, plain_text, plant_icon, plate, pressable, pulse,
     CrossfadeMedia, CrossfadeProps, Icon, Ink, Shimmer, Wave,
 };
 use crate::views::{
-    assets, black, pill, ripple, slosh, store, text, white, GLASS_BORDER, HOME_MENUS, JOB_CARD, JOB_ICON, LEADING_TIGHT,
-    RADIUS_SMALL, RADIUS_TILE, RADIUS_TINY, RADIUS_UI, SHADOW_2XL, START, START_PRESSED, START_RAISED, TEXT,
+    assets, black, pill, ripple, slosh, store, text, white, GLASS_BORDER, HOME_MENUS, JOB_CARD, JOB_ICON,
+    LEADING_TIGHT, RADIUS_SMALL, RADIUS_TILE, RADIUS_TINY, RADIUS_UI, SHADOW_2XL, START, START_PRESSED, START_RAISED,
+    TEXT,
 };
 
 // ------------ Home Screen ------------
@@ -89,11 +89,6 @@ fn block_motion() -> Motion {
     }
 }
 
-// Returns a style that fills its parent from edge to edge.
-fn filled() -> Style {
-    Style { position: Position::Absolute, inset: Edges::all(Dim::Px(0.0)), ..Style::default() }
-}
-
 // Tells whether the user turned on the hide setting with this key.
 fn hidden(cx: &Cx, key: &str) -> bool {
     cx.stores.settings.value(key) == "true"
@@ -116,23 +111,40 @@ pub fn reads() -> Changed {
         | Changed::LANGUAGE
 }
 
+// Returns the store changes Home's parts read apart from the queue and the clock, which tick often.
+fn calm() -> Changed {
+    Changed::UI
+        | Changed::SETTINGS
+        | Changed::CUSTOMIZATION
+        | Changed::REMOTE
+        | Changed::GAMES
+        | Changed::SHADERS
+        | Changed::MODAL
+        | Changed::PLAYTIME
+        | Changed::LIBRARY
+        | Changed::MODS
+        | Changed::LANGUAGE
+}
+
 // ------------ Blocks ------------
 // Each part the user can hide sits in its own wrapper that fades in when shown and out when hidden, and is taken
 // away once the fade has run.
 
 enum Part {
-    Socials(SocialsTray),
-    Actions(BottomRightActions),
-    News(NewsPanel),
+    Socials(Box<SocialsTray>),
+    Actions(Box<BottomRightActions>),
+    News(Box<NewsPanel>),
 }
 
 impl Part {
     // Refreshes the part for a store change.
     fn update(&mut self, cx: &mut Cx, changed: Changed) {
+        let calm = changed.meets(calm());
         match self {
-            Part::Socials(tray) => tray.update(cx),
-            Part::Actions(actions) => actions.update(cx),
-            Part::News(news) => news.update(cx, changed),
+            Part::Socials(tray) if calm => tray.update(cx),
+            Part::Actions(actions) => actions.changed(cx, changed),
+            Part::News(news) if calm => news.update(cx, changed),
+            _ => {}
         }
     }
 
@@ -271,9 +283,7 @@ impl Home {
             drop_block(cx, leaving.block);
         }
         self.start.remove(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Adds the parts that should show and starts taking away the ones the user hid.
@@ -317,9 +327,9 @@ impl Home {
             None => slot,
         };
         let part = match which {
-            Which::Socials => Part::Socials(SocialsTray::plant(cx, wrapper)),
-            Which::Actions => Part::Actions(BottomRightActions::plant(cx, wrapper)),
-            Which::News => Part::News(NewsPanel::plant(cx, wrapper)),
+            Which::Socials => Part::Socials(Box::new(SocialsTray::plant(cx, wrapper))),
+            Which::Actions => Part::Actions(Box::new(BottomRightActions::plant(cx, wrapper))),
+            Which::News => Part::News(Box::new(NewsPanel::plant(cx, wrapper))),
         };
         Block { which, wrapper, part }
     }
@@ -350,9 +360,7 @@ fn hooks_watch(cx: &mut Cx, on: bool) {
 // Removes a part and its wrapper.
 fn drop_block(cx: &mut Cx, block: Block) {
     block.part.remove(cx);
-    if let Some(scene) = cx.scene() {
-        scene.remove(block.wrapper);
-    }
+    cx.drop_node(block.wrapper);
 }
 
 // ------------ Socials Tray ------------
@@ -660,7 +668,7 @@ const WIDTH: f32 = 414.0;
 const BANNER: f32 = 162.0;
 const FEED: f32 = 132.0;
 const NEWS_ROW: f32 = 33.0;
-const DATE_AHEAD_DAYS: u64 = 2;
+const DATE_AHEAD_DAYS: i64 = 2;
 const REFRESH: Duration = Duration::from_secs(10 * 60);
 const SLIDE: Duration = Duration::from_secs(10);
 const PRELOAD_GAP: Duration = Duration::from_millis(400);
@@ -673,8 +681,9 @@ const SCROLL: ScrollLook = ScrollLook { axis: Axis::Vertical, bar: Bar::Hover(6.
 // lands more than two days ahead, then last year's. Days past a month's end roll over, as JavaScript's Date does.
 
 // Builds a date from its parts, letting days past the month's end roll into the next month.
-fn rolled(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
-    NaiveDate::from_ymd_opt(year, month, 1)?.checked_add_days(Days::new(u64::from(day.saturating_sub(1))))
+fn rolled(year: i32, month: u32, day: u32) -> Option<Date> {
+    let first = Date::new(year.try_into().ok()?, month.try_into().ok()?, 1).ok()?;
+    first.checked_add(jiff::Span::new().try_days(day.saturating_sub(1)).ok()?).ok()
 }
 
 // Reads a part of a date as a number when it has the allowed count of digits only.
@@ -684,7 +693,7 @@ fn digits(part: &str, least: usize, most: usize) -> Option<u32> {
 }
 
 // Reads a feed date with or without a year, guessing the year from today, or nothing when unreadable.
-pub fn parse_news_date(time: &str, today: NaiveDate) -> Option<(i32, u32, u32)> {
+pub fn parse_news_date(time: &str, today: Date) -> Option<(i32, u32, u32)> {
     let parts: Vec<&str> = time.trim().split(['-', '/', '.']).collect();
     let (year, month, day) = match parts.as_slice() {
         [year, month, day] => (Some(digits(year, 4, 4)? as i32), digits(month, 1, 2)?, digits(day, 1, 2)?),
@@ -695,8 +704,8 @@ pub fn parse_news_date(time: &str, today: NaiveDate) -> Option<(i32, u32, u32)> 
         return None;
     }
     let year = year.unwrap_or_else(|| {
-        let ahead = today.checked_add_days(Days::new(DATE_AHEAD_DAYS)).unwrap_or(today);
-        let this = today.year();
+        let ahead = today.checked_add(jiff::Span::new().days(DATE_AHEAD_DAYS)).unwrap_or(today);
+        let this = i32::from(today.year());
         if rolled(this, month, day).is_some_and(|at| at > ahead) {
             this - 1
         } else if rolled(this + 1, month, day).is_some_and(|at| at <= ahead) {
@@ -709,21 +718,21 @@ pub fn parse_news_date(time: &str, today: NaiveDate) -> Option<(i32, u32, u32)> 
 }
 
 // Returns a sortable number for a feed date, with minus one for dates it cannot read.
-pub fn date_rank(time: &str, today: NaiveDate) -> i64 {
+pub fn date_rank(time: &str, today: Date) -> i64 {
     parse_news_date(time, today).map_or(-1, |(y, m, d)| i64::from(y) * 10000 + i64::from(m) * 100 + i64::from(d))
 }
 
 // Formats a feed date for the row, showing the year only when it is not this year.
-fn fmt_news_date(time: &str, today: NaiveDate) -> String {
+fn fmt_news_date(time: &str, today: Date) -> String {
     let Some((year, month, day)) = parse_news_date(time, today) else {
         return time.to_string();
     };
-    let midnight = rolled(year, month, day).and_then(|date| date.and_hms_opt(0, 0, 0));
-    let stamp = midnight.and_then(|at| Local.from_local_datetime(&at).earliest());
+    let midnight = rolled(year, month, day).map(|date| date.at(0, 0, 0, 0));
+    let stamp = midnight.and_then(crate::backend::local_timestamp);
     match stamp {
         Some(stamp) => {
-            let parts = DateParts { weekday: false, day: true, month: true, year: year != today.year() };
-            fmt_date(stamp.timestamp_millis() as f64, parts)
+            let parts = DateParts { weekday: false, day: true, month: true, year: year != i32::from(today.year()) };
+            fmt_date(stamp.as_millisecond() as f64, parts)
         }
         None => time.to_string(),
     }
@@ -735,7 +744,7 @@ fn entry_key(entry: &NewsEntry) -> String {
 }
 
 // Merges the game's notices and news without repeats, newest first, keeping order for equal dates.
-pub fn feed_items(data: &NewsData, today: NaiveDate) -> Vec<NewsEntry> {
+pub fn feed_items(data: &NewsData, today: Date) -> Vec<NewsEntry> {
     let contents = |list: Option<&NewsList>| list.map(|list| list.contents.clone()).unwrap_or_default();
     let guidance = data.guidance.as_ref();
     let notices = contents(guidance.and_then(|guidance| guidance.notice.as_ref()));
@@ -744,7 +753,7 @@ pub fn feed_items(data: &NewsData, today: NaiveDate) -> Vec<NewsEntry> {
     let news = news.into_iter().filter(|entry| !seen.contains(&entry_key(entry)));
     let mut ranked: Vec<(i64, NewsEntry)> =
         notices.into_iter().chain(news).map(|entry| (date_rank(&entry.time, today), entry)).collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
     ranked.into_iter().map(|(_, entry)| entry).collect()
 }
 
@@ -824,7 +833,7 @@ enum Shown {
     Loading,
     Failed,
     Empty,
-    Items(Vec<NewsEntry>),
+    Items(u64),
 }
 
 struct Dot {
@@ -852,9 +861,15 @@ pub struct NewsPanel {
     content: Option<NodeId>,
     rows: Vec<Row>,
     retry: Option<NodeId>,
-    drawn: Option<(GameId, Shown, String)>,
+    drawn: Option<(GameId, Shown)>,
     game: Option<GameId>,
     data: NewsData,
+    items: Vec<NewsEntry>,
+    items_day: Option<Date>,
+    items_serial: u64,
+    title: String,
+    banner_voice: Option<(usize, usize, bool, bool)>,
+    dots_voice: Option<(usize, usize)>,
     loading: bool,
     failed: bool,
     had_cache: bool,
@@ -901,6 +916,12 @@ impl NewsPanel {
             drawn: None,
             game: None,
             data: NewsData::default(),
+            items: Vec::new(),
+            items_day: None,
+            items_serial: 0,
+            title: String::new(),
+            banner_voice: None,
+            dots_voice: None,
             loading: true,
             failed: false,
             had_cache: false,
@@ -1019,9 +1040,7 @@ impl NewsPanel {
         if let Some(media) = self.media {
             media.remove(cx);
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // ------------ Fetching ------------
@@ -1032,6 +1051,7 @@ impl NewsPanel {
         if self.game != Some(id) {
             self.game = Some(id);
             self.data = cached.clone().unwrap_or_default();
+            self.items_day = None;
             self.slide = 0;
         }
         feed(cx).serial += 1;
@@ -1063,6 +1083,7 @@ impl NewsPanel {
             match (arrival.saved, arrival.data) {
                 (true, Some(saved)) => {
                     self.data = saved;
+                    self.items_day = None;
                     self.loading = false;
                 }
                 (true, None) => {}
@@ -1071,6 +1092,7 @@ impl NewsPanel {
                         self.slide = 0;
                     }
                     self.data = data;
+                    self.items_day = None;
                     self.loading = false;
                 }
                 (false, None) => {
@@ -1112,27 +1134,30 @@ impl NewsPanel {
 
     // Draws the banner, dots, heading and feed, rebuilding the feed only when what it shows changed.
     fn draw(&mut self, cx: &mut Cx, id: GameId, relabel: bool) {
-        self.draw_banner(cx, id);
-        self.draw_dots(cx);
+        self.draw_banner(cx, id, relabel);
+        self.draw_dots(cx, relabel);
         self.arm_slides(cx, id);
-        let title = t("home.news.title");
-        if let Some(scene) = cx.scene() {
-            scene.set_content(self.heading, Content::Text(label(&title, super::sans(12.5, 600), white(0.85))));
-            scene.set_access(self.heading, Access::new(Role::Heading(3), &title));
+        if relabel || self.title.is_empty() {
+            self.title = t("home.news.title");
+            if let Some(scene) = cx.scene() {
+                let look = label(&self.title, super::sans(12.5, 600), white(0.85));
+                scene.set_content(self.heading, Content::Text(look));
+                scene.set_access(self.heading, Access::new(Role::Heading(3), &self.title));
+            }
         }
         let shown = if self.loading {
             Shown::Loading
         } else {
-            let items = feed_items(&self.data, today());
-            match (items.is_empty(), self.failed) {
+            self.refeed(today());
+            match (self.items.is_empty(), self.failed) {
                 (true, true) => Shown::Failed,
                 (true, false) => Shown::Empty,
-                (false, _) => Shown::Items(items),
+                (false, _) => Shown::Items(self.items_serial),
             }
         };
-        let key = (id, shown.clone(), title);
+        let key = (id, shown.clone());
         if relabel || self.drawn.as_ref() != Some(&key) {
-            let refade = self.drawn.as_ref().is_none_or(|(game, was, _)| {
+            let refade = self.drawn.as_ref().is_none_or(|(game, was)| {
                 *game != id || std::mem::discriminant(was) != std::mem::discriminant(&shown)
             });
             self.draw_content(cx, &shown, refade);
@@ -1140,8 +1165,21 @@ impl NewsPanel {
         }
     }
 
+    // Merges the feed again when the news or the day changed, counting a new list only when its items differ.
+    fn refeed(&mut self, day: Date) {
+        if self.items_day == Some(day) {
+            return;
+        }
+        self.items_day = Some(day);
+        let items = feed_items(&self.data, day);
+        if items != self.items {
+            self.items = items;
+            self.items_serial += 1;
+        }
+    }
+
     // Shows the current slide or the game's still, making the banner a button only when it has a link.
-    fn draw_banner(&mut self, cx: &mut Cx, id: GameId) {
+    fn draw_banner(&mut self, cx: &mut Cx, id: GameId, relabel: bool) {
         let slide = self.banner_slide();
         let wanted = match slide.as_ref().and_then(|(url, _)| url.clone()) {
             Some(url) => NewsWanted::Remote(url),
@@ -1153,8 +1191,11 @@ impl NewsPanel {
         }
         let jump = slide.as_ref().map(|(_, jump)| jump.clone()).filter(|jump| !jump.is_empty());
         let (count, at) = (self.data.slideshow.len(), self.slide.min(self.data.slideshow.len().saturating_sub(1)) + 1);
+        let voice = (at, count, jump.is_some(), slide.is_some());
+        let voiced = !relabel && self.banner_voice == Some(voice);
+        self.banner_voice = Some(voice);
         let numbers = [("n", Arg::Number(at as f64)), ("total", Arg::Number(count as f64))];
-        if let Some(scene) = cx.scene() {
+        if let Some(scene) = cx.scene().filter(|_| !voiced) {
             match &jump {
                 Some(_) => {
                     scene.set_input(self.jump, pressable(Focus::Stop, false));
@@ -1233,12 +1274,14 @@ impl NewsPanel {
     }
 
     // Draws one dot per slide when there are two or more, widening the current one.
-    fn draw_dots(&mut self, cx: &mut Cx) {
+    fn draw_dots(&mut self, cx: &mut Cx, relabel: bool) {
         let count = self.data.slideshow.len();
         let wanted = if count > 1 { count } else { 0 };
         let Some(scene) = cx.scene() else {
             return;
         };
+        let voiced = !relabel && self.dots_voice == Some((self.slide, count));
+        self.dots_voice = Some((self.slide, count));
         if wanted != self.dots.len() {
             for dot in self.dots.drain(..) {
                 scene.remove(dot.button);
@@ -1250,8 +1293,10 @@ impl NewsPanel {
         for (index, dot) in self.dots.iter_mut().enumerate() {
             let on = index == self.slide;
             let width = if on { DOT_ON } else { DOT_OFF };
-            let numbered = tv("home.news.showBanner", &[("n", Arg::Number((index + 1) as f64))]);
-            scene.set_access(dot.button, Access { current: on, ..Access::new(Role::Button, &numbered) });
+            if !voiced {
+                let numbered = tv("home.news.showBanner", &[("n", Arg::Number((index + 1) as f64))]);
+                scene.set_access(dot.button, Access { current: on, ..Access::new(Role::Button, &numbered) });
+            }
             if dot.on != on {
                 scene.animate(dot.pill, &[(Property::Opacity, dot_opacity(on))], css(HOVER_MS));
                 dot.on = on;
@@ -1311,9 +1356,9 @@ impl NewsPanel {
                 scene.set_style(fresh, Style { direction: Direction::Column, padding, shrink: 0.0, ..flow() });
                 plant_note(scene, fresh, &t("home.news.empty"));
             }
-            Shown::Items(items) => {
+            Shown::Items(_) => {
                 let day = today();
-                for item in items {
+                for item in &self.items {
                     self.rows.extend(plant_row(scene, fresh, item, &fmt_news_date(&item.time, day)));
                 }
             }
@@ -1473,7 +1518,7 @@ fn plant_row(scene: &mut Scene, parent: NodeId, item: &NewsEntry, date: &str) ->
 
 // ------------ Bottom Right Actions ------------
 // The Home screen's two corner menus that open upwards: Community tools (the game's wiki, maps and other links) and
-// Quick settings (updates, repair, folders, Steam, locate, move, uninstall, DirectX and download quality).
+// Quick settings (updates, repair, folders, kill game, locate, move and uninstall).
 
 const NARROW: f32 = 200.0;
 const WIDE: f32 = 236.0;
@@ -1694,7 +1739,7 @@ impl ActionRow {
 
 // ------------ Quick Settings ------------
 // The actions for the selected game, each disabled with its reason when it cannot run: repairs need a managed install
-// and no job, a Steam copy cannot be moved, and uninstalling waits for the game.
+// and no job, a Steam copy cannot be moved, killing needs the game running, and uninstalling waits for the game.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickKind {
@@ -1703,7 +1748,7 @@ pub enum QuickKind {
     FullRepair,
     GameFolder,
     Screenshots,
-    AddToSteam,
+    KillGame,
     Locate,
     Move,
     Uninstall,
@@ -1743,7 +1788,7 @@ pub fn quick_items(actions: &GameActions) -> Vec<QuickItem> {
         },
         item(QuickKind::GameFolder, t("home.quickSettings.gameFolder"), !installed),
         item(QuickKind::Screenshots, t("common.screenshots"), false),
-        item(QuickKind::AddToSteam, t("home.quickSettings.addToSteam"), !installed || steam_copy),
+        item(QuickKind::KillGame, t("home.quickSettings.killGame"), !running),
         item(QuickKind::Locate, t("home.quickSettings.locateInstall"), false),
         QuickItem {
             hint: if installed && !steam_copy { blocker.clone() } else { None },
@@ -1768,14 +1813,14 @@ fn quick_icon(kind: QuickKind) -> &'static [&'static str] {
         QuickKind::FullRepair => WRENCH,
         QuickKind::GameFolder => FOLDER_OPEN,
         QuickKind::Screenshots => IMAGES,
-        QuickKind::AddToSteam => GAMEPAD_2,
+        QuickKind::KillGame => X_CIRCLE,
         QuickKind::Locate => FOLDER_SEARCH,
         QuickKind::Move => FOLDER_INPUT,
         QuickKind::Uninstall => TRASH_2,
     }
 }
 
-// Runs the picked quick action for the game, asking first for full repair, move and uninstall.
+// Runs the picked quick action for the game, asking first for full repair, kill, move and uninstall.
 fn run_quick(cx: &mut Cx, kind: QuickKind, id: GameId) {
     let actions = GameActions::of(cx, id);
     match kind {
@@ -1784,7 +1829,7 @@ fn run_quick(cx: &mut Cx, kind: QuickKind, id: GameId) {
         QuickKind::FullRepair => actions.confirm_full_repair(cx),
         QuickKind::GameFolder => open_game_folder(cx, id),
         QuickKind::Screenshots => open_screenshot_folder(cx, id),
-        QuickKind::AddToSteam => add_to_steam(cx, id),
+        QuickKind::KillGame => confirm_kill_game(cx, id),
         QuickKind::Locate => actions.locate(cx),
         QuickKind::Move => actions.confirm_move(cx),
         QuickKind::Uninstall => actions.confirm_uninstall(cx),
@@ -1796,6 +1841,13 @@ struct Quick {
     scroll: NodeId,
     rows: Vec<(QuickKind, ActionRow)>,
     game: Option<GameId>,
+    job_active: Option<bool>,
+}
+
+// Tells whether the selected game has a job running, the only queue fact the Quick rows read.
+fn job_active(cx: &Cx) -> bool {
+    let id = cx.stores.ui.active_game;
+    cx.stores.queue.jobs.iter().any(|job| job.game_id == id.as_str() && is_active_job(job))
 }
 
 // Returns the quick menu's scroll style, capped so the menu never grows past the window top.
@@ -1819,7 +1871,7 @@ impl Quick {
         let props = labelled(SETTINGS, t("home.quickSettings.title"), menu_width(window.0));
         let expand = ExpandUp::plant(cx, parent, props);
         let body = expand.body();
-        let mut quick = Quick { expand, scroll: body, rows: Vec::new(), game: None };
+        let mut quick = Quick { expand, scroll: body, rows: Vec::new(), game: None, job_active: None };
         if let Some(scene) = cx.scene() {
             quick.scroll = scene.add(body, Content::Scroll(MENU_SCROLL));
             scene.set_style(quick.scroll, scroll_style(window.1));
@@ -1831,7 +1883,7 @@ impl Quick {
                 QuickKind::FullRepair,
                 QuickKind::GameFolder,
                 QuickKind::Screenshots,
-                QuickKind::AddToSteam,
+                QuickKind::KillGame,
                 QuickKind::Locate,
                 QuickKind::Move,
                 QuickKind::Uninstall,
@@ -1853,6 +1905,7 @@ impl Quick {
             load_steam(cx, id);
             store::load_regions(cx);
         }
+        self.job_active = Some(actions.job_active);
         let items = quick_items(&actions);
         if let Some(scene) = cx.scene() {
             scene.set_style(self.scroll, scroll_style(window.1));
@@ -2000,6 +2053,17 @@ impl BottomRightActions {
         self.quick.update(cx, window);
     }
 
+    // Refreshes the menus for a store change, leaving them alone on queue and clock ticks that change no row.
+    fn changed(&mut self, cx: &mut Cx, changed: Changed) {
+        let window = self.window;
+        if changed.meets(calm()) {
+            self.community.update(cx, window);
+        } else if !changed.meets(Changed::QUEUE) || self.quick.job_active == Some(job_active(cx)) {
+            return;
+        }
+        self.quick.update(cx, window);
+    }
+
     // Refreshes the menus for a new window size, ignoring a zero width and an unchanged size.
     pub fn resized(&mut self, cx: &mut Cx, window: (f32, f32)) {
         if window != self.window && window.0 > 0.0 {
@@ -2019,9 +2083,7 @@ impl BottomRightActions {
     pub fn remove(self, cx: &mut Cx) {
         self.community.expand.remove(cx);
         self.quick.remove(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -2038,6 +2100,7 @@ const BUTTON_RADIUS: f32 = 12.0;
 const GAP: f32 = 14.0;
 const RIPPLE: f32 = 240.0;
 const BAR_DELAY_MS: u64 = 180;
+const BAR_LEG_MS: [u32; 3] = [ACTIVITY_BAR.timed.ms, 460, 620];
 const ICON_IN: Timed = Timed { curve: EASE_BUD, ms: 280 };
 const ICON_OUT: Timed = Timed { curve: EASE_BUD, ms: 220 };
 const LABEL_IN: Timed = Timed { curve: EASE_BUD, ms: 240 };
@@ -2103,6 +2166,7 @@ pub struct Facts {
     pub installed: bool,
     pub pending: Option<PendingInstall>,
     pub update: bool,
+    pub unfinished: bool,
     pub switch_to: Option<ResourceQuality>,
     pub starting: bool,
     pub steam_wait: bool,
@@ -2114,7 +2178,7 @@ pub struct Facts {
 pub fn button_state(facts: &Facts) -> (ButtonState, Press) {
     let mut chosen = match (&facts.installed, &facts.pending) {
         (true, _) if facts.update => (ButtonState::Update, Press::Enqueue),
-        (true, _) if facts.switch_to.is_some() => (ButtonState::Resume, Press::Enqueue),
+        (true, _) if facts.switch_to.is_some() || facts.unfinished => (ButtonState::Resume, Press::Enqueue),
         (true, _) => (ButtonState::Launch, Press::Launch),
         (false, Some(pending)) => (ButtonState::Resume, Press::ResumeInstall(pending.clone())),
         (false, None) => (ButtonState::Install, Press::Install),
@@ -2152,7 +2216,7 @@ pub fn update_version_hint(versions: Option<&GameUpdateVersions>) -> Option<Stri
     Some(tv("home.startBar.updateFromTo", &vars))
 }
 
-// Gathers the game's install, update, quality switch and launch facts from the stores.
+// Gathers the game's install, update, half-written, quality switch and launch facts from the stores.
 fn facts_of(cx: &Cx, id: GameId) -> Facts {
     let games = &cx.stores.games;
     let chosen = cx.stores.customization.resource_quality.get(&id).copied();
@@ -2161,6 +2225,7 @@ fn facts_of(cx: &Cx, id: GameId) -> Facts {
         installed: games.installed.contains(&id),
         pending: games.pending_installs.get(&id).cloned(),
         update: games.updates.contains(&id),
+        unfinished: games.unfinished.contains(&id),
         switch_to,
         starting: games.launching.contains(&id),
         steam_wait: games.launching_via_steam.contains(&id),
@@ -2310,23 +2375,15 @@ fn plant_mark(cx: &mut Cx, slot: NodeId, state: ButtonState) {
                 row,
                 Style { direction: Direction::Row, align: middle, justify: middle, gap, ..sized.clone() },
             );
-            let bars: Vec<NodeId> = (0..3)
-                .map(|_| {
-                    let bar = scene.add(row, Content::Box(plate(INK, None, 2.0)));
-                    scene.set_style(bar, Style { size: (Dim::Px(2.5), Dim::Px(14.0)), shrink: 0.0, ..flow() });
-                    bar
-                })
-                .collect();
-            if reduced {
-                return;
-            }
-            for (index, bar) in bars.into_iter().enumerate() {
-                cx.after(Duration::from_millis(BAR_DELAY_MS * index as u64), move |cx, _| {
-                    if let Some(scene) = cx.scene() {
-                        let wave = ACTIVITY_BAR;
-                        scene.repeat(bar, wave.property, wave.from, wave.to, wave.timed, wave.alternate);
-                    }
-                });
+            let wave = ACTIVITY_BAR;
+            for (index, ms) in BAR_LEG_MS.into_iter().enumerate() {
+                let bar = scene.add(row, Content::Box(plate(INK, None, 2.0)));
+                scene.set_style(bar, Style { size: (Dim::Px(2.5), Dim::Px(14.0)), shrink: 0.0, ..flow() });
+                if !reduced {
+                    let delay = Duration::from_millis(BAR_DELAY_MS * index as u64);
+                    let timed = Timed { ms, ..wave.timed };
+                    scene.repeat_after(bar, wave.property, (wave.from, wave.to), timed, wave.alternate, delay);
+                }
             }
             return;
         }
@@ -2422,16 +2479,16 @@ fn last_played_ms(raw: Option<&str>) -> Option<f64> {
     if raw.is_empty() {
         return None;
     }
-    if let Ok(stamp) = DateTime::parse_from_rfc3339(raw) {
-        return Some(stamp.timestamp_millis() as f64);
+    if let Ok(stamp) = raw.parse::<jiff::Timestamp>() {
+        return Some(stamp.as_millisecond() as f64);
     }
-    let local = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
-    Local.from_local_datetime(&local).earliest().map(|stamp| stamp.timestamp_millis() as f64)
+    let local = jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S%.f", raw).ok()?;
+    crate::backend::local_timestamp(local).map(|stamp| stamp.as_millisecond() as f64)
 }
 
 // Returns the local calendar day for a time in milliseconds.
-fn local_day(ms: f64) -> Option<chrono::NaiveDate> {
-    ms.is_finite().then(|| Local.timestamp_millis_opt(ms as i64).single()).flatten().map(|at| at.date_naive())
+fn local_day(ms: f64) -> Option<Date> {
+    ms.is_finite().then(|| crate::backend::local_time(ms as i64))?.map(|at| at.date())
 }
 
 // Says when the game was last played, in minutes, hours, yesterday or a date.
@@ -2449,7 +2506,7 @@ fn fmt_last_played(ts: Option<f64>, now_ms: f64) -> String {
     let (Some(today), Some(day)) = (local_day(now_ms), local_day(ts)) else {
         return String::new();
     };
-    match (today - day).num_days() {
+    match today.duration_since(day).as_hours() / 24 {
         ..=0 => tv("format.hoursAgo", &[("n", Arg::Number((mins / 60.0).floor()))]),
         1 => t("home.playtimeTracker.yesterday"),
         _ => fmt_date(ts, DateParts { weekday: false, day: true, month: true, year: day.year() != today.year() }),
@@ -2471,7 +2528,7 @@ fn bar_height(minutes: f64, max: f64) -> f32 {
     if minutes <= 0.0 {
         return 0.0;
     }
-    ((minutes / max.max(1.0)) as f32 * BAR_AREA).max(BAR_MIN).min(BAR_AREA).round()
+    ((minutes / max.max(1.0)) as f32 * BAR_AREA).clamp(BAR_MIN, BAR_AREA).round()
 }
 
 // Works out the pill's total, its rows for today, week, month, all time, average and last played, and the week's bars.
@@ -2513,14 +2570,7 @@ fn pill_look(cx: &mut Cx, id: GameId) -> PillLook {
             (bar_height(day.minutes, max), tip)
         })
         .collect();
-    PillLook {
-        title: t("common.playtime"),
-        total: fmt_hm(all_time),
-        heading: t("common.playtime"),
-        rows,
-        color,
-        bars,
-    }
+    PillLook { title: t("common.playtime"), total: fmt_hm(all_time), heading: t("common.playtime"), rows, color, bars }
 }
 
 struct PillRow {
@@ -2912,7 +2962,7 @@ impl Idle {
         let mut hint = Hint::plant(cx, node, HintProps { tip, placement: Placement::Right, wrap: None });
         let scene = cx.scene()?;
         let under = scene.add(hint.node, Content::Box(under_look()));
-        let filled = Style { position: Position::Absolute, inset: Edges::all(Dim::Px(0.0)), ..Style::default() };
+        let filled = filled();
         scene.set_style(under, filled);
         scene.set_input(under, Input { hit: Hit::None, ..Input::default() });
         let button = scene.add(hint.node, Content::Box(button_look(Lift::Rest)));
@@ -2946,10 +2996,9 @@ impl Idle {
     }
 
     // Refreshes the button's tip, press and face for the game, swapping faces when the state changes.
-    fn update(&mut self, cx: &mut Cx, id: GameId, hide_playtime: bool, held: bool) {
-        let facts = facts_of(cx, id);
-        let (state, press) = button_state(&facts);
-        let tip = tip_of(cx, id, state, &facts);
+    fn update(&mut self, cx: &mut Cx, id: GameId, facts: &Facts, hide_playtime: bool, held: bool) {
+        let (state, press) = button_state(facts);
+        let tip = tip_of(cx, id, state, facts);
         self.hint.set(cx, HintProps { tip, placement: Placement::Right, wrap: None });
         self.press = press;
         if state != self.state {
@@ -2970,7 +3019,7 @@ impl Idle {
             }
         }
         self.set_pill(cx, id, hide_playtime);
-        sync_chip(cx, &mut self.chip, self.node, chip_offer(state, &facts));
+        sync_chip(cx, &mut self.chip, self.node, chip_offer(state, facts));
         self.relift(cx, held);
     }
 
@@ -3057,9 +3106,7 @@ impl Idle {
         if let Event::Timer(timer) = event {
             if let Some(at) = self.faces.iter().position(|face| face.leaving == Some(*timer)) {
                 let face = self.faces.remove(at);
-                if let Some(scene) = cx.scene() {
-                    scene.remove(face.node);
-                }
+                cx.drop_node(face.node);
                 self.reclip(cx);
                 return true;
             }
@@ -3114,9 +3161,7 @@ impl Idle {
             pill.remove(cx);
         }
         drop_chip(cx, self.chip);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -3147,7 +3192,8 @@ impl StartBar {
         let morph = StartMorph::plant(cx, node, wanted, id);
         let idle = if carded { None } else { Idle::plant(cx, node, id, hide_playtime, false) };
         let mut bar = StartBar { node, morph, idle, leaving: Vec::new(), warmed: None, held: false };
-        bar.warm(cx, id);
+        let facts = facts_of(cx, id);
+        bar.warm(cx, id, &facts);
         bar
     }
 
@@ -3159,6 +3205,7 @@ impl StartBar {
     // Swaps between the idle row and the job card, keeping the button raised while its dialog is open.
     pub fn update(&mut self, cx: &mut Cx, changed: Changed, hide_playtime: bool) {
         let id = cx.stores.ui.active_game;
+        let facts = facts_of(cx, id);
         let wanted = wanted_card(cx, id);
         let carded = wanted.is_some();
         self.morph.set(cx, wanted, id);
@@ -3174,12 +3221,12 @@ impl StartBar {
             }
             (false, None) => self.idle = Idle::plant(cx, self.node, id, hide_playtime, true),
             (false, Some(mut idle)) => {
-                idle.update(cx, id, hide_playtime, self.held);
+                idle.update(cx, id, &facts, hide_playtime, self.held);
                 self.idle = Some(idle);
             }
             (true, None) => {}
         }
-        self.warm(cx, id);
+        self.warm(cx, id, &facts);
     }
 
     // Takes away rows that faded out and passes events to the card and the idle row.
@@ -3209,14 +3256,11 @@ impl StartBar {
         for (_, idle) in self.leaving {
             idle.remove(cx);
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Starts loading the install dialog's data once for a game that is not installed.
-    fn warm(&mut self, cx: &mut Cx, id: GameId) {
-        let facts = facts_of(cx, id);
+    fn warm(&mut self, cx: &mut Cx, id: GameId, facts: &Facts) {
         let needs_install = !facts.installed && facts.pending.is_none();
         if !needs_install {
             self.warmed = None;
@@ -3300,8 +3344,8 @@ impl Wanted {
 }
 
 enum Body {
-    Job(JobCard),
-    Shader(ShaderCard),
+    Job(Box<JobCard>),
+    Shader(Box<ShaderCard>),
 }
 
 struct Card {
@@ -3457,8 +3501,8 @@ impl StartMorph {
             scene.animate(node, &[(Property::Opacity, 1.0)], morph_fade(FADE_IN));
         }
         let body = match wanted {
-            Wanted::Job(job) => Body::Job(JobCard::plant(cx, node, job, game)),
-            Wanted::Shader(job) => Body::Shader(ShaderCard::plant(cx, node, job, game)),
+            Wanted::Job(job) => Body::Job(Box::new(JobCard::plant(cx, node, job, game))),
+            Wanted::Shader(job) => Body::Shader(Box::new(ShaderCard::plant(cx, node, job, game))),
         };
         self.cards.push(Card { node, key: wanted.key(), body, height: None, leaving: None });
     }
@@ -3535,9 +3579,7 @@ fn drop_card(cx: &mut Cx, card: Card) {
         Body::Job(body) => body.remove(cx),
         Body::Shader(body) => body.remove(cx),
     }
-    if let Some(scene) = cx.scene() {
-        scene.remove(card.node);
-    }
+    cx.drop_node(card.node);
 }
 
 // ------------ Card Parts ------------
@@ -4144,7 +4186,7 @@ impl ShaderCard {
             (icon, [row, title, name, percent, stage, dot, stats])
         });
         let (icon, [row, title, name, percent, stage, dot, stats]) =
-            planted.unwrap_or_else(|| (GameIcon { node: card, image: card, pictured: None, failed: None }, [card; 7]));
+            planted.unwrap_or((GameIcon { node: card, image: card, pictured: None, failed: None }, [card; 7]));
         let badge = KindBadge::plant(cx, title, BadgeProps { kind: "shaders".to_string(), compact: true });
         let launch = LaunchNow::plant(cx, row);
         let bars = plant_morph_bars(cx, card, shader_progress(job), 10.0);
@@ -4382,9 +4424,7 @@ impl StageBars {
                 if let Some(shimmer) = segment.shimmer {
                     shimmer.remove(cx);
                 }
-                if let Some(scene) = cx.scene() {
-                    scene.remove(segment.node);
-                }
+                cx.drop_node(segment.node);
             }
             if let Some(scene) = cx.scene() {
                 self.segments = props.stages.iter().map(|_| plant_segment(scene, self.node)).collect();
@@ -4428,9 +4468,7 @@ impl StageBars {
                 shimmer.remove(cx);
             }
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -4446,7 +4484,7 @@ fn plant_segment(scene: &mut Scene, parent: NodeId) -> Segment {
     scene.set_style(track, Style { size: (Dim::Auto, Dim::Px(TRACK)), ..flow() });
     scene.watch_size(track, true);
     scene.set_input(fill, Input { hit: Hit::None, ..Input::default() });
-    let filled = Style { position: Position::Absolute, inset: Edges::all(Dim::Px(0.0)), ..Style::default() };
+    let filled = filled();
     scene.set_style(sheen, filled);
     scene.set_clip(sheen, Clip::Rounded(pill(TRACK)));
     scene.set_input(sheen, Input { hit: Hit::None, ..Input::default() });
@@ -4545,9 +4583,7 @@ impl KindBadge {
 
     // Removes the number box from the scene.
     pub fn remove(self, cx: &mut Cx<'_>) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Draws the badge's capsule and uppercase words, smaller when compact.
@@ -4567,7 +4603,7 @@ impl KindBadge {
 
 #[cfg(test)]
 mod tests {
-    use crate::views::ipc::{NewsGuidance, NewsList};
+    use crate::backend::library::news::{NewsGuidance, NewsList};
 
     use super::*;
 
@@ -4609,11 +4645,17 @@ mod tests {
         assert!(!read.meets(Changed::DOWNLOADS | Changed::OVERLAY));
     }
 
+    #[test]
+    fn queue_and_clock_ticks_leave_the_parts_that_do_not_read_them_alone() {
+        assert!(!calm().meets(Changed::QUEUE | Changed::NOW));
+        assert_eq!(calm() | Changed::QUEUE | Changed::NOW, reads());
+    }
+
     // ------------ News Panel Tests ------------
     // Feed dates with and without a year, their ranks, and the feed's merge of notices and news.
 
-    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn day(y: i32, m: u32, d: u32) -> Date {
+        jiff::civil::date(y as i16, m as i8, d as i8)
     }
 
     fn entry(content: &str, time: &str, url: &str) -> NewsEntry {
@@ -4863,7 +4905,6 @@ mod bottom_right_actions_tests {
 
 #[cfg(test)]
 mod start_bar_tests {
-    use chrono::{Local, TimeZone};
 
     use super::*;
 
@@ -4885,6 +4926,8 @@ mod start_bar_tests {
         assert_eq!(button_state(&update), (ButtonState::Update, Press::Enqueue));
         let switching = Facts { switch_to: Some(ResourceQuality::Uhd), ..installed.clone() };
         assert_eq!(button_state(&switching), (ButtonState::Resume, Press::Enqueue));
+        let half_written = Facts { unfinished: true, ..installed.clone() };
+        assert_eq!(button_state(&half_written), (ButtonState::Resume, Press::Enqueue));
     }
 
     #[test]
@@ -4949,7 +4992,8 @@ mod start_bar_tests {
 
     #[test]
     fn last_played_counts_minutes_then_hours_then_days() {
-        let now = Local.with_ymd_and_hms(2026, 3, 10, 18, 0, 0).single().map_or(0.0, |at| at.timestamp_millis() as f64);
+        let now = crate::backend::local_timestamp(jiff::civil::datetime(2026, 3, 10, 18, 0, 0, 0))
+            .map_or(0.0, |at| at.as_millisecond() as f64);
         let ago = |minutes: f64| Some(now - minutes * 60000.0);
         assert_eq!(fmt_last_played(None, now), t("format.never"));
         assert_eq!(fmt_last_played(ago(0.5), now), t("format.justNowCapital"));

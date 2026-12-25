@@ -5,11 +5,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use windows::core::{Interface, Result as Tried, HSTRING};
 use windows::Foundation::TimeSpan;
-use windows::UI::Composition::{
-    AnimationIterationBehavior, CompositionColorBrush, CompositionDrawingSurface, CompositionStretch,
-    CompositionSurfaceBrush, Compositor, ContainerVisual, ICompositionSurface, SpriteVisual, Visual,
-};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -25,7 +22,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime;
-use windows::core::{Interface, Result as Tried, HSTRING};
+use windows::UI::Composition::{
+    AnimationIterationBehavior, CompositionColorBrush, CompositionDrawingSurface, CompositionStretch,
+    CompositionSurfaceBrush, Compositor, ContainerVisual, ICompositionSurface, SpriteVisual, Visual,
+};
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
 use crate::compose::Compose;
@@ -105,6 +105,7 @@ pub(crate) struct Editor {
     pub blink: u32,
     pub dirty: bool,
     pub seen: (i32, u32),
+    pub spotted: Option<ime::Spotted>,
 }
 
 // Tells whether a unit is a space that separates words.
@@ -914,7 +915,7 @@ pub(crate) fn restyle(c: &mut Compose, id: NodeId, _scale: f32) {
     paint(c, id);
 }
 
-// Animates nothing and returns false, since a video node has no animated properties.
+// Animates nothing and returns false, since a field node has no animated properties.
 pub(crate) fn animate(_c: &mut Compose, _id: NodeId, _property: Property, _value: f32, _motion: &Motion) -> bool {
     false
 }
@@ -1019,7 +1020,7 @@ fn fill(context: &ID2D1DeviceContext, drawn: &Drawn, offset: POINT, size: (i32, 
 
 // Places the caret sprite and starts its blink, hiding it when there is no caret to show.
 fn place_caret(compositor: &Compositor, drawn: &mut Drawn) -> Tried<()> {
-    let shown = !crate::probe::driven() && drawn.look.as_ref().is_some_and(|look| !look.hidden);
+    let shown = drawn.look.as_ref().is_some_and(|look| !look.hidden);
     let Some(caret) = drawn.shown.caret.filter(|_| shown) else {
         drawn.blinking = None;
         drawn.caret.StopAnimation(&HSTRING::from("Opacity"))?;
@@ -1343,6 +1344,25 @@ mod tests {
         char_boxes(&mut scene);
         let left = editors(|kept| kept.open.keys().any(|(_, id)| *id == field));
         assert_eq!(left, Some(false));
+    }
+
+    #[test]
+    fn the_input_method_spots_are_kept_until_the_text_caret_size_or_scale_changes() {
+        let size = (200.0, 30.0);
+        let mut editor = typed("abc");
+        let first = ime::spots(&mut editor, &look(), size, 1.0);
+        let kept = editor.spotted.clone();
+        assert!(kept.is_some() && first.len() == 1);
+        assert_eq!(ime::spots(&mut editor, &look(), size, 1.0), first);
+        assert_eq!(editor.spotted, kept);
+        editor.caret = 1;
+        let moved = ime::spots(&mut editor, &look(), size, 1.0);
+        assert!(moved[0].x < first[0].x, "{moved:?} {first:?}");
+        let mut fresh = Editor { spotted: None, ..editor.clone() };
+        assert_eq!(ime::spots(&mut fresh, &look(), size, 1.0), moved);
+        let scaled = ime::spots(&mut editor, &look(), size, 2.0);
+        assert_eq!(ime::spots(&mut Editor { spotted: None, ..editor.clone() }, &look(), size, 2.0), scaled);
+        assert_ne!(scaled, moved);
     }
 
     // ------------ What Is Shown ------------

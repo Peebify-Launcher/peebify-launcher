@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use windows::UI::Composition::{CompositionColorBrush, CompositionRoundedRectangleGeometry, ShapeVisual, Visual};
 use windows::core::Result;
+use windows::UI::Composition::{CompositionColorBrush, CompositionRoundedRectangleGeometry, ShapeVisual, Visual};
 use windows_numerics::{Vector2, Vector3};
 
 use crate::compose::Compose;
@@ -289,7 +289,6 @@ pub(crate) fn retain(live: &[u32]) {
 struct Measure {
     viewport: f32,
     extent: f32,
-    across: f32,
     content: Option<NodeId>,
 }
 
@@ -322,11 +321,11 @@ fn measure(scene: &Scene, id: NodeId, look: &ScrollLook, rows: Option<Rows>) -> 
     let inner = content.and_then(|content| rect(scene, content)).unwrap_or_default();
     let listed = rows.map_or(0.0, |rows| rows.extent());
     let (at, length) = along(look.axis, inner);
-    let (viewport, end, across) = match look.axis {
-        Axis::Vertical => (frame.h, padding.bottom, inner.w),
-        Axis::Horizontal => (frame.w, padding.right, inner.h),
+    let (viewport, end) = match look.axis {
+        Axis::Vertical => (frame.h, padding.bottom),
+        Axis::Horizontal => (frame.w, padding.right),
     };
-    Measure { viewport, extent: at + length.max(listed) + end, across, content }
+    Measure { viewport, extent: at + length.max(listed) + end, content }
 }
 
 // Returns the offset property that moves content along an axis.
@@ -389,8 +388,10 @@ fn show(scene: &mut Scene, look: &ScrollLook, view: &mut View, measure: &Measure
     if let Some(content) = measure.content {
         settle(scene, content, property, -view.offset);
     }
-    let stickies = read(scene, |book| book.stickies.clone());
-    for sticky in stickies {
+    for index in 0.. {
+        let Some(sticky) = read(scene, |book| book.stickies.get(index).copied()) else {
+            break;
+        };
         if nearest(scene, sticky.child) != Some(view.id) {
             continue;
         }
@@ -476,31 +477,6 @@ pub fn into_view(scene: &mut Scene, id: NodeId, child: NodeId) {
     steer(scene, id, false, |view, measure| shown_at(view.offset, measure.viewport, at, along(axis, own).1));
 }
 
-// Returns how far a viewport can scroll, zero for a node that is not one.
-pub fn room(scene: &Scene, id: NodeId) -> f32 {
-    let Some(look) = look(scene, id) else {
-        return 0.0;
-    };
-    let measure = measure(scene, id, &look, view(scene, id).rows);
-    limit(measure.viewport, measure.extent)
-}
-
-// Scrolls a viewport at once so a child sits in its middle, from the child's unrounded box.
-pub fn centre_on(scene: &mut Scene, id: NodeId, child: NodeId) {
-    scene.touch();
-    let Some(axis) = look(scene, id).map(|look| look.axis) else {
-        return;
-    };
-    let (Some(at), Some(own)) = (place_in(scene, id, child, axis), rect(scene, child)) else {
-        return;
-    };
-    let remainder =
-        |node: NodeId| scene.node(node).and_then(|node| node.exact).map_or(0.0, |exact| along(axis, exact).0);
-    let at = at + remainder(child) - remainder(id);
-    let length = scene.node(child).and_then(|node| node.exact).map_or(along(axis, own).1, |exact| along(axis, exact).1);
-    steer(scene, id, false, |_, measure| (at - (measure.viewport - length) / 2.0).max(0.0).round());
-}
-
 // Gives a viewport its rows and sizes its content to hold them all.
 pub fn set_rows(scene: &mut Scene, id: NodeId, rows: Rows) {
     scene.touch();
@@ -521,22 +497,6 @@ pub fn set_rows(scene: &mut Scene, id: NodeId, rows: Rows) {
     }
     if *scene.style(content) != style {
         scene.set_style(content, style);
-    }
-}
-
-// Returns the box of one row inside a viewport's content, empty when it has no rows.
-pub fn row_rect(scene: &Scene, id: NodeId, index: usize) -> Rect {
-    let Some(look) = look(scene, id) else {
-        return Rect::default();
-    };
-    let view = view(scene, id);
-    let Some(rows) = view.rows else {
-        return Rect::default();
-    };
-    let (at, across) = (index as f32 * rows.step(), measure(scene, id, &look, Some(rows)).across);
-    match look.axis {
-        Axis::Vertical => Rect { x: 0.0, y: at, w: across, h: rows.height },
-        Axis::Horizontal => Rect { x: at, y: 0.0, w: rows.height, h: across },
     }
 }
 
@@ -689,11 +649,6 @@ fn focused_row(scene: &Scene, content: NodeId, rows: Rows, axis: Axis) -> Option
     Some((along(axis, rect(scene, at)?).0 / step).round().max(0.0) as usize)
 }
 
-// Returns the topmost node under the pointer the book last saw.
-fn under_pointer(scene: &Scene) -> Option<NodeId> {
-    read(scene, |book| book.pointer).and_then(|(x, y)| input::under(scene, x, y))
-}
-
 // Brings every viewport in line after layout, clamping, following hover and raising new row windows.
 pub(crate) fn realise(scene: &mut Scene) {
     let mut scrolls = Vec::new();
@@ -706,7 +661,8 @@ pub(crate) fn realise(scene: &mut Scene) {
             scrolls.push((id, *look));
         }
     }
-    let under = under_pointer(scene);
+    let pointer = read(scene, |book| book.pointer).filter(|_| !scrolls.is_empty());
+    let under = pointer.and_then(|(x, y)| input::under(scene, x, y));
     let live: Vec<NodeId> = scrolls.iter().map(|(id, _)| *id).collect();
     let gone: Vec<NodeId> = read(scene, |book| book.stickies.iter().map(|sticky| sticky.child).collect());
     let gone: Vec<NodeId> = gone.into_iter().filter(|child| scene.node(*child).is_none()).collect();
@@ -733,13 +689,17 @@ pub(crate) fn realise(scene: &mut Scene) {
     }
 }
 
-// Records where the pointer is and tells whether any viewport's hover or thumb changed.
-pub(crate) fn point(scene: &mut Scene, at: Option<(f32, f32)>) -> bool {
-    read(scene, |book| book.pointer = at);
-    let views: Vec<View> = read(scene, |book| book.views.clone());
-    let under = under_pointer(scene);
+// Records where the pointer is and the node under it, telling whether any viewport's hover or thumb changed.
+pub(crate) fn point(scene: &mut Scene, at: Option<(f32, f32)>, under: Option<NodeId>) -> bool {
+    let count = read(scene, |book| {
+        book.pointer = at;
+        book.views.len()
+    });
     let mut changed = false;
-    for mut view in views {
+    for index in 0..count {
+        let Some(mut view) = read(scene, |book| book.views.get(index).copied()) else {
+            break;
+        };
         let Some(look) = look(scene, view.id) else {
             continue;
         };
@@ -963,6 +923,27 @@ mod tests {
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    fn point(scene: &mut Scene, at: Option<(f32, f32)>) -> bool {
+        let under = at.and_then(|(x, y)| input::under(scene, x, y));
+        super::point(scene, at, under)
+    }
+
+    fn row_rect(scene: &Scene, id: NodeId, index: usize) -> Rect {
+        let Some(look) = look(scene, id) else {
+            return Rect::default();
+        };
+        let view = view(scene, id);
+        let Some(rows) = view.rows else {
+            return Rect::default();
+        };
+        let inner = scene.children(id).first().and_then(|content| rect(scene, *content)).unwrap_or_default();
+        let at = index as f32 * rows.step();
+        match look.axis {
+            Axis::Vertical => Rect { x: 0.0, y: at, w: inner.w, h: rows.height },
+            Axis::Horizontal => Rect { x: at, y: 0.0, w: rows.height, h: inner.h },
+        }
     }
 
     fn list(scene: &mut Scene, look: ScrollLook, tall: f32) -> (NodeId, NodeId) {

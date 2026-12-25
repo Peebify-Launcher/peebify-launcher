@@ -1,10 +1,9 @@
 // ------------ Xtask ------------
 // Peebify's build tooling, run through cargo (.cargo/config.toml): `cargo build-exe` builds the release installer,
-// `cargo update-all` updates every dependency, `cargo xtask signing-key`, `dna-wallpaper` and `comments` do the rest.
+// `cargo xtask signing-key`, `endpoints`, `comments` and `tidy` do the rest.
 
 mod build_installer;
 mod comments;
-mod dna_wallpaper;
 mod endpoints;
 mod pack;
 
@@ -147,7 +146,6 @@ mod release_signing;
 mod rust_flags;
 mod ship_guard;
 mod signing_key;
-mod update;
 
 // ------------ Version ------------
 // The release version and build type live in launcher/Cargo.toml: `version` under [package] and `build-type` under
@@ -289,20 +287,196 @@ mod version {
     }
 }
 
+// ------------ Target Tidy ------------
+// Cargo never deletes old build output, so target/ grew past 200 GB: each build mode and each dependency change left
+// another copy. This keeps the newest few rebuild caches and builds of Peebify's own crates; the rest goes.
+mod tidy {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
+
+    const KEEP: usize = 4;
+    const KEEP_BUILD_SCRIPTS: usize = 8;
+
+    struct Group {
+        name: String,
+        used: SystemTime,
+        paths: Vec<PathBuf>,
+    }
+
+    // Splits a build output name such as libpeebify_ui-0a1b2c.rlib into its crate name and hash.
+    pub fn crate_and_hash(file_name: &str) -> Option<(String, String)> {
+        let stem = file_name.split('.').next()?;
+        let (name, hash) = stem.rsplit_once('-')?;
+        if name.is_empty() || hash.is_empty() || !hash.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let name = match name.strip_prefix("lib") {
+            Some(rest) if !name.starts_with("peebify") => rest,
+            _ => name,
+        };
+        Some((name.to_string(), hash.to_string()))
+    }
+
+    // Tells whether a crate is one of this workspace's own, whose old builds are safe to drop.
+    pub fn is_ours(name: &str) -> bool {
+        name.starts_with("peebify") || name == "xtask"
+    }
+
+    // Returns how many of a crate's newest builds stay.
+    fn keep_for(name: &str) -> usize {
+        if name == "build_script_build" {
+            KEEP_BUILD_SCRIPTS
+        } else {
+            KEEP
+        }
+    }
+
+    // Returns the newest change time of a path and, for a folder, of what sits directly in it.
+    fn last_used(path: &Path) -> SystemTime {
+        let own = std::fs::symlink_metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        let Ok(entries) = std::fs::read_dir(path) else { return own };
+        entries.flatten().filter_map(|e| e.metadata().and_then(|m| m.modified()).ok()).fold(own, SystemTime::max)
+    }
+
+    // Returns the bytes under a path, never following links.
+    fn size_of(path: &Path) -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+        if !meta.is_dir() {
+            return meta.len();
+        }
+        let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+        entries.flatten().map(|e| size_of(&e.path())).sum()
+    }
+
+    // Groups the entries of a deps or incremental folder by crate and hash, keeping only the crates the filter allows.
+    fn groups_in(dir: &Path, allow: fn(&str) -> bool) -> Vec<Group> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let Some((name, hash)) = crate_and_hash(&file_name) else { continue };
+            if !allow(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let used = last_used(&path);
+            let group = groups.entry((name.clone(), hash)).or_insert_with(|| Group {
+                name,
+                used: SystemTime::UNIX_EPOCH,
+                paths: Vec::new(),
+            });
+            group.used = group.used.max(used);
+            group.paths.push(path);
+        }
+        groups.into_values().collect()
+    }
+
+    // Returns the indexes of the groups past each crate's newest few.
+    pub fn stale(groups: &[(String, SystemTime)]) -> Vec<usize> {
+        let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (at, (name, _)) in groups.iter().enumerate() {
+            by_name.entry(name.as_str()).or_default().push(at);
+        }
+        let mut old = Vec::new();
+        for (name, mut ats) in by_name {
+            ats.sort_by(|a, b| groups[*b].1.cmp(&groups[*a].1));
+            old.extend(ats.into_iter().skip(keep_for(name)));
+        }
+        old.sort_unstable();
+        old
+    }
+
+    // Deletes the stale groups of one folder and returns the bytes freed; a file in use is left for next time.
+    fn prune(dir: &Path, allow: fn(&str) -> bool) -> u64 {
+        let groups = groups_in(dir, allow);
+        let keys: Vec<(String, SystemTime)> = groups.iter().map(|g| (g.name.clone(), g.used)).collect();
+        let mut freed = 0;
+        for at in stale(&keys) {
+            for path in &groups[at].paths {
+                let size = size_of(path);
+                let removed = match std::fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+                    Ok(_) => std::fs::remove_file(path),
+                    Err(e) => Err(e),
+                };
+                if removed.is_ok() {
+                    freed += size;
+                }
+            }
+        }
+        freed
+    }
+
+    // Prunes every build profile in the target folder and prints what was freed.
+    pub fn run(root: &Path) {
+        let target = crate::target_dir(root);
+        let Ok(profiles) = std::fs::read_dir(&target) else { return };
+        let mut freed = 0;
+        for profile in profiles.flatten() {
+            if !profile.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let dir = profile.path();
+            freed += prune(&dir.join("incremental"), |_| true);
+            freed += prune(&dir.join("deps"), is_ours);
+        }
+        let gb = freed as f64 / 1024.0 / 1024.0 / 1024.0;
+        println!("[tidy] freed {gb:.1} GB of old build output from {}", target.display());
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+
+        #[test]
+        fn names_and_hashes_come_from_every_kind_of_output() {
+            let pair = |n: &str, h: &str| Some((n.to_string(), h.to_string()));
+            assert_eq!(crate_and_hash("libpeebify_ui-0a1b2c3d4e5f6071.rlib"), pair("peebify_ui", "0a1b2c3d4e5f6071"));
+            assert_eq!(crate_and_hash("peebify_launcher_lib-0a1b.exe"), pair("peebify_launcher_lib", "0a1b"));
+            assert_eq!(crate_and_hash("peebify_launcher_lib-0a1b.dll.lib"), pair("peebify_launcher_lib", "0a1b"));
+            assert_eq!(crate_and_hash("liblibc-99ff.rmeta"), pair("libc", "99ff"));
+            assert_eq!(crate_and_hash("build_script_build-1d59baoft6qo6"), pair("build_script_build", "1d59baoft6qo6"));
+            assert_eq!(crate_and_hash("noversion.d"), None);
+            assert_eq!(crate_and_hash("odd-ha_sh.d"), None);
+        }
+
+        #[test]
+        fn only_this_workspace_counts_as_ours() {
+            assert!(is_ours("peebify_launcher_lib"));
+            assert!(is_ours("xtask"));
+            assert!(!is_ours("windows"));
+            assert!(!is_ours("libc"));
+        }
+
+        #[test]
+        fn each_crate_keeps_its_newest_few_and_build_scripts_keep_more() {
+            let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+            let mut groups: Vec<(String, SystemTime)> = (0..6).map(|s| ("peebify_ui".to_string(), at(s))).collect();
+            groups.extend((0..9).map(|s| ("build_script_build".to_string(), at(100 + s))));
+            groups.push(("xtask".to_string(), at(1)));
+            assert_eq!(stale(&groups), vec![0, 1, 6]);
+        }
+    }
+}
+
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
 const USAGE: &str = "usage: cargo xtask <command>
-  build [--skip-app-build] [--strict] [--helpers-only]
+  build [--skip-app-build] [--strict]
                           the release installer in dist/installer, signed when a key is set up (cargo build-exe)
-  update [--dry-run]      every semver-compatible update, then what is still a major behind (cargo update-all)
   signing-key [--backup]  a new release signing key, or a backup key in its own file (never replaces one)
   endpoints key [--backup] | endpoints sign <list.json> [--serial <n>] [--days <n>] [--backup] [--out <folder>]
                           a new game endpoint signing key, or the signed endpoints-lite.json and .sig for the server
-  dna-wallpaper [<sheet>] DNA's still and animated wallpaper from the official sprite sheet
-  comments [<folder>]     every Rust file in the repo or in <folder> against the comment rule, failing on any problem";
+  verify                  locked compilation, tests, comments and Clippy
+  benchmark               local synthetic workloads in the test profile
+  allocations             measure allocations in those workloads
+  comments [<folder>]     every Rust file in the repo or in <folder> against the comment rule, failing on any problem
+  tidy                    deletes old build output from target/, keeping the newest few of each crate (build does it first)";
 
 // Runs the named build tool command, printing the usage and exiting on an unknown one.
 fn main() {
@@ -310,11 +484,13 @@ fn main() {
     let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
         Some("build") => build_installer::main(rest),
-        Some("update") => update::main(rest),
         Some("signing-key") => signing_key::main(rest),
-        Some("dna-wallpaper") => dna_wallpaper::main(rest),
         Some("endpoints") => endpoints::main(rest),
         Some("comments") => comments::main(rest),
+        Some("verify") if rest.is_empty() => verify(),
+        Some("benchmark") if rest.is_empty() => benchmark(false),
+        Some("allocations") if rest.is_empty() => benchmark(true),
+        Some("tidy") => tidy::run(&repo_root()),
         Some("help" | "--help" | "-h") => println!("{USAGE}"),
         Some(other) => {
             eprintln!("[xtask] unknown command '{other}'\n{USAGE}");
@@ -325,6 +501,39 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+// Runs one locked development command from this workspace without touching the installer output.
+fn development(tag: &str, args: &[&str]) {
+    let mut command = cargo();
+    command.current_dir(repo_root()).args(args);
+    run(tag, command);
+}
+
+// Checks the normal and test configurations, tests, source conventions and compiler diagnostics.
+fn verify() {
+    let started = Instant::now();
+    development("verify 1/5", &["check", "--workspace", "--locked"]);
+    development("verify 2/5", &["check", "--workspace", "--locked", "--tests"]);
+    development("verify 3/5", &["test", "--workspace", "--locked", "--quiet"]);
+    println!("[verify 4/5] cargo xtask comments");
+    comments::main(&[]);
+    development(
+        "verify 5/5",
+        &["clippy", "--workspace", "--locked", "--all-targets", "--no-deps", "--message-format=short"],
+    );
+    println!("[verify] all five checks passed in {:.1}s", started.elapsed().as_secs_f64());
+}
+
+// Runs ignored synthetic workloads serially and prints their measurements.
+fn benchmark(allocations: bool) {
+    let mut args =
+        vec!["test", "--locked", "-p", "peebify-launcher", "-p", "peebify-transfer", "-p", "peebify-ui", "--lib"];
+    if allocations {
+        args.extend(["--features", "bench-alloc"]);
+    }
+    args.extend(["benchmark_", "--", "--ignored", "--nocapture", "--test-threads=1"]);
+    development("benchmark", &args);
 }
 
 // ------------ Shared ------------

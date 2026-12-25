@@ -22,8 +22,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
 use crate::views::actions::warm_remote;
 use crate::views::app::Cx;
 use crate::views::assets::{
-    css, X, ARROW_LEFT, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, DOWNLOAD, EASE_OUT, EXTERNAL_LINK, EYE, HEART, HOVER_MS,
-    SHIELD_ALERT,
+    css, ARROW_LEFT, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, DOWNLOAD, EASE_OUT, EXTERNAL_LINK, EYE, HEART, HOVER_MS,
+    SHIELD_ALERT, X,
 };
 use crate::views::data::{game, GameId};
 use crate::views::ipc::{
@@ -40,7 +40,7 @@ use crate::views::store::{self, active_install_for, mod_install_key, Changed, No
 use crate::views::text::{self, fmt_bytes, fmt_compact, fmt_relative_days, now_ms, t, tv, Arg};
 use crate::views::widgets::{
     activated, flow, glyph, ink_to, label, lit, pad, plain_box, plant_icon, plate, pressable, pulse, ActionButton,
-    ButtonProps, Icon, Ink, SearchField, SearchOut, SearchProps, Variant,
+    ButtonProps, Icon, Ink, SearchField, SearchOut, SearchProps,
 };
 use crate::views::{assets, black, white, ACCENT_B, AMBER_300, RADIUS_TILE, RADIUS_UI, RED_300, Z_MODAL};
 
@@ -518,9 +518,7 @@ impl BrowseMods {
         if let Some(detail) = self.detail.take() {
             detail.remove(cx);
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // ------------ Loading ------------
@@ -646,7 +644,7 @@ impl BrowseMods {
                 place.page = 1;
             }
             ListOut::PerPage(value) => {
-                store::set(cx, PER_PAGE_SETTING, &value);
+                store::set(cx, PER_PAGE_SETTING, crate::views::ipc::SettingValue::Text(value.clone()));
                 self.state.per_page = value;
                 self.state.place.page = 1;
             }
@@ -779,9 +777,7 @@ impl Body {
         for card in self.cards {
             card.remove(cx);
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -1014,9 +1010,7 @@ impl ListView {
                 self.pager = Some(Pager { node, line, previous, next });
             }
             (false, Some(pager)) => {
-                if let Some(scene) = cx.scene() {
-                    scene.remove(pager.node);
-                }
+                cx.drop_node(pager.node);
             }
             (false, None) => {}
         }
@@ -1066,9 +1060,7 @@ impl ListView {
         if let Some(body) = self.body {
             body.remove(cx);
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -1206,12 +1198,16 @@ impl DetailState {
 
     // Returns the picked picture's index, or the first when it is out of range.
     fn hero_at(&self) -> usize {
-        (self.hero < self.profile.images.len()).then_some(self.hero).unwrap_or_default()
+        if self.hero < self.profile.images.len() {
+            self.hero
+        } else {
+            Default::default()
+        }
     }
 }
 
 pub enum Done {
-    Profile { asked: u64, profile: Option<GameBananaProfile>, retry: bool },
+    Profile { asked: u64, profile: Option<Box<GameBananaProfile>>, retry: bool },
     Installed { file_id: i64, outcome: ModInstall },
     Updated { file_id: i64, old_file: Option<i64>, ok: bool },
 }
@@ -1347,7 +1343,8 @@ impl ModDetail {
         }
         let (inbox, token, asked) = (self.owner.inbox.clone(), self.owner.token, self.state.asked);
         game_banana_mod_profile(cx, self.state.profile.id, move |cx, _, profile| {
-            inbox.post(cx, Arrival::Detail { token, done: Done::Profile { asked, profile, retry } });
+            let done = Done::Profile { asked, profile: profile.map(Box::new), retry };
+            inbox.post(cx, Arrival::Detail { token, done });
         });
     }
 
@@ -1360,7 +1357,7 @@ impl ModDetail {
                 state.loading = false;
                 state.version += 1;
                 match profile {
-                    Some(full) => state.profile = full,
+                    Some(full) => state.profile = *full,
                     None => {
                         let key = if retry { "mods.browse.noAnswer" } else { "mods.browse.loadFailed" };
                         state.profile.files_error = Some(t(key));
@@ -1461,9 +1458,7 @@ impl ModDetail {
         if let Some(files) = self.files {
             files.remove(cx);
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // ------------ The Header ------------
@@ -1782,11 +1777,11 @@ fn notify(cx: &mut Cx, notice: Notice) {
 // Returns the installed notice, or the already installed one when nothing changed.
 fn installed_notice(already: bool, label: &str, id: GameId) -> Notice {
     let vars = [("name", Arg::Text(label.to_string())), ("game", Arg::Text(game(id).name.to_string()))];
-    let (kind, title, text) = match already {
-        true => (NotifType::Info, "mods.browse.alreadyInstalledTitle", "mods.browse.alreadyInstalledText"),
-        false => (NotifType::Success, "mods.toast.installedTitle", "mods.toast.installedText"),
-    };
-    Notice::new(kind, t(title), tv(text, &vars))
+    if already {
+        let text = tv("mods.browse.alreadyInstalledText", &vars);
+        return Notice::new(NotifType::Info, t("mods.browse.alreadyInstalledTitle"), text);
+    }
+    Notice::new(NotifType::Success, tv("mods.notice.installed", &vars), String::new())
 }
 
 // ------------ File Rows ------------
@@ -1884,7 +1879,6 @@ fn button_props(kind: &ControlKind) -> Option<ButtonProps> {
         }),
         ControlKind::Install { update, disabled } => Some(ButtonProps {
             label: t(if *update { "common.update" } else { "common.install" }),
-            variant: Variant::Accent,
             icon: Some(Icon { shape: DOWNLOAD, size: 15.0, spin: false }),
             disabled: *disabled,
             ..ButtonProps::default()
@@ -1968,9 +1962,7 @@ impl FileRow {
         match self.control.take() {
             Some(Control::Button(button)) => button.remove(cx),
             Some(Control::Text(node)) => {
-                if let Some(scene) = cx.scene() {
-                    scene.remove(node);
-                }
+                cx.drop_node(node);
             }
             None => {}
         }
@@ -2020,13 +2012,7 @@ fn status(scene: &mut Scene, side: NodeId, kind: &ControlKind) -> NodeId {
 
 impl Files {
     // Builds the files section for its kind: placeholders, failure with Retry, empty line or rows.
-    fn plant(
-        cx: &mut Cx,
-        slot: NodeId,
-        kind: FilesKind,
-        version: u64,
-        profile: &GameBananaProfile,
-    ) -> Option<Files> {
+    fn plant(cx: &mut Cx, slot: NodeId, kind: FilesKind, version: u64, profile: &GameBananaProfile) -> Option<Files> {
         let (node, retry) = match kind {
             FilesKind::Failed => {
                 let detail = profile.files_error.clone().unwrap_or_default();
@@ -2101,9 +2087,7 @@ impl Files {
         for row in self.rows {
             row.remove(cx);
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -2139,9 +2123,11 @@ pub enum Picture {
     Failed,
 }
 
+type SourceReplies = Rc<RefCell<Vec<(String, Option<Source>)>>>;
+
 #[derive(Default)]
 pub struct Pictures {
-    landed: Rc<RefCell<Vec<(String, Option<Source>)>>>,
+    landed: SourceReplies,
     waiting: HashSet<String>,
     failed: HashSet<String>,
     fresh: HashMap<String, Source>,
@@ -2464,7 +2450,7 @@ pub fn plant_placeholder(scene: &mut Scene, grid: NodeId) {
 // Returns the hero's height for its width, following the picture's shape between 200 and 420 px.
 pub fn hero_height(width: f32, natural: Option<(u32, u32)>) -> f32 {
     match natural.filter(|(w, h)| *w > 0 && *h > 0) {
-        Some((w, h)) => (width * h as f32 / w as f32).min(HERO_MOST).max(HERO_LEAST),
+        Some((w, h)) => (width * h as f32 / w as f32).clamp(HERO_LEAST, HERO_MOST),
         None => HERO_LEAST,
     }
 }
@@ -2823,7 +2809,7 @@ pub enum LightboxOut {
 enum Shown {
     Waiting,
     Loading,
-    Shown,
+    Ready,
     Failed,
 }
 
@@ -3101,7 +3087,7 @@ impl Lightbox {
             }
             return self.failed(scene);
         }
-        self.shown = Shown::Shown;
+        self.shown = Shown::Ready;
         scene.set_input(self.frame, Input { hit: Hit::Box, ..Input::default() });
         if let Some(image) = self.image {
             scene.animate(image, &[(Property::Opacity, 1.0)], css(HOVER_MS));
@@ -3115,7 +3101,7 @@ impl Lightbox {
         let Some(scene) = cx.scene() else {
             return;
         };
-        let natural = image.filter(|_| self.shown == Shown::Shown).and_then(|image| image::natural_size(scene, image));
+        let natural = image.filter(|_| self.shown == Shown::Ready).and_then(|image| image::natural_size(scene, image));
         let size = natural.map_or_else(|| standing(client), |natural| fitted(natural, client));
         scene.set_style(frame, sized(size));
     }
@@ -3125,7 +3111,7 @@ impl Lightbox {
 
 #[cfg(test)]
 mod tests {
-    use crate::views::assets::{X, CHEVRON_LEFT};
+    use crate::views::assets::{CHEVRON_LEFT, X};
 
     use super::{body_kind, BodyKind, *};
 

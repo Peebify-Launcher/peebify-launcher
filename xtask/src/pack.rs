@@ -28,12 +28,14 @@ fn constant<'a>(source: &'a str, name: &str) -> Option<&'a str> {
 // Reads the payload format from the installer source, refusing a footer size it cannot write.
 pub fn format_from(source: &str) -> Result<Format, String> {
     let missing = |name: &str| format!("installer/src/payload.rs has no readable `pub const {name}`");
-    let version = constant(source, "FORMAT_VERSION").and_then(|v| v.parse().ok()).ok_or_else(|| missing("FORMAT_VERSION"))?;
+    let version =
+        constant(source, "FORMAT_VERSION").and_then(|v| v.parse().ok()).ok_or_else(|| missing("FORMAT_VERSION"))?;
     let magic = constant(source, "FOOTER_MAGIC")
         .and_then(|v| v.strip_prefix("b\"")?.strip_suffix('"'))
         .and_then(|v| <[u8; 8]>::try_from(v.as_bytes()).ok())
         .ok_or_else(|| missing("FOOTER_MAGIC"))?;
-    let len: usize = constant(source, "FOOTER_LEN").and_then(|v| v.parse().ok()).ok_or_else(|| missing("FOOTER_LEN"))?;
+    let len: usize =
+        constant(source, "FOOTER_LEN").and_then(|v| v.parse().ok()).ok_or_else(|| missing("FOOTER_LEN"))?;
     if len != FOOTER_LAYOUT_LEN {
         return Err(format!(
             "installer/src/payload.rs says FOOTER_LEN is {len}, but xtask/src/pack.rs writes the {FOOTER_LAYOUT_LEN} byte \
@@ -77,7 +79,7 @@ pub fn tar_header(name: &str, size: u64, mtime: u64) -> Result<[u8; 512], String
     put(&mut header, 136, &octal(mtime, 12));
     header[148..156].fill(b' ');
     put(&mut header, 156, "0");
-    put(&mut header, 257, "ustar\000");
+    put(&mut header, 257, "ustar\x0000");
     let sum: u64 = header.iter().map(|&b| u64::from(b)).sum();
     put(&mut header, 148, &format!("{} ", octal(sum, 7)));
     Ok(header)
@@ -87,7 +89,11 @@ pub fn tar_header(name: &str, size: u64, mtime: u64) -> Result<[u8; 512], String
 pub fn sorted_files(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
     let mut files = crate::list_files(dir);
     let parts = |file: &Path| -> Vec<String> {
-        file.strip_prefix(dir).unwrap_or(file).components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect()
+        file.strip_prefix(dir)
+            .unwrap_or(file)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
     };
     files.sort_by_key(|(file, _)| parts(file));
     files
@@ -115,7 +121,14 @@ fn tar(dir: &Path, files: &[(std::path::PathBuf, u64)]) -> Result<Vec<u8>, Strin
 }
 
 // Builds the JSON manifest the installer reads, keeping its field names in order.
-pub fn manifest(format: &Format, version: &str, main_binary: &str, size_kb: u64, count: usize, created: &str) -> Vec<u8> {
+pub fn manifest(
+    format: &Format,
+    version: &str,
+    main_binary: &str,
+    size_kb: u64,
+    count: usize,
+    created: &str,
+) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "formatVersion": format.version,
         "version": version,
@@ -180,11 +193,12 @@ pub fn pack_installer(p: &Packing) {
     let mut seven = Command::new(p.seven_zip);
     seven.args(XZ_ARGS).arg(&xz_file).arg(&tar_file);
     crate::run(TAG, seven);
-    let compressed = std::fs::read(&xz_file).unwrap_or_else(|e| fail(format!("could not read {} ({e})", xz_file.display())));
+    let compressed =
+        std::fs::read(&xz_file).unwrap_or_else(|e| fail(format!("could not read {} ({e})", xz_file.display())));
     let _ = std::fs::remove_dir_all(p.work);
 
     let total: u64 = files.iter().map(|(_, size)| size).sum::<u64>() + stub.len() as u64;
-    let created = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let created = format!("{:.3}", jiff::Timestamp::now());
     let manifest = manifest(&format, p.version, p.main_binary, total / 1024, files.len(), &created);
     let footer = footer(&format, stub.len() as u64, &compressed, &manifest);
 
@@ -207,7 +221,7 @@ mod tests {
 
     #[test]
     fn the_format_comes_from_the_installer_source() {
-        assert_eq!(format_from(PAYLOAD_SOURCE).unwrap(), Format { version: 2, magic: *b"PBFYINST" });
+        assert_eq!(format_from(PAYLOAD_SOURCE).unwrap(), Format { version: 3, magic: *b"PBFYINST" });
     }
 
     #[test]
@@ -225,7 +239,7 @@ mod tests {
         assert_eq!(&header[124..136], b"00000002322\0");
         assert_eq!(&header[136..148], b"14524770400\0");
         assert_eq!(header[156], b'0');
-        assert_eq!(&header[257..265], b"ustar\000");
+        assert_eq!(&header[257..265], b"ustar\x0000");
         let stored = u64::from_str_radix(std::str::from_utf8(&header[148..154]).unwrap(), 8).unwrap();
         let mut blank = header;
         blank[148..156].fill(b' ');

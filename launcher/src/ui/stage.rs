@@ -16,7 +16,7 @@ use crate::surface::{self, WindowEvent};
 use crate::text::{Measured, Text, TextLook};
 use crate::thread::{Delay, Message, Ui};
 use crate::window::{self, WindowId};
-use crate::{field, focus, image, input, layer};
+use crate::{field, focus, frame, image, input, layer};
 
 const ROUNDS: usize = 2;
 const WAKE_SLACK: Duration = Duration::from_millis(1);
@@ -65,18 +65,12 @@ impl Stage {
 
     // Measures a text look at a scale with the stage's text service.
     pub fn measure(&mut self, look: &TextLook, scale: f32) -> Measured {
-        self.text.measure(look, scale)
+        self.text.measure(look, scale, false)
     }
 
     // Asks the next flush to make the devices even before anything needs them.
     pub fn prepare_devices(&mut self) {
         (self.prepare, self.asked) = (true, true);
-    }
-
-    // Sets how long the devices are held after the last draw before they are let go.
-    pub fn set_device_hold(&mut self, quiet: Duration) {
-        self.devices.borrow_mut().set_hold(quiet);
-        self.asked = true;
     }
 
     // Drops the scenes of closed windows with their focus, field and layer state, and their pictures.
@@ -87,7 +81,8 @@ impl Stage {
         let (kept, gone): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.scenes).into_iter().partition(|(window, _)| open.contains(window));
         self.scenes = kept;
-        for (_, scene) in &gone {
+        for (window, scene) in &gone {
+            frame::forget(*window);
             field::forget(scene.serial);
             focus::forget(scene.serial);
             layer::forget(scene.serial);
@@ -418,7 +413,7 @@ mod tests {
             for _ in 0..5 {
                 Stage::of(ui).prepare_devices();
             }
-            ui.poster().post(|ui| Stage::of(ui).set_device_hold(Duration::from_secs(5)));
+            ui.poster().post(|ui| Stage::of(ui).prepare_devices());
         });
         let set = calls.borrow().clone();
         let [TimerCall::Set(id, 251)] = set[..] else {

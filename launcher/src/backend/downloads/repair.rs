@@ -4,8 +4,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use peebify_transfer::Sealed;
@@ -23,12 +23,11 @@ use crate::backend::downloads::validator::{
     modified_nanos, Record, RecordEntry, Tidied, Unknown, GAME_CONFIG_FILE, INSTALL_MARKER_FILE, INSTALL_RECORD_FILE,
     LOCAL_INDEX_FILE, PART_ARTIFACT_SUFFIXES, PENDING_SUFFIX,
 };
-use crate::backend::library::game_profiles;
+use crate::backend::library::game_profiles::{self, GameProfile};
 use crate::backend::system::fs_util::{
-    fmt_io, is_version_newer, manifest_key, remove_empty_parents, safe_join, same_version,
+    fmt_io, is_version_newer, manifest_key, remove_empty_parents, safe_join, same_version, FailureKind, TransferError,
 };
 use crate::backend::system::host::{self, App};
-use crate::backend::system::http;
 
 // ------------ Repair ------------
 // One game's repair: the manager that owns it, the manifest and package repairs, and the advice shown when a repair
@@ -50,16 +49,8 @@ impl std::ops::Deref for GameRepairManager {
 
 impl GameRepairManager {
     // Creates the repair manager for the game profile.
-    pub fn new(app: App, profile: &'static Value) -> Arc<Self> {
-        Arc::new(Self {
-            core: JobCore::new(app, JobKind::Repair, profile),
-            stale: StaleRefusal::default(),
-        })
-    }
-
-    // Lets a running repair carry on while the game is played.
-    pub fn keep_repairing_while_playing(&self) {
-        self.keep_while_playing();
+    pub fn new(app: App, profile: &'static GameProfile) -> Arc<Self> {
+        Arc::new(Self { core: JobCore::new(app, JobKind::Repair, profile), stale: StaleRefusal::default() })
     }
 
     // Returns the phase the repair shows for the stage its tracker is in.
@@ -106,11 +97,6 @@ impl GameRepairManager {
         }
     }
 
-    // Cancels the repair.
-    pub fn cancel_repair(&self) {
-        self.cancel();
-    }
-
     // Runs a quick or full repair of the folder and reports a failure, refusing if one already runs.
     pub async fn repair_game(self: &Arc<Self>, game_path: &Path, mode: &str) {
         let Some(_power) = self.begin() else {
@@ -120,7 +106,7 @@ impl GameRepairManager {
             );
             return;
         };
-        let start = chrono::Utc::now().timestamp_millis();
+        let start = crate::backend::now_ms();
         self.stale.take();
         let result = if self.is_cancelled() {
             Err("Repair aborted".to_string())
@@ -135,9 +121,7 @@ impl GameRepairManager {
 
     // Refuses while the game runs, then runs the publisher's own repair or the file list repair.
     async fn run_repair(self: &Arc<Self>, game_path: &Path, quick: bool, start_ms: i64) -> Result<(), String> {
-        if let Some(message) =
-            crate::backend::library::file_ops::running_refusal(&self.app, self.profile()).await
-        {
+        if let Some(message) = crate::backend::library::file_ops::running_refusal(&self.app, self.profile()).await {
             return Err(message);
         }
         let publisher = manifest::publisher(self.profile());
@@ -152,12 +136,22 @@ impl GameRepairManager {
     // A latest-build game always checks the manifest, quick skipping files recorded at it.
 
     // Checks the files, cleans up, fetches the bad ones again and records the repaired install.
-    async fn repair_file_list(self: &Arc<Self>, publisher: Arc<dyn Publisher>, game_path: &Path, quick: bool, start_ms: i64) -> Result<(), String> {
-        let policy = publisher.policy(game_path);
+    async fn repair_file_list(
+        self: &Arc<Self>,
+        publisher: Arc<dyn Publisher>,
+        game_path: &Path,
+        quick: bool,
+        start_ms: i64,
+    ) -> Result<(), String> {
+        let (asked, dir) = (Arc::clone(&publisher), game_path.to_path_buf());
+        let policy = host::spawn_blocking(move || asked.policy(&dir)).await.unwrap_or_default();
         let latest = policy.latest;
         let by_size = quick && !policy.checksums;
         let mut manifest: Option<Manifest> = None;
-        let local = if quick && !latest { Some(self.local_entries(game_path).await) } else { None };
+        let local = match quick && !latest {
+            true => Some(self.local_entries(game_path, publisher.local_indexes()).await),
+            false => None,
+        };
         let files = match local {
             Some(Ok(local)) => {
                 log::info!("Quick repair using local index: {} files", local.len());
@@ -188,21 +182,35 @@ impl GameRepairManager {
         if let Some(fetched) = &manifest {
             let before = installed_before(&publisher, game_path).await;
             let job = self.transfer_job(game_path, None);
-            let cx = Cx { app: &self.app, profile: self.profile(), dir: game_path, purpose: JobKind::Repair, job };
+            let record = Some(Arc::clone(&before.record));
+            let profile = self.profile();
+            let cx = Cx { app: &self.app, profile, dir: game_path, purpose: JobKind::Repair, job, record };
             let (unremoved, pick) = (Vec::new(), Pick::All);
-            cleaned =
-                finalize_cleanup(&self.core, publisher.as_ref(), &cx, fetched, before, unremoved, true, pick).await;
-            validator::keep_tidied(game_path, cleaned.clone().tidied()).await;
-            if publisher.keeps_local_index() {
-                validator::write_local_index(game_path, &fetched.entries);
+            cleaned = finalize_cleanup(
+                &self.core,
+                publisher.as_ref(),
+                &cx,
+                fetched,
+                before,
+                unremoved,
+                CleanupMode::Repair(pick),
+            )
+            .await;
+            let kept = manifest::kept_index(publisher.as_ref());
+            validator::keep_tidied(game_path, kept, cleaned.clone().tidied()).await;
+            if let Some(kept) = kept {
+                validator::write_local_index(game_path, kept, &fetched.entries);
             }
         }
 
-        let trusted = match (&manifest, quick && !by_size) {
-            (Some(fetched), true) => self.recorded_at(game_path, fetched).await,
-            _ => HashSet::new(),
+        let file_count = files.len();
+        let check = match (&manifest, quick && !by_size) {
+            (Some(fetched), true) => {
+                let kept = manifest::kept_index(publisher.as_ref());
+                self.untrusted_files(game_path, kept, &fetched.version, files).await?
+            }
+            _ => files,
         };
-        let check = files.iter().filter(|f| !trusted.contains(&manifest_key(&f.path))).cloned().collect();
         let corrupt = self.validate_files(check, game_path, by_size).await?;
         if self.is_cancelled() {
             return Err("cancelled".to_string());
@@ -210,7 +218,7 @@ impl GameRepairManager {
 
         let mut sealed = Sealed::nothing_written();
         let (mut packaged, mut wanted_files) = (false, 0);
-        if !corrupt.is_empty() || files.is_empty() {
+        if !corrupt.is_empty() || file_count == 0 {
             let mut fetched = match manifest.take() {
                 Some(fetched) => fetched,
                 None => {
@@ -220,7 +228,8 @@ impl GameRepairManager {
                 }
             };
             if fetched.containers.iter().any(|c| c.unpack.is_some()) {
-                let wanted = (!files.is_empty()).then(|| corrupt.iter().map(|f| f.path.to_string()).collect::<HashSet<_>>());
+                let wanted =
+                    (file_count > 0).then(|| corrupt.iter().map(|f| f.path.to_string()).collect::<HashSet<_>>());
                 wanted_files = wanted.as_ref().map_or(0, HashSet::len);
                 sealed = self.repair_package(publisher.as_ref(), &mut fetched, wanted, game_path).await?;
                 packaged = true;
@@ -250,7 +259,7 @@ impl GameRepairManager {
         if !by_size && repaired >= wanted_files {
             self.clear_unfinished_update();
         }
-        self.complete(start_ms, repaired, files.len().max(repaired), &cleaned);
+        self.complete(start_ms, repaired, file_count.max(repaired), &cleaned);
         Ok(())
     }
 
@@ -266,15 +275,19 @@ impl GameRepairManager {
         wanted: Option<HashSet<String>>,
         game_path: &Path,
     ) -> Result<Sealed, String> {
-        let container = fetched.containers.iter().find(|c| c.unpack.is_some()).ok_or("There is no package to repair from.")?;
+        let container =
+            fetched.containers.iter().find(|c| c.unpack.is_some()).ok_or("There is no package to repair from.")?;
         extract::remove_other_packages(game_path, container);
-        let trusted = publisher.triage(game_path, &container.parts).trusted;
+        let (dir, kept) = (game_path.to_path_buf(), manifest::kept_index(publisher));
+        let record = host::spawn_blocking(move || Record::load_with(&dir, kept)).await.unwrap_or_default();
+        let trusted = publisher.triage(&record, game_path, &container.parts).trusted;
         let to_check = container.parts.iter().filter(|p| !trusted.contains(&manifest_key(&p.path))).cloned().collect();
-        let fetch: Vec<Entry> = validator::check_files(&self.core, game_path, to_check, false, status::VALIDATING, false)
-            .await?
-            .into_iter()
-            .map(|(part, _)| part)
-            .collect();
+        let fetch: Vec<Entry> =
+            validator::check_files(&self.core, game_path, to_check, false, status::VALIDATING, false)
+                .await?
+                .into_iter()
+                .map(|(part, _)| part)
+                .collect();
         if !fetch.is_empty() {
             self.tracker.reset();
             self.tracker.set_totals(fetch.iter().map(|p| p.size).sum::<u64>() as f64, 1);
@@ -318,23 +331,33 @@ impl GameRepairManager {
         self.stale.check(remote_version, local.as_deref())
     }
 
-    // Returns the files the record vouches for when it is for the fetched version, otherwise none.
-    async fn recorded_at(&self, game_path: &Path, fetched: &Manifest) -> HashSet<String> {
-        let (dir, version, files) = (game_path.to_path_buf(), fetched.version.trim().to_string(), fetched.entries.clone());
+    // Reuses the scan list and removes files the current install record already vouches for.
+    async fn untrusted_files(
+        &self,
+        game_path: &Path,
+        kept_index: Option<&'static str>,
+        version: &str,
+        mut files: Vec<Entry>,
+    ) -> Result<Vec<Entry>, String> {
+        let (dir, version) = (game_path.to_path_buf(), version.trim().to_string());
         host::spawn_blocking(move || {
-            let record = validator::Record::load(&dir);
+            let record = validator::Record::load_with(&dir, kept_index);
             if record.version == version {
-                return record.vouches(&dir, &files);
+                let trusted = record.vouches(&dir, &files);
+                if !trusted.is_empty() {
+                    files.retain(|file| !trusted.contains(&manifest_key(&file.path)));
+                }
+            } else {
+                log::info!("Quick repair: no recorded install for {version}, so every file is checked in full.");
             }
-            log::info!("Quick repair: no recorded install for {version}, so every file is checked in full.");
-            HashSet::new()
+            files
         })
         .await
-        .unwrap_or_default()
+        .map_err(|e| format!("checking the install record failed: {e}"))
     }
 
-    // Reads the file list from the install record or the game's own index, needing at least 100 files.
-    async fn local_entries(&self, game_path: &Path) -> Result<Vec<Entry>, String> {
+    // Reads the file list from the install record or the game's own indexes, needing at least 100 files.
+    async fn local_entries(&self, game_path: &Path, indexes: &'static [&'static str]) -> Result<Vec<Entry>, String> {
         self.tracker.set_phase("fetching");
         self.publish(
             Phase::Downloading,
@@ -342,9 +365,9 @@ impl GameRepairManager {
         );
         let dir = game_path.to_path_buf();
         host::spawn_blocking(move || {
-            let recorded = validator::Record::load(&dir).entries();
-            let origin = || validator::read_index_file(&dir.join("OriginResource.json"));
-            for (name, files) in [("the install record", recorded), ("OriginResource.json", origin())] {
+            let recorded = validator::Record::load_with(&dir, indexes.first().copied()).entries();
+            let shipped = indexes.iter().skip(1).map(|name| (*name, validator::read_index_file(&dir.join(name))));
+            for (name, files) in std::iter::once(("the install record", recorded)).chain(shipped) {
                 if files.len() >= 100 {
                     log::info!("Found {} files in {name}", files.len());
                     return Ok(files);
@@ -361,7 +384,12 @@ impl GameRepairManager {
     }
 
     // Fetches the publisher's manifest for the repair, showing the fetch on the current phase.
-    async fn fetch_manifest(&self, publisher: &dyn Publisher, game_path: &Path, after_scan: bool) -> Result<Manifest, String> {
+    async fn fetch_manifest(
+        &self,
+        publisher: &dyn Publisher,
+        game_path: &Path,
+        after_scan: bool,
+    ) -> Result<Manifest, String> {
         let phase = if after_scan {
             SCAN_PHASE
         } else {
@@ -370,17 +398,23 @@ impl GameRepairManager {
         };
         self.publish(phase, json!({ "status": status::FETCHING_REPAIR_CONFIG }));
         let job = self.transfer_job(game_path, None);
-        let cx = Cx { app: &self.app, profile: self.profile(), dir: game_path, purpose: JobKind::Repair, job };
+        let (profile, record) = (self.profile(), None);
+        let cx = Cx { app: &self.app, profile, dir: game_path, purpose: JobKind::Repair, job, record };
         self.cancellable(publisher.manifest(&cx)).await
     }
 
     // Checks the files by size or by checksum and returns those that are damaged or missing.
-    async fn validate_files(self: &Arc<Self>, files: Vec<Entry>, game_path: &Path, quick: bool) -> Result<Vec<Entry>, String> {
+    async fn validate_files(
+        self: &Arc<Self>,
+        files: Vec<Entry>,
+        game_path: &Path,
+        quick: bool,
+    ) -> Result<Vec<Entry>, String> {
         log::info!(
             "Repair {} ({}, {}): validating {} files",
             self.profile_id(),
             if quick { "quick" } else { "full" },
-            game_profiles::install_mode(self.profile()).unwrap_or("default"),
+            game_profiles::InstallMode::of(self.profile()).name().unwrap_or("default"),
             files.len()
         );
         self.publish(
@@ -403,9 +437,7 @@ impl GameRepairManager {
         let chunked = corrupt.iter().any(Entry::chunked);
         let space_needed = {
             let (dir, files) = (game_path.to_path_buf(), corrupt.clone());
-            host::spawn_blocking(move || write_bytes(&dir, &files, 0))
-                .await
-                .unwrap_or(total_bytes)
+            host::spawn_blocking(move || write_bytes(&dir, &files, 0)).await.unwrap_or(total_bytes)
         };
         ensure_disk_space(game_path, space_needed, 1.0, HEADROOM_REPAIR)?;
         if let Err(e) = crate::backend::system::fs_util::probe_writable(game_path) {
@@ -417,8 +449,7 @@ impl GameRepairManager {
         }
 
         self.tracker.set_totals(total_bytes as f64, self.tracker.total_files());
-        self.tracker
-            .set_file_sizes(corrupt.iter().map(|f| (f.path.to_string(), f.fetch_size() as f64)).collect());
+        self.tracker.set_file_sizes(corrupt.iter().map(|f| (f.path.to_string(), f.fetch_size() as f64)).collect());
         self.tracker.set_phase("repairing");
 
         log::info!(
@@ -432,7 +463,8 @@ impl GameRepairManager {
         let started = Instant::now();
         let _publisher = self.core.publish_while_transferring();
         let job = self.transfer_job(game_path, route);
-        let fetched = manifest::fetch_entries(game_path, &corrupt, job, Arc::new(FileProgress::transfer(&self.core)), None).await;
+        let fetched =
+            manifest::fetch_entries(game_path, &corrupt, job, Arc::new(FileProgress::transfer(&self.core)), None).await;
         let sealed = fetched.map_err(|e| repair_failure(&e))?;
         if !chunked {
             for _ in 0..total_files {
@@ -465,10 +497,7 @@ impl GameRepairManager {
         log::info!("Repair completed for {}: {message}", self.profile_id());
 
         if repaired > 0 {
-            log::info!(
-                "Clearing GameManager update cache for {} after repair completion",
-                self.profile_id()
-            );
+            log::info!("Clearing GameManager update cache for {} after repair completion", self.profile_id());
             self.clear_update_cache();
         }
 
@@ -481,11 +510,9 @@ impl GameRepairManager {
 
 // Words the repair summary: how many files were fixed and how long it took, or that all are valid.
 pub(super) fn completion_message(start_ms: i64, repaired: usize, validated: usize) -> String {
-    let duration = (chrono::Utc::now().timestamp_millis() - start_ms) as f64 / 1000.0;
+    let duration = (crate::backend::now_ms() - start_ms) as f64 / 1000.0;
     if repaired > 0 {
-        format!(
-            "Successfully repaired {repaired} files out of {validated} validated in {duration:.1}s"
-        )
+        format!("Successfully repaired {repaired} files out of {validated} validated in {duration:.1}s")
     } else {
         format!("All {validated} files are valid!")
     }
@@ -499,9 +526,7 @@ impl StaleRefusal {
     fn check(&self, remote_version: &str, local: Option<&str>) -> Result<(), String> {
         match local {
             Some(local) if crate::backend::system::fs_util::is_version_newer(remote_version, local) => {
-                log::info!(
-                    "Repair stopped: version {remote_version} is available while the install is on {local}."
-                );
+                log::info!("Repair stopped: version {remote_version} is available while the install is on {local}.");
                 self.0.store(true, Ordering::Relaxed);
                 Err("An update is available. Update the game first, then repair.".to_string())
             }
@@ -516,24 +541,19 @@ impl StaleRefusal {
 }
 
 // Turns missing or mismatched file errors into advice to update the game or run a full repair.
-fn repair_failure(error: &str) -> String {
+fn repair_failure(error: &TransferError) -> String {
     let file_of = |text: &str| -> String {
-        text.split('?')
-            .next()
-            .unwrap_or(text)
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(text)
-            .to_string()
+        text.split('?').next().unwrap_or(text).rsplit(['/', '\\']).next().unwrap_or(text).to_string()
     };
-    if let Some(code) = http::permanent_client_status(error) {
-        let file = error.split_whitespace().last().map(file_of).unwrap_or_default();
+    if let Some(code) = error.permanent_status() {
+        let file = error.message.split_whitespace().last().map(file_of).unwrap_or_default();
         return format!(
             "The download server has no usable copy of {file} (HTTP {code}). The file index is likely outdated (was the game updated?). Update the game first, or run a Full Repair."
         );
     }
-    if let Some(name) = error
-        .strip_prefix("The server sent a copy of ")
+    if let Some(name) = Some(error.message.as_str())
+        .filter(|_| error.kind == FailureKind::Validation)
+        .and_then(|message| message.strip_prefix("The server sent a copy of "))
         .and_then(|rest| rest.strip_suffix(" that does not match its checksum. Try again later."))
     {
         return format!(
@@ -546,12 +566,9 @@ fn repair_failure(error: &str) -> String {
 
 // Looks up each file in the manifest, failing when some are no longer part of the game.
 fn listed_in(manifest: &Manifest, files: &[Entry]) -> Result<Vec<Entry>, String> {
-    let listed: HashMap<String, &Entry> =
-        manifest.entries.iter().map(|e| (manifest_key(&e.path), e)).collect();
-    let found: Vec<Entry> = files
-        .iter()
-        .filter_map(|f| listed.get(&manifest_key(&f.path)).map(|e| (*e).clone()))
-        .collect();
+    let listed: HashMap<String, &Entry> = manifest.entries.iter().map(|e| (manifest_key(&e.path), e)).collect();
+    let found: Vec<Entry> =
+        files.iter().filter_map(|f| listed.get(&manifest_key(&f.path)).map(|e| (*e).clone())).collect();
     match files.len() - found.len() {
         0 => Ok(found),
         gone => Err(format!(
@@ -570,6 +587,7 @@ const STATE_FILES: &[&str] = &[
     LOCAL_INDEX_FILE,
     GAME_CONFIG_FILE,
     "steam_appid.txt",
+    "steam_api64.dll",
     "GameVersion.json",
     "reverse1999_version.ini",
     "launcher.settings",
@@ -579,7 +597,17 @@ const STATE_FILES: &[&str] = &[
     "UserEngine.ini",
 ];
 const STATE_DIRS: &[&str] = &["launcherDownloadConfig", super::engine::STAGE_DIR];
-const USER_DIRS: &[&str] = &["Saved", "Persistent", "LocalStorage", "LocalCache", "ShaderCache", "D3DSCache", "Screenshots", "ScreenShot", "PhotoAlbum"];
+const USER_DIRS: &[&str] = &[
+    "Saved",
+    "Persistent",
+    "LocalStorage",
+    "LocalCache",
+    "ShaderCache",
+    "D3DSCache",
+    "Screenshots",
+    "ScreenShot",
+    "PhotoAlbum",
+];
 pub(in crate::backend) const SCREENSHOT_DIRS: &[&str] = &["Screenshots", "ScreenShot", "PhotoAlbum"];
 const MOD_DIRS: &[&str] = &["Mods", "~mods", "LogicMods"];
 const WRITTEN_ATOMICALLY: &[&str] = &[INSTALL_RECORD_FILE, LOCAL_INDEX_FILE, GAME_CONFIG_FILE];
@@ -634,6 +662,11 @@ impl Cleaned {
     }
 }
 
+pub(super) enum CleanupMode {
+    Install,
+    Repair(Pick),
+}
+
 // Sweeps the game folder after a job and returns what it freed, or only lists it, keeping all leftovers on failure.
 pub(super) async fn finalize_cleanup<P: Publisher + ?Sized>(
     job: &Arc<JobCore>,
@@ -642,9 +675,12 @@ pub(super) async fn finalize_cleanup<P: Publisher + ?Sized>(
     manifest: &Manifest,
     before: Before,
     unremoved: Vec<RecordEntry>,
-    repairing: bool,
-    pick: Pick,
+    mode: CleanupMode,
 ) -> Cleaned {
+    let (repairing, pick) = match mode {
+        CleanupMode::Install => (false, Pick::All),
+        CleanupMode::Repair(pick) => (true, pick),
+    };
     let hook = publisher.leftovers(cx, manifest, &before).await;
     let installed: Vec<Box<str>> = manifest.entries.iter().chain(&manifest.listed).map(|e| e.path.clone()).collect();
     let previous = if before.record.is_empty() && !installed.is_empty() {
@@ -694,9 +730,12 @@ pub(super) async fn finalize_cleanup<P: Publisher + ?Sized>(
 // Reads the installed version and install record before a job changes the folder, empty if that fails.
 pub(super) async fn installed_before<P: Publisher + ?Sized + 'static>(publisher: &Arc<P>, dir: &Path) -> Before {
     let (publisher, dir) = (Arc::clone(publisher), dir.to_path_buf());
-    host::spawn_blocking(move || Before { version: publisher.installed_version(&dir), record: Record::load(&dir) })
-        .await
-        .unwrap_or_else(|_| Before { version: None, record: Record::default() })
+    host::spawn_blocking(move || {
+        let record = Arc::new(Record::load_with(&dir, manifest::kept_index(&*publisher)));
+        Before { version: publisher.installed_version(&dir), record }
+    })
+    .await
+    .unwrap_or_else(|_| Before { version: None, record: Arc::default() })
 }
 
 // ------------ Sweep ------------
@@ -798,7 +837,9 @@ pub(super) fn never_moved(key: &str) -> bool {
 // Tells whether the file's real name on disk matches the key exactly, not another spelling of it.
 pub(super) fn spelled_as(real_dir: &Path, path: &Path, key: &str) -> bool {
     let real = std::fs::canonicalize(path).ok();
-    real.as_deref().and_then(|real| real.strip_prefix(real_dir).ok()).is_some_and(|rel| manifest_key(&rel.to_string_lossy()) == key)
+    real.as_deref()
+        .and_then(|real| real.strip_prefix(real_dir).ok())
+        .is_some_and(|rel| manifest_key(&rel.to_string_lossy()) == key)
 }
 
 // Tells whether the entry is a symbolic link or another reparse point.
@@ -870,7 +911,9 @@ fn part_proven(name: &str, stem: &str, known: bool, beside: impl Fn(&str) -> boo
 impl Remover<'_> {
     // Tells whether the publisher says to keep the path or a folder holding it.
     fn ruled(&self, key: &str) -> bool {
-        self.rules.iter().any(|rule| key == rule || key.strip_prefix(rule.as_str()).is_some_and(|rest| rest.starts_with('/')))
+        self.rules
+            .iter()
+            .any(|rule| key == rule || key.strip_prefix(rule.as_str()).is_some_and(|rest| rest.starts_with('/')))
     }
 
     // Tells whether a sized, non-artifact file lies in a user folder the publisher says it owns.
@@ -955,7 +998,9 @@ impl Remover<'_> {
             Err(e) => return Outcome::Failed(fmt_io("could not be opened", &e)),
         }
         match self.pick {
-            Pick::Only(confirmed) if !confirmed.contains(&key) => return Outcome::Kept("it was not in the confirmed list"),
+            Pick::Only(confirmed) if !confirmed.contains(&key) => {
+                return Outcome::Kept("it was not in the confirmed list")
+            }
             Pick::Preview => {
                 self.planned.push((rel.replace('\\', "/"), meta.len()));
                 return Outcome::Removed(meta.len());
@@ -1006,7 +1051,8 @@ impl Remover<'_> {
     // Removes a whole folder the publisher names, unless any file inside must be kept.
     fn remove_tree(&mut self, rel: &str) -> Option<Tally> {
         let key = manifest_key(rel);
-        let holds_current = self.keep.iter().any(|kept| kept.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with('/')));
+        let holds_current =
+            self.keep.iter().any(|kept| kept.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with('/')));
         let user_folder = inside(USER_DIRS, &key, true) || inside(MOD_DIRS, &key, true);
         let refused = key.is_empty() || holds_current || self.ruled(&key) || is_state(&key) || user_folder;
         let path = safe_join(self.dir, rel).ok().filter(|_| !refused)?;
@@ -1017,7 +1063,8 @@ impl Remover<'_> {
         let mut held = Tally::default();
         let mut listed = Vec::new();
         for (file, len) in crate::backend::system::fs_util::list_files(&path) {
-            let inner_rel = file.strip_prefix(self.dir).map(|rel| rel.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            let inner_rel =
+                file.strip_prefix(self.dir).map(|rel| rel.to_string_lossy().replace('\\', "/")).unwrap_or_default();
             let inner = manifest_key(&inner_rel);
             let unconfirmed = matches!(self.pick, Pick::Only(confirmed) if !confirmed.contains(&inner));
             if inner.is_empty() || guarded(&inner) || self.ruled(&inner) || unconfirmed {
@@ -1047,15 +1094,20 @@ impl Remover<'_> {
 impl Sweep {
     // Runs the clean-up over the folder and returns what it freed, what is left and the unknown files.
     pub(super) fn run(self, cancelled: &dyn Fn() -> bool, progress: &dyn Fn(f64)) -> Cleaned {
-        let key_of = |rel: &Box<str>| manifest_key(rel);
         let prune = !self.installed.is_empty();
-        let keep: HashSet<String> = self.installed.iter().chain(&self.parts).map(key_of).collect();
+        let keep: HashSet<String> = self.installed.iter().chain(&self.parts).map(|rel| manifest_key(rel)).collect();
         let mut remover = Remover {
             dir: &self.dir,
             real_dir: std::fs::canonicalize(&self.dir).ok(),
             keep: &keep,
-            rules: self.hook.keep.iter().map(key_of).filter(|rule| !rule.is_empty()).collect(),
-            owned: self.hook.owned.iter().map(key_of).filter(|rule| inside(USER_DIRS, rule, false)).collect(),
+            rules: self.hook.keep.iter().map(|rel| manifest_key(rel)).filter(|rule| !rule.is_empty()).collect(),
+            owned: self
+                .hook
+                .owned
+                .iter()
+                .map(|rel| manifest_key(rel))
+                .filter(|rule| inside(USER_DIRS, rule, false))
+                .collect(),
             playing: self.playing,
             budget_ms: LOCKED_BUDGET_MS,
             kept_logged: 0,
@@ -1107,7 +1159,7 @@ impl Sweep {
         let mut done = 0usize;
         let step = |done: &mut usize| {
             *done += 1;
-            if *done % PROGRESS_EVERY == 0 {
+            if (*done).is_multiple_of(PROGRESS_EVERY) {
                 progress(*done as f64 / total as f64);
             }
         };
@@ -1162,11 +1214,16 @@ impl Sweep {
                 break;
             }
             step(&mut done);
-            let probe = if folder.is_empty() { Ok(self.dir.join("_")) } else { safe_join(&self.dir, &format!("{folder}/_")) };
+            let probe =
+                if folder.is_empty() { Ok(self.dir.join("_")) } else { safe_join(&self.dir, &format!("{folder}/_")) };
             let Some(probe) = probe.ok().filter(|probe| !behind_link(&self.dir, probe)) else {
                 continue;
             };
-            if is_state(folder_key) || inside(USER_DIRS, folder_key, true) || inside(MOD_DIRS, folder_key, true) || remover.ruled(folder_key) {
+            if is_state(folder_key)
+                || inside(USER_DIRS, folder_key, true)
+                || inside(MOD_DIRS, folder_key, true)
+                || remover.ruled(folder_key)
+            {
                 continue;
             }
             let Some(entries) = probe.parent().and_then(|path| std::fs::read_dir(path).ok()) else {
@@ -1199,7 +1256,9 @@ impl Sweep {
                 if self.spare_current && keep.contains(&stem_key) {
                     continue;
                 }
-                if !part_proven(name, stem, known.contains(&stem_key), |sidecar| names.contains(&sidecar.to_lowercase())) {
+                if !part_proven(name, stem, known.contains(&stem_key), |sidecar| {
+                    names.contains(&sidecar.to_lowercase())
+                }) {
                     continue;
                 }
                 if let Outcome::Removed(bytes) = remover.remove(&rel, None, None, Proof::Artifact) {
@@ -1213,11 +1272,19 @@ impl Sweep {
         (cleaned.unknown_bytes, cleaned.unknown_files) = (unknown.bytes, unknown.files);
         cleaned.planned = std::mem::take(&mut remover.planned);
         if self.pick == Pick::Preview {
-            log::info!("Clean-up preview found {} file(s) to remove, {}.", cleaned.planned.len(), gb(cleaned.freed_bytes));
+            log::info!(
+                "Clean-up preview found {} file(s) to remove, {}.",
+                cleaned.planned.len(),
+                gb(cleaned.freed_bytes)
+            );
             return cleaned;
         }
         if pruned.files > 0 {
-            log::info!("Clean-up removed {} file(s) the new version no longer ships, {}.", pruned.files, gb(pruned.bytes));
+            log::info!(
+                "Clean-up removed {} file(s) the new version no longer ships, {}.",
+                pruned.files,
+                gb(pruned.bytes)
+            );
         }
         if changed > 0 {
             log::info!("Clean-up kept {changed} dropped file(s) it could not prove safe to remove.");
@@ -1236,14 +1303,23 @@ impl Sweep {
             log::info!("Clean-up removed {} unfinished download file(s), {}.", artifacts.files, gb(artifacts.bytes));
         }
         if unknown.files > 0 {
-            log::info!("Clean-up found {} unknown file(s) among the game's files, {}; they are kept.", unknown.files, gb(unknown.bytes));
+            log::info!(
+                "Clean-up found {} unknown file(s) among the game's files, {}; they are kept.",
+                unknown.files,
+                gb(unknown.bytes)
+            );
         }
         cleaned
     }
 }
 
 // Removes an old file a patch replaced, giving it back as a leftover when the removal failed.
-pub(super) fn remove_base(dir: &Path, base: &RecordEntry, keep: &HashSet<String>, playing: bool) -> Result<u64, Option<RecordEntry>> {
+pub(super) fn remove_base(
+    dir: &Path,
+    base: &RecordEntry,
+    keep: &HashSet<String>,
+    playing: bool,
+) -> Result<u64, Option<RecordEntry>> {
     let mut remover = Remover {
         dir,
         real_dir: std::fs::canonicalize(dir).ok(),
@@ -1305,7 +1381,11 @@ fn cleanup_update(phase: Phase) -> Update {
 }
 
 // Runs the clean-up job for the game folder, limited to the confirmed files when given, refusing if one already runs.
-pub(in crate::backend) async fn clean_up(job: &Arc<JobCore>, game_path: &Path, confirmed: Option<HashSet<String>>) -> Value {
+pub(in crate::backend) async fn clean_up(
+    job: &Arc<JobCore>,
+    game_path: &Path,
+    confirmed: Option<HashSet<String>>,
+) -> Value {
     let Some(_power) = job.begin() else {
         let error = "A clean-up is already running.";
         job.publish(cleanup_update(Phase::Error), json!({ "status": status::ERROR, "error": error }));
@@ -1328,21 +1408,21 @@ pub(in crate::backend) async fn clean_up(job: &Arc<JobCore>, game_path: &Path, c
 }
 
 // Lists what a clean-up of the folder would remove, each file with its size, and removes nothing.
-pub(in crate::backend) async fn preview_clean_up(job: &Arc<JobCore>, game_path: &Path) -> Value {
+pub(in crate::backend) async fn preview_clean_up(
+    job: &Arc<JobCore>,
+    game_path: &Path,
+) -> Result<CleanupPreview, String> {
     let publisher = manifest::publisher(job.profile());
-    match clean_files(job, &publisher, game_path, Pick::Preview).await {
-        Ok(mut cleaned) => {
-            cleaned.planned.sort();
-            let bytes: u64 = cleaned.planned.iter().map(|(_, size)| size).sum();
-            let files: Vec<Value> = cleaned.planned.iter().map(|(path, size)| json!({ "path": path, "size": size })).collect();
-            crate::backend::ok_with(json!({ "count": files.len(), "bytes": bytes, "files": files }))
-        }
-        Err((error, code)) => {
-            let mut refused = crate::backend::err_response(error);
-            refused["code"] = json!(code);
-            refused
-        }
-    }
+    let mut cleaned = clean_files(job, &publisher, game_path, Pick::Preview).await.map_err(|(error, _)| error)?;
+    cleaned.planned.sort();
+    let bytes = cleaned.planned.iter().map(|(_, size)| size).sum::<u64>() as f64;
+    Ok(CleanupPreview { bytes, paths: cleaned.planned.into_iter().map(|(path, _)| path).collect() })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CleanupPreview {
+    pub bytes: f64,
+    pub paths: Vec<String>,
 }
 
 // Fetches the file list, refuses a different version, then sweeps the folder and saves what is left, or only lists it.
@@ -1354,11 +1434,21 @@ pub(super) async fn clean_files<P: Publisher + ?Sized + 'static>(
 ) -> Result<Cleaned, Refusal> {
     let preview = pick == Pick::Preview;
     if !preview {
-        job.publish(cleanup_update(Phase::Downloading), json!({ "status": status::FETCHING_REPAIR_CONFIG, "percentage": 0 }));
+        job.publish(
+            cleanup_update(Phase::Downloading),
+            json!({ "status": status::FETCHING_REPAIR_CONFIG, "percentage": 0 }),
+        );
     }
-    let cx = Cx { app: &job.app, profile: job.profile(), dir, purpose: JobKind::Repair, job: TransferJob::new(job, dir, None).shared() };
-    let fetched = job.cancellable(publisher.manifest(&cx)).await.map_err(|e| (e, None))?;
     let before = installed_before(publisher, dir).await;
+    let cx = Cx {
+        app: &job.app,
+        profile: job.profile(),
+        dir,
+        purpose: JobKind::Repair,
+        job: TransferJob::new(job, dir, None).shared(),
+        record: Some(Arc::clone(&before.record)),
+    };
+    let fetched = job.cancellable(publisher.manifest(&cx)).await.map_err(|e| (e, None))?;
     if let Some(refused) = other_build(&fetched.version, &before) {
         log::info!("{}: clean-up refused: {}", job.profile_id(), refused.0);
         return Err(refused);
@@ -1367,11 +1457,21 @@ pub(super) async fn clean_files<P: Publisher + ?Sized + 'static>(
         return Err(("Clean-up aborted".to_string(), None));
     }
     if preview {
-        return Ok(finalize_cleanup(job, publisher.as_ref(), &cx, &fetched, before, Vec::new(), true, pick).await);
+        return Ok(finalize_cleanup(
+            job,
+            publisher.as_ref(),
+            &cx,
+            &fetched,
+            before,
+            Vec::new(),
+            CleanupMode::Repair(pick),
+        )
+        .await);
     }
     job.publish(cleanup_update(Phase::Finalizing), json!({ "status": status::CLEANING_UP, "percentage": 0 }));
-    let cleaned = finalize_cleanup(job, publisher.as_ref(), &cx, &fetched, before, Vec::new(), true, pick).await;
-    validator::keep_tidied(dir, cleaned.clone().tidied()).await;
+    let cleaned =
+        finalize_cleanup(job, publisher.as_ref(), &cx, &fetched, before, Vec::new(), CleanupMode::Repair(pick)).await;
+    validator::keep_tidied(dir, manifest::kept_index(&**publisher), cleaned.clone().tidied()).await;
     if job.is_cancelled() {
         return Err(("Clean-up aborted".to_string(), None));
     }
@@ -1394,9 +1494,15 @@ fn other_build(listed: &str, before: &Before) -> Option<Refusal> {
         return None;
     }
     if is_version_newer(listed, installed) {
-        return Some(("An update is available. Update the game first, then clean up.".to_string(), Some("repairNeedsUpdate")));
+        return Some((
+            "An update is available. Update the game first, then clean up.".to_string(),
+            Some("repairNeedsUpdate"),
+        ));
     }
-    Some((format!("The game's file list is for version {listed}, but {installed} is installed, so nothing was removed."), None))
+    Some((
+        format!("The game's file list is for version {listed}, but {installed} is installed, so nothing was removed."),
+        None,
+    ))
 }
 
 // ------------ Tests ------------
@@ -1405,7 +1511,7 @@ fn other_build(listed: &str, before: &Before) -> Option<Refusal> {
 mod tests {
     use std::os::windows::fs::OpenOptionsExt;
 
-    use futures::future::BoxFuture;
+    use futures_util::future::BoxFuture;
     use parking_lot::Mutex;
 
     use crate::backend::downloads::install::Preview;
@@ -1421,13 +1527,20 @@ mod tests {
 
     #[test]
     fn index_mismatches_read_as_repair_advice() {
-        let missing = repair_failure("HTTP Error: 404 for URL https://cdn.example.com/game/Client/pakchunk1.pak?sign=x");
-        assert!(missing.starts_with("The download server has no usable copy of pakchunk1.pak (HTTP 404)."), "{missing}");
-        let stale = repair_failure(
-            "The server sent a copy of Client/Content/a.pak that does not match its checksum. Try again later.",
+        let url = "https://cdn.example.com/game/Client/pakchunk1.pak?sign=x";
+        let missing = repair_failure(&TransferError::http(404, format!("HTTP Error: 404 for URL {url}")));
+        assert!(
+            missing.starts_with("The download server has no usable copy of pakchunk1.pak (HTTP 404)."),
+            "{missing}"
         );
+        let mismatch =
+            "The server sent a copy of Client/Content/a.pak that does not match its checksum. Try again later.";
+        let stale = repair_failure(&TransferError::new(FailureKind::Validation, mismatch));
         assert!(stale.starts_with("a.pak doesn't match the file index"), "{stale}");
-        assert_eq!(repair_failure("Repair aborted"), "Repair aborted");
+        assert_eq!(repair_failure(&TransferError::cancelled("Repair aborted")), "Repair aborted");
+        let quoted = TransferError::from(format!("Could not create D:\\HTTP Error: 404 for URL {url}"));
+        assert_eq!(repair_failure(&quoted), quoted.message, "a status in a path is not a refusal");
+        assert_eq!(repair_failure(&TransferError::from(mismatch)), mismatch, "only a failed check reads as stale");
     }
 
     #[test]
@@ -1478,11 +1591,15 @@ mod tests {
             Box::pin(async move { listed })
         }
 
-        fn latest<'a>(&'a self, _profile: &'a Value, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+        fn latest<'a>(&'a self, _profile: &'a GameProfile, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
             Box::pin(async { Err("unused".to_string()) })
         }
 
-        fn preview<'a>(&'a self, _profile: &'a Value, _quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+        fn preview<'a>(
+            &'a self,
+            _profile: &'a GameProfile,
+            _quality: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<Preview, String>> {
             Box::pin(async { Err("unused".to_string()) })
         }
 
@@ -1526,8 +1643,11 @@ mod tests {
         assert!(dir.path().join("Game/a.pak").is_file(), "a file of the current build was removed");
         assert!(stranger.is_file(), "a file the record does not list was removed");
         let record = Record::load(dir.path());
-        assert_eq!(record.unknown().map(|unknown| (unknown.files, unknown.bytes)), Some((1, 8)));
-        assert_eq!(cleaned.payload(), json!({ "freedBytes": 7, "freedFiles": 1, "unknownBytes": 8, "unknownFiles": 1 }));
+        assert_eq!(record.unknown.map(|unknown| (unknown.files, unknown.bytes)), Some((1, 8)));
+        assert_eq!(
+            cleaned.payload(),
+            json!({ "freedBytes": 7, "freedFiles": 1, "unknownBytes": 8, "unknownFiles": 1 })
+        );
     }
 
     #[tokio::test]
@@ -1566,7 +1686,13 @@ mod tests {
         let newer = Scripted::new(Ok(build("1.1", &[("Game/a.pak", 4)])), "1.0");
 
         let refused = clean_files(&job(), &newer, dir.path(), Pick::All).await.map(|_| ());
-        assert_eq!(refused, Err(("An update is available. Update the game first, then clean up.".to_string(), Some("repairNeedsUpdate"))));
+        assert_eq!(
+            refused,
+            Err((
+                "An update is available. Update the game first, then clean up.".to_string(),
+                Some("repairNeedsUpdate")
+            ))
+        );
         let older = Scripted::new(Ok(build("0.9", &[("Game/a.pak", 4)])), "1.0");
         assert!(clean_files(&job(), &older, dir.path(), Pick::All).await.is_err());
         assert!(dir.path().join("Game/old.pak").is_file());

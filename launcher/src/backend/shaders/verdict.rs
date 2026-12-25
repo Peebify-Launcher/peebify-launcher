@@ -14,11 +14,9 @@ use peebify_helpers::shaders::nvapi::Limit;
 use peebify_helpers::shaders::pack::Key;
 use peebify_helpers::shaders::session::{parse_creates, Creates, CREATES_NAME, CREATE_RECORD};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 use crate::backend::library::game_profiles;
 use crate::backend::now_ms;
-use crate::backend::shaders::ShaderService;
 use crate::backend::shaders::cache::{self, api_for, CacheLoss};
 use crate::backend::shaders::d3dscache::{self, FoldView, Waits};
 use crate::backend::shaders::gpu::{self, Caps, Gpu};
@@ -30,8 +28,9 @@ use crate::backend::shaders::status::{
     plan_stale, same_target, shared_on, target_identity, target_now, unreached, update_state, view_keys, Background,
     GameState, Reach, Support, Unsupported, COMPLETE_UNKNOWN, CRASHED_FILE, FAILED_FILE, PLAN_FILE, WARMED_FILE,
 };
+use crate::backend::shaders::ShaderService;
 use crate::backend::system::fs_util;
-use crate::backend::system::host::App;
+use crate::backend::system::host::{App, TypedEvent};
 
 // ------------ Counting The Plan ------------
 // Each plan item counts once, walking the sorted key files that belong to the current target.
@@ -248,58 +247,209 @@ pub(super) enum Status {
     Compiled(Option<Note>),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum StatusCode {
+    #[default]
+    Unsupported,
+    NeedsRecording,
+    Ready,
+    Stale,
+    Compiled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Why {
+    Game,
+    NotDirectX,
+    NeedsRecording,
+    Gpu,
+    NotInstalled,
+    CacheOff,
+    CacheMissing,
+    LastFailed,
+    Unfinished,
+    NotPlanned,
+    NothingFound,
+    NeverCompiled,
+    Driver,
+    Api,
+    Damaged,
+    CacheGone,
+    CachePartlyGone,
+    CacheMissed,
+    New,
+    CanCompileMore,
+    PlanChanged,
+    Unreached,
+    NotReached,
+    CloseFirst,
+    RunOnce,
+    TooBig,
+    CacheFull,
+    GameCacheFull,
+    Partly,
+    NewBelow,
+}
+
+impl Why {
+    #[cfg(test)]
+    pub(crate) const ALL: [Why; 30] = [
+        Why::Game,
+        Why::NotDirectX,
+        Why::NeedsRecording,
+        Why::Gpu,
+        Why::NotInstalled,
+        Why::CacheOff,
+        Why::CacheMissing,
+        Why::LastFailed,
+        Why::Unfinished,
+        Why::NotPlanned,
+        Why::NothingFound,
+        Why::NeverCompiled,
+        Why::Driver,
+        Why::Api,
+        Why::Damaged,
+        Why::CacheGone,
+        Why::CachePartlyGone,
+        Why::CacheMissed,
+        Why::New,
+        Why::CanCompileMore,
+        Why::PlanChanged,
+        Why::Unreached,
+        Why::NotReached,
+        Why::CloseFirst,
+        Why::RunOnce,
+        Why::TooBig,
+        Why::CacheFull,
+        Why::GameCacheFull,
+        Why::Partly,
+        Why::NewBelow,
+    ];
+
+    // Returns the reason's name, which the saved ask key also holds.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Why::Game => "game",
+            Why::NotDirectX => "notDirectX",
+            Why::NeedsRecording => "needsRecording",
+            Why::Gpu => "gpu",
+            Why::NotInstalled => "notInstalled",
+            Why::CacheOff => "cacheOff",
+            Why::CacheMissing => "cacheMissing",
+            Why::LastFailed => "lastFailed",
+            Why::Unfinished => "unfinished",
+            Why::NotPlanned => "notPlanned",
+            Why::NothingFound => "nothingFound",
+            Why::NeverCompiled => "neverCompiled",
+            Why::Driver => "driver",
+            Why::Api => "api",
+            Why::Damaged => "damaged",
+            Why::CacheGone => "cacheGone",
+            Why::CachePartlyGone => "cachePartlyGone",
+            Why::CacheMissed => "cacheMissed",
+            Why::New => "new",
+            Why::CanCompileMore => "canCompileMore",
+            Why::PlanChanged => "planChanged",
+            Why::Unreached => "unreached",
+            Why::NotReached => "notReached",
+            Why::CloseFirst => "closeFirst",
+            Why::RunOnce => "runOnce",
+            Why::TooBig => "tooBig",
+            Why::CacheFull => "cacheFull",
+            Why::GameCacheFull => "gameCacheFull",
+            Why::Partly => "partly",
+            Why::NewBelow => "newBelow",
+        }
+    }
+}
+
+impl From<Unsupported> for Why {
+    // Gives the reason for a game that cannot be pre-compiled.
+    fn from(reason: Unsupported) -> Why {
+        match reason {
+            Unsupported::Game => Why::Game,
+            Unsupported::NotDirectX => Why::NotDirectX,
+            Unsupported::NeedsRecording => Why::NeedsRecording,
+            Unsupported::Gpu => Why::Gpu,
+            Unsupported::NotInstalled => Why::NotInstalled,
+            Unsupported::CacheOff => Why::CacheOff,
+            Unsupported::CacheMissing => Why::CacheMissing,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WhyVars {
+    pub(crate) done: Option<usize>,
+    pub(crate) total: Option<usize>,
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
+    pub(crate) count: Option<usize>,
+    pub(crate) refused: Option<usize>,
+    pub(crate) items: Option<usize>,
+}
+
 impl Status {
     // Returns the status code the Shaders page shows for this verdict.
-    pub(super) fn code(&self) -> &'static str {
+    pub(super) fn code(&self) -> StatusCode {
         match self {
-            Status::Unsupported(Unsupported::NeedsRecording) => "needsRecording",
-            Status::Unsupported(_) => "unsupported",
-            Status::Ready(_) => "ready",
-            Status::Stale(_) => "stale",
-            Status::Compiled(_) => "compiled",
+            Status::Unsupported(Unsupported::NeedsRecording) => StatusCode::NeedsRecording,
+            Status::Unsupported(_) => StatusCode::Unsupported,
+            Status::Ready(_) => StatusCode::Ready,
+            Status::Stale(_) => StatusCode::Stale,
+            Status::Compiled(_) => StatusCode::Compiled,
         }
     }
 
-    // Returns the reason code the Shaders page shows with the status, or none for a plain compiled one.
-    pub(super) fn why(&self) -> Option<&'static str> {
+    // Returns the reason the Shaders page shows with the status, or none for a plain compiled one.
+    pub(super) fn why(&self) -> Option<Why> {
         Some(match self {
-            Status::Unsupported(reason) => reason.code(),
-            Status::Ready(Ready::LastFailed) => "lastFailed",
-            Status::Ready(Ready::Unfinished { .. }) => "unfinished",
-            Status::Ready(Ready::NotPlanned) => "notPlanned",
-            Status::Ready(Ready::NothingFound) => "nothingFound",
-            Status::Ready(Ready::NeverCompiled) => "neverCompiled",
-            Status::Stale(Stale::Driver { .. }) => "driver",
-            Status::Stale(Stale::Api { .. }) => "api",
-            Status::Stale(Stale::Damaged) => "damaged",
-            Status::Stale(Stale::CacheGone) => "cacheGone",
-            Status::Stale(Stale::CachePartlyGone) => "cachePartlyGone",
-            Status::Stale(Stale::CacheMissed) => "cacheMissed",
-            Status::Stale(Stale::New { .. }) => "new",
-            Status::Stale(Stale::PlanChanged { .. }) => "planChanged",
-            Status::Stale(Stale::More { .. }) | Status::Compiled(Some(Note::More { .. })) => "canCompileMore",
-            Status::Compiled(Some(Note::Unreached)) => "unreached",
-            Status::Compiled(Some(Note::NotReached)) => "notReached",
-            Status::Compiled(Some(Note::CloseFirst)) => "closeFirst",
-            Status::Compiled(Some(Note::RunOnce)) => "runOnce",
-            Status::Compiled(Some(Note::TooBig)) => "tooBig",
-            Status::Compiled(Some(Note::CacheFull)) => "cacheFull",
-            Status::Compiled(Some(Note::GameCacheFull)) => "gameCacheFull",
-            Status::Compiled(Some(Note::Partly { .. })) => "partly",
-            Status::Compiled(Some(Note::NewBelow { .. })) => "newBelow",
+            Status::Unsupported(reason) => Why::from(*reason),
+            Status::Ready(Ready::LastFailed) => Why::LastFailed,
+            Status::Ready(Ready::Unfinished { .. }) => Why::Unfinished,
+            Status::Ready(Ready::NotPlanned) => Why::NotPlanned,
+            Status::Ready(Ready::NothingFound) => Why::NothingFound,
+            Status::Ready(Ready::NeverCompiled) => Why::NeverCompiled,
+            Status::Stale(Stale::Driver { .. }) => Why::Driver,
+            Status::Stale(Stale::Api { .. }) => Why::Api,
+            Status::Stale(Stale::Damaged) => Why::Damaged,
+            Status::Stale(Stale::CacheGone) => Why::CacheGone,
+            Status::Stale(Stale::CachePartlyGone) => Why::CachePartlyGone,
+            Status::Stale(Stale::CacheMissed) => Why::CacheMissed,
+            Status::Stale(Stale::New { .. }) => Why::New,
+            Status::Stale(Stale::PlanChanged { .. }) => Why::PlanChanged,
+            Status::Stale(Stale::More { .. }) | Status::Compiled(Some(Note::More { .. })) => Why::CanCompileMore,
+            Status::Compiled(Some(Note::Unreached)) => Why::Unreached,
+            Status::Compiled(Some(Note::NotReached)) => Why::NotReached,
+            Status::Compiled(Some(Note::CloseFirst)) => Why::CloseFirst,
+            Status::Compiled(Some(Note::RunOnce)) => Why::RunOnce,
+            Status::Compiled(Some(Note::TooBig)) => Why::TooBig,
+            Status::Compiled(Some(Note::CacheFull)) => Why::CacheFull,
+            Status::Compiled(Some(Note::GameCacheFull)) => Why::GameCacheFull,
+            Status::Compiled(Some(Note::Partly { .. })) => Why::Partly,
+            Status::Compiled(Some(Note::NewBelow { .. })) => Why::NewBelow,
             Status::Compiled(None) => return None,
         })
     }
 
     // Returns the numbers the reason text fills in, such as counts or driver versions.
-    pub(super) fn why_vars(&self) -> Value {
+    pub(super) fn why_vars(&self) -> WhyVars {
+        let none = WhyVars::default();
         match self {
-            Status::Ready(Ready::Unfinished { done, total }) => json!({ "done": done, "total": total }),
-            Status::Stale(Stale::Driver { from, to } | Stale::Api { from, to }) => json!({ "from": from, "to": to }),
+            Status::Ready(Ready::Unfinished { done, total }) => {
+                WhyVars { done: Some(*done), total: Some(*total), ..none }
+            }
+            Status::Stale(Stale::Driver { from, to } | Stale::Api { from, to }) => {
+                WhyVars { from: Some(from.clone()), to: Some(to.clone()), ..none }
+            }
             Status::Stale(Stale::New { count } | Stale::More { count } | Stale::PlanChanged { count })
-            | Status::Compiled(Some(Note::NewBelow { count } | Note::More { count })) => json!({ "count": count }),
-            Status::Compiled(Some(Note::Partly { refused, items })) => json!({ "refused": refused, "items": items }),
-            _ => json!({}),
+            | Status::Compiled(Some(Note::NewBelow { count } | Note::More { count })) => {
+                WhyVars { count: Some(*count), ..none }
+            }
+            Status::Compiled(Some(Note::Partly { refused, items })) => {
+                WhyVars { refused: Some(*refused), items: Some(*items), ..none }
+            }
+            _ => none,
         }
     }
 
@@ -315,7 +465,9 @@ impl Status {
 
     // Tells whether the status asks for a compile, leaving out a failed one and a game with nothing found.
     pub(super) fn wants_compile(&self) -> bool {
-        matches!(self, Status::Ready(_) | Status::Stale(_)) && !self.failed() && *self != Status::Ready(Ready::NothingFound)
+        matches!(self, Status::Ready(_) | Status::Stale(_))
+            && !self.failed()
+            && *self != Status::Ready(Ready::NothingFound)
     }
 }
 
@@ -405,20 +557,6 @@ pub(super) fn status_of(
         Some(CacheLoss::GameFull) => Some(Note::GameCacheFull),
         _ => partly(counts).or(below),
     })
-}
-
-// ------------ Coverage ------------
-// Compiled items over plan items plus left-out shaders, an approximation on DirectX 11; never 100 while anything is
-// left out or not compiled, and none without anything found.
-
-// Returns the share of found shaders that are compiled, below 100 while any are left, or none.
-pub(super) fn coverage_percent(compiled: usize, items: usize, left_out: usize) -> Option<usize> {
-    let found = items + left_out;
-    if found == 0 {
-        return None;
-    }
-    let percent = compiled.min(items) * 100 / found;
-    Some(if compiled < items || left_out > 0 { percent.min(99) } else { percent })
 }
 
 // ------------ Background Wishes ------------
@@ -591,7 +729,7 @@ pub(super) fn ask_key(driver: &str, state: &GameState, status: &Status, items: u
         Status::Stale(Stale::New { count } | Stale::More { count } | Stale::PlanChanged { count }) => {
             format!("new{}", count / new_minimum(items))
         }
-        _ => status.why().unwrap_or_default().to_string(),
+        _ => status.why().map_or("", Why::as_str).to_string(),
     };
     format!("{driver}|{}|{}|{why}", state.print, state.complete_ms.unwrap_or_default())
 }
@@ -646,8 +784,7 @@ impl ShaderService {
             free,
             used: cache::cache_used(gpu.vendor),
             limit: limit.and_then(Limit::bytes),
-            full: cache::evicts(caps, gpu.vendor, &support.api)
-                && cache::full(caps, cache::cap_used(gpu.vendor)),
+            full: cache::evicts(caps, gpu.vendor, &support.api) && cache::full(caps, cache::cap_used(gpu.vendor)),
             last_created: support.state.last.map_or(0, |last| last.created),
         }
     }
@@ -722,7 +859,11 @@ impl ShaderService {
 // ------------ Queueing Or Asking ------------
 // A background trigger acts on its wish: the game's background setting queues the compile for when the PC is idle or
 // offers it through the ask prompt, which lists the games asked about with the size of those held back.
-const ASK_EVENT: &str = "shader-ask";
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Asked {
+    pub(crate) game_ids: Vec<String>,
+    pub(crate) held: Vec<(String, u64)>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Put {
@@ -768,9 +909,9 @@ impl ShaderService {
             if inner.asked.insert(game_id.to_string(), held) == Some(held) {
                 return true;
             }
-            ask_json(&inner.asked)
+            asked_now(&inner.asked)
         };
-        let _ = self.app.emit(ASK_EVENT, asked);
+        self.app.emit_typed(TypedEvent::ShaderAsk(Arc::new(asked)));
         true
     }
 
@@ -785,10 +926,10 @@ impl ShaderService {
                 }
                 None => inner.asked.clear(),
             }
-            (inner.asked.len() != before).then(|| ask_json(&inner.asked))
+            (inner.asked.len() != before).then(|| asked_now(&inner.asked))
         };
         if let Some(asked) = remaining {
-            let _ = self.app.emit(ASK_EVENT, asked);
+            self.app.emit_typed(TypedEvent::ShaderAsk(Arc::new(asked)));
         }
     }
 }
@@ -803,13 +944,13 @@ pub(super) fn put_off_note(put: Put, mode: Background) -> &'static str {
     }
 }
 
-// Builds the ask prompt event with its sorted game ids and the sizes of held compiles.
-fn ask_json(asked: &HashMap<String, Option<u64>>) -> Value {
-    let mut ids: Vec<&String> = asked.keys().collect();
+// Builds the ask prompt's list with its sorted game ids and the sizes of held compiles.
+fn asked_now(asked: &HashMap<String, Option<u64>>) -> Asked {
+    let mut ids: Vec<String> = asked.keys().cloned().collect();
     ids.sort();
-    let held = |id: &&String| asked.get(*id).copied().flatten().map(|bytes| json!({ "gameId": id, "bytes": bytes }));
-    let held: Vec<Value> = ids.iter().filter_map(held).collect();
-    json!({ "gameIds": ids, "held": held })
+    let held = |id: &String| asked.get(id).copied().flatten().map(|bytes| (id.clone(), bytes));
+    let held = ids.iter().filter_map(held).collect();
+    Asked { game_ids: ids, held }
 }
 
 // ------------ Judging A Game ------------
@@ -964,7 +1105,7 @@ mod tests {
 
     // ------------ Shader Verdict Tests ------------
     // Counts and status with their reasons: new pipelines, drivers and graphics APIs, damaged, lost or full caches,
-    // failed and cleared games, older saved states, coverage and when to queue or ask.
+    // failed and cleared games, older saved states, and when to queue or ask.
 
     const NO_FOLD: FoldView = FoldView { damaged: false, waits: Waits::Nothing };
 
@@ -1018,14 +1159,20 @@ mod tests {
         let state = GameState { planned_more: true, ..compiled_on("d") };
         let grown = status(&state, &counts(2_484, 1_984, 500));
         assert_eq!(grown, Status::Stale(Stale::More { count: 500 }));
-        assert_eq!((grown.code(), grown.why(), grown.wants_compile()), ("stale", Some("canCompileMore"), true));
-        assert_eq!(grown.why_vars(), json!({ "count": 500 }));
+        assert_eq!(
+            (grown.code(), grown.why(), grown.wants_compile()),
+            (StatusCode::Stale, Some(Why::CanCompileMore), true)
+        );
+        assert_eq!(grown.why_vars(), WhyVars { count: Some(500), ..WhyVars::default() });
         let remade = status(&state, &counts(2_484, 900, 1_584));
         assert_eq!(remade, Status::Stale(Stale::PlanChanged { count: 1_584 }), "mostly new: the plan changed");
-        assert_eq!((remade.why(), remade.wants_compile()), (Some("planChanged"), true));
+        assert_eq!((remade.why(), remade.wants_compile()), (Some(Why::PlanChanged), true));
         let few = status(&state, &counts(2_484, 1_985, 499));
         assert_eq!(few, Status::Compiled(Some(Note::More { count: 499 })));
-        assert_eq!((few.code(), few.why(), few.wants_compile()), ("compiled", Some("canCompileMore"), false));
+        assert_eq!(
+            (few.code(), few.why(), few.wants_compile()),
+            (StatusCode::Compiled, Some(Why::CanCompileMore), false)
+        );
         assert_eq!(status(&state, &counts(2_484, 2_484, 0)), Status::Compiled(None), "nothing left, nothing to say");
         let never = GameState { complete_ms: None, last_compile_ms: None, ..state.clone() };
         assert_eq!(status(&never, &counts(40, 0, 40)), Status::Ready(Ready::NeverCompiled), "only a compiled game");
@@ -1044,7 +1191,8 @@ mod tests {
         assert_eq!(status(&state, &all), Status::Stale(driver));
         let unread = status_of(Ok(()), &state, Some(&gpu("", "")), "dx11", None, &counts(2_000, 2_000, 0), NO_FOLD);
         assert_eq!(unread, Status::Compiled(None), "a driver that can't be read is the saved one");
-        assert_eq!(status(&state, &all).why_vars(), json!({ "from": "617.14", "to": "618.02" }));
+        let named = WhyVars { from: Some("617.14".into()), to: Some("618.02".into()), ..WhyVars::default() };
+        assert_eq!(status(&state, &all).why_vars(), named);
     }
 
     #[test]
@@ -1052,7 +1200,7 @@ mod tests {
         let state = compiled_on("d");
         let api = status_of(Ok(()), &state, Some(&gpu("d", "618.02")), "dx12", None, &counts(40, 0, 40), NO_FOLD);
         assert_eq!(api, Status::Stale(Stale::Api { from: "dx11".into(), to: "dx12".into() }));
-        assert_eq!((api.code(), api.why()), ("stale", Some("api")));
+        assert_eq!((api.code(), api.why()), (StatusCode::Stale, Some(Why::Api)));
     }
 
     #[test]
@@ -1062,10 +1210,16 @@ mod tests {
             |fold, counts: &KeyCounts| status_of(Ok(()), &state, Some(&gpu("d", "")), "dx11", None, counts, fold);
         let damaged = judged(FoldView { damaged: true, waits: Waits::Fold }, &counts(40, 0, 40));
         assert_eq!(damaged, Status::Stale(Stale::Damaged));
-        assert_eq!((damaged.code(), damaged.why(), damaged.wants_compile()), ("stale", Some("damaged"), true));
+        assert_eq!(
+            (damaged.code(), damaged.why(), damaged.wants_compile()),
+            (StatusCode::Stale, Some(Why::Damaged), true)
+        );
         let pending = judged(FoldView { damaged: false, waits: Waits::Fold }, &counts(40, 40, 0));
         assert_eq!(pending, Status::Compiled(Some(Note::NotReached)));
-        assert_eq!((pending.code(), pending.why(), pending.wants_compile()), ("compiled", Some("notReached"), false));
+        assert_eq!(
+            (pending.code(), pending.why(), pending.wants_compile()),
+            (StatusCode::Compiled, Some(Why::NotReached), false)
+        );
         assert!(!pending.unreached(), "a background compile still runs for it");
         let api = status_of(
             Ok(()),
@@ -1076,7 +1230,7 @@ mod tests {
             &counts(40, 0, 40),
             FoldView { damaged: true, waits: Waits::Nothing },
         );
-        assert_eq!(api.why(), Some("api"), "only a new driver or API comes first");
+        assert_eq!(api.why(), Some(Why::Api), "only a new driver or API comes first");
         let unfinished = GameState { complete_ms: None, last_compile_ms: None, ..state.clone() };
         let ready = status_of(
             Ok(()),
@@ -1105,9 +1259,12 @@ mod tests {
             )
         };
         let exit = judged(Waits::Exit);
-        assert_eq!((exit.code(), exit.why(), exit.wants_compile()), ("compiled", Some("closeFirst"), false));
+        assert_eq!(
+            (exit.code(), exit.why(), exit.wants_compile()),
+            (StatusCode::Compiled, Some(Why::CloseFirst), false)
+        );
         let run = judged(Waits::Run);
-        assert_eq!((run.code(), run.why(), run.wants_compile()), ("compiled", Some("runOnce"), false));
+        assert_eq!((run.code(), run.why(), run.wants_compile()), (StatusCode::Compiled, Some(Why::RunOnce), false));
         assert_eq!(judged(Waits::Nothing), Status::Compiled(None));
         assert_eq!(d3dscache::waits_of(false, false, true, "compiler"), Waits::Nothing, "nothing waits");
         assert_eq!(d3dscache::waits_of(true, false, true, ""), Waits::Exit, "staged while the game runs");
@@ -1139,10 +1296,10 @@ mod tests {
             |cache, counts: &KeyCounts| status_of(Ok(()), &state, Some(&gpu("d", "")), "dx12", cache, counts, NO_FOLD);
         let kept = judged(Some(CacheLoss::Full), &counts(40, 40, 0));
         assert_eq!(kept, Status::Compiled(Some(Note::CacheFull)), "nothing is reset, so nothing is pending");
-        assert_eq!((kept.why(), kept.wants_compile()), (Some("cacheFull"), false), "no recompile is offered");
+        assert_eq!((kept.why(), kept.wants_compile()), (Some(Why::CacheFull), false), "no recompile is offered");
         let missed = judged(Some(CacheLoss::Missed), &counts(40, 0, 40));
         assert_eq!(missed, Status::Stale(Stale::CacheMissed));
-        assert_eq!((missed.why(), missed.wants_compile()), (Some("cacheMissed"), true));
+        assert_eq!((missed.why(), missed.wants_compile()), (Some(Why::CacheMissed), true));
     }
 
     #[test]
@@ -1158,7 +1315,10 @@ mod tests {
             NO_FOLD,
         );
         assert_eq!(full, Status::Compiled(Some(Note::GameCacheFull)), "nothing is reset, so nothing is pending");
-        assert_eq!((full.code(), full.why(), full.wants_compile()), ("compiled", Some("gameCacheFull"), false));
+        assert_eq!(
+            (full.code(), full.why(), full.wants_compile()),
+            (StatusCode::Compiled, Some(Why::GameCacheFull), false)
+        );
     }
 
     #[test]
@@ -1172,13 +1332,17 @@ mod tests {
         assert_eq!(status(&cleared, &counts(0, 0, 0)), Status::Ready(Ready::NotPlanned));
         let empty = GameState { nothing_found: true, ..GameState::default() };
         let nothing = status(&empty, &counts(0, 0, 0));
-        assert_eq!((nothing.why(), nothing.wants_compile()), (Some("nothingFound"), false), "Add all ready skips it");
+        assert_eq!(
+            (nothing.why(), nothing.wants_compile()),
+            (Some(Why::NothingFound), false),
+            "Add all ready skips it"
+        );
         assert_eq!(status(&empty, &counts(40, 0, 40)), Status::Ready(Ready::NeverCompiled), "until something is found");
         assert_eq!(status(&cleared, &counts(40, 0, 40)), Status::Ready(Ready::NeverCompiled));
         let part = GameState { complete_ms: None, ..compiled_on("d") };
         let unfinished = status(&part, &counts(40, 25, 15));
         assert_eq!(unfinished, Status::Ready(Ready::Unfinished { done: 25, total: 40 }));
-        assert_eq!(unfinished.why_vars(), json!({ "done": 25, "total": 40 }));
+        assert_eq!(unfinished.why_vars(), WhyVars { done: Some(25), total: Some(40), ..WhyVars::default() });
         assert!(unfinished.wants_compile());
     }
 
@@ -1218,17 +1382,6 @@ mod tests {
     }
 
     #[test]
-    fn coverage_is_what_the_cache_holds_of_everything_found_and_never_100_with_anything_left() {
-        assert_eq!(coverage_percent(29, 100, 0), Some(29));
-        assert_eq!(coverage_percent(100, 100, 0), Some(100));
-        assert_eq!(coverage_percent(100, 100, 1), Some(99), "something was left out");
-        assert_eq!(coverage_percent(9_999, 10_000, 0), Some(99));
-        assert_eq!(coverage_percent(50, 100, 100), Some(25));
-        assert_eq!(coverage_percent(0, 0, 0), None);
-        assert_eq!(coverage_percent(0, 0, 7), Some(0));
-    }
-
-    #[test]
     fn a_compile_that_missed_the_games_cache_says_so_until_a_later_complete_compile_and_nothing_compiles_it_alone() {
         let missed = |compile_ms| GameState {
             reach: Some(crate::backend::shaders::status::Reach { compile_ms, reached: false }),
@@ -1236,7 +1389,7 @@ mod tests {
         };
         let unreached = status(&missed(5), &counts(2_484, 1_000, 900));
         assert_eq!(unreached, Status::Compiled(Some(Note::Unreached)), "ahead of new pipelines");
-        assert_eq!((unreached.code(), unreached.why()), ("compiled", Some("unreached")));
+        assert_eq!((unreached.code(), unreached.why()), (StatusCode::Compiled, Some(Why::Unreached)));
         assert!(!unreached.wants_compile());
         for trigger in [Trigger::Startup, Trigger::Recorded, Trigger::Updated(true), Trigger::Driver] {
             let auto = Auto::default();
@@ -1259,16 +1412,19 @@ mod tests {
 
     #[test]
     fn statuses_carry_codes_and_reasons_for_the_page() {
-        assert_eq!(Status::Unsupported(Unsupported::NeedsRecording).code(), "needsRecording");
-        assert_eq!(Status::Unsupported(Unsupported::Gpu).why(), Some("gpu"));
+        assert_eq!(Status::Unsupported(Unsupported::NeedsRecording).code(), StatusCode::NeedsRecording);
+        assert_eq!(Status::Unsupported(Unsupported::Gpu).why(), Some(Why::Gpu));
         assert_eq!(Status::Compiled(None).why(), None);
         let below = Status::Compiled(Some(Note::NewBelow { count: 3 }));
         assert_eq!(
             (below.code(), below.why(), below.why_vars()),
-            ("compiled", Some("newBelow"), json!({ "count": 3 }))
+            (StatusCode::Compiled, Some(Why::NewBelow), WhyVars { count: Some(3), ..WhyVars::default() })
         );
         assert!(!below.wants_compile());
         assert!(Status::Stale(Stale::CacheGone).wants_compile());
+        for why in Why::ALL {
+            assert_eq!(Why::ALL.iter().filter(|other| other.as_str() == why.as_str()).count(), 1, "{why:?}");
+        }
     }
 
     const NOW: i64 = 100 * DAY_MS;
@@ -1632,9 +1788,9 @@ mod tests {
             .into_iter()
             .map(|(id, held)| (id.to_string(), held))
             .collect();
-        let json = ask_json(&asked);
-        assert_eq!(json["gameIds"], json!(["bd2", "hsr", "zzz"]));
-        assert_eq!(json["held"], json!([{ "gameId": "bd2", "bytes": 9 }]));
+        let listed = asked_now(&asked);
+        assert_eq!(listed.game_ids, ["bd2", "hsr", "zzz"]);
+        assert_eq!(listed.held, [("bd2".to_string(), 9)]);
     }
 
     fn scratch(name: &str) -> PathBuf {

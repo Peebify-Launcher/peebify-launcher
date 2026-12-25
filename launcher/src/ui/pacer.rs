@@ -108,7 +108,7 @@ fn composed() -> bool {
 
 // ------------ Frames ------------
 // The pacer runs while a window wants frames, a scroll eases or an animated picture plays.
-// The UI thread keeps the line so a scroll can wake it, and while the clock is held the driver steps itself.
+// The UI thread keeps the line so a scroll can wake it.
 
 #[derive(Default)]
 struct Pacer {
@@ -148,7 +148,7 @@ pub fn frames(ui: &mut Ui, window: WindowId, on: bool) {
 // Starts the pacer thread when frames are first wanted and tells the line whether they still are.
 pub(crate) fn keep(ui: &mut Ui) {
     let wanted = wanted(ui);
-    if wanted && line().is_none() && !crate::clock::held() {
+    if wanted && line().is_none() {
         let poster = ui.poster();
         let line = Arc::new(Line::default());
         let tick = move |line: Arc<Line>| poster.post(move |ui| framed(ui, &line));
@@ -194,7 +194,7 @@ fn pictures_only(counted: bool, scrolling: bool, rolling: bool, due: Option<Inst
 }
 
 // Steps windows that want frames, easing scrolls and moving pictures, and tells if more are wanted.
-pub fn step(ui: &mut Ui) -> bool {
+fn step(ui: &mut Ui) -> bool {
     let now = crate::clock::now();
     let windows: Vec<WindowId> = ui.slot::<Pacer>().counts.iter().map(|(window, _)| *window).collect();
     let scrolled = scrolling(ui, &windows);
@@ -240,10 +240,10 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
-    use crate::Rect;
     use crate::look::Content;
     use crate::scroll::{Axis, Bar, ScrollLook};
     use crate::thread::seat;
+    use crate::Rect;
 
     use super::*;
 

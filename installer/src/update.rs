@@ -1,13 +1,13 @@
 // ------------ Launcher Self-Update ------------
-// /UPDATE swaps the new version in and reopens the launcher, and /STAGE unpacks one ahead of time. The launcher only
-// runs a setup it downloaded and checked against the release signature, so setup downloads nothing itself.
+// /UPDATE swaps the new version in or moves an older per-user install to Program Files, /STAGE unpacks one ahead of
+// time. The launcher only runs a setup it checked against the release signature, so setup downloads nothing itself.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::consts;
 use crate::ilog::ilog;
-use crate::install::{self, InstallManifest};
+use crate::install::{self, InstallManifest, InstallOptions};
 use crate::msg::{self, status, Cancel, EngineError, EventSink};
 use crate::payload::Payload;
 use crate::swap::{collision_message, foreign_collisions, replaceable_names, restore_backup, roll_back_swap, swap};
@@ -41,7 +41,7 @@ fn wait_for_single_instance(timeout: Duration) -> Option<win::SingleInstance> {
 }
 
 // Reopens the unchanged launcher after a failed update unless asked not to or it already runs.
-fn reopen_untouched_launcher(args: &[String]) {
+pub fn reopen_untouched_launcher(args: &[String]) {
     if flag(args, "no-relaunch") {
         return;
     }
@@ -57,7 +57,7 @@ fn reopen_untouched_launcher(args: &[String]) {
         return;
     };
     ilog!("update: reopening the launcher from {}", dir.display());
-    if let Err(e) = install::launch_app(&dir, consts::MAIN_BINARY) {
+    if let Err(e) = install::launch_app(&dir, consts::MAIN_BINARY, &[]) {
         ilog!("update: relaunch failed: {e}");
     }
 }
@@ -95,21 +95,11 @@ fn update_main(args: &[String], headless: bool) -> i32 {
     };
     let relaunch_slot: RelaunchSlot = Default::default();
     let job = UpdateJob::new(args, relaunch_slot.clone());
-    let Some(target_dir) = job.target_dir.clone() else {
-        ilog!("update: no install folder was given and none is registered");
-        if !headless {
-            win::message_box_error(
-                "Peebify Launcher Update",
-                "Setup could not find the Peebify Launcher install to update.",
-            );
-        }
-        return exit::BAD_USAGE;
-    };
-    let installed_version = InstallManifest::load(&target_dir).ok().map(|manifest| manifest.version);
+    let installed_version = job.installed_version();
     let relaunch = job.relaunch;
     let work: EngineWork = {
         let payload = payload.clone();
-        Box::new(move |sink| perform_update(&payload, &job, &target_dir, &Cancel::default(), sink))
+        Box::new(move |sink| job.run(&payload, sink))
     };
 
     let spec = || splash::SplashSpec::update(&payload.manifest.version, installed_version.as_deref(), relaunch);
@@ -122,6 +112,46 @@ fn update_main(args: &[String], headless: bool) -> i32 {
 
     relaunch_from_slot(&relaunch_slot, &payload.manifest.main_binary);
     code
+}
+
+const ASKING: &str = "Asking for administrator rights…";
+
+// Shows the splash while UAC asks and hands the update to the elevated copy, giving its code or NEEDS_ADMIN.
+pub fn elevate_with_splash(args: &[String]) -> i32 {
+    let version =
+        Payload::open_current_exe().ok().flatten().map(|payload| payload.manifest.version).unwrap_or_default();
+    let installed = value_of(args, "install-dir")
+        .and_then(|dir| InstallManifest::load(Path::new(&dir)).ok())
+        .map(|manifest| manifest.version);
+    let handed: std::sync::Arc<std::sync::Mutex<Option<win::Started>>> = Default::default();
+    let slot = handed.clone();
+    let passed = args.to_vec();
+    let work: EngineWork = Box::new(move |sink| {
+        status(sink, ASKING, msg::INDETERMINATE);
+        match win::start_elevated(&passed) {
+            win::Asked::Started(copy) => {
+                ilog!("update: handed over to an elevated copy (pid {})", copy.pid());
+                while copy.wait(Duration::from_millis(100)).is_none() && !win::has_visible_window(copy.pid()) {}
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(copy);
+                }
+                Ok(())
+            }
+            win::Asked::Declined => Err(EngineError::Cancelled),
+            win::Asked::Failed(e) => Err(e.into()),
+        }
+    });
+    let spec = || splash::SplashSpec::update(&version, installed.as_deref(), false);
+    let code = run_work(false, "update", spec, work, Box::new(|| false));
+    let copy = handed.lock().ok().and_then(|mut slot| slot.take());
+    match copy {
+        Some(copy) => copy.wait(Duration::MAX).map_or(exit::FAILED, |code| code as i32),
+        None => {
+            ilog!("update: setup did not get administrator rights ({code}), so the launcher reopens untouched");
+            reopen_untouched_launcher(args);
+            exit::NEEDS_ADMIN
+        }
+    }
 }
 
 // Runs the update work headless through the log or behind the splash window, returning its exit code.
@@ -161,6 +191,26 @@ impl UpdateJob {
             relaunch_slot,
         }
     }
+
+    // Returns the version installed in the target folder, or nothing when it has no manifest.
+    fn installed_version(&self) -> Option<String> {
+        self.target_dir.as_deref().and_then(|dir| InstallManifest::load(dir).ok()).map(|manifest| manifest.version)
+    }
+
+    // Updates an install where it is, or sets up the shared one and moves an older per-user install over.
+    fn run(self, payload: &Payload, sink: &EventSink) -> Result<(), EngineError> {
+        let cancel = Cancel::default();
+        let from = self.installed_version().unwrap_or_default();
+        match self.target_dir.as_deref() {
+            Some(dir) if install::moving::stays(dir) => {
+                perform_update(payload, &self, dir, &cancel, sink)?;
+                install::moving::settle_in(dir, &from, &payload.manifest.version, true);
+                Ok(())
+            }
+            Some(dir) if paths::is_install_home(dir) => perform_update(payload, &self, dir, &cancel, sink),
+            named => install_from_update(payload, &cancel, sink, named, self.relaunch, &self.relaunch_slot),
+        }
+    }
 }
 
 // Starts the launcher from the folder left in the relaunch slot, once, and tells whether it started.
@@ -169,13 +219,37 @@ fn relaunch_from_slot(slot: &RelaunchSlot, main_binary: &str) -> bool {
         return false;
     };
     ilog!("update: relaunching launcher from {}", dir.display());
-    match install::launch_app(&dir, main_binary) {
+    match install::launch_app(&dir, main_binary, &[]) {
         Ok(()) => true,
         Err(e) => {
             ilog!("update: relaunch failed: {e}");
             false
         }
     }
+}
+
+// Sets up the shared install for an update from a per-user install or none, moving it over, and arms the relaunch.
+fn install_from_update(
+    payload: &Payload,
+    cancel: &Cancel,
+    sink: &EventSink,
+    named: Option<&Path>,
+    relaunch: bool,
+    relaunch_slot: &RelaunchSlot,
+) -> Result<(), EngineError> {
+    win::wait_until_gone(&payload.manifest.main_binary, Duration::from_secs(60));
+    let move_from = install::per_user_install(named);
+    let install_dir = paths::home_for(move_from.as_deref());
+    let opts = InstallOptions { install_dir, desktop_shortcut: false, move_from };
+    install::perform_install(payload, &opts, cancel, sink)?;
+
+    if relaunch {
+        if let Ok(mut slot) = relaunch_slot.lock() {
+            *slot = Some(opts.install_dir.clone());
+        }
+    }
+    msg::status(sink, "Done", 100.0);
+    Ok(())
 }
 
 // ------------ Update Steps ------------
@@ -349,18 +423,11 @@ fn perform_update(
     }
 
     plan.report(sink, Step::Finish, 0.0);
-    let registered = win::registered_install_location();
-    if should_register(old_manifest.is_some(), registered.as_deref(), dir) {
-        if let Err(e) = win::write_uninstall_entry(dir, &payload.manifest.version, payload.manifest.estimated_size_kb) {
-            ilog!("update: could not write the uninstall entry ({e})");
-        }
-        win::fix_run_key(&dir.join(main_binary));
-    } else {
-        ilog!(
-            "update: {} has no install manifest and {} is the registered install, leaving its uninstall entry and Run key alone",
-            dir.display(),
-            registered.as_deref().map(|p| p.display().to_string()).unwrap_or_default()
-        );
+    if old_manifest.is_none() {
+        ilog!("update: {} had no install record, so this is its first", dir.display());
+    }
+    if let Err(e) = win::write_uninstall_entry(dir, &payload.manifest.version, payload.manifest.estimated_size_kb) {
+        ilog!("update: could not write the uninstall entry ({e})");
     }
     let on_trial = UpdateTrial::begin(dir, &from_version, &payload.manifest.version);
     let _ = std::fs::remove_file(&marker_path);
@@ -508,7 +575,7 @@ fn stage(
     InstallManifest {
         version: payload.manifest.version.clone(),
         main_binary: payload.manifest.main_binary.clone(),
-        installed_at: chrono::Utc::now().to_rfc3339(),
+        installed_at: jiff::Timestamp::now().to_string(),
         desktop_shortcut: old_manifest.as_ref().is_some_and(|m| m.desktop_shortcut),
         created_dir: old_manifest.as_ref().is_some_and(|m| m.created_dir),
         files: files.clone(),
@@ -535,6 +602,10 @@ pub fn stage_main(args: &[String]) -> i32 {
         ilog!("stage: no --install-dir");
         return exit::BAD_USAGE;
     };
+    if !paths::is_install_home(&dir) || !win::is_protected(&dir.join(consts::MAIN_BINARY)) {
+        ilog!("stage: others can change {}, so the update unpacks when it is applied", dir.display());
+        return exit::FAILED;
+    }
     if !dir.join(consts::INSTALL_MANIFEST_NAME).is_file() || dir.join(consts::UPDATE_STATE_NAME).exists() {
         ilog!("stage: {} is not a settled install, not staging", dir.display());
         return exit::FAILED;
@@ -565,11 +636,6 @@ pub fn stage_main(args: &[String]) -> i32 {
     code
 }
 
-// Tells whether to register the install, skipping only a stray folder beside another install.
-fn should_register(has_manifest: bool, registered: Option<&Path>, dir: &Path) -> bool {
-    has_manifest || registered.is_none_or(|r| paths::same_path(r, dir))
-}
-
 // ------------ Rolling Back A Failing Update ------------
 // Setup keeps .backup after an update until the new launcher has run cleanly. When it keeps failing to start, the
 // launcher runs a copy of setup with --recover --failed-update, which puts the old version back and reopens it.
@@ -579,7 +645,7 @@ const RECOVER_INSTANCE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct UpdateTrial {
+pub(crate) struct UpdateTrial {
     from: String,
     to: String,
     starts: u32,
@@ -605,14 +671,14 @@ impl UpdateTrial {
     }
 
     // Puts a fresh update on trial so .backup stays until the new launcher marks itself healthy, telling whether it is.
-    fn begin(dir: &Path, from: &str, to: &str) -> bool {
+    pub(crate) fn begin(dir: &Path, from: &str, to: &str) -> bool {
         let trial = Self { from: from.to_string(), to: to.to_string(), starts: 0, healthy: false };
         let written = serde_json::to_vec(&trial)
             .map_err(|e| e.to_string())
             .and_then(|bytes| std::fs::write(dir.join(consts::UPDATE_TRIAL_NAME), bytes).map_err(|e| e.to_string()));
         match written {
             Ok(()) => {
-                ilog!("update: v{to} is on trial, the previous version stays in .backup until it starts cleanly");
+                ilog!("update: v{to} is on trial until it starts cleanly");
                 true
             }
             Err(e) => {
@@ -662,6 +728,18 @@ fn roll_back_failed_update(dir: &Path) -> i32 {
     exit::OK
 }
 
+// Puts the per-user install back when the version on trial came from a move and is still installed, telling where.
+fn moved_back(dir: &Path) -> Option<PathBuf> {
+    let trial = UpdateTrial::load(dir).filter(|trial| !trial.healthy)?;
+    let installed = InstallManifest::load(dir).ok().map(|m| m.version);
+    if installed.as_deref() != Some(trial.to.as_str()) || trial.can_roll_back(dir) {
+        return None;
+    }
+    let old = install::moving::move_back(dir, &trial.to)?;
+    let _ = std::fs::remove_file(dir.join(consts::UPDATE_TRIAL_NAME));
+    Some(old)
+}
+
 // Tells whether a helper still runs or a hook DLL is still loaded from the install.
 fn install_in_use(dir: &Path) -> bool {
     let helper_running = consts::helper_names().any(|name| !win::pids_by_exe_name_under(name, dir).is_empty());
@@ -672,7 +750,7 @@ fn install_in_use(dir: &Path) -> bool {
 }
 
 // Deletes this setup copy after it exits when it runs from a temp run folder.
-fn clean_up_recover_run_dir() {
+pub fn clean_up_recover_run_dir() {
     let exe = std::env::current_exe().ok();
     let in_run_dir = exe.as_deref().and_then(Path::parent).is_some_and(install::is_run_dir);
     if in_run_dir {
@@ -680,7 +758,22 @@ fn clean_up_recover_run_dir() {
     }
 }
 
-// Rolls back a version that kept failing to start when nothing is in the way, then reopens the launcher.
+// Reopens the launcher a refused recovery was for, marked so it does not hand over again at once.
+pub fn reopen_after_refused_recovery(args: &[String]) {
+    if let Some(pid) = value_of(args, "pid").and_then(|v| v.parse::<u32>().ok()) {
+        win::wait_for_pid_exit(pid, Duration::from_secs(20));
+    }
+    let Some(dir) = value_of(args, "install-dir").map(PathBuf::from).or_else(win::registered_install_location) else {
+        return;
+    };
+    if win::pids_by_exe_name_under(consts::MAIN_BINARY, &dir).is_empty() {
+        if let Err(e) = install::launch_app(&dir, consts::MAIN_BINARY, &[AFTER_RECOVERY_FLAG]) {
+            ilog!("recover: relaunch failed: {e}");
+        }
+    }
+}
+
+// Rolls back a version that kept failing to start when nothing is in the way, then reopens it or the one put back.
 pub fn recover_main(args: &[String]) -> i32 {
     let Some(dir) = value_of(args, "install-dir").map(PathBuf::from).or_else(win::registered_install_location) else {
         ilog!("recover: no install folder");
@@ -697,6 +790,7 @@ pub fn recover_main(args: &[String]) -> i32 {
     let launcher_running = !win::pids_by_exe_name_under(consts::MAIN_BINARY, &dir).is_empty();
     let hard_refusal =
         matches!(paths::validate_install_dir(&dir), Err(paths::Refusal::NotSpecific | paths::Refusal::SystemOwned));
+    let mut put_back = None;
     let code = if launcher_running {
         ilog!("recover: the launcher is running again, leaving {} alone", dir.display());
         exit::OK
@@ -710,15 +804,26 @@ pub fn recover_main(args: &[String]) -> i32 {
         ilog!("recover: a Peebify helper or hook is still in use in {}, not rolling back", dir.display());
         exit::FAILED
     } else if flag(args, "failed-update") {
-        roll_back_failed_update(&dir)
+        match moved_back(&dir) {
+            Some(old) => {
+                put_back = Some(old);
+                exit::OK
+            }
+            None => roll_back_failed_update(&dir),
+        }
     } else {
         ilog!("recover: nothing to roll back without --failed-update");
         exit::BAD_USAGE
     };
     drop(instance);
-    if !launcher_running {
+    if let Some(old) = put_back {
+        ilog!("recover: reopening the launcher put back in {}", old.display());
+        if let Err(e) = install::launch_app(&old, consts::MAIN_BINARY, &[]) {
+            ilog!("recover: relaunch failed: {e}");
+        }
+    } else if !launcher_running {
         ilog!("recover: reopening the launcher from {}", dir.display());
-        if let Err(e) = win::spawn_detached(&dir.join(consts::MAIN_BINARY), &[AFTER_RECOVERY_FLAG], Some(&dir)) {
+        if let Err(e) = install::launch_app(&dir, consts::MAIN_BINARY, &[AFTER_RECOVERY_FLAG]) {
             ilog!("recover: relaunch failed: {e}");
         }
     }
@@ -807,13 +912,31 @@ mod tests {
     }
 
     #[test]
-    fn registration_skips_only_a_stray_folder_beside_another_install() {
-        let dir = Path::new(r"D:\Portable\Peebify");
-        let other = Path::new(r"C:\Users\x\AppData\Local\Programs\Peebify Launcher");
-        assert!(should_register(true, Some(other), dir));
-        assert!(should_register(false, None, dir));
-        assert!(should_register(false, Some(Path::new(r"d:\portable\peebify\")), dir));
-        assert!(!should_register(false, Some(other), dir));
+    fn a_trial_with_no_move_on_record_is_not_moved_back() {
+        let dir = std::env::temp_dir().join(format!("peebify-lite-move-back-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        InstallManifest {
+            version: "0.0.2-move".into(),
+            main_binary: consts::MAIN_BINARY.into(),
+            installed_at: String::new(),
+            desktop_shortcut: false,
+            created_dir: true,
+            files: vec![consts::MAIN_BINARY.into()],
+        }
+        .save(&dir)
+        .unwrap();
+        assert!(UpdateTrial::begin(&dir, "0.0.1-move", "0.0.2-move"));
+        assert_eq!(moved_back(&dir), None);
+        assert!(dir.join(consts::UPDATE_TRIAL_NAME).exists(), "the trial stays for the in-place rollback");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_where_peebify_is_or_goes_by_default_counts_as_its_home() {
+        assert!(!paths::is_install_home(Path::new(r"C:\Users\x\AppData\Local\Programs\Peebify Launcher")));
+        assert!(!paths::is_install_home(Path::new(r"C:\Games\Peebify Launcher")));
+        assert!(paths::is_install_home(&consts::default_install_dir()));
     }
 
     #[test]

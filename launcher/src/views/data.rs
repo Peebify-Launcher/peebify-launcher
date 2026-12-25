@@ -4,8 +4,8 @@
 
 use std::str::FromStr;
 
-use peebify_ui::Color;
 use peebify_ui::look::Fill;
+use peebify_ui::Color;
 
 use crate::views::text::{t, tv, Arg};
 
@@ -163,10 +163,7 @@ impl FromStr for GraphicsApi {
     }
 }
 
-pub static GRAPHICS_APIS: [(GraphicsApi, &str); 2] = [
-    (GraphicsApi::Dx11, "DX11"),
-    (GraphicsApi::Dx12, "DX12"),
-];
+pub static GRAPHICS_APIS: [(GraphicsApi, &str); 2] = [(GraphicsApi::Dx11, "DX11"), (GraphicsApi::Dx12, "DX12")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResourceQuality {
@@ -224,7 +221,6 @@ pub struct Game {
     pub content_pack_choice: bool,
     pub supports_quick_repair: bool,
     pub fps_unlock: bool,
-    pub unity: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -297,7 +293,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: true,
-        unity: false,    },
+    },
     Game {
         id: "zzz",
         short: "ZZ",
@@ -321,7 +317,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: true,    },
+    },
     Game {
         id: "hsr",
         short: "HSR",
@@ -345,7 +341,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: true,
-        unity: true,    },
+    },
     Game {
         id: "nte",
         short: "NtE",
@@ -369,7 +365,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: true,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: false,    },
+    },
     Game {
         id: "endfield",
         short: "AE",
@@ -393,7 +389,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: false,
         fps_unlock: false,
-        unity: true,    },
+    },
     Game {
         id: "genshin",
         short: "GI",
@@ -417,7 +413,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: true,
-        unity: true,    },
+    },
     Game {
         id: "hi3",
         short: "HI3",
@@ -441,7 +437,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: true,    },
+    },
     Game {
         id: "petitplanet",
         short: "PP",
@@ -465,7 +461,6 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: true,
     },
     Game {
         id: "pgr",
@@ -490,7 +485,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: true,    },
+    },
     Game {
         id: "gf2",
         short: "GF2",
@@ -514,7 +509,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: true,    },
+    },
     Game {
         id: "gf1",
         short: "GF",
@@ -538,7 +533,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: false,    },
+    },
     Game {
         id: "re1999",
         short: "R1999",
@@ -562,7 +557,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: false,
         fps_unlock: false,
-        unity: true,    },
+    },
     Game {
         id: "bd2",
         short: "BD2",
@@ -586,7 +581,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: false,
         fps_unlock: false,
-        unity: true,    },
+    },
     Game {
         id: "arknights",
         short: "AK",
@@ -610,7 +605,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: true,    },
+    },
     Game {
         id: "bluearchive",
         short: "BA",
@@ -634,7 +629,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: false,    },
+    },
     Game {
         id: "dna",
         short: "DNA",
@@ -658,7 +653,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: false,
         fps_unlock: false,
-        unity: false,    },
+    },
     Game {
         id: "taimanin",
         short: "AT",
@@ -682,7 +677,7 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: false,    },
+    },
     Game {
         id: "silverpalace",
         short: "SP",
@@ -706,7 +701,6 @@ const MAIN: [Game; 18] = [
         content_pack_choice: false,
         supports_quick_repair: true,
         fps_unlock: false,
-        unity: false,
     },
 ];
 
@@ -846,6 +840,14 @@ pub fn is_managed(id: GameId) -> bool {
     game(id).managed
 }
 
+// Reads the built-in suspension flag even before the Mods page has received its first status.
+pub fn mods_suspended(id: GameId) -> bool {
+    use crate::backend::library::game_profiles;
+
+    let profile = game_profiles::profile(id.as_str());
+    game_profiles::mod_definition(profile).is_some() && game_profiles::mod_config(profile).is_none()
+}
+
 // Tells whether the game offers a quick repair.
 pub fn supports_quick_repair(id: GameId) -> bool {
     game(id).supports_quick_repair
@@ -906,7 +908,6 @@ pub enum SettingsCategory {
     General,
     Appearance,
     Games,
-    Shaders,
     Mods,
     Overlay,
     Launcher,
@@ -1556,7 +1557,7 @@ const LAUNCHER: [Setting; 8] = [
 // ------------ Sections ------------
 // The sections in SettingsCategory order; every one but Mods (a page of its own) is a tab of Settings.
 
-pub static SETTINGS_SECTIONS: [SettingsSection; 7] = [
+pub static SETTINGS_SECTIONS: [SettingsSection; 6] = [
     SettingsSection {
         category: SettingsCategory::General,
         title: "settings.sections.general.title",
@@ -1576,13 +1577,6 @@ pub static SETTINGS_SECTIONS: [SettingsSection; 7] = [
         title: "settings.sections.games.title",
         subtitle: "settings.sections.games.subtitle",
         tab: Some(Tab { label: "settings.sections.games.title", icon: "gamepad-2" }),
-        settings: &[],
-    },
-    SettingsSection {
-        category: SettingsCategory::Shaders,
-        title: "common.shaders",
-        subtitle: "settings.sections.shaders.subtitle",
-        tab: Some(Tab { label: "common.shaders", icon: "zap" }),
         settings: &[],
     },
     SettingsSection {
@@ -1640,7 +1634,7 @@ pub const SCSKILLER_URL: &str = "https://github.com/BlueHeisenberg/SCSKiller";
 // The default value of each launcher setting as plain strings, so stores can use them without the whole settings
 // table.
 
-pub static SETTINGS_DEFAULTS: [(&str, &str); 51] = [
+pub static SETTINGS_DEFAULTS: [(&str, &str); 46] = [
     ("startOnBoot", "false"),
     ("startOnBootAction", "open"),
     ("launchAction", "minimize"),
@@ -1687,11 +1681,6 @@ pub static SETTINGS_DEFAULTS: [(&str, &str); 51] = [
     ("shaderBackground", "idle"),
     ("shaderShareDownload", "true"),
     ("shaderShareUpload", "true"),
-    ("shaderThreads", "0"),
-    ("shaderBackgroundThreads", "0"),
-    ("shaderCompileMemory", "0"),
-    ("shaderRecordLimit", "1024"),
-    ("shaderRayTracing", "true"),
 ];
 
 // Returns the default value of a setting, or nothing for a key that is not in the list.
@@ -1743,9 +1732,7 @@ mod tests {
             let id = game.id;
             assert_eq!(game_profiles::display_name(profile), game.name, "{id} name");
             assert_eq!(game_profiles::is_managed(profile), game.managed, "{id} managed");
-            let api = profile.get("graphicsApiArgs").map(|_| {
-                profile.get("graphicsApiDefault").and_then(Value::as_str).unwrap_or("dx11")
-            });
+            let api = profile.graphics_api.map(|choices| choices.default);
             assert_eq!(api.is_some(), game.graphics_api_choice, "{id} graphics api choice");
             if let Some(api) = api {
                 assert_eq!(api, game.graphics_api_default.as_str(), "{id} graphics api default");
@@ -1755,10 +1742,13 @@ mod tests {
                 game.resource_quality_choice,
                 "{id} resource quality choice"
             );
-            assert_eq!(game_profiles::install_mode(profile) == Some("sophon"), game.voice_pack_choice, "{id} voice packs");
-            let unlocks = profile.get("fpsUnlock") == Some(&Value::Bool(true)) || profile.get("fpsSetting").is_some();
+            assert_eq!(
+                game_profiles::InstallMode::of(profile) == game_profiles::InstallMode::Sophon,
+                game.voice_pack_choice,
+                "{id} voice packs"
+            );
+            let unlocks = profile.fps_unlock || profile.fps_setting.is_some();
             assert_eq!(unlocks, game.fps_unlock, "{id} fps unlock");
-            assert_eq!(game_profiles::is_unity(profile), game.unity, "{id} unity");
         }
         for entry in &REGIONS {
             let servers: Vec<&str> = entry.servers.iter().map(|(server, _)| *server).collect();
@@ -1845,7 +1835,10 @@ mod tests {
     #[test]
     fn game_meta_names_known_unknown_and_missing_games() {
         assert_eq!(game_meta(None), GameMeta { name: t("games.other"), icon: None });
-        assert_eq!(game_meta(Some("hsr")), GameMeta { name: "Honkai: Star Rail".to_string(), icon: Some("/icons/honkaistarrail.webp") });
+        assert_eq!(
+            game_meta(Some("hsr")),
+            GameMeta { name: "Honkai: Star Rail".to_string(), icon: Some("/icons/honkaistarrail.webp") }
+        );
         assert_eq!(game_meta(Some("osu")), GameMeta { name: "osu".to_string(), icon: None });
     }
 
@@ -1902,7 +1895,6 @@ mod tests {
                 SettingsCategory::General,
                 SettingsCategory::Appearance,
                 SettingsCategory::Games,
-                SettingsCategory::Shaders,
                 SettingsCategory::Overlay,
                 SettingsCategory::Launcher,
             ]
@@ -1935,7 +1927,9 @@ mod tests {
     fn choices_are_unique_and_labelled() {
         for setting in all_settings() {
             let options: Vec<SettingOption> = match setting.kind {
-                Kind::Segmented { options, .. } | Kind::Select { options: Choices::List(options), .. } => options.to_vec(),
+                Kind::Segmented { options, .. } | Kind::Select { options: Choices::List(options), .. } => {
+                    options.to_vec()
+                }
                 Kind::Select { options: Choices::Languages { system }, .. } => vec![system],
                 Kind::Toggle { .. } | Kind::Number { .. } | Kind::Action { .. } => continue,
             };
@@ -1981,18 +1975,8 @@ mod tests {
     // The defaults and the settings table name the same settings, each default is one its control can show, the shader
     // modes default to one of their modes, and the backend starts a fresh config with the same values.
 
-    const SHADER_PAGE: [&str; 10] = [
-        "shaderPrecompile",
-        "shaderBeforeLaunch",
-        "shaderBackground",
-        "shaderRayTracing",
-        "shaderShareDownload",
-        "shaderShareUpload",
-        "shaderThreads",
-        "shaderBackgroundThreads",
-        "shaderCompileMemory",
-        "shaderRecordLimit",
-    ];
+    const SHADER_PAGE: [&str; 5] =
+        ["shaderPrecompile", "shaderBeforeLaunch", "shaderBackground", "shaderShareDownload", "shaderShareUpload"];
 
     fn offered(setting: &Setting) -> Option<Vec<&'static str>> {
         match setting.kind {
@@ -2078,6 +2062,6 @@ mod tests {
                 compared += 1;
             }
         }
-        assert!(compared >= 42, "only {compared} defaults are in the backend's config");
+        assert!(compared >= 37, "only {compared} defaults are in the backend's config");
     }
 }

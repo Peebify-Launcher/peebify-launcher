@@ -7,21 +7,21 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use windows::core::{Interface, HRESULT, PCWSTR};
 use windows::Foundation::Size;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
-use windows::UI::Composition::{CompositionDrawingSurface, CompositionGraphicsDevice, Compositor};
 use windows::Win32::Foundation::{
-    CloseHandle, D2DERR_RECREATE_TARGET, E_INVALIDARG, E_NOTIMPL, E_POINTER, E_UNEXPECTED, HANDLE, HMODULE,
-    INVALID_HANDLE_VALUE, POINT, SIZE, S_OK,
+    CloseHandle, D2DERR_RECREATE_TARGET, E_INVALIDARG, E_POINTER, E_UNEXPECTED, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
+    POINT, SIZE, S_OK,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Device, ID2D1Factory1, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1CreateFactory, ID2D1Device, ID2D1Factory1, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
 };
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Device4, ID3D11Texture2D, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIDevice3, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
     DXGI_ERROR_DRIVER_INTERNAL_ERROR,
@@ -30,10 +30,10 @@ use windows::Win32::System::Threading::{
     CreateEventW, RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE, WT_EXECUTEONLYONCE,
 };
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorInterop};
-use windows::core::{Interface, GUID, HRESULT, PCWSTR};
+use windows::UI::Composition::{CompositionDrawingSurface, CompositionGraphicsDevice, Compositor};
 
 use crate::stage;
-use crate::thread::{find_function, Poster, Ui};
+use crate::thread::{Poster, Ui};
 
 const LOSS_CODES: [HRESULT; 5] = [
     DXGI_ERROR_DEVICE_REMOVED,
@@ -275,26 +275,9 @@ impl Direct {
         if let Some(factory) = &self.factory {
             return Ok(factory.clone());
         }
-        type CreateFactory = unsafe extern "system" fn(
-            D2D1_FACTORY_TYPE,
-            *const GUID,
-            *const D2D1_FACTORY_OPTIONS,
-            *mut *mut c_void,
-        ) -> HRESULT;
-        let Some(found) = find_function("d2d1.dll", "D2D1CreateFactory") else {
-            return Err(E_NOTIMPL);
-        };
-        let create = unsafe { std::mem::transmute::<usize, CreateFactory>(found) };
         let options = D2D1_FACTORY_OPTIONS::default();
-        let mut raw = std::ptr::null_mut();
-        let result = unsafe { create(D2D1_FACTORY_TYPE_SINGLE_THREADED, &ID2D1Factory1::IID, &options, &mut raw) };
-        if result.is_err() {
-            return Err(result);
-        }
-        if raw.is_null() {
-            return Err(E_POINTER);
-        }
-        let factory = unsafe { ID2D1Factory1::from_raw(raw) };
+        let made = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&options)) };
+        let factory: ID2D1Factory1 = made.map_err(|error| error.code())?;
         self.factory = Some(factory.clone());
         Ok(factory)
     }
@@ -378,7 +361,7 @@ impl Calls for Direct {
         let d3d = device(warp)?;
         let dxgi: IDXGIDevice = d3d.cast().map_err(|error| error.code())?;
         SHARED_MEMORY.store(shares_memory(warp, &dxgi), Ordering::Relaxed);
-        let d2d =unsafe { factory.CreateDevice(&dxgi) }.map_err(|error| error.code())?;
+        let d2d = unsafe { factory.CreateDevice(&dxgi) }.map_err(|error| error.code())?;
         let interop: ICompositorInterop = compositor.cast().map_err(|error| error.code())?;
         let graphics = unsafe { interop.CreateGraphicsDevice(&d2d) }.map_err(|error| error.code())?;
         let watch = watch(&d3d, wake);
@@ -459,7 +442,6 @@ pub struct Devices {
     retry_at: Option<Instant>,
     held_until: Option<Instant>,
     quiet_since: Option<Instant>,
-    hold: Option<Duration>,
     trim_at: Option<Instant>,
     lost_one: bool,
     recovered: bool,
@@ -491,7 +473,6 @@ impl Devices {
             retry_at: None,
             held_until: None,
             quiet_since: None,
-            hold: None,
             trim_at: None,
             lost_one: false,
             recovered: false,
@@ -505,11 +486,6 @@ impl Devices {
     // Returns the standing generation, if there is one.
     pub(crate) fn current(&mut self) -> Option<&mut Generation> {
         self.current.as_mut()
-    }
-
-    // Sets how long the devices stay while no window needs them, instead of staying until a rest.
-    pub(crate) fn set_hold(&mut self, quiet: Duration) {
-        self.hold = Some(quiet);
     }
 
     // Marks the current generation lost when its number is the one Windows removed.
@@ -570,9 +546,8 @@ impl Devices {
         if need {
             self.quiet_since = None;
         } else {
-            let since = *self.quiet_since.get_or_insert(now);
-            let held = self.hold.is_some_and(|hold| now >= since + hold);
-            if self.current.is_some() && (self.resting || held) {
+            self.quiet_since.get_or_insert(now);
+            if self.current.is_some() && self.resting {
                 self.drop_current();
                 (self.reason, self.released) = ("needed again".to_string(), true);
             }
@@ -589,7 +564,6 @@ impl Devices {
     pub(crate) fn wake_at(&self) -> Option<Instant> {
         let release = match (&self.current, self.quiet_since) {
             (Some(_), Some(since)) if !self.need && self.resting => Some(since),
-            (Some(_), Some(since)) if !self.need => self.hold.map(|hold| since + hold),
             _ => None,
         };
         let waiting = if self.need && self.current.is_none() { [self.retry_at, self.held_until] } else { [None, None] };
@@ -767,7 +741,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
-    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
+    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY};
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL;
 
     use crate::thread::seat;
@@ -979,28 +953,6 @@ mod tests {
         assert_eq!(number(&mut devices), Some(1));
         assert_eq!(book.borrow().attempts, vec![false, false, false, true, true, true]);
         assert_eq!(devices.wake_at(), None);
-    }
-
-    #[test]
-    fn devices_are_released_after_the_quiet_period() {
-        let (mut devices, book, notice) = fake();
-        let start = Instant::now();
-        devices.set_hold(Duration::from_secs(30));
-        devices.update(true, start, None, &notice);
-        devices.drew(start);
-        assert_eq!(devices.wake_at(), Some(ms(start, 1_000)));
-        devices.update(true, ms(start, 1_000), None, &notice);
-        assert_eq!(book.borrow().calls, vec!["trim"]);
-        devices.update(false, ms(start, 2_000), None, &notice);
-        assert_eq!(devices.wake_at(), Some(ms(start, 32_000)));
-        devices.update(false, ms(start, 31_999), None, &notice);
-        assert_eq!(number(&mut devices), Some(1));
-        devices.update(false, ms(start, 32_000), None, &notice);
-        assert_eq!(number(&mut devices), None);
-        assert_eq!(book.borrow().calls.len(), 4);
-        assert_eq!(devices.wake_at(), None);
-        devices.update(true, ms(start, 40_000), None, &notice);
-        assert_eq!(number(&mut devices), Some(2));
     }
 
     #[test]

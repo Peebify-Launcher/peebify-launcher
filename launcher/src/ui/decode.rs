@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use image_webp::WebPDecoder;
+use windows::core::{Error, Interface, Result, GUID, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory2, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICBitmapSourceTransform,
@@ -23,9 +24,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_VERSION,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-use windows::core::{Error, Interface, Result, GUID, HRESULT, HSTRING, PCWSTR};
 
 use crate::image::animated::{self, Reel};
 use crate::image::{Fit, ImageLook, Key, Source};
@@ -166,7 +168,7 @@ fn matrix(filters: &Filters) -> Option<[[f32; 3]; 3]> {
 
 // Applies a colour matrix to premultiplied BGRA pixels, keeping each channel within its alpha.
 fn tint(data: &mut [u8], rows: [[f32; 3]; 3]) {
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         let alpha = f32::from(pixel[3]);
         let (r, g, b) = (f32::from(pixel[2]), f32::from(pixel[1]), f32::from(pixel[0]));
         let out = |row: [f32; 3]| (row[0] * r + row[1] * g + row[2] * b).round().clamp(0.0, alpha) as u8;
@@ -274,7 +276,7 @@ pub(crate) fn kind(bytes: &[u8]) -> Kind {
 
 // Turns RGBA pixels into premultiplied BGRA in place.
 pub(crate) fn premultiplied(mut rgba: Vec<u8>) -> Vec<u8> {
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         let alpha = u32::from(pixel[3]);
         let times = |channel: u8| ((u32::from(channel) * alpha + 127) / 255) as u8;
         (pixel[0], pixel[1], pixel[2]) = (times(pixel[2]), times(pixel[1]), times(pixel[0]));
@@ -284,7 +286,7 @@ pub(crate) fn premultiplied(mut rgba: Vec<u8>) -> Vec<u8> {
 
 // Turns RGB pixels into opaque BGRA.
 pub(crate) fn opaque(rgb: &[u8]) -> Vec<u8> {
-    rgb.chunks_exact(3).flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 255]).collect()
+    rgb.as_chunks::<3>().0.iter().flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 255]).collect()
 }
 
 // Decodes a WebP into premultiplied BGRA, refusing one larger than the area limit.
@@ -400,7 +402,8 @@ fn scaled(factory: &IWICImagingFactory, frame: &IWICBitmapSource, own: (u32, u32
     let rotate = WICBitmapTransformRotate0;
     unsafe { transform.CopyPixels(std::ptr::null(), w, h, &format, rotate, stride, &mut data) }.ok()?;
     let bitmap = unsafe { factory.CreateBitmapFromMemory(w, h, &format, stride, &data) }.ok()?;
-    let pixels = copied(&converted(factory, &bitmap.cast().ok()?, &GUID_WICPixelFormat32bppPBGRA).ok()?, (w, h)).ok()?;
+    let pixels =
+        copied(&converted(factory, &bitmap.cast().ok()?, &GUID_WICPixelFormat32bppPBGRA).ok()?, (w, h)).ok()?;
     Some(resized_to(pixels, target))
 }
 
@@ -587,7 +590,7 @@ fn rows(start: *const u8, pitch: isize, crop: (u32, u32, u32, u32)) -> Pixels {
     for row in y..y + h {
         let line = unsafe { start.offset(row as isize * pitch + x as isize * 4) };
         let line = unsafe { std::slice::from_raw_parts(line, w as usize * 4) };
-        data.extend(line.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]));
+        data.extend(line.as_chunks::<4>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]));
     }
     Pixels { w, h, data }
 }
@@ -847,8 +850,8 @@ fn next(shared: &Shared) -> Option<Job> {
 
 // Runs one worker at below-normal priority, waking the UI only for the first job since the last take.
 fn work(shared: &Shared) {
+    let initialised = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     let mut slot = None;
@@ -858,6 +861,10 @@ fn work(shared: &Shared) {
         if !shared.posted.swap(true, Ordering::SeqCst) {
             (shared.wake)();
         }
+    }
+    drop(slot);
+    if initialised {
+        unsafe { CoUninitialize() };
     }
 }
 

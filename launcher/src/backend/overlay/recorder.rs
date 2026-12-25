@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 
-use serde_json::json;
+use windows::core::{Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{HMODULE as WHMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Texture2D, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
@@ -21,24 +21,22 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_UnconstrainedVBR,
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMF2DBuffer2, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer,
-    IMFByteStream, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF2DBuffer_LockFlags_Read,
-    MFMediaType_Video,
-    MFTranscodeContainerType_MPEG4, MF_BYTESTREAM_CONTENT_TYPE, MF_SOURCE_READER_ANY_STREAM, MF_TRANSCODE_CONTAINERTYPE,
-    MFNominalRange_16_235, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_RGB32,
-    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMF2DBuffer2, IMFAttributes, IMFByteStream, IMFDXGIDeviceManager,
+    IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF2DBuffer_LockFlags_Read,
+    MFMediaType_Video, MFNominalRange_16_235, MFTranscodeContainerType_MPEG4, MFVideoFormat_AV1, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_RGB32, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+    MF_BYTESTREAM_CONTENT_TYPE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_TRANSCODE_CONTAINERTYPE,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, IStream, COINIT_MULTITHREADED, STREAM_SEEK_END, STREAM_SEEK_SET,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Variant::{VARIANT, VT_UI4};
-use windows::core::{Interface, GUID, HRESULT, PCWSTR};
 
-use crate::backend::overlay::capture::Region;
+use crate::backend::overlay::capture::{tell, CaptureEvent, Region};
 use crate::backend::overlay::recorder_session::Session;
 use crate::backend::system::host::App;
 
@@ -84,10 +82,7 @@ impl RecorderStatus {
 
     // Tells whether a toggle would start a new clip rather than stop the current one.
     pub fn toggle_starts(&self) -> bool {
-        matches!(
-            self.state.load(Ordering::Acquire),
-            STATE_IDLE | STATE_STOPPING
-        )
+        matches!(self.state.load(Ordering::Acquire), STATE_IDLE | STATE_STOPPING)
     }
 
     // Returns the final path of the clip being recorded, or nothing when none is running.
@@ -137,18 +132,10 @@ pub(super) fn audio_warning(name: &str, error: &str) -> String {
 const IDLE_EXIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(super) enum Command {
-    Toggle {
-        hwnd: i64,
-        game_id: String,
-        settings: RecSettings,
-    },
+    Toggle { hwnd: i64, game_id: String, settings: RecSettings },
     Stop,
     Shutdown,
-    Replay {
-        hwnd: i64,
-        game_id: String,
-        settings: RecSettings,
-    },
+    Replay { hwnd: i64, game_id: String, settings: RecSettings },
     ReplayOff,
     SaveReplay,
 }
@@ -253,17 +240,15 @@ pub fn start(app: App) -> RecorderHandle {
 // Starts the recorder thread with COM set up, returning its command sender or nothing on failure.
 fn spawn_thread(app: App, slot: Slot, status: Arc<RecorderStatus>) -> Option<Sender<Command>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("overlay-recorder".into())
-        .spawn(move || {
-            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            if ready() {
-                run(&app, &rx, &status, &slot);
-            } else {
-                log::warn!("recorder: Media Foundation is not present, recording is unavailable");
-            }
-            unsafe { CoUninitialize() };
-        });
+    let spawned = std::thread::Builder::new().name("overlay-recorder".into()).spawn(move || {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if ready() {
+            run(&app, &rx, &status, &slot);
+        } else {
+            log::warn!("recorder: Media Foundation is not present, recording is unavailable");
+        }
+        unsafe { CoUninitialize() };
+    });
     match spawned {
         Ok(_) => Some(tx),
         Err(e) => {
@@ -293,27 +278,18 @@ fn run(app: &App, rx: &Receiver<Command>, status: &Arc<RecorderStatus>, slot: &S
             None => rx.recv_timeout(IDLE_EXIT),
         };
         match command {
-            Ok(Command::Toggle {
-                hwnd,
-                game_id,
-                settings,
-            }) => {
+            Ok(Command::Toggle { hwnd, game_id, settings }) => {
                 status.state.store(STATE_STARTING, Ordering::Release);
-                let _ = app.emit("overlay-record-starting", json!({ "gameId": game_id }));
+                tell(app, CaptureEvent::RecordStarting);
                 let begun = Session::begin(hwnd, &game_id, &settings, None);
                 let (cancelled, shutdown) = pending_while_starting(rx, &mut queue);
                 match begun {
-                    Ok(session) if cancelled || shutdown => {
-                        abandon(app, status, session, &game_id)
-                    }
+                    Ok(session) if cancelled || shutdown => abandon(app, status, session),
                     Ok(session) => record(app, rx, status, session, &game_id, &mut queue),
                     Err(e) => {
                         status.state.store(STATE_IDLE, Ordering::Release);
                         log::warn!("recorder: could not start ({e})");
-                        let _ = app.emit(
-                            "overlay-record-failed",
-                            json!({ "gameId": game_id, "error": e }),
-                        );
+                        tell(app, CaptureEvent::RecordFailed(e));
                     }
                 }
                 if shutdown {
@@ -323,7 +299,7 @@ fn run(app: &App, rx: &Receiver<Command>, status: &Arc<RecorderStatus>, slot: &S
             Ok(Command::Replay { hwnd, game_id, settings }) => armed = Some(Armed { hwnd, game_id, settings }),
             Ok(Command::ReplayOff) => armed = None,
             Ok(Command::SaveReplay) => {
-                let _ = app.emit("overlay-replay-failed", json!({ "error": REPLAY_OFF }));
+                tell(app, CaptureEvent::ReplayFailed(REPLAY_OFF.to_string()));
             }
             Ok(Command::Stop) => {}
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -358,7 +334,7 @@ fn replay(
         Err(e) => {
             log::warn!("recorder: instant replay could not start ({e})");
             let error = format!("Instant replay could not start. {e}");
-            let _ = app.emit("overlay-replay-failed", json!({ "gameId": arm.game_id, "error": error }));
+            tell(app, CaptureEvent::ReplayFailed(error));
             return false;
         }
     };
@@ -384,10 +360,7 @@ fn replay(
 }
 
 // Drains commands sent while a clip started, keeping replay ones for later, and tells if it was cancelled or shut down.
-fn pending_while_starting(
-    rx: &Receiver<Command>,
-    queue: &mut std::collections::VecDeque<Command>,
-) -> (bool, bool) {
+fn pending_while_starting(rx: &Receiver<Command>, queue: &mut std::collections::VecDeque<Command>) -> (bool, bool) {
     use std::sync::mpsc::TryRecvError;
     let mut cancelled = false;
     loop {
@@ -401,7 +374,7 @@ fn pending_while_starting(
 }
 
 // Ends a clip that was toggled again while starting and deletes its files.
-fn abandon(app: &App, status: &Arc<RecorderStatus>, mut session: Session, game_id: &str) {
+fn abandon(app: &App, status: &Arc<RecorderStatus>, mut session: Session) {
     status.state.store(STATE_STOPPING, Ordering::Release);
     let _ = session.finish();
     let partial = session.partial.clone();
@@ -411,7 +384,7 @@ fn abandon(app: &App, status: &Arc<RecorderStatus>, mut session: Session, game_i
     discard(&thumb);
     status.state.store(STATE_IDLE, Ordering::Release);
     log::info!("recorder: cancelled, it was toggled again while starting");
-    let _ = app.emit("overlay-record-cancelled", json!({ "gameId": game_id }));
+    tell(app, CaptureEvent::RecordCancelled);
 }
 
 // Records one clip until stopped, then saves it under its final name and tells the overlay.
@@ -430,13 +403,7 @@ fn record(
     for warning in &session.warnings {
         log::warn!("recorder: {warning}");
     }
-    let _ = app.emit(
-        "overlay-record-started",
-        json!({
-            "path": session.path.to_string_lossy(),
-            "audioWarnings": session.warnings,
-        }),
-    );
+    tell(app, CaptureEvent::RecordStarted { warnings: session.warnings.clone() });
 
     let outcome = session.pump(app, rx, queue);
     status.state.store(STATE_STOPPING, Ordering::Release);
@@ -453,9 +420,7 @@ fn record(
             Ok(()) => Ok((duration, path)),
             Err(e) => {
                 log::warn!("recorder: {e}");
-                rescue_clip(&partial, &path, &thumb, game_id)
-                    .map(|saved| (duration, saved))
-                    .map_err(|e| (e, true))
+                rescue_clip(&partial, &path, &thumb, game_id).map(|saved| (duration, saved)).map_err(|e| (e, true))
             }
         },
         Err(e) => {
@@ -473,9 +438,7 @@ fn record(
                 Ok(reason) => reason,
                 Err(e) => {
                     log::warn!("recorder: {e}");
-                    Some(format!(
-                        "Recording stopped early ({e}). The clip was saved up to that point."
-                    ))
+                    Some(format!("Recording stopped early ({e}). The clip was saved up to that point."))
                 }
             };
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -485,15 +448,9 @@ fn record(
                 duration as f64 / 1000.0,
                 size as f64 / 1_000_000.0
             );
-            let _ = app.emit(
-                "overlay-record-stopped",
-                json!({
-                    "path": path.to_string_lossy(),
-                    "durationMs": duration,
-                    "reason": reason,
-                    "item": root.and_then(|root| super::capture::capture_entry(&root, &path, Some(duration))),
-                }),
-            );
+            let item = root.and_then(|root| super::capture::capture_entry(&root, &path, Some(duration)));
+            let path = path.to_string_lossy().to_string();
+            tell(app, CaptureEvent::RecordStopped { path, duration_ms: duration, reason, item });
             super::capture::keep_clips(app);
         }
         Err((e, kept)) => {
@@ -512,10 +469,7 @@ fn record(
                 }
                 _ => e,
             };
-            let _ = app.emit(
-                "overlay-record-failed",
-                json!({ "gameId": game_id, "error": error }),
-            );
+            tell(app, CaptureEvent::RecordFailed(error));
         }
     }
 }
@@ -580,12 +534,7 @@ fn move_thumb(thumb: &Path, clip: &Path) {
 }
 
 // Saves a finished clip under a fresh name when its own name was taken, else marks it finished.
-fn rescue_clip(
-    partial: &Path,
-    path: &Path,
-    thumb: &Path,
-    game_id: &str,
-) -> Result<PathBuf, String> {
+fn rescue_clip(partial: &Path, path: &Path, thumb: &Path, game_id: &str) -> Result<PathBuf, String> {
     let directory = path.parent().unwrap_or(Path::new("."));
     let fresh = super::capture::capture_path(directory, game_id, "mp4");
     match crate::backend::system::fs_util::finalize_replace(partial, &fresh) {
@@ -597,10 +546,7 @@ fn rescue_clip(
         Err(e) => log::warn!("recorder: {e}"),
     }
     if let Err(e) = std::fs::write(finished_marker(partial), b"") {
-        log::warn!(
-            "recorder: could not mark {} as finished: {e}",
-            partial.display()
-        );
+        log::warn!("recorder: could not mark {} as finished: {e}", partial.display());
     }
     Err(format!(
         "The clip was recorded, but Peebify could not give it its final name. It is saved as {}.",
@@ -610,42 +556,13 @@ fn rescue_clip(
 
 // Tells whether an MP4 file has its moov box, which means it was finalized.
 fn has_moov(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
     let Ok(len) = file.metadata().map(|m| m.len()) else {
         return false;
     };
-    let mut offset = 0u64;
-    for _ in 0..64 {
-        if offset.saturating_add(8) > len || file.seek(SeekFrom::Start(offset)).is_err() {
-            return false;
-        }
-        let mut header = [0u8; 8];
-        if file.read_exact(&mut header).is_err() {
-            return false;
-        }
-        if &header[4..] == b"moov" {
-            return true;
-        }
-        let size = match u32::from_be_bytes([header[0], header[1], header[2], header[3]]) {
-            0 => return false,
-            1 => {
-                let mut large = [0u8; 8];
-                if file.read_exact(&mut large).is_err() {
-                    return false;
-                }
-                u64::from_be_bytes(large)
-            }
-            size => u64::from(size),
-        };
-        if size < 8 {
-            return false;
-        }
-        offset = offset.saturating_add(size);
-    }
-    false
+    super::capture::find_box(&mut file, 0, len, b"moov").is_some()
 }
 
 // Renames finished partial clips a crash left behind and deletes unfinished ones.
@@ -676,14 +593,9 @@ pub(super) fn sweep_partials(directory: &Path, root: &Path) {
                 Ok(()) => {
                     log::info!("recorder: recovered {name} as {}", target.display());
                     let _ = std::fs::remove_file(&marker);
-                    move_thumb(
-                        &super::capture::thumb_path(root, &directory.join(intended)),
-                        &target,
-                    );
+                    move_thumb(&super::capture::thumb_path(root, &directory.join(intended)), &target);
                 }
-                Err(e) => log::warn!(
-                    "recorder: kept {name}, a finished clip that could not be renamed: {e}"
-                ),
+                Err(e) => log::warn!("recorder: kept {name}, a finished clip that could not be renamed: {e}"),
             }
             continue;
         }
@@ -709,11 +621,7 @@ pub(super) fn frames_since(qpc_100ns: u64, origin: u64) -> u64 {
 // Returns how many audio frames to write by now, kept a little behind live and capped ahead.
 pub(super) fn audio_target(elapsed: u64, written: u64, flush: bool, cap: Option<u64>) -> u64 {
     let rate = super::recorder_session::SAMPLE_RATE as u64;
-    let wanted = if flush {
-        elapsed
-    } else {
-        elapsed.saturating_sub(rate / 4)
-    };
+    let wanted = if flush { elapsed } else { elapsed.saturating_sub(rate / 4) };
     let wanted = cap.map_or(wanted, |cap| wanted.min(cap));
     wanted.min(written + rate * AUDIO_LEAD_SECONDS)
 }
@@ -722,11 +630,8 @@ pub(super) fn audio_target(elapsed: u64, written: u64, flush: bool, cap: Option<
 fn letterbox(source: (u32, u32), output: (u32, u32)) -> RECT {
     let (sw, sh) = (source.0.max(1) as u64, source.1.max(1) as u64);
     let (ow, oh) = (output.0 as u64, output.1 as u64);
-    let (mut width, mut height) = if sw * oh > ow * sh {
-        (ow, (ow * sh / sw).min(oh))
-    } else {
-        ((oh * sw / sh).min(ow), oh)
-    };
+    let (mut width, mut height) =
+        if sw * oh > ow * sh { (ow, (ow * sh / sw).min(oh)) } else { ((oh * sw / sh).min(ow), oh) };
     if ow - width <= 2 {
         width = ow;
     }
@@ -735,12 +640,7 @@ fn letterbox(source: (u32, u32), output: (u32, u32)) -> RECT {
     }
     let left = (ow - width) / 2;
     let top = (oh - height) / 2;
-    RECT {
-        left: left as i32,
-        top: top as i32,
-        right: (left + width) as i32,
-        bottom: (top + height) as i32,
-    }
+    RECT { left: left as i32, top: top as i32, right: (left + width) as i32, bottom: (top + height) as i32 }
 }
 
 // Reads the performance counter in 100 nanosecond units, the clock the capture frames use.
@@ -769,11 +669,7 @@ impl Drop for Discard {
     }
 }
 
-type Converter = (
-    ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessor,
-    Vec<ID3D11VideoProcessorOutputView>,
-);
+type Converter = (ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, Vec<ID3D11VideoProcessorOutputView>);
 
 // Returns the part of the captured window that is the game's client area.
 pub(super) fn crop_region(hwnd: i64, source: (u32, u32)) -> Region {
@@ -782,11 +678,7 @@ pub(super) fn crop_region(hwnd: i64, source: (u32, u32)) -> Region {
 }
 
 // Works out the game area to crop and the output size for a wanted height.
-pub(super) fn plan_frame(
-    source: (u32, u32),
-    client: Option<Region>,
-    wanted_height: u32,
-) -> (Region, (u32, u32)) {
+pub(super) fn plan_frame(source: (u32, u32), client: Option<Region>, wanted_height: u32) -> (Region, (u32, u32)) {
     let region = super::capture::visible_region(client, source.0, source.1);
     (region, target_size((region.width, region.height), wanted_height))
 }
@@ -800,9 +692,7 @@ pub(super) unsafe fn build_converter(
     output: (u32, u32),
     nv12: &[ID3D11Texture2D],
 ) -> Result<Converter, String> {
-    let vdev: ID3D11VideoDevice = device
-        .cast()
-        .map_err(|e| format!("this GPU cannot be used for recording: {e}"))?;
+    let vdev: ID3D11VideoDevice = device.cast().map_err(|e| format!("this GPU cannot be used for recording: {e}"))?;
     let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
         InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
         InputWidth: source.0,
@@ -815,22 +705,14 @@ pub(super) unsafe fn build_converter(
     let enumerator = vdev
         .CreateVideoProcessorEnumerator(&content)
         .map_err(|e| format!("could not set up the video converter: {e}"))?;
-    let processor = vdev
-        .CreateVideoProcessor(&enumerator, 0)
-        .map_err(|e| format!("could not set up the video converter: {e}"))?;
+    let processor =
+        vdev.CreateVideoProcessor(&enumerator, 0).map_err(|e| format!("could not set up the video converter: {e}"))?;
 
     video.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
     video.VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     video.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
     let black = D3D11_VIDEO_COLOR {
-        Anonymous: D3D11_VIDEO_COLOR_0 {
-            RGBA: D3D11_VIDEO_COLOR_RGBA {
-                R: 0.0,
-                G: 0.0,
-                B: 0.0,
-                A: 1.0,
-            },
-        },
+        Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } },
     };
     video.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
     let src_rect = RECT {
@@ -897,21 +779,6 @@ fn gop_size(fps: u32) -> u32 {
     fps.max(1) * 2
 }
 
-// Returns the bitrate numbers the overlay uses for its clip size estimate.
-pub(in crate::backend::overlay) fn bitrate_model() -> serde_json::Value {
-    serde_json::json!({
-        "bitsPerPixel": {
-            "efficient": bits_per_pixel("efficient"),
-            "balanced": bits_per_pixel("balanced"),
-            "high": bits_per_pixel("high"),
-        },
-        "modernCodecFactor": MODERN_CODEC_FACTOR,
-        "minBps": MIN_BITRATE,
-        "maxBps": MAX_BITRATE,
-        "audioBps": AUDIO_BYTES_PER_SECOND * 8,
-    })
-}
-
 // Wraps a number in a VARIANT for the encoder's settings.
 fn variant_u32(value: u32) -> VARIANT {
     let mut variant = VARIANT::default();
@@ -928,20 +795,11 @@ pub(super) fn encoding_params(bitrate: u32, fps: u32) -> Option<IMFAttributes> {
     let attrs = create_attributes(4).ok()?;
     unsafe {
         attrs
-            .SetUINT32(
-                &CODECAPI_AVEncCommonRateControlMode,
-                eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
-            )
+            .SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32)
             .ok()?;
-        attrs
-            .SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate)
-            .ok()?;
-        attrs
-            .SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, peak_bitrate(bitrate))
-            .ok()?;
-        attrs
-            .SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_size(fps))
-            .ok()?;
+        attrs.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate).ok()?;
+        attrs.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, peak_bitrate(bitrate)).ok()?;
+        attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_size(fps)).ok()?;
     }
     Some(attrs)
 }
@@ -954,21 +812,10 @@ pub(super) fn configure_encoder(
     fps: u32,
     tuned: bool,
 ) -> &'static str {
-    let preset_mode = if tuned {
-        "peak constrained VBR"
-    } else {
-        "the encoder's default rate control"
-    };
+    let preset_mode = if tuned { "peak constrained VBR" } else { "the encoder's default rate control" };
     unsafe {
         let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
-        if writer
-            .GetServiceForStream(
-                stream,
-                &windows::core::GUID::zeroed(),
-                &ICodecAPI::IID,
-                &mut raw,
-            )
-            .is_err()
+        if writer.GetServiceForStream(stream, &windows::core::GUID::zeroed(), &ICodecAPI::IID, &mut raw).is_err()
             || raw.is_null()
         {
             return preset_mode;
@@ -1005,11 +852,7 @@ pub(super) fn configure_encoder(
         };
 
         set("mean bitrate", &CODECAPI_AVEncCommonMeanBitRate, bitrate);
-        set(
-            "peak bitrate",
-            &CODECAPI_AVEncCommonMaxBitRate,
-            peak_bitrate(bitrate),
-        );
+        set("peak bitrate", &CODECAPI_AVEncCommonMaxBitRate, peak_bitrate(bitrate));
         set("GOP size", &CODECAPI_AVEncMPVGOPSize, gop_size(fps));
         mode
     }
@@ -1017,18 +860,10 @@ pub(super) fn configure_encoder(
 
 // Tags a media type as BT.709 studio range video.
 pub(super) unsafe fn tag_bt709(media: &IMFMediaType) {
-    media
-        .SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)
-        .ok();
-    media
-        .SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
-        .ok();
-    media
-        .SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)
-        .ok();
-    media
-        .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
-        .ok();
+    media.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32).ok();
+    media.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32).ok();
+    media.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32).ok();
+    media.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32).ok();
 }
 
 // Returns the Media Foundation format for a codec name, H.264 when unknown.
@@ -1047,11 +882,7 @@ pub(super) fn pack(high: u32, low: u32) -> u64 {
 
 // Returns the even output size for a wanted height, never larger than the source.
 pub(super) fn target_size(source: (u32, u32), wanted_height: u32) -> (u32, u32) {
-    let height = if wanted_height == 0 || wanted_height >= source.1 {
-        source.1
-    } else {
-        wanted_height
-    };
+    let height = if wanted_height == 0 || wanted_height >= source.1 { source.1 } else { wanted_height };
     let width = (height as u64 * source.0 as u64 / source.1.max(1) as u64) as u32;
     (width & !1, height & !1)
 }
@@ -1297,26 +1128,17 @@ pub(in crate::backend::overlay) fn clip_frame(clip: &Path) -> Result<super::capt
 // Decodes the clip's video and keeps the frame at the thumbnail time, or the last one before the end.
 unsafe fn read_clip_frame(clip: &Path) -> Result<super::capture::Frame, String> {
     let attrs = create_attributes(1)?;
-    attrs
-        .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
-        .map_err(|e| e.to_string())?;
+    attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).map_err(|e| e.to_string())?;
     let reader = create_source_reader(&crate::backend::system::process::wide_path(clip), &attrs)
         .map_err(|e| format!("could not open the clip: {e}"))?;
     let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
-    reader
-        .SetStreamSelection(video, true)
-        .map_err(|e| format!("the clip has no video: {e}"))?;
-    let shown = reader
-        .GetNativeMediaType(video, 0)
-        .and_then(|native| native.GetUINT64(&MF_MT_FRAME_SIZE))
-        .ok();
+    reader.SetStreamSelection(video, true).map_err(|e| format!("the clip has no video: {e}"))?;
+    let shown = reader.GetNativeMediaType(video, 0).and_then(|native| native.GetUINT64(&MF_MT_FRAME_SIZE)).ok();
     let wanted = create_media_type()?;
     wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok();
     wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok();
-    reader
-        .SetCurrentMediaType(video, None, &wanted)
-        .map_err(|e| format!("could not decode the clip: {e}"))?;
+    reader.SetCurrentMediaType(video, None, &wanted).map_err(|e| format!("could not decode the clip: {e}"))?;
 
     let unpack = |packed: u64| ((packed >> 32) as u32, packed as u32);
     let mut kept = None;
@@ -1326,12 +1148,8 @@ unsafe fn read_clip_frame(clip: &Path) -> Result<super::capture::Frame, String> 
             .ReadSample(video, 0, None, Some(&mut flags), Some(&mut stamp), Some(&mut sample))
             .map_err(|e| format!("could not decode the clip: {e}"))?;
         if let Some(sample) = sample {
-            let current = reader
-                .GetCurrentMediaType(video)
-                .map_err(|e| format!("could not decode the clip: {e}"))?;
-            let size = current
-                .GetUINT64(&MF_MT_FRAME_SIZE)
-                .map_err(|e| format!("could not decode the clip: {e}"))?;
+            let current = reader.GetCurrentMediaType(video).map_err(|e| format!("could not decode the clip: {e}"))?;
+            let size = current.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|e| format!("could not decode the clip: {e}"))?;
             let stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok().map(|s| s as i32);
             kept = Some((sample, unpack(size), stride));
             if stamp >= CLIP_FRAME_AT_100NS {
@@ -1354,28 +1172,21 @@ unsafe fn copy_frame(
     (width, height): (u32, u32),
     stride: Option<i32>,
 ) -> Result<super::capture::Frame, String> {
-    let buffer = sample
-        .ConvertToContiguousBuffer()
-        .map_err(|e| format!("could not read the frame: {e}"))?;
+    let buffer = sample.ConvertToContiguousBuffer().map_err(|e| format!("could not read the frame: {e}"))?;
     let bgra = if let Ok(two_d) = buffer.cast::<IMF2DBuffer2>() {
         let (mut top, mut pitch) = (std::ptr::null_mut(), 0i32);
         let (mut start, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
         two_d
             .Lock2DSize(MF2DBuffer_LockFlags_Read, &mut top, &mut pitch, &mut start, &mut len)
             .map_err(|e| format!("could not read the frame: {e}"))?;
-        let rows = (top as usize)
-            .checked_sub(start as usize)
-            .filter(|_| !start.is_null())
-            .and_then(|first| {
-                frame_rows(std::slice::from_raw_parts(start, len as usize), first, pitch as isize, width, height)
-            });
+        let rows = (top as usize).checked_sub(start as usize).filter(|_| !start.is_null()).and_then(|first| {
+            frame_rows(std::slice::from_raw_parts(start, len as usize), first, pitch as isize, width, height)
+        });
         let _ = two_d.Unlock2D();
         rows
     } else {
         let (mut data, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
-        buffer
-            .Lock(&mut data, None, Some(&mut len))
-            .map_err(|e| format!("could not read the frame: {e}"))?;
+        buffer.Lock(&mut data, None, Some(&mut len)).map_err(|e| format!("could not read the frame: {e}"))?;
         let pitch = stride.map_or_else(|| isize::try_from(u64::from(size.0) * 4).ok(), |s| Some(s as isize));
         let first = pitch.and_then(|pitch| match pitch < 0 {
             true => (size.1 as usize).saturating_sub(1).checked_mul(pitch.unsigned_abs()),
@@ -1419,32 +1230,21 @@ pub(super) fn frame_rows(bytes: &[u8], first_row: usize, pitch: isize, width: u3
 
 type StartupFn = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type ShutdownFn = unsafe extern "system" fn() -> HRESULT;
-type CreateAttributesFn =
-    unsafe extern "system" fn(*mut *mut core::ffi::c_void, u32) -> HRESULT;
+type CreateAttributesFn = unsafe extern "system" fn(*mut *mut core::ffi::c_void, u32) -> HRESULT;
 type CreateMediaTypeFn = unsafe extern "system" fn(*mut *mut core::ffi::c_void) -> HRESULT;
 type CreateSampleFn = unsafe extern "system" fn(*mut *mut core::ffi::c_void) -> HRESULT;
-type CreateMemoryBufferFn =
-    unsafe extern "system" fn(u32, *mut *mut core::ffi::c_void) -> HRESULT;
-type CreateDxgiManagerFn =
-    unsafe extern "system" fn(*mut u32, *mut *mut core::ffi::c_void) -> HRESULT;
-type CreateDxgiSurfaceBufferFn = unsafe extern "system" fn(
-    *const GUID,
-    *mut core::ffi::c_void,
-    u32,
-    i32,
-    *mut *mut core::ffi::c_void,
-) -> HRESULT;
+type CreateMemoryBufferFn = unsafe extern "system" fn(u32, *mut *mut core::ffi::c_void) -> HRESULT;
+type CreateDxgiManagerFn = unsafe extern "system" fn(*mut u32, *mut *mut core::ffi::c_void) -> HRESULT;
+type CreateDxgiSurfaceBufferFn =
+    unsafe extern "system" fn(*const GUID, *mut core::ffi::c_void, u32, i32, *mut *mut core::ffi::c_void) -> HRESULT;
 type CreateSinkWriterFn = unsafe extern "system" fn(
     PCWSTR,
     *mut core::ffi::c_void,
     *mut core::ffi::c_void,
     *mut *mut core::ffi::c_void,
 ) -> HRESULT;
-type CreateSourceReaderFn = unsafe extern "system" fn(
-    PCWSTR,
-    *mut core::ffi::c_void,
-    *mut *mut core::ffi::c_void,
-) -> HRESULT;
+type CreateSourceReaderFn =
+    unsafe extern "system" fn(PCWSTR, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT;
 type CreateByteStreamFn = unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT;
 type CreateStreamReaderFn =
     unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT;
@@ -1486,22 +1286,10 @@ fn api() -> Option<&'static Api> {
             create_media_type: sym!(plat, b"MFCreateMediaType\0", CreateMediaTypeFn),
             create_sample: sym!(plat, b"MFCreateSample\0", CreateSampleFn),
             create_memory_buffer: sym!(plat, b"MFCreateMemoryBuffer\0", CreateMemoryBufferFn),
-            create_dxgi_manager: sym!(
-                plat,
-                b"MFCreateDXGIDeviceManager\0",
-                CreateDxgiManagerFn
-            ),
-            create_dxgi_surface_buffer: sym!(
-                plat,
-                b"MFCreateDXGISurfaceBuffer\0",
-                CreateDxgiSurfaceBufferFn
-            ),
+            create_dxgi_manager: sym!(plat, b"MFCreateDXGIDeviceManager\0", CreateDxgiManagerFn),
+            create_dxgi_surface_buffer: sym!(plat, b"MFCreateDXGISurfaceBuffer\0", CreateDxgiSurfaceBufferFn),
             create_sink_writer: sym!(rw, b"MFCreateSinkWriterFromURL\0", CreateSinkWriterFn),
-            create_source_reader: sym!(
-                rw,
-                b"MFCreateSourceReaderFromURL\0",
-                CreateSourceReaderFn
-            ),
+            create_source_reader: sym!(rw, b"MFCreateSourceReaderFromURL\0", CreateSourceReaderFn),
             create_byte_stream: sym!(plat, b"MFCreateMFByteStreamOnStream\0", CreateByteStreamFn),
             create_stream_reader: sym!(rw, b"MFCreateSourceReaderFromByteStream\0", CreateStreamReaderFn),
         })
@@ -1512,9 +1300,7 @@ fn api() -> Option<&'static Api> {
 // Loads a system library by name, or nothing when it is absent.
 unsafe fn load(name: &str) -> Option<WHMODULE> {
     let wide = peebify_helpers::common::wide(name);
-    LoadLibraryW(PCWSTR(wide.as_ptr()))
-        .ok()
-        .filter(|m| !m.is_invalid())
+    LoadLibraryW(PCWSTR(wide.as_ptr())).ok().filter(|m| !m.is_invalid())
 }
 
 // Looks up a function in a loaded library, or nothing when it is absent.
@@ -1529,8 +1315,7 @@ pub fn ready() -> bool {
 
 // Returns the message shown when Media Foundation is missing.
 fn missing() -> String {
-    "Recording is not available on this machine because Windows Media Foundation is missing."
-        .to_string()
+    "Recording is not available on this machine because Windows Media Foundation is missing.".to_string()
 }
 
 // Starts Media Foundation, failing with a clear message when it is missing.
@@ -1538,9 +1323,7 @@ pub unsafe fn start_up() -> Result<(), String> {
     const MF_VERSION: u32 = 0x0002_0070;
     const MFSTARTUP_NOSOCKET: u32 = 1;
     let api = api().ok_or_else(missing)?;
-    (api.startup)(MF_VERSION, MFSTARTUP_NOSOCKET)
-        .ok()
-        .map_err(|e| format!("{e}"))
+    (api.startup)(MF_VERSION, MFSTARTUP_NOSOCKET).ok().map_err(|e| format!("{e}"))
 }
 
 // Shuts Media Foundation down, doing nothing when it was never loaded.
@@ -1564,9 +1347,7 @@ unsafe fn out<T: windows::core::Interface>(
 }
 
 // Creates an attribute store with room for the given count.
-pub fn create_attributes(
-    count: u32,
-) -> Result<windows::Win32::Media::MediaFoundation::IMFAttributes, String> {
+pub fn create_attributes(count: u32) -> Result<windows::Win32::Media::MediaFoundation::IMFAttributes, String> {
     unsafe { out(|api, p| (api.create_attributes)(p, count)) }
 }
 
@@ -1586,10 +1367,7 @@ pub fn create_memory_buffer(len: u32) -> Result<IMFMediaBuffer, String> {
 }
 
 // Creates the device manager that shares the GPU with the encoder.
-pub fn create_dxgi_device_manager(
-    token: &mut u32,
-    manager: &mut Option<IMFDXGIDeviceManager>,
-) -> Result<(), String> {
+pub fn create_dxgi_device_manager(token: &mut u32, manager: &mut Option<IMFDXGIDeviceManager>) -> Result<(), String> {
     *manager = Some(unsafe { out(|api, p| (api.create_dxgi_manager)(token, p))? });
     Ok(())
 }
@@ -1610,11 +1388,7 @@ pub fn create_sink_writer(
     attrs: &windows::Win32::Media::MediaFoundation::IMFAttributes,
 ) -> Result<IMFSinkWriter, String> {
     let attrs_raw = attrs.as_raw();
-    unsafe {
-        out(|api, p| {
-            (api.create_sink_writer)(PCWSTR(path.as_ptr()), std::ptr::null_mut(), attrs_raw, p)
-        })
-    }
+    unsafe { out(|api, p| (api.create_sink_writer)(PCWSTR(path.as_ptr()), std::ptr::null_mut(), attrs_raw, p)) }
 }
 
 // Creates a source reader that reads the given file.
@@ -1686,27 +1460,22 @@ mod tests {
         assert_eq!(frame_rows(&bytes, 0, 16, 3, 0), None);
         let over = CLIP_FRAME_MAX_PIXELS as usize + 1;
         let tall = vec![0u8; over * 4];
-        assert_eq!(frame_rows(&tall, 0, 4, 1, over as u32), None, "a buffer that fits is still refused past the pixel cap");
+        assert_eq!(
+            frame_rows(&tall, 0, 4, 1, over as u32),
+            None,
+            "a buffer that fits is still refused past the pixel cap"
+        );
     }
 
     #[test]
-    fn bitrate_model_matches_target_bitrate() {
-        let model = bitrate_model();
-        let bpp = model["bitsPerPixel"]["balanced"].as_f64().unwrap();
-        let factor = model["modernCodecFactor"].as_f64().unwrap();
+    fn target_bitrate_follows_quality_and_codec_within_its_limits() {
+        let bpp = bits_per_pixel("balanced");
         let expected = (2560.0 * 1440.0 * 60.0 * bpp) as u32;
         assert_eq!(target_bitrate(2560, 1440, 60, "h264", "balanced"), expected);
-        let modern = (2560.0 * 1440.0 * 60.0 * bpp * factor) as u32;
+        let modern = (2560.0 * 1440.0 * 60.0 * bpp * MODERN_CODEC_FACTOR) as u32;
         assert_eq!(target_bitrate(2560, 1440, 60, "hevc", "balanced"), modern);
-        assert_eq!(
-            target_bitrate(640, 360, 30, "h264", "efficient") as u64,
-            model["minBps"].as_u64().unwrap()
-        );
-        assert_eq!(
-            target_bitrate(7680, 4320, 120, "h264", "high") as u64,
-            model["maxBps"].as_u64().unwrap()
-        );
-        assert_eq!(model["audioBps"].as_u64(), Some(128_000));
+        assert_eq!(target_bitrate(640, 360, 30, "h264", "efficient") as u64, MIN_BITRATE);
+        assert_eq!(target_bitrate(7680, 4320, 120, "h264", "high") as u64, MAX_BITRATE);
     }
 
     #[test]
@@ -1720,12 +1489,7 @@ mod tests {
 
     #[test]
     fn clips_crop_to_the_game_area_before_scaling() {
-        let region = |x, y, width, height| Region {
-            x,
-            y,
-            width,
-            height,
-        };
+        let region = |x, y, width, height| Region { x, y, width, height };
         let windowed = Some(region(8, 31, 1280, 720));
         assert_eq!(plan_frame((1296, 759), windowed, 480), (region(8, 31, 1280, 720), (852, 480)));
         let borderless = Some(region(0, 0, 2560, 1440));
@@ -1821,8 +1585,7 @@ mod tests {
         std::fs::create_dir_all(root.join(super::super::capture::THUMB_DIR)).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
 
-        let finished: Vec<u8> = [mp4_box(b"ftyp", 16), mp4_box(b"mdat", 64), mp4_box(b"moov", 32)]
-            .concat();
+        let finished: Vec<u8> = [mp4_box(b"ftyp", 16), mp4_box(b"mdat", 64), mp4_box(b"moov", 32)].concat();
         let mut unfinished = mp4_box(b"ftyp", 16);
         unfinished.extend_from_slice(&[0, 0, 0, 0]);
         unfinished.extend_from_slice(b"mdat");
@@ -1844,18 +1607,12 @@ mod tests {
         assert!(!has_moov(&broken));
 
         sweep_partials(&dir, &root);
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
+        let mut names: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         names.sort();
         let thumb_kept = thumb.is_file();
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(
-            names,
-            ["wuwa 2026-09-24 12-00-00.mp4", "wuwa 2026-09-24 13-00-00.mp4"]
-        );
+        assert_eq!(names, ["wuwa 2026-09-24 12-00-00.mp4", "wuwa 2026-09-24 13-00-00.mp4"]);
         assert!(thumb_kept);
     }
 }

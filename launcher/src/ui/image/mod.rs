@@ -6,7 +6,7 @@ pub(crate) mod animated;
 pub(crate) mod film;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
@@ -14,10 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows::UI::Composition::{
-    CompositionDrawingSurface, CompositionMaskBrush, CompositionObject, CompositionStretch, CompositionSurfaceBrush,
-    Compositor, ContainerVisual, ICompositionSurface, SpriteVisual, Visual,
-};
+use windows::core::{Interface, Result, HRESULT, HSTRING};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
@@ -28,7 +25,10 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
-use windows::core::{Interface, Result, HRESULT, HSTRING};
+use windows::UI::Composition::{
+    CompositionDrawingSurface, CompositionMaskBrush, CompositionObject, CompositionStretch, CompositionSurfaceBrush,
+    Compositor, ContainerVisual, ICompositionSurface, SpriteVisual, Visual,
+};
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
 use crate::compose::Compose;
@@ -313,7 +313,7 @@ impl Entry {
 
 // ------------ Per Thread And Per Scene ------------
 // The UI thread keeps the decode workers, the cache, decodes waiting for devices and per-scene node state.
-// Busy means a decode a node waits for still runs; warming means an idle warm decode still does.
+// Busy means a decode a node waits for still runs.
 
 #[derive(Default)]
 struct Seen {
@@ -337,7 +337,6 @@ struct Images {
     slots: u64,
     nudged: bool,
     waited: bool,
-    held: bool,
     loosened: bool,
     parked: Vec<Job>,
 }
@@ -513,13 +512,6 @@ pub fn busy() -> bool {
         !images.waiting.is_empty() || images.entries.values().any(shown)
     };
     with(waiting).unwrap_or(false)
-}
-
-// Tells whether a warm decode started ahead of any node is still running.
-pub fn warming() -> bool {
-    let warm =
-        |images: &mut Images| images.entries.values().any(|entry| matches!(entry.held, Held::Waiting) && entry.idle);
-    with(warm).unwrap_or(false)
 }
 
 // Returns the natural size an image node last reported, or none before its decode.
@@ -699,13 +691,6 @@ pub(crate) fn wait_for_quiet(ui: &mut Ui) {
 
 // ------------ The Upload Step ------------
 // Run by the flush before each window paints: finished decodes become surfaces and the cache is kept in budget.
-// A debug snapshot can hold decodes back, so its picture shows only what had arrived by its frame.
-
-// Holds finished decodes back or lets them through, for a debug build's snapshot.
-#[cfg(debug_assertions)]
-pub fn hold_arrivals(held: bool) {
-    with(|images| images.held = held);
-}
 
 // Returns the number of the current graphics devices, or none when there are none.
 fn generation(ui: &mut Ui) -> Option<u32> {
@@ -741,9 +726,7 @@ pub(crate) fn upload(ui: &mut Ui, scene: &mut Scene) {
         images.nudged = false;
         let pool = images.pool.get_or_insert_with(|| Pool::new(waker(poster)));
         let mut done: Vec<(Done, u8)> = std::mem::take(&mut images.waiting);
-        if !images.held {
-            done.extend(pool.take().into_iter().map(|done| (done, 0)));
-        }
+        done.extend(pool.take().into_iter().map(|done| (done, 0)));
         done.retain(|(done, _)| images.entries.contains_key(&done.key));
         let purged = images.generation != generation && images.purge(generation);
         images.generation = generation;
@@ -885,7 +868,7 @@ fn put(context: &ID2D1DeviceContext, pixels: &Pixels, offset: POINT) -> Result<(
 }
 
 // Drops queued decodes for sizes no node shows any more and no node holds.
-fn drop_unwanted(images: &mut Images, gone: &[Key]) {
+fn drop_unwanted(images: &mut Images, gone: &HashSet<Key>) {
     let Images { pool: Some(pool), entries, .. } = images else {
         return;
     };
@@ -905,7 +888,7 @@ fn look_over(scene: &mut Scene) {
         let tick = images.stamp();
         let Images { entries, scenes, batch, .. } = images;
         let seen = scenes.entry(serial).or_default();
-        let (mut natural, mut told, mut raised, mut wanted) = (HashMap::new(), HashMap::new(), Vec::new(), Vec::new());
+        let (mut raised, mut wanted) = (Vec::new(), Vec::with_capacity(seen.wanted.len()));
         let redress = seen.rested != rested;
         for (index, slot) in scene.slots.iter_mut().enumerate() {
             let Some(node) = slot.node.as_mut() else {
@@ -915,12 +898,10 @@ fn look_over(scene: &mut Scene) {
                 continue;
             };
             let id = NodeId { index: index as u32, generation: slot.generation };
-            let (before, size) = (seen.told.remove(&id), seen.natural.remove(&id));
             let key = Key::of(look, node.size, scale);
             let entry = key.as_ref().and_then(|key| entries.get(key));
-            wanted.extend(key);
-            if let Some(size) = entry.and_then(|entry| entry.natural).or(size) {
-                natural.insert(id, size);
+            if let Some(size) = entry.and_then(|entry| entry.natural) {
+                seen.natural.insert(id, size);
             }
             let outcome = entry.and_then(|entry| match entry.held {
                 Held::Ready(_) => Some(true),
@@ -930,22 +911,25 @@ fn look_over(scene: &mut Scene) {
             if redress || entry.is_some_and(|entry| entry.batch > seen.batch) {
                 node.dressed = false;
             }
-            let now = outcome.map(|ok| (Origin::of(&look.source), ok));
-            match (now, before) {
-                (Some(now), before) if before.as_ref() != Some(&now) => {
-                    raised.push(Event::Image { node: id, ok: now.1 });
-                    told.insert(id, now);
+            if let (Some(ok), Some(key)) = (outcome, &key) {
+                if seen.told.get(&id).is_none_or(|(origin, told)| (origin, *told) != (&key.origin, ok)) {
+                    raised.push(Event::Image { node: id, ok });
+                    seen.told.insert(id, (key.origin.clone(), ok));
                 }
-                (_, Some(before)) => {
-                    told.insert(id, before);
-                }
-                _ => {}
             }
+            wanted.extend(key);
         }
-        (seen.natural, seen.told, seen.batch, seen.at, seen.rested) = (natural, told, *batch, tick, rested);
+        let shown = |id: &NodeId| scene.node(*id).is_some_and(|node| matches!(node.content, Content::Image(_)));
+        seen.natural.retain(|id, _| shown(id));
+        seen.told.retain(|id, _| shown(id));
+        (seen.batch, seen.at, seen.rested) = (*batch, tick, rested);
         let before = std::mem::replace(&mut seen.wanted, wanted);
-        let unwanted = |key: &Key| scenes.values().all(|seen| !seen.wanted.contains(key));
-        let gone: Vec<Key> = before.into_iter().filter(unwanted).collect();
+        let gone: HashSet<Key> = if before == seen.wanted {
+            HashSet::new()
+        } else {
+            let kept: HashSet<&Key> = scenes.values().flat_map(|seen| &seen.wanted).collect();
+            before.into_iter().filter(|key| !kept.contains(key)).collect()
+        };
         while scenes.len() > SCENES {
             let Some(oldest) = scenes.iter().min_by_key(|(_, seen)| seen.at).map(|(serial, _)| *serial) else {
                 break;
@@ -1392,7 +1376,7 @@ pub(crate) fn restyle(c: &mut Compose, id: NodeId, scale: f32) {
     }
 }
 
-// Animates nothing and returns false, since a video node has no animated properties.
+// Animates nothing and returns false, since an image node has no animated properties.
 pub(crate) fn animate(_c: &mut Compose, _id: NodeId, _property: Property, _value: f32, _motion: &Motion) -> bool {
     false
 }

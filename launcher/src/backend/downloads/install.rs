@@ -5,10 +5,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use peebify_transfer::control::Control;
 use peebify_transfer::part::{discard_part, with_suffix};
@@ -26,15 +26,17 @@ use crate::backend::downloads::manifest::{
 };
 use crate::backend::downloads::members;
 use crate::backend::downloads::queue::{Phase, Update};
-use crate::backend::downloads::repair::{self, behind_link, never_moved, remove_base, spelled_as, Cleaned, Pick};
+use crate::backend::downloads::repair::{
+    self, behind_link, never_moved, remove_base, spelled_as, Cleaned, CleanupMode,
+};
 use crate::backend::downloads::validator::{
     self, clear_install_marker, on_disk_stamp, prepare_install_dir, remove_part_files, undersized_files, Checked,
     Hashed, Record, RecordEntry, Triage, PATCH_SUFFIX, PENDING_SUFFIX, STAGED_SUFFIX,
 };
-use crate::backend::library::game_profiles;
+use crate::backend::library::game_profiles::{self, GameProfile};
 use crate::backend::system::fs_util::{
     checksum_file, checksum_matches, finalize_replace, is_version_newer, manifest_key, remove_empty_parents, safe_join,
-    CANCELLED_MSG,
+    FailureKind, TransferError,
 };
 use crate::backend::system::host::{self, App};
 use crate::backend::system::http;
@@ -43,11 +45,22 @@ use crate::backend::{err_response, ok_with};
 const MAX_PACKAGE_REFETCH_ROUNDS: u32 = 3;
 const MAX_LINK_REFRESHES: u32 = 3;
 
+// Sorts the files by what the record read before the job vouches for, off the async thread.
+async fn triaged(
+    publisher: &Arc<dyn Publisher>,
+    before: &Before,
+    dir: &Path,
+    files: Vec<Entry>,
+) -> Result<Triage, String> {
+    let (path, triaging, record) = (dir.to_path_buf(), Arc::clone(publisher), Arc::clone(&before.record));
+    host::spawn_blocking(move || triaging.triage(&record, &path, &files))
+        .await
+        .map_err(|e| format!("install record task panicked: {e}"))
+}
+
 // Tells whether a download failed because the server refused its link, as it does once a signed link runs out.
-fn link_refused(error: &str) -> bool {
-    [401u16, 403, 410].iter().any(|status| {
-        error.contains(&format!("HTTP {status} for ")) || error.contains(&format!("HTTP Error: {status} for "))
-    })
+fn link_refused(error: &TransferError) -> bool {
+    matches!(error.status, Some(401 | 403 | 410))
 }
 
 // Points each file at the fresh manifest's link for the same file, keeping the old link for any it no longer lists.
@@ -102,6 +115,7 @@ pub struct GameDownloadManager {
     core: Arc<JobCore>,
     extracting: AtomicBool,
     pub(crate) mirrors: Arc<MirrorSet>,
+    pub(crate) mirror_ranking: super::mirrors::Ranking,
     on_complete: Mutex<Option<CompletionHook>>,
     verified: Arc<Mutex<HashSet<String>>>,
     install_writes: InstallWrites,
@@ -151,7 +165,8 @@ impl InstallWrites {
 // Returns the disk space writing the files needs, counting old copies held while replacements download.
 pub(super) fn write_bytes(dir: &Path, files: &[Entry], waiting: u64) -> u64 {
     let (placed, rest): (Vec<&Entry>, Vec<&Entry>) = files.iter().partition(|f| f.in_place());
-    let (members, replaced): (Vec<&Entry>, Vec<&Entry>) = rest.into_iter().partition(|f| matches!(f.source, Source::Member { .. }));
+    let (members, replaced): (Vec<&Entry>, Vec<&Entry>) =
+        rest.into_iter().partition(|f| matches!(f.source, Source::Member { .. }));
     let on_disk = |list: &[&Entry]| {
         let listed: Vec<(String, u64)> = list.iter().map(|f| (f.path.to_string(), f.size)).collect();
         sizes_on_disk(dir, &listed)
@@ -172,11 +187,12 @@ impl Drop for ExtractingGuard<'_> {
 
 impl GameDownloadManager {
     // Creates the install manager for the game profile with an empty mirror set.
-    pub fn new(app: App, profile: &'static Value) -> Arc<Self> {
+    pub fn new(app: App, profile: &'static GameProfile) -> Arc<Self> {
         Arc::new(Self {
             core: JobCore::new(app, JobKind::Install, profile),
             extracting: AtomicBool::new(false),
             mirrors: Arc::new(MirrorSet::default()),
+            mirror_ranking: Default::default(),
             on_complete: Mutex::new(None),
             verified: Arc::new(Mutex::new(HashSet::new())),
             install_writes: InstallWrites::default(),
@@ -210,18 +226,9 @@ impl GameDownloadManager {
         if self.is_running() && self.gate.resume() {
             self.set_paused_power(false);
             self.tracker.reset_speed_baseline();
-            self.send_progress(
-                Update::new(Phase::Downloading).resumed(),
-                &self.transfer_status(),
-                json!({}),
-            );
+            self.send_progress(Update::new(Phase::Downloading).resumed(), &self.transfer_status(), json!({}));
             log::info!("Download resumed ({}).", self.profile_id());
         }
-    }
-
-    // Cancels the download.
-    pub fn cancel_download(&self) {
-        self.cancel();
     }
 
     // Lets a running download carry on while the game is played.
@@ -247,13 +254,10 @@ impl GameDownloadManager {
         log::info!(
             "Download for {} starting: mode {}, installed version {}, install path {}",
             self.profile_id(),
-            game_profiles::install_mode(self.profile()).unwrap_or("default"),
-            crate::backend::library::launch::local_game_version_for(
-                self.profile(),
-                &install_path.to_string_lossy()
-            )
-            .as_deref()
-            .unwrap_or("none"),
+            game_profiles::InstallMode::of(self.profile()).name().unwrap_or("default"),
+            crate::backend::library::launch::local_game_version_for(self.profile(), &install_path.to_string_lossy())
+                .as_deref()
+                .unwrap_or("none"),
             install_path.display()
         );
         let result = if self.is_cancelled() {
@@ -288,7 +292,8 @@ impl GameDownloadManager {
         self.core.stage_round(None);
         self.send_progress(Phase::Scanning, status::FETCHING_CONFIG, json!({}));
         let before = repair::installed_before(&publisher, dir).await;
-        let cx = Cx { app: &self.app, profile, dir, purpose: JobKind::Install, job: self.transfer_job(dir) };
+        let record = Some(Arc::clone(&before.record));
+        let cx = Cx { app: &self.app, profile, dir, purpose: JobKind::Install, job: self.transfer_job(dir), record };
         let mut manifest = self.cancellable(publisher.manifest(&cx)).await?;
         self.set_patch(&manifest.version);
         self.install_mirrors(manifest.mirrors.clone());
@@ -306,10 +311,7 @@ impl GameDownloadManager {
 
         self.verified.lock().clear();
         let files: Vec<Entry> = manifest.files().cloned().collect();
-        let (path, listed, triaging) = (dir.to_path_buf(), files.clone(), Arc::clone(&publisher));
-        let triage = host::spawn_blocking(move || triaging.triage(&path, &listed))
-            .await
-            .map_err(|e| format!("install record task panicked: {e}"))?;
+        let triage = triaged(&publisher, &before, dir, files.clone()).await?;
         let extras = up_front(dir, &manifest, &before.record, &triage).await;
         let (fetch, hashed) = plan(self, &self.profile_id(), triage, &files, extras, &manifest.version, dir).await?;
         let mut sealed = Sealed::nothing_written();
@@ -382,7 +384,8 @@ impl GameDownloadManager {
         let (write_bytes, multiplier) = if manifest.containers.is_empty() {
             (self.update_write_bytes(dir, &whole, stage.files()).await?, 1.0)
         } else {
-            let unpacked = manifest.listed.iter().map(|f| f.size).sum::<u64>() + manifest.containers.iter().map(|c| c.room).sum::<u64>();
+            let unpacked = manifest.listed.iter().map(|f| f.size).sum::<u64>()
+                + manifest.containers.iter().map(|c| c.room).sum::<u64>();
             archive_space(download, unpacked)
         };
         let write_bytes = write_bytes.saturating_add(patch_room(dir, patches).await);
@@ -404,26 +407,24 @@ impl GameDownloadManager {
             write_bytes(&dir, &files, peebify_transfer::ledger::CHECKPOINT_BYTES)
         })
         .await
-            .map_err(|e| format!("disk space task panicked: {e}"))
+        .map_err(|e| format!("disk space task panicked: {e}"))
     }
 
-    // Downloads the files into the install folder and fails if the user cancelled.
+    // Downloads the files with mirror watching and fails if the user cancelled.
     pub(super) async fn execute_download(
         self: &Arc<Self>,
         files: Vec<Entry>,
         install_path: &Path,
-    ) -> Result<Sealed, String> {
-        log::info!(
-            "Starting download of {} files for {}...",
-            files.len(),
-            self.profile_id()
-        );
+    ) -> Result<Sealed, TransferError> {
+        log::info!("Starting download of {} files for {}...", files.len(), self.profile_id());
         self.tracker.set_phase("downloading");
         self.report_transfer();
 
-        let sealed = self.transfer_files(files, install_path).await?;
+        let watch = super::mirrors::before_download(self, &files).await;
+        let transfer = self.transfer_files(files, install_path);
+        let sealed = super::mirrors::watch_while(self, watch, transfer).await?;
         if self.is_cancelled() {
-            return Err("Download was cancelled by the user.".to_string());
+            return Err(TransferError::cancelled("Download was cancelled by the user."));
         }
         Ok(sealed)
     }
@@ -436,7 +437,7 @@ impl GameDownloadManager {
         expiring: bool,
         mut files: Vec<Entry>,
         dir: &Path,
-    ) -> Result<Sealed, String> {
+    ) -> Result<Sealed, TransferError> {
         let mut refreshed = 0;
         loop {
             match self.execute_download(files.clone(), dir).await {
@@ -452,9 +453,13 @@ impl GameDownloadManager {
     }
 
     // Fetches the files through the transfer core while progress is published on a timer.
-    async fn transfer_files(self: &Arc<Self>, files: Vec<Entry>, install_path: &Path) -> Result<Sealed, String> {
+    async fn transfer_files(
+        self: &Arc<Self>,
+        files: Vec<Entry>,
+        install_path: &Path,
+    ) -> Result<Sealed, TransferError> {
         let _publisher = self.core.publish_while_transferring();
-        let hooks = Arc::new(FileProgress::transfer(&self.core).on(&self.mirrors));
+        let hooks = Arc::new(FileProgress::transfer(&self.core));
         manifest::fetch_entries(install_path, &files, self.transfer_job(install_path), hooks, self.before_write()).await
     }
 
@@ -471,10 +476,7 @@ impl GameDownloadManager {
         patched: Patching,
     ) -> Result<Value, String> {
         let dir = cx.dir;
-        log::info!(
-            "Game download completed successfully ({}).",
-            self.profile_id()
-        );
+        log::info!("Game download completed successfully ({}).", self.profile_id());
         let parts: Vec<Entry> = manifest.containers.iter().flat_map(|c| c.parts.iter().cloned()).collect();
         let (packages, sealed) = match manifest.containers.iter().find(|c| c.unpack.is_some()) {
             Some(container) => {
@@ -492,17 +494,13 @@ impl GameDownloadManager {
             if !unpacked {
                 return Err("Download aborted by user.".to_string());
             }
-            log::info!(
-                "Cancel arrived after the packages were unpacked, so the install is finished instead."
-            );
+            log::info!("Cancel arrived after the packages were unpacked, so the install is finished instead.");
         }
 
         self.report_finalizing(30.0);
         let path = dir.to_path_buf();
         let dests: Vec<String> = files.iter().filter(|f| !f.in_place()).map(|f| f.path.to_string()).collect();
-        if let Err(e) =
-            host::spawn_blocking(move || remove_part_files(&path, &dests)).await
-        {
+        if let Err(e) = host::spawn_blocking(move || remove_part_files(&path, &dests)).await {
             log::warn!("Leftover .part cleanup did not finish: {e}");
         }
         if !unpacked && self.is_cancelled() {
@@ -512,7 +510,8 @@ impl GameDownloadManager {
         self.report_finalizing(50.0);
         let unremoved = patched.unremoved;
         let mut cleaned =
-            repair::finalize_cleanup(&self.core, publisher, cx, &manifest, before, unremoved, false, Pick::All).await;
+            repair::finalize_cleanup(&self.core, publisher, cx, &manifest, before, unremoved, CleanupMode::Install)
+                .await;
         cleaned.freed(patched.freed_bytes, patched.freed_files);
         let recorded = !manifest.entries.is_empty() || !manifest.listed.is_empty();
         if !recorded && !manifest.containers.is_empty() {
@@ -522,24 +521,17 @@ impl GameDownloadManager {
         self.report_finalizing(65.0);
         let packages_done = publisher.after_seal(&self.core, dir, &manifest, &sealed).await?;
         self.report_finalizing(85.0);
-        log::info!(
-            "Game config for {} updated to version {}",
-            self.profile_id(),
-            manifest.version
-        );
+        log::info!("Game config for {} updated to version {}", self.profile_id(), manifest.version);
         if packages_done {
             remove_downloaded_packages(&packages);
         } else if unpacked {
-            log::warn!(
-                "Kept the {} downloaded package(s) so the next update can unpack them again.",
-                packages.len()
-            );
+            log::warn!("Kept the {} downloaded package(s) so the next update can unpack them again.", packages.len());
         }
         if recorded {
             validator::record_install(dir, &manifest, Some(cleaned.tidied())).await;
         }
-        if publisher.keeps_local_index() {
-            validator::write_local_index(dir, &indexed(&manifest, files));
+        if let Some(kept) = manifest::kept_index(publisher) {
+            validator::write_local_index(dir, kept, &indexed(&manifest, files));
         }
         engine::settle(dir, &manifest.version).await;
         self.report_finalizing(95.0);
@@ -571,9 +563,10 @@ impl GameDownloadManager {
     // ------------ Install Helpers ------------
     // The mirrors of this download, the transfer core's view of it, and the record that an update is writing into the game.
 
-    // Sets the mirrors for this download to the publisher's servers, in the order given.
+    // Sets the mirrors for this download to the publisher's servers and then the extras its profile lists.
     pub(super) fn install_mirrors(&self, publisher: Vec<String>) {
-        self.mirrors.reset(publisher, None);
+        self.mirror_ranking.reset();
+        self.mirrors.reset(super::mirrors::extend(&self.profile_id(), &publisher), None);
     }
 
     // Returns the transfer hooks for the folder, routed through the mirrors and noting verified files.
@@ -631,7 +624,13 @@ pub(super) trait Steps: Send + Sync {
     // Reports that the job moved on to the Finalizing stage.
     fn finalizing(&self);
     // Hashes the files and returns those that fail along with what was hashed.
-    fn check<'a>(&'a self, dir: &'a Path, files: Vec<Entry>, status: &'a str, after_fetch: bool) -> BoxFuture<'a, Result<Checked, String>>;
+    fn check<'a>(
+        &'a self,
+        dir: &'a Path,
+        files: Vec<Entry>,
+        status: &'a str,
+        after_fetch: bool,
+    ) -> BoxFuture<'a, Result<Checked, String>>;
     // Downloads the files into the folder and returns what was written.
     fn fetch<'a>(&'a self, files: Vec<Entry>, dir: &'a Path) -> BoxFuture<'a, Result<Sealed, String>>;
 }
@@ -687,8 +686,7 @@ impl Steps for Arc<GameDownloadManager> {
         self.tracker.reset();
         self.verify_round(true);
         self.tracker.set_totals(files.iter().map(Entry::fetch_size).sum::<u64>() as f64, files.len());
-        self.tracker
-            .set_file_sizes(files.iter().map(|f| (f.path.to_string(), f.fetch_size() as f64)).collect());
+        self.tracker.set_file_sizes(files.iter().map(|f| (f.path.to_string(), f.fetch_size() as f64)).collect());
         if let Some(status) = status {
             self.send_progress(Phase::Downloading, status, json!({}));
         }
@@ -700,19 +698,26 @@ impl Steps for Arc<GameDownloadManager> {
     }
 
     // Hashes the files on the job's progress, as the read-back after a fetch when asked.
-    fn check<'a>(&'a self, dir: &'a Path, files: Vec<Entry>, status: &'a str, after_fetch: bool) -> BoxFuture<'a, Result<Checked, String>> {
+    fn check<'a>(
+        &'a self,
+        dir: &'a Path,
+        files: Vec<Entry>,
+        status: &'a str,
+        after_fetch: bool,
+    ) -> BoxFuture<'a, Result<Checked, String>> {
         Box::pin(async move {
             if after_fetch {
                 self.verify_round(false);
             }
-            let (flagged, hashed) = validator::check_hashing(&self.core, dir, files, false, status, after_fetch).await?;
+            let (flagged, hashed) =
+                validator::check_hashing::<true>(&self.core, dir, files, false, status, after_fetch).await?;
             Ok(Checked { invalid: flagged.into_iter().map(|(file, _)| file).collect(), hashed })
         })
     }
 
     // Downloads the files through the manager's normal download path.
     fn fetch<'a>(&'a self, files: Vec<Entry>, dir: &'a Path) -> BoxFuture<'a, Result<Sealed, String>> {
-        Box::pin(self.execute_download(files, dir))
+        Box::pin(async move { self.execute_download(files, dir).await.map_err(String::from) })
     }
 }
 
@@ -771,11 +776,7 @@ async fn plan<S: Steps + ?Sized>(
 
     s.begin_round(&fetch, None);
     let total_size: u64 = fetch.iter().map(Entry::fetch_size).sum();
-    log::info!(
-        "Files to download for {id}: {}, Total size: {:.2}GB",
-        fetch.len(),
-        progress::gib(total_size as f64)
-    );
+    log::info!("Files to download for {id}: {}, Total size: {:.2}GB", fetch.len(), progress::gib(total_size as f64));
     Ok((fetch, hashed))
 }
 
@@ -842,10 +843,7 @@ async fn verify_fetched<S: Steps + ?Sized>(
         );
         s.begin_round(
             &invalid,
-            Some(&format!(
-                "Re-fetching {count} incomplete package{}...",
-                if count == 1 { "" } else { "s" }
-            )),
+            Some(&format!("Re-fetching {count} incomplete package{}...", if count == 1 { "" } else { "s" })),
         );
         {
             let mut verified = verified.lock();
@@ -864,24 +862,46 @@ async fn verify_fetched<S: Steps + ?Sized>(
 const PREVIEW_CACHE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 const OFFLINE: &str = "No internet connection.";
 
-static PREVIEW_CACHE: http::TtlCache<Value> = http::TtlCache::new(PREVIEW_CACHE_TIMEOUT, 16);
+static PREVIEW_CACHE: http::TtlCache<InstallPreview> = http::TtlCache::new(PREVIEW_CACHE_TIMEOUT, 16);
 
 pub(in crate::backend) struct Preview {
     pub(in crate::backend) version: String,
     pub(in crate::backend) download_bytes: u64,
     pub(in crate::backend) install_bytes: u64,
-    pub(in crate::backend) file_count: u64,
     pub(in crate::backend) approximate: bool,
-    pub(in crate::backend) parts: Vec<Value>,
+    pub(in crate::backend) parts: Vec<PreviewPart>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PreviewPart {
+    pub key: String,
+    pub label: String,
+    pub bytes: f64,
+    pub files: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct InstallPreview {
+    pub version: Option<String>,
+    pub download_bytes: Option<f64>,
+    pub install_bytes: Option<f64>,
+    pub required_bytes: Option<f64>,
+    pub approximate: bool,
+    pub parts: Vec<PreviewPart>,
+    pub not_supported: bool,
 }
 
 // Builds an approximate preview for a game shipped as one package.
-pub(in crate::backend) fn package_preview(version: String, download_bytes: u64, install_bytes: u64, files: u64) -> Preview {
+pub(in crate::backend) fn package_preview(
+    version: String,
+    download_bytes: u64,
+    install_bytes: u64,
+    files: u64,
+) -> Preview {
     Preview {
         version,
         download_bytes,
         install_bytes,
-        file_count: files,
         approximate: true,
         parts: merge_parts(&[("game".to_string(), "game client".to_string(), download_bytes, files)]),
     }
@@ -894,14 +914,13 @@ pub(in crate::backend) fn resource_list_preview(manifest: Manifest) -> Preview {
         version: manifest.version,
         download_bytes: bytes,
         install_bytes: bytes,
-        file_count: manifest.entries.len() as u64,
         approximate: false,
         parts: Vec::new(),
     }
 }
 
 // Merges preview parts that share a label, keeping the order they first appear in.
-pub(in crate::backend) fn merge_parts(entries: &[(String, String, u64, u64)]) -> Vec<Value> {
+pub(in crate::backend) fn merge_parts(entries: &[(String, String, u64, u64)]) -> Vec<PreviewPart> {
     let mut order: Vec<String> = Vec::new();
     let mut totals: std::collections::HashMap<String, (String, u64, u64)> = std::collections::HashMap::new();
     for (key, label, bytes, files) in entries {
@@ -916,7 +935,7 @@ pub(in crate::backend) fn merge_parts(entries: &[(String, String, u64, u64)]) ->
         .iter()
         .filter_map(|label| {
             let (key, bytes, files) = totals.get(label)?;
-            Some(json!({ "key": key, "label": label, "bytes": bytes, "files": files }))
+            Some(PreviewPart { key: key.clone(), label: label.clone(), bytes: *bytes as f64, files: *files as f64 })
         })
         .collect()
 }
@@ -930,45 +949,30 @@ pub(in crate::backend) async fn offline_or(error: String) -> String {
     }
 }
 
-// Returns the byte count, or null when it is zero.
-fn opt_bytes(total: u64) -> Value {
-    if total > 0 {
-        json!(total)
-    } else {
-        Value::Null
-    }
+// Returns the byte count, or none when it is zero.
+fn opt_bytes(total: u64) -> Option<f64> {
+    (total > 0).then_some(total as f64)
 }
 
 // Forgets the cached install preview of the game and of each of its quality options.
 pub(in crate::backend) fn invalidate_preview(profile_id: &str) {
     PREVIEW_CACHE.remove(profile_id);
     let profile = game_profiles::profile(profile_id);
-    if let Some(qualities) = profile["resourceQualityArgs"].as_object() {
-        for quality in qualities.keys() {
+    if let Some(qualities) = profile.resource_quality {
+        for (quality, _) in qualities.args {
             PREVIEW_CACHE.remove(&format!("{profile_id}:{quality}"));
         }
     }
 }
 
 // Returns the game's install preview with the free space it needs, cached for five minutes.
-pub(in crate::backend) async fn get_install_preview(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match crate::backend::resolve_profile(app, args.first().and_then(|v| v.as_str())) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn get_install_preview(app: &App, game_id: &str) -> Result<InstallPreview, String> {
+    let profile = crate::backend::resolve_profile(app, Some(game_id))
+        .map_err(|refusal| crate::backend::refusal_text(&refusal))?;
     let profile_id = game_profiles::profile_id(profile).to_string();
 
     if !game_profiles::is_managed(profile) {
-        return Ok(ok_with(json!({
-            "gameId": profile_id,
-            "version": null,
-            "downloadBytes": null,
-            "installBytes": null,
-            "fileCount": null,
-            "approximate": false,
-            "parts": [],
-            "notSupported": true,
-        })));
+        return Ok(InstallPreview { not_supported: true, ..InstallPreview::default() });
     }
 
     let publisher = manifest::publisher(profile);
@@ -978,32 +982,30 @@ pub(in crate::backend) async fn get_install_preview(app: &App, args: &[Value]) -
         None => profile_id.clone(),
     };
     if let Some(hit) = PREVIEW_CACHE.get(&cache_key) {
-        return Ok(ok_with(hit));
+        return Ok(hit);
     }
 
     let preview = match publisher.preview(profile, quality.as_deref()).await {
         Ok(preview) => preview,
         Err(e) => {
             log::warn!("Install preview failed ({profile_id}): {e}");
-            return Ok(err_response(offline_or(e).await));
+            return Err(offline_or(e).await);
         }
     };
 
     let (write_bytes, multiplier) = publisher.write_space(preview.download_bytes, preview.install_bytes);
     let required = required_free_bytes(write_bytes, multiplier, HEADROOM_INSTALL);
-    let result = json!({
-        "gameId": profile_id,
-        "version": (!preview.version.is_empty()).then_some(preview.version),
-        "downloadBytes": opt_bytes(preview.download_bytes),
-        "installBytes": opt_bytes(preview.install_bytes),
-        "requiredBytes": opt_bytes(required),
-        "fileCount": opt_bytes(preview.file_count),
-        "approximate": preview.approximate,
-        "parts": preview.parts,
-        "notSupported": false,
-    });
+    let result = InstallPreview {
+        version: (!preview.version.is_empty()).then_some(preview.version),
+        download_bytes: opt_bytes(preview.download_bytes),
+        install_bytes: opt_bytes(preview.install_bytes),
+        required_bytes: opt_bytes(required),
+        approximate: preview.approximate,
+        parts: preview.parts,
+        not_supported: false,
+    };
     PREVIEW_CACHE.set(&cache_key, result.clone());
-    Ok(ok_with(result))
+    Ok(result)
 }
 
 // ------------ Pre-download ------------
@@ -1054,7 +1056,9 @@ impl GameDownloadManager {
         let publisher = manifest::publisher(profile);
         self.core.stage_round(None);
         self.send_progress(Phase::Scanning, status::FETCHING_CONFIG, json!({}));
-        let cx = Cx { app: &self.app, profile, dir, purpose: JobKind::Install, job: self.transfer_job(dir) };
+        let before = repair::installed_before(&publisher, dir).await;
+        let record = Some(Arc::clone(&before.record));
+        let cx = Cx { app: &self.app, profile, dir, purpose: JobKind::Install, job: self.transfer_job(dir), record };
         let manifest = match live {
             true => self.cancellable(publisher.manifest(&cx)).await?,
             false => self.cancellable(publisher.predownload(&cx)).await?.ok_or(NONE_OFFERED)?,
@@ -1063,7 +1067,7 @@ impl GameDownloadManager {
             return Err(PACKAGED.to_string());
         }
         let version = manifest.version.clone();
-        let installed = publisher.installed_version(dir);
+        let installed = before.version.clone();
         if !installed.as_deref().is_some_and(|installed| is_version_newer(&version, installed)) {
             return Err(format!("Version {version} is not newer than the installed game, so nothing is fetched."));
         }
@@ -1080,12 +1084,8 @@ impl GameDownloadManager {
         self.set_patch(&version);
         self.install_mirrors(manifest.mirrors.clone());
 
-        let before = repair::installed_before(&publisher, dir).await;
         let files: Vec<Entry> = manifest.files().cloned().collect();
-        let (path, listed, triaging) = (dir.to_path_buf(), files.clone(), Arc::clone(&publisher));
-        let triage = host::spawn_blocking(move || triaging.triage(&path, &listed))
-            .await
-            .map_err(|e| format!("install record task panicked: {e}"))?;
+        let triage = triaged(&publisher, &before, dir, files.clone()).await?;
         let extras = up_front(dir, &manifest, &before.record, &triage).await;
         let (fetch, hashed) = plan(self, &self.profile_id(), triage, &files, extras, &version, dir).await?;
         let reuse = plan_reuse(dir, &manifest, &before.record, &fetch).await;
@@ -1098,14 +1098,17 @@ impl GameDownloadManager {
         };
         let (chunked, whole): (Vec<Entry>, Vec<Entry>) = fetch.into_iter().filter(wanted).partition(Entry::chunked);
 
-        let release_room = self.update_write_bytes(dir, &chunked, PathBuf::new()).await?
-            + apply_room(dir, &patches).await;
+        let release_room =
+            self.update_write_bytes(dir, &chunked, PathBuf::new()).await? + apply_room(dir, &patches).await;
         let patch_files = self.unstaged(&stage.patches(), patch_entries(&patches)).await?;
         let whole = self.unstaged(&stage.files(), whole).await?;
         let chunk_dir = stage.chunks();
-        let (chunked, chunk_list) = host::spawn_blocking(move || manifest::unstaged_chunks(&chunk_dir, &chunked))
-            .await
-            .map_err(|e| format!("pre-download planning task panicked: {e}"))?;
+        let (chunked, chunk_list) = host::spawn_blocking(move || {
+            manifest::clear_unnamed_chunks(&chunk_dir);
+            manifest::unstaged_chunks(&chunk_dir, &chunked)
+        })
+        .await
+        .map_err(|e| format!("pre-download planning task panicked: {e}"))?;
         let everything: Vec<Entry> = [patch_files.as_slice(), whole.as_slice(), chunk_list.as_slice()].concat();
         let room: u64 = everything.iter().map(|entry| entry.size).sum();
         if !everything.is_empty() {
@@ -1150,9 +1153,7 @@ impl GameDownloadManager {
     async fn unstaged(self: &Arc<Self>, at: &Path, files: Vec<Entry>) -> Result<Vec<Entry>, String> {
         let (path, listed) = (at.to_path_buf(), files.clone());
         let whole = move || listed.into_iter().filter(|entry| whole_at(&path, entry)).collect::<Vec<Entry>>();
-        let held = host::spawn_blocking(whole)
-            .await
-            .map_err(|e| format!("pre-download check task panicked: {e}"))?;
+        let held = host::spawn_blocking(whole).await.map_err(|e| format!("pre-download check task panicked: {e}"))?;
         if held.is_empty() {
             return Ok(files);
         }
@@ -1168,7 +1169,7 @@ impl GameDownloadManager {
         self.tracker.set_phase("downloading");
         self.report_transfer();
         let _publisher = self.core.publish_while_transferring();
-        let hooks = Arc::new(FileProgress::transfer(&self.core).on(&self.mirrors));
+        let hooks = Arc::new(FileProgress::transfer(&self.core));
         manifest::stash_chunks(&stage.chunks(), chunked, self.transfer_job(dir), hooks).await?;
         if self.is_cancelled() {
             return Err("Download was cancelled by the user.".to_string());
@@ -1228,9 +1229,9 @@ fn recorded_files(record: &Record) -> HashMap<String, &RecordEntry> {
 
 // Tells whether the record vouches for the file at this size, time and checksum.
 fn vouched_by(recorded: &HashMap<String, &RecordEntry>, key: &str, size: u64, hash: Hash, mtime: u64) -> bool {
-    recorded
-        .get(key)
-        .is_some_and(|file| file.size == size && file.mtime == Some(mtime) && file.hash.eq_ignore_ascii_case(&hash.expected()))
+    recorded.get(key).is_some_and(|file| {
+        file.size == size && file.mtime == Some(mtime) && file.hash.eq_ignore_ascii_case(&hash.expected())
+    })
 }
 
 // Reads the size and time of each file, leaving out those missing or behind a link.
@@ -1255,7 +1256,8 @@ pub(super) async fn plan_reuse(dir: &Path, manifest: &Manifest, record: &Record,
     }
     let wanted = keys(fetch);
     let kept = keys(manifest.files().chain(&manifest.listed));
-    let bases: HashSet<String> = manifest.deltas.iter().flat_map(|d| d.bases.iter().map(|b| manifest_key(&b.path))).collect();
+    let bases: HashSet<String> =
+        manifest.deltas.iter().flat_map(|d| d.bases.iter().map(|b| manifest_key(&b.path))).collect();
     let mut held: HashMap<(u64, String), &RecordEntry> = HashMap::new();
     for file in record.files() {
         if file.mtime.is_some() && strong(Hash::parse(&file.hash)) && !wanted.contains(&manifest_key(&file.path)) {
@@ -1276,7 +1278,10 @@ pub(super) async fn plan_reuse(dir: &Path, manifest: &Manifest, record: &Record,
     let untouched = host::spawn_blocking(move || {
         let real_dir = std::fs::canonicalize(&dir).ok();
         pairs.retain(|(from, _)| {
-            let plain = |path: &PathBuf| !behind_link(&dir, path) && real_dir.as_deref().is_some_and(|real| spelled_as(real, path, &manifest_key(&from.path)));
+            let plain = |path: &PathBuf| {
+                !behind_link(&dir, path)
+                    && real_dir.as_deref().is_some_and(|real| spelled_as(real, path, &manifest_key(&from.path)))
+            };
             safe_join(&dir, &from.path).is_ok_and(|path| plain(&path)) && from.untouched(&dir)
         });
         pairs
@@ -1336,8 +1341,16 @@ fn place(dir: &Path, reuse: &Reuse, control: &dyn Control) -> Result<PathBuf, St
         remove_empty_parents(&from, dir);
     } else {
         let staged = with_suffix(&to, STAGED_SUFFIX);
-        let still = || reuse.from.untouched(dir).then_some(()).ok_or_else(|| format!("{} changed while it was copied", reuse.from.path));
-        let copied = copy_file(&from, &staged, reuse.from.size, control).and_then(|()| still()).and_then(|()| finalize_replace(&staged, &to));
+        let still = || {
+            reuse
+                .from
+                .untouched(dir)
+                .then_some(())
+                .ok_or_else(|| format!("{} changed while it was copied", reuse.from.path))
+        };
+        let copied = copy_file(&from, &staged, reuse.from.size, control)
+            .and_then(|()| still())
+            .and_then(|()| finalize_replace(&staged, &to));
         if copied.is_err() {
             let _ = std::fs::remove_file(&staged);
         }
@@ -1348,7 +1361,12 @@ fn place(dir: &Path, reuse: &Reuse, control: &dyn Control) -> Result<PathBuf, St
 }
 
 // Places every planned reuse and takes those files off the fetch list, downloading any that fail instead.
-async fn run_reuse<S: Steps + ?Sized>(s: &S, dir: &Path, reuse: Vec<Reuse>, patching: &mut Patching) -> Result<(), String> {
+async fn run_reuse<S: Steps + ?Sized>(
+    s: &S,
+    dir: &Path,
+    reuse: Vec<Reuse>,
+    patching: &mut Patching,
+) -> Result<(), String> {
     if reuse.is_empty() {
         return Ok(());
     }
@@ -1395,7 +1413,8 @@ pub(super) async fn up_front(dir: &Path, manifest: &Manifest, record: &Record, t
     if manifest.deltas.is_empty() {
         return Vec::new();
     }
-    let listed: HashMap<String, &Entry> = manifest.entries.iter().map(|entry| (manifest_key(&entry.path), entry)).collect();
+    let listed: HashMap<String, &Entry> =
+        manifest.entries.iter().map(|entry| (manifest_key(&entry.path), entry)).collect();
     let hashing: HashMap<String, (u64, Hash)> = manifest
         .files()
         .filter(|file| file.hash != Hash::None && !file.in_place())
@@ -1404,17 +1423,23 @@ pub(super) async fn up_front(dir: &Path, manifest: &Manifest, record: &Record, t
         .collect();
     let (mut bases, mut patches, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
     for delta in &manifest.deltas {
-        let outputs: Option<Vec<&Entry>> = delta.outputs.iter().map(|path| listed.get(&manifest_key(path)).copied()).collect();
+        let outputs: Option<Vec<&Entry>> =
+            delta.outputs.iter().map(|path| listed.get(&manifest_key(path)).copied()).collect();
         let Some(outputs) = outputs.filter(|outputs| outputs.iter().all(|output| output.hash != Hash::None)) else {
             continue;
         };
-        let saved: u64 = outputs.iter().filter(|output| !triage.trusted.contains(&manifest_key(&output.path))).map(|o| o.fetch_size()).sum();
+        let saved: u64 = outputs
+            .iter()
+            .filter(|output| !triage.trusted.contains(&manifest_key(&output.path)))
+            .map(|o| o.fetch_size())
+            .sum();
         if outputs.is_empty() || delta.patch.size == 0 || delta.patch.size >= saved {
             continue;
         }
         for base in delta.bases.iter().filter(|base| base.hash != Hash::None) {
             let key = manifest_key(&base.path);
-            let hashed_there = hashing.get(&key).is_some_and(|(size, hash)| *size == base.size && same_kind(*hash, base.hash));
+            let hashed_there =
+                hashing.get(&key).is_some_and(|(size, hash)| *size == base.size && same_kind(*hash, base.hash));
             if !hashed_there && seen.insert(key) {
                 bases.push(Entry::new(base.path.clone(), base.size, base.hash, ""));
             }
@@ -1425,9 +1450,13 @@ pub(super) async fn up_front(dir: &Path, manifest: &Manifest, record: &Record, t
     }
     let (path, paths) = (dir.to_path_buf(), bases.iter().chain(&patches).map(|entry| entry.path.to_string()).collect());
     let stamps = host::spawn_blocking(move || plain_stamps(&path, paths)).await.unwrap_or_default();
-    let on_disk = |entry: &Entry| stamps.get(&manifest_key(&entry.path)).copied().flatten().filter(|(len, _)| *len == entry.size);
+    let on_disk =
+        |entry: &Entry| stamps.get(&manifest_key(&entry.path)).copied().flatten().filter(|(len, _)| *len == entry.size);
     let recorded = recorded_files(record);
-    bases.retain(|base| on_disk(base).is_some_and(|(_, mtime)| !vouched_by(&recorded, &manifest_key(&base.path), base.size, base.hash, mtime)));
+    bases.retain(|base| {
+        on_disk(base)
+            .is_some_and(|(_, mtime)| !vouched_by(&recorded, &manifest_key(&base.path), base.size, base.hash, mtime))
+    });
     patches.retain(|patch| on_disk(patch).is_some());
     bases.extend(patches);
     bases
@@ -1483,9 +1512,13 @@ pub(super) async fn delta_plan<'a, S: Steps + ?Sized>(
     if manifest.deltas.is_empty() || fetch.is_empty() {
         return Ok(Vec::new());
     }
-    let listed: HashMap<String, &Entry> = manifest.entries.iter().map(|entry| (manifest_key(&entry.path), entry)).collect();
-    let costs: HashMap<String, u64> =
-        fetch.iter().map(|entry| (manifest_key(&entry.path), entry.fetch_size())).filter(|(key, _)| !spoken_for.contains(key)).collect();
+    let listed: HashMap<String, &Entry> =
+        manifest.entries.iter().map(|entry| (manifest_key(&entry.path), entry)).collect();
+    let costs: HashMap<String, u64> = fetch
+        .iter()
+        .map(|entry| (manifest_key(&entry.path), entry.fetch_size()))
+        .filter(|(key, _)| !spoken_for.contains(key))
+        .collect();
     let mut claimed: HashSet<String> = HashSet::new();
     let mut planned: Vec<Planned<'a>> = Vec::new();
     let mut unusable = 0usize;
@@ -1495,7 +1528,8 @@ pub(super) async fn delta_plan<'a, S: Steps + ?Sized>(
         if saved == 0 {
             continue;
         }
-        let outputs: Vec<Entry> = output_keys.iter().filter_map(|key| listed.get(key).map(|entry| (*entry).clone())).collect();
+        let outputs: Vec<Entry> =
+            output_keys.iter().filter_map(|key| listed.get(key).map(|entry| (*entry).clone())).collect();
         let sound = outputs.len() == delta.outputs.len()
             && outputs.iter().all(|output| output.hash != Hash::None)
             && output_keys.iter().all(|key| !claimed.contains(key));
@@ -1508,13 +1542,16 @@ pub(super) async fn delta_plan<'a, S: Steps + ?Sized>(
         planned.push(Planned { delta, outputs, wanted, stamps: Vec::new() });
     }
     if unusable > 0 {
-        log::info!("{unusable} patch(es) are not used: they save nothing, or the file list cannot check what they write.");
+        log::info!(
+            "{unusable} patch(es) are not used: they save nothing, or the file list cannot check what they write."
+        );
     }
     if planned.is_empty() {
         return Ok(planned);
     }
 
-    let bases: Vec<String> = planned.iter().flat_map(|plan| plan.delta.bases.iter().map(|b| b.path.to_string())).collect();
+    let bases: Vec<String> =
+        planned.iter().flat_map(|plan| plan.delta.bases.iter().map(|b| b.path.to_string())).collect();
     let path = dir.to_path_buf();
     let stamps: HashMap<String, Option<(u64, u64)>> = host::spawn_blocking(move || plain_stamps(&path, bases))
         .await
@@ -1559,7 +1596,8 @@ pub(super) async fn delta_plan<'a, S: Steps + ?Sized>(
         );
     }
     for plan in &mut planned {
-        let proven = |base: &Base| stamps.get(&manifest_key(&base.path)).copied().flatten().filter(|_| base.hash != Hash::None);
+        let proven =
+            |base: &Base| stamps.get(&manifest_key(&base.path)).copied().flatten().filter(|_| base.hash != Hash::None);
         plan.stamps = plan.delta.bases.iter().map(|base| proven(base).map(|(_, mtime)| mtime)).collect();
     }
     Ok(planned)
@@ -1586,8 +1624,10 @@ pub(super) async fn patch_room(dir: &Path, planned: &[Planned<'_>]) -> u64 {
 
 // Returns the disk space applying the planned patches needs, without the patch files.
 pub(super) async fn apply_room(dir: &Path, planned: &[Planned<'_>]) -> u64 {
-    let outputs: Vec<Vec<(String, u64)>> =
-        planned.iter().map(|plan| plan.outputs.iter().map(|output| (output.path.to_string(), output.size)).collect()).collect();
+    let outputs: Vec<Vec<(String, u64)>> = planned
+        .iter()
+        .map(|plan| plan.outputs.iter().map(|output| (output.path.to_string(), output.size)).collect())
+        .collect();
     let dir = dir.to_path_buf();
     let deltas = host::spawn_blocking(move || {
         let sized = |listed: &Vec<(String, u64)>| {
@@ -1659,12 +1699,13 @@ fn verify_outputs(job: &PatchJob, patched: &Patched, checking: &Meter) -> Result
             continue;
         }
         let expected = output.hash.expected();
-        let hashed = checksum_file(&output.path, &expected, &mut || job.check().is_err(), &mut |read| checking.add(read));
+        let hashed =
+            checksum_file(&output.path, &expected, &mut || job.check().is_err(), &mut |read| checking.add(read));
         match hashed {
             Ok(actual) if checksum_matches(&expected, &actual) => {}
             Ok(_) => return Err(Fail::Fallback(format!("the patched {} does not match its checksum", output.rel))),
-            Err(e) if e == CANCELLED_MSG => return Err(Fail::Stopped(ABORTED.to_string())),
-            Err(e) => return Err(Fail::Fallback(e)),
+            Err(e) if e.kind == FailureKind::Cancelled => return Err(Fail::Stopped(ABORTED.to_string())),
+            Err(e) => return Err(Fail::Fallback(e.into())),
         }
     }
     Ok(())
@@ -1675,14 +1716,18 @@ fn swap_outputs(dir: &Path, job: &PatchJob, wanted: &[bool]) -> Applied {
     let mut applied = Applied { complete: true, ..Applied::default() };
     for (index, output) in job.outputs.iter().enumerate() {
         let swapped = wanted[index] && applied.complete && {
-            let placed = safe_join(dir, &output.rel).and_then(|dest| finalize_replace(&output.path, &dest).map(|()| dest));
+            let placed =
+                safe_join(dir, &output.rel).and_then(|dest| finalize_replace(&output.path, &dest).map(|()| dest));
             match placed {
                 Ok(dest) => {
                     let _ = std::fs::remove_file(with_suffix(&dest, PENDING_SUFFIX));
                     true
                 }
                 Err(e) => {
-                    log::warn!("The patched {} could not be put in place, so it is downloaded instead: {e}", output.rel);
+                    log::warn!(
+                        "The patched {} could not be put in place, so it is downloaded instead: {e}",
+                        output.rel
+                    );
                     false
                 }
             }
@@ -1718,7 +1763,8 @@ async fn apply_one<S: Steps + ?Sized>(
         let path = staged_path(dir, &output.path).map_err(Fail::Fallback)?;
         let _ = std::fs::remove_file(&path);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Fail::Fallback(format!("could not create {} ({e})", parent.display())))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Fail::Fallback(format!("could not create {} ({e})", parent.display())))?;
         }
         outputs.push(PatchFile { rel: output.path.clone(), path, size: output.size, hash: output.hash });
     }
@@ -1749,9 +1795,10 @@ async fn apply_one<S: Steps + ?Sized>(
         Ok(patched) => patched,
     };
     let (dir, wanted, job) = (dir.to_path_buf(), plan.wanted.clone(), job.clone());
+    let playing = crate::backend::system::http::shared_transfer().is_playing();
     s.note_write();
     host::spawn_blocking(move || {
-        let verified = verify_outputs(&job, &patched, &checking);
+        let verified = peebify_transfer::beside_game(playing, || verify_outputs(&job, &patched, &checking));
         checking.fill();
         if verified.is_err() {
             job.outputs.iter().for_each(|output| drop(std::fs::remove_file(&output.path)));
@@ -1763,14 +1810,24 @@ async fn apply_one<S: Steps + ?Sized>(
 }
 
 // Returns the keys of patches already on disk that are missing, the wrong size or fail their checksum.
-async fn damaged_patches<S: Steps + ?Sized>(s: &S, dir: &Path, planned: &[Planned<'_>], hashed: &Hashed) -> Result<HashSet<String>, String> {
-    let patches: Vec<Entry> =
-        planned.iter().map(|plan| plan.delta.patch.entry(plan.patch_path())).filter(|patch| patch.hash != Hash::None).collect();
+async fn damaged_patches<S: Steps + ?Sized>(
+    s: &S,
+    dir: &Path,
+    planned: &[Planned<'_>],
+    hashed: &Hashed,
+) -> Result<HashSet<String>, String> {
+    let patches: Vec<Entry> = planned
+        .iter()
+        .map(|plan| plan.delta.patch.entry(plan.patch_path()))
+        .filter(|patch| patch.hash != Hash::None)
+        .collect();
     if patches.is_empty() {
         return Ok(HashSet::new());
     }
     let (path, paths) = (dir.to_path_buf(), patches.iter().map(|patch| patch.path.to_string()).collect());
-    let stamps = host::spawn_blocking(move || plain_stamps(&path, paths)).await.map_err(|e| format!("patch check task panicked: {e}"))?;
+    let stamps = host::spawn_blocking(move || plain_stamps(&path, paths))
+        .await
+        .map_err(|e| format!("patch check task panicked: {e}"))?;
     let (mut damaged, mut unsure) = (HashSet::new(), Vec::new());
     for patch in patches {
         let key = manifest_key(&patch.path);
@@ -1806,17 +1863,33 @@ pub(super) async fn run<S: Steps + ?Sized>(
     let damaged = damaged_patches(s, dir, &planned, hashed).await?;
     run_reuse(s, dir, reuse, &mut patching).await?;
     let still: HashSet<String> = keys(&patching.fetch);
-    let planned: Vec<Planned<'_>> = planned.into_iter().filter(|plan| plan.written().any(|o| still.contains(&manifest_key(&o.path)))).collect();
+    let planned: Vec<Planned<'_>> =
+        planned.into_iter().filter(|plan| plan.written().any(|o| still.contains(&manifest_key(&o.path)))).collect();
     if planned.is_empty() {
         return Ok(patching);
     }
 
     let patches: Vec<Entry> = planned.iter().map(|plan| plan.delta.patch.entry(plan.patch_path())).collect();
-    let staged = |patch: &Entry| safe_join(dir, &patch.path).ok().and_then(|path| std::fs::metadata(path).ok()).is_some_and(|meta| meta.len() == patch.size);
-    let missing: Vec<Entry> = patches.iter().filter(|patch| !staged(patch) || damaged.contains(&manifest_key(&patch.path))).cloned().collect();
+    let staged = |patch: &Entry| {
+        safe_join(dir, &patch.path)
+            .ok()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|meta| meta.len() == patch.size)
+    };
+    let missing: Vec<Entry> = patches
+        .iter()
+        .filter(|patch| !staged(patch) || damaged.contains(&manifest_key(&patch.path)))
+        .cloned()
+        .collect();
     let covered = patched_outputs(&planned);
-    let rest: u64 = patching.fetch.iter().filter(|entry| !covered.contains(&manifest_key(&entry.path))).map(Entry::fetch_size).sum();
-    let (fetching, writing): (u64, u64) = (missing.iter().map(|patch| patch.size).sum(), planned.iter().map(Planned::bytes).sum());
+    let rest: u64 = patching
+        .fetch
+        .iter()
+        .filter(|entry| !covered.contains(&manifest_key(&entry.path)))
+        .map(Entry::fetch_size)
+        .sum();
+    let (fetching, writing): (u64, u64) =
+        (missing.iter().map(|patch| patch.size).sum(), planned.iter().map(Planned::bytes).sum());
     let share = |done: u64| done as f64 / (fetching + writing + rest).max(1) as f64 * 100.0;
     if !missing.is_empty() {
         s.stage_round(share(fetching));
@@ -1834,16 +1907,18 @@ pub(super) async fn run<S: Steps + ?Sized>(
             log::warn!("Not every patch could be fetched ({e}); the files they cover are downloaded in full.");
         }
     }
-    let ready: Vec<&Planned<'_>> = planned.iter().zip(&patches).filter(|(_, patch)| staged(patch)).map(|(plan, _)| plan).collect();
+    let ready: Vec<&Planned<'_>> =
+        planned.iter().zip(&patches).filter(|(_, patch)| staged(patch)).map(|(plan, _)| plan).collect();
     if ready.is_empty() {
         s.stage_round(100.0);
         return Ok(patching);
     }
     s.stage_round(share(fetching + writing));
 
-    let tick = s.patching(ready.iter().map(|plan| plan.bytes() * 2).sum(), ready.iter().map(|plan| plan.outputs.len()).sum());
+    let tick =
+        s.patching(ready.iter().map(|plan| plan.bytes() * 2).sum(), ready.iter().map(|plan| plan.outputs.len()).sum());
     let lanes = tokio::sync::Semaphore::new(DELTA_LANES as usize);
-    let results = futures::future::join_all(ready.iter().map(|plan| {
+    let results = futures_util::future::join_all(ready.iter().map(|plan| {
         let (lanes, tick) = (&lanes, &tick);
         async move {
             let width = if plan.bytes() <= SMALL_DELTA_BYTES { 1 } else { DELTA_LANES };
@@ -1867,7 +1942,12 @@ pub(super) async fn run<S: Steps + ?Sized>(
                 }
                 if applied.complete {
                     let bases = plan.delta.bases.iter().zip(&plan.stamps);
-                    spent.extend(bases.map(|(b, mtime)| RecordEntry { path: b.path.to_string(), size: b.size, hash: b.hash.expected(), mtime: *mtime }));
+                    spent.extend(bases.map(|(b, mtime)| RecordEntry {
+                        path: b.path.to_string(),
+                        size: b.size,
+                        hash: b.hash.expected(),
+                        mtime: *mtime,
+                    }));
                 } else {
                     fell_back += 1;
                 }
@@ -1875,7 +1955,10 @@ pub(super) async fn run<S: Steps + ?Sized>(
             Err(Fail::Stopped(e)) => stopped = Some(e),
             Err(Fail::Fallback(e)) => {
                 fell_back += 1;
-                log::warn!("The patch for {} was not used, so the file is downloaded in full: {e}", plan.outputs[0].path);
+                log::warn!(
+                    "The patch for {} was not used, so the file is downloaded in full: {e}",
+                    plan.outputs[0].path
+                );
             }
         }
     }
@@ -1897,7 +1980,9 @@ pub(super) async fn run<S: Steps + ?Sized>(
     patching.fetch.retain(|entry| !done.contains(&manifest_key(&entry.path)));
 
     let mut once = HashSet::new();
-    spent.retain(|base| !kept.contains(&manifest_key(&base.path)) && base.mtime.is_some() && once.insert(manifest_key(&base.path)));
+    spent.retain(|base| {
+        !kept.contains(&manifest_key(&base.path)) && base.mtime.is_some() && once.insert(manifest_key(&base.path))
+    });
     if !spent.is_empty() {
         let (dir, playing) = (dir.to_path_buf(), crate::backend::system::http::shared_transfer().is_playing());
         let removed = host::spawn_blocking(move || {
@@ -1942,7 +2027,11 @@ mod tests {
             "https://cdn.example/game/res_font/Source%20Han%20Sans%20CN%20Regular.otf"
         );
         assert_eq!(file_url(base, "a/100%.txt"), "https://cdn.example/game/a/100%25.txt");
-        assert_eq!(file_url(base, "a/%40.txt"), "https://cdn.example/game/a/%2540.txt", "a name is never read as encoded");
+        assert_eq!(
+            file_url(base, "a/%40.txt"),
+            "https://cdn.example/game/a/%2540.txt",
+            "a name is never read as encoded"
+        );
         assert_eq!(file_url(base, "数据/ü.bin"), "https://cdn.example/game/%E6%95%B0%E6%8D%AE/%C3%BC.bin");
         assert_eq!(file_url(base, "/Client/Bin-1.0_x~y.pak"), "https://cdn.example/game/Client/Bin-1.0_x~y.pak");
         assert_eq!(encode_path("a?b/c#d"), "a%3Fb/c%23d");
@@ -2303,11 +2392,9 @@ mod tests {
         let app = App::new();
         let seen = Arc::new(Mutex::new(Vec::<QueueJob>::new()));
         let log = Arc::clone(&seen);
-        app.subscribe(move |event| {
-            if let Some(job) =
-                event.payload["jobs"].as_array().and_then(|jobs| jobs.iter().find(|j| j["gameId"] == "hi3"))
-            {
-                log.lock().push(serde_json::from_value(job.clone()).unwrap());
+        app.subscribe_typed(move |event| {
+            if let crate::backend::system::host::TypedEvent::Queue(jobs) = event {
+                log.lock().extend(jobs.iter().find(|j| j.game_id == "hi3").cloned());
             }
         });
         let mgr = GameDownloadManager::new(app.clone(), crate::backend::library::game_profiles::profile("hi3"));
@@ -2346,11 +2433,9 @@ mod tests {
         let app = App::new();
         let seen = Arc::new(Mutex::new(Vec::<(String, f64)>::new()));
         let log = Arc::clone(&seen);
-        app.subscribe(move |event| {
-            if let Some(job) =
-                event.payload["jobs"].as_array().and_then(|jobs| jobs.iter().find(|j| j["gameId"] == "endfield"))
-            {
-                log.lock().push((job["phase"].as_str().unwrap().to_string(), job["percent"].as_f64().unwrap()));
+        app.subscribe_typed(move |event| {
+            if let crate::backend::system::host::TypedEvent::Queue(jobs) = event {
+                log.lock().extend(jobs.iter().find(|j| j.game_id == "endfield").map(|j| (j.phase.clone(), j.percent)));
             }
         });
         let mgr = GameDownloadManager::new(app.clone(), crate::backend::library::game_profiles::profile("endfield"));
@@ -2388,8 +2473,11 @@ mod tests {
 
     #[test]
     fn a_refused_link_is_swapped_for_the_fresh_one_of_the_same_file() {
-        assert!(link_refused("Failed to fetch a.zip.001: HTTP 403 for URL https://cdn.example/a.zip.001?auth_key=1"));
-        assert!(!link_refused("HTTP 404 for URL https://cdn.example/a.zip.001"));
+        let refused = TransferError::http(403, "HTTP Error: 403 for URL https://cdn.example/a.zip.001?auth_key=1");
+        assert!(link_refused(&refused.reworded(|e| format!("Failed to fetch a.zip.001: {e}"))));
+        assert!(!link_refused(&TransferError::http(404, "HTTP Error: 404 for URL https://cdn.example/a.zip.001")));
+        let quoted = "Could not create D:\\Games\\HTTP 403 for URL\\a.zip.001 (os error 5)";
+        assert!(!link_refused(&TransferError::from(quoted)), "a status in a path is not a refusal");
         let old =
             |name: &str| Entry::new(name, 5, Hash::Md5([1; 16]), format!("https://cdn.example/{name}?auth_key=old"));
         let files = vec![old("a.zip.001"), old("a.zip.002")];
@@ -2415,7 +2503,7 @@ mod delta_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::time::{Duration, Instant};
 
-    use futures::future::BoxFuture;
+    use futures_util::future::BoxFuture;
     use parking_lot::Mutex;
     use peebify_transfer::Sealed;
 
@@ -2561,10 +2649,10 @@ mod delta_tests {
             self.checked.lock().push(paths(&files));
             let mut checked = Checked { invalid: Vec::new(), hashed: Hashed::default() };
             for file in files {
-                let (path, stamp) = (safe_join(dir, &file.path).unwrap(), on_disk_stamp(dir, &file.path));
+                let path = safe_join(dir, &file.path).unwrap();
                 let (check, actual) =
                     FileValidator::hashed(&path, file.size, &file.hash.expected(), None, |_| {}).unwrap();
-                if let Some((stamp, actual)) = stamp.zip(actual) {
+                if let Some((stamp, actual)) = actual {
                     checked.hashed.note(manifest_key(&file.path), stamp, actual);
                 }
                 if check != FileCheck::Valid {
@@ -2926,7 +3014,7 @@ mod delta_tests {
         let watching = {
             let seen_paused = Arc::clone(&seen_paused);
             script(move |job| {
-                seen_paused.fetch_or(job.paused(), Ordering::SeqCst);
+                seen_paused.fetch_or(job.is_paused(), Ordering::SeqCst);
                 join_files(job)
             })
         };

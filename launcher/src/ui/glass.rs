@@ -3,17 +3,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
+use windows::core::{Error, IInspectable, Interface, Result, GUID, HSTRING, PCWSTR};
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectSource_Impl, IGraphicsEffect_Impl,
-};
-use windows::UI::Composition::{
-    CompositionColorBrush, CompositionEffectBrush, CompositionEffectFactory, CompositionEffectSourceParameter,
-    CompositionPropertySet, CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch,
-    CompositionSurfaceBrush, Compositor, ContainerVisual, ICompositionSurface, ShapeVisual, SpriteVisual, Visual,
 };
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_BORDER_MODE_HARD, D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED};
@@ -26,7 +22,11 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
     IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
     GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
 };
-use windows::core::{Error, IInspectable, Interface, Result, GUID, HSTRING, PCWSTR};
+use windows::UI::Composition::{
+    CompositionColorBrush, CompositionEffectBrush, CompositionEffectFactory, CompositionEffectSourceParameter,
+    CompositionPropertySet, CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch,
+    CompositionSurfaceBrush, Compositor, ContainerVisual, ICompositionSurface, ShapeVisual, SpriteVisual, Visual,
+};
 use windows_collections::IIterable;
 use windows_core::implement;
 use windows_numerics::{Vector2, Vector3};
@@ -546,7 +546,7 @@ pub(crate) fn restyle(c: &mut Compose, id: NodeId, _scale: f32) {
     complain("restyled", dressed(c, id, &look, size));
 }
 
-// Animates nothing and returns false, since a video node has no animated properties.
+// Animates nothing and returns false, since a glass node has no animated properties of its own.
 pub(crate) fn animate(_c: &mut Compose, _id: NodeId, _property: Property, _value: f32, _motion: &Motion) -> bool {
     false
 }
@@ -645,17 +645,9 @@ mod tests {
         };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
         use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-        type Create = unsafe extern "system" fn(
-            D2D1_FACTORY_TYPE,
-            *const GUID,
-            *const D2D1_FACTORY_OPTIONS,
-            *mut *mut std::ffi::c_void,
-        ) -> windows::core::HRESULT;
-        let found = crate::thread::find_function("d2d1.dll", "D2D1CreateFactory").unwrap();
-        let create = unsafe { std::mem::transmute::<usize, Create>(found) };
-        let (options, mut raw) = (D2D1_FACTORY_OPTIONS::default(), std::ptr::null_mut());
-        unsafe { create(D2D1_FACTORY_TYPE_SINGLE_THREADED, &ID2D1Factory1::IID, &options, &mut raw) }.ok().unwrap();
-        let factory = unsafe { ID2D1Factory1::from_raw(raw) };
+        let options = D2D1_FACTORY_OPTIONS::default();
+        let made = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&options)) };
+        let factory: ID2D1Factory1 = made.unwrap();
         let (mut d3d, flags, version) = (None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION);
         let warp = D3D_DRIVER_TYPE_WARP;
         let none = Default::default();

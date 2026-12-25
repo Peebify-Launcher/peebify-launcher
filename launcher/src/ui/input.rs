@@ -15,14 +15,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SendMessageW, HTCLIENT, POINTER_MESSAGE_FLAG_CANCELED, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
     WHEEL_DELTA, WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
-    WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POINTERCAPTURECHANGED,
+    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+use windows_numerics::Matrix3x2;
 
 use crate::event::{Cursor, Event, Focus, Hit, Input, Key, Mods, Phase};
 use crate::look::{Clip, Content, Corners};
-use crate::scene::{NodeId, NodeState, Property, Scene};
+use crate::scene::{self, NodeId, NodeState, Property, Scene};
 use crate::scroll::{self, Axis};
 use crate::surface::{self, WindowEvent};
 use crate::thread::{Message, Ui};
@@ -80,7 +81,7 @@ fn route(ui: &mut Ui, window: WindowId, scene: &mut Scene, message: &Message, ro
             wheel(scene, x, y, dy, dx)
         }
         Routed::Move { x, y } => {
-            acts = moved(&mut pointer, scene, x, y);
+            acts = moved(&mut pointer, scene, x, y, probe(scene, x, y));
             false
         }
         Routed::Leave => {
@@ -340,8 +341,8 @@ impl Pointer {
 // Hover and press follow the node under the pointer and its box ancestors; a click is a release on the pressed node.
 // A capture a view asked for takes every move and ends with the next press.
 
-// Moves the pointer: starts leave tracking, sends drags or a field's selection, and updates hover.
-fn moved(pointer: &mut Pointer, scene: &mut Scene, x: f32, y: f32) -> Vec<Act> {
+// Moves the pointer: starts leave tracking, sends drags or a field's selection, and updates hover from a probe.
+fn moved(pointer: &mut Pointer, scene: &mut Scene, x: f32, y: f32, found: Found) -> Vec<Act> {
     let mut acts = Vec::new();
     pointer.at = Some((x, y));
     if !pointer.tracking {
@@ -354,18 +355,17 @@ fn moved(pointer: &mut Pointer, scene: &mut Scene, x: f32, y: f32) -> Vec<Act> {
         (None, Some(press)) if press.drag => scene.raise(Event::Drag { node: press.node, phase: Phase::Move, x, y }),
         _ => {}
     }
-    acts.extend(over(pointer, scene, x, y));
+    acts.extend(over(pointer, scene, x, y, found));
     acts
 }
 
-// Updates hover, link underline and cursor for the point, keeping hover on a held node.
-fn over(pointer: &mut Pointer, scene: &mut Scene, x: f32, y: f32) -> Vec<Act> {
+// Updates hover, link underline and cursor for the point from its probe, keeping hover on a held node.
+fn over(pointer: &mut Pointer, scene: &mut Scene, x: f32, y: f32, found: Found) -> Vec<Act> {
     let mut acts = Vec::new();
-    if scroll::point(scene, Some((x, y))) {
+    if scroll::point(scene, Some((x, y)), found.under) {
         pointer.changed = true;
     }
     let held = pointer.captured.or(pointer.pressed.filter(|press| press.drag || press.field).map(|press| press.node));
-    let found = probe(scene, x, y);
     let over = held.or(found.target);
     set_hover(pointer, scene, chain(scene, over));
     let aimed = over.or(found.under);
@@ -405,7 +405,7 @@ fn hover_link(pointer: &mut Pointer, scene: &mut Scene, link: Option<(NodeId, u3
 // Forgets the pointer as it leaves the window, clearing hover, the link and the cursor.
 fn left(pointer: &mut Pointer, scene: &mut Scene) -> Vec<Act> {
     (pointer.at, pointer.tracking) = (None, false);
-    if scroll::point(scene, None) {
+    if scroll::point(scene, None, None) {
         pointer.changed = true;
     }
     set_hover(pointer, scene, Vec::new());
@@ -427,7 +427,7 @@ fn down(
     mods: Mods,
 ) -> Vec<Act> {
     let at = (x, y);
-    let mut acts = moved(pointer, scene, x, y);
+    let mut acts = moved(pointer, scene, x, y, probe(scene, x, y));
     if let Some(node) = pointer.captured.take() {
         scene.raise(Event::Drag { node, phase: Phase::End, x: at.0, y: at.1 });
         acts.push(Act::Release);
@@ -479,13 +479,14 @@ fn down(
 
 // Releases a button, ending its drag or selection, and clicks or opens a menu only on the pressed node.
 fn up(pointer: &mut Pointer, scene: &mut Scene, button: Button, at: (f32, f32), mods: Mods) -> Vec<Act> {
-    let mut acts = moved(pointer, scene, at.0, at.1);
+    let found = probe(scene, at.0, at.1);
+    let mut acts = moved(pointer, scene, at.0, at.1, found);
     let Some(press) = pointer.pressed.filter(|press| press.button == button) else {
         return acts;
     };
     pointer.pressed = None;
     pointer.changed = true;
-    let target = probe(scene, at.0, at.1).target;
+    let target = found.target;
     unpress(pointer, scene);
     if press.field {
         acts.extend([Act::FieldLift { node: press.node }, Act::Release]);
@@ -493,7 +494,7 @@ fn up(pointer: &mut Pointer, scene: &mut Scene, button: Button, at: (f32, f32), 
         scene.raise(Event::Drag { node: press.node, phase: Phase::End, x: at.0, y: at.1 });
         acts.push(Act::Release);
     }
-    acts.extend(over(pointer, scene, at.0, at.1));
+    acts.extend(over(pointer, scene, at.0, at.1, found));
     if target != Some(press.node) {
         return acts;
     }
@@ -529,7 +530,7 @@ fn lost(pointer: &mut Pointer, scene: &mut Scene) -> Vec<Act> {
 // Tests hover again where the pointer is, or does nothing while it is outside.
 fn hover(pointer: &mut Pointer, scene: &mut Scene) -> Vec<Act> {
     match pointer.at {
-        Some((x, y)) => over(pointer, scene, x, y),
+        Some((x, y)) => over(pointer, scene, x, y, probe(scene, x, y)),
         None => Vec::new(),
     }
 }
@@ -642,11 +643,7 @@ fn perform(ui: &mut Ui, window: WindowId, scene: &mut Scene, acts: Vec<Act>) {
         return;
     };
     for act in acts {
-        if crate::probe::driven() && matches!(act, Act::Capture | Act::Release | Act::Track) {
-            continue;
-        }
         match act {
-            Act::Cursor(cursor) if crate::probe::driven() => window::set_cursor(ui, window, cursor),
             Act::Capture => ui.effect(move || unsafe { SetCapture(HWND(hwnd as _)) }, |_, _| {}),
             Act::Release => ui.effect(|| unsafe { ReleaseCapture() }, |_, _| {}),
             Act::Track => {
@@ -760,11 +757,6 @@ struct Found {
     under: Option<NodeId>,
 }
 
-// Returns the topmost node under the point that takes the pointer.
-pub fn hit(scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
-    probe(scene, x, y).target
-}
-
 // Returns the topmost node under the point that draws or takes the pointer, for the wheel and cursor.
 pub(crate) fn under(scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
     probe(scene, x, y).under
@@ -773,19 +765,25 @@ pub(crate) fn under(scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
 // Hit-tests the whole tree at a point, returning both the target and the node under it.
 fn probe(scene: &Scene, x: f32, y: f32) -> Found {
     let mut found = Found::default();
-    seek(scene, scene.root(), x, y, &mut found);
+    seek(scene, scene.root(), Matrix3x2::identity(), (x, y), &mut found);
     found
 }
 
-// Hit-tests a node and its children top-down, telling whether a target was found.
-fn seek(scene: &Scene, id: NodeId, x: f32, y: f32, found: &mut Found) -> bool {
-    let input = *scene.input(id);
+// Hit-tests a node placed under its parent's window matrix and its children top-down, telling whether one was hit.
+fn seek(scene: &Scene, id: NodeId, parent: Matrix3x2, (x, y): (f32, f32), found: &mut Found) -> bool {
+    let Some(node) = scene.node(id) else {
+        return false;
+    };
+    let input = node.input;
     if input.hit == Hit::None {
         return false;
     }
-    let (Some(size), Some((lx, ly))) = (size(scene, id), local(scene, id, x, y)) else {
+    let world = scene::local(node) * parent;
+    let rect = node.laid.unwrap_or(node.rect);
+    let Some((lx, ly)) = unmap(world, x, y) else {
         return false;
     };
+    let size = (rect.w, rect.h);
     let inside = within(lx, ly, size) && rounded(lx, ly, size, corners(scene.content(id)));
     if cuts(scene, id) && !in_clip(scene, id, lx, ly, size) {
         return false;
@@ -796,7 +794,7 @@ fn seek(scene: &Scene, id: NodeId, x: f32, y: f32, found: &mut Found) -> bool {
         let under = band.iter().filter(|child| !tops.contains(child));
         let order = under.chain(tops.iter().filter(|top| band.contains(top)));
         for child in order.rev() {
-            if seek(scene, *child, x, y, found) {
+            if seek(scene, *child, world, (x, y), found) {
                 return true;
             }
         }
@@ -819,17 +817,13 @@ fn see_through(scene: &Scene, id: NodeId, input: &Input) -> bool {
     input.hit == Hit::Children && input.cursor == Cursor::Default && matches!(scene.content(id), Some(Content::Group))
 }
 
-// Returns a node's laid size, or its set size before layout.
-fn size(scene: &Scene, id: NodeId) -> Option<(f32, f32)> {
-    scene.node(id).map(|node| {
-        let rect = node.laid.unwrap_or(node.rect);
-        (rect.w, rect.h)
-    })
-}
-
 // Maps a window point into a node's own space, or none when its transform is flat.
 pub(crate) fn local(scene: &Scene, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
-    let world = scene.world(id);
+    unmap(scene.world(id), x, y)
+}
+
+// Maps a window point through the inverse of a window matrix, or none when the matrix is flat.
+fn unmap(world: Matrix3x2, x: f32, y: f32) -> Option<(f32, f32)> {
     let det = world.M11 * world.M22 - world.M12 * world.M21;
     if !det.is_finite() || det.abs() < FLAT {
         return None;
@@ -1112,7 +1106,7 @@ fn slid(pointer: &mut Pointer, scene: &mut Scene, at: (f32, f32), now: Instant) 
     let (dx, dy) = (finger.start.0 - at.0, finger.start.1 - at.1);
     let mut acts = Vec::new();
     match finger.mode {
-        Mode::Mouse => acts = moved(pointer, scene, at.0, at.1),
+        Mode::Mouse => acts = moved(pointer, scene, at.0, at.1, probe(scene, at.0, at.1)),
         Mode::Waiting { .. } if dx.hypot(dy) > SLOP => {
             finger.mode = pan(scene, finger.start, dy, dx);
             follow(pointer, scene, &mut finger, at);
@@ -1249,7 +1243,6 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         WM_IME_COMPOSITION, WM_IME_NOTIFY, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_RBUTTONUP,
     };
-    use windows_numerics::Matrix3x2;
 
     use crate::event::{Input, States};
     use crate::field::FieldLook;
@@ -1273,6 +1266,15 @@ mod tests {
 
     fn recorded(id: u32, wparam: usize, lparam: isize) -> Message {
         Message { hwnd: 0, id, wparam, lparam, payload: None }
+    }
+
+    fn hit(scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
+        probe(scene, x, y).target
+    }
+
+    fn moved(pointer: &mut Pointer, scene: &mut Scene, x: f32, y: f32) -> Vec<Act> {
+        let found = probe(scene, x, y);
+        super::moved(pointer, scene, x, y, found)
     }
 
     fn at(x: f32, y: f32, w: f32, h: f32) -> Rect {

@@ -1,7 +1,9 @@
 // ------------ Windows Platform ------------
-// Thin wrappers over Windows: toast notifications and the app identity behind them, the launch link, the Run registry
-// entry that starts the launcher at sign in, and the power settings that keep transfers fast and the PC awake.
+// Thin wrappers over Windows: toast notifications and the app identity behind them, the launch link, the tasks that
+// start the launcher, the elevated start, and the power settings that keep transfers fast and the PC awake.
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::Duration;
@@ -10,6 +12,15 @@ use parking_lot::Mutex;
 use peebify_ui::thread::Ui;
 use peebify_ui::window::{self, Sent};
 use serde_json::{json, Value};
+use windows::core::{Interface, BSTR};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::TaskScheduler::{
+    IExecAction, IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE,
+    TASK_LOGON_INTERACTIVE_TOKEN,
+};
+use windows::Win32::System::Variant::VARIANT;
 use windows_sys::Win32::System::Power::{PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS};
 use windows_sys::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND};
 
@@ -97,8 +108,7 @@ fn notifications_on(app: &App) -> bool {
 
 // Tells whether the main window is hidden in the tray or minimized.
 fn out_of_sight() -> bool {
-    super::window::main_view()
-        .is_none_or(|view| !view.visible.unwrap_or(true) || view.minimized.unwrap_or(false))
+    super::window::main_view().is_none_or(|view| !view.visible.unwrap_or(true) || view.minimized.unwrap_or(false))
 }
 
 // Tells whether toasts wait: a game runs or Windows says the player is busy.
@@ -114,8 +124,7 @@ fn windows_busy() -> bool {
 
     let mut state = 0;
     let read = unsafe { SHQueryUserNotificationState(&mut state) };
-    read >= 0
-        && [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE, QUNS_APP].contains(&state)
+    read >= 0 && [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE, QUNS_APP].contains(&state)
 }
 
 // Keeps a toast for later, replacing an older one under the same tag and keeping the newest twenty.
@@ -222,16 +231,18 @@ fn show(app: &App, toast: &Toast) -> Result<(), String> {
         made.SetTag(&HSTRING::from(tag_of(&toast.tag)))?;
         made.SetGroup(&HSTRING::from(TOAST_GROUP))?;
         if !by_link {
-            made.Activated(&TypedEventHandler::new(move |_, args: windows::core::Ref<windows::core::IInspectable>| {
-                let link = args
-                    .as_ref()
-                    .and_then(|args| args.cast::<ToastActivatedEventArgs>().ok())
-                    .and_then(|args| args.Arguments().ok())
-                    .map(|link| link.to_string())
-                    .unwrap_or_default();
-                follow(&app, &link);
-                Ok(())
-            }))?;
+            made.Activated(&TypedEventHandler::new(
+                move |_, args: windows::core::Ref<windows::core::IInspectable>| {
+                    let link = args
+                        .as_ref()
+                        .and_then(|args| args.cast::<ToastActivatedEventArgs>().ok())
+                        .and_then(|args| args.Arguments().ok())
+                        .map(|link| link.to_string())
+                        .unwrap_or_default();
+                    follow(&app, &link);
+                    Ok(())
+                },
+            ))?;
         }
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&made)
     };
@@ -260,8 +271,7 @@ const DISPLAY_NAME: &str = "Peebify Launcher";
 
 // Finds the app icon beside the exe or in the source tree, or None when neither has it.
 pub fn icon_path() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
+    let dir = host::exe_dir()?;
 
     let installed = dir.join("icons").join("app.png");
     if installed.exists() {
@@ -272,13 +282,9 @@ pub fn icon_path() -> Option<std::path::PathBuf> {
     dev.exists().then_some(dev)
 }
 
-// Writes the app identity's name and icon to the registry so toasts show them.
+// Writes the app identity's name and this exe's icon to the desktop user's registry so toasts show them.
 fn describe_to_shell() -> std::io::Result<()> {
-    use winreg::enums::HKEY_CURRENT_USER;
-    use winreg::RegKey;
-
-    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey(format!(r"Software\Classes\AppUserModelId\{AUMID}"))?;
+    let (key, _) = user_classes()?.create_subkey(format!(r"AppUserModelId\{AUMID}"))?;
     key.set_value("DisplayName", &DISPLAY_NAME)?;
     key.set_value("ShowInSettings", &1u32)?;
 
@@ -306,8 +312,8 @@ pub fn register_app_id() {
 }
 
 // ------------ Launch Links ------------
-// The peebify:// link scheme, registered for this user under Software\Classes so a link starts a game through the
-// launcher. A release build writes it again whenever it points at another exe.
+// The peebify:// link scheme, registered for the desktop's user under Software\Classes so a link starts a game through
+// the launcher. A release build writes it again whenever it points at another exe, such as an older install's.
 
 pub(crate) const LINK_SCHEME: &str = "peebify";
 
@@ -318,8 +324,8 @@ fn link_command(exe: &str) -> String {
 
 // Returns the command the launch link runs now, if it is registered.
 fn registered_link() -> Option<String> {
-    let path = format!(r"Software\Classes\{LINK_SCHEME}\shell\open\command");
-    hkcu().open_subkey(path).ok().and_then(|key| key.get_value("").ok())
+    let path = format!(r"{LINK_SCHEME}\shell\open\command");
+    user_classes().ok()?.open_subkey(path).ok().and_then(|key| key.get_value("").ok())
 }
 
 // Tells whether the launch link starts this exe, so a toast can open its links through it.
@@ -330,7 +336,7 @@ fn link_registered() -> bool {
     registered_link().is_some_and(|command| command == link_command(&exe.to_string_lossy()))
 }
 
-// Points the launch link at this exe for the current user, writing it only when it is missing or stale.
+// Points the launch link at this exe for the desktop's user, writing it only when it is missing or stale.
 pub(crate) fn register_launch_link() {
     if cfg!(debug_assertions) {
         return;
@@ -340,17 +346,20 @@ pub(crate) fn register_launch_link() {
     };
     let exe = exe.to_string_lossy();
     let command = link_command(&exe);
-    let root = format!(r"Software\Classes\{LINK_SCHEME}");
-    if registered_link().as_deref() == Some(command.as_str()) {
+    let was = registered_link();
+    if was.as_deref() == Some(command.as_str()) {
         return;
     }
     let written = (|| -> std::io::Result<()> {
-        let (key, _) = hkcu().create_subkey(&root)?;
+        let (key, _) = user_classes()?.create_subkey(LINK_SCHEME)?;
         key.set_value("", &format!("URL:{DISPLAY_NAME}"))?;
         key.set_value("URL Protocol", &"")?;
-        hkcu().create_subkey(format!(r"{root}\DefaultIcon"))?.0.set_value("", &format!("\"{exe}\",0"))?;
-        hkcu().create_subkey(format!(r"{root}\shell\open\command"))?.0.set_value("", &command)
+        key.create_subkey("DefaultIcon")?.0.set_value("", &format!("\"{exe}\",0"))?;
+        key.create_subkey(r"shell\open\command")?.0.set_value("", &command)
     })();
+    if let Some(was) = was {
+        log::info!("[links] {LINK_SCHEME}:// pointed at another program: {was}");
+    }
     match written {
         Ok(()) => log::info!("[links] {LINK_SCHEME}:// now starts games through {exe}"),
         Err(e) => log::warn!("[links] could not register the {LINK_SCHEME}:// link: {e}"),
@@ -358,37 +367,33 @@ pub(crate) fn register_launch_link() {
 }
 
 // ------------ Windows Startup ------------
-// Adds or removes the launcher from Windows sign in through the Run registry key, clears the flag Windows keeps
-// when someone turned it off in Startup Apps, and mends the entry at startup. Boot launches are marked with --from-boot.
+// Two tasks per Windows user under \Peebify, each starting this exe with fixed arguments: one an unelevated start runs
+// to reach an elevated copy with no prompt, one at sign in (--from-boot) while Start with Windows is on.
 
+pub(crate) const FROM_TASK_FLAG: &str = "--from-task";
+const BOOT_FLAG: &str = "--from-boot";
+const TASK_FOLDER: &str = r"\Peebify";
+const MAIN_TASK: &str = "Peebify Launcher";
+const STARTUP_TASK: &str = "Peebify Launcher Startup";
+const FOLDER_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)";
 const APP_NAME: &str = "PeebifyLauncher";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_APPROVED_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const FILE_NOT_FOUND: windows::core::HRESULT = windows::core::HRESULT(0x8007_0002_u32 as i32);
+const PATH_NOT_FOUND: windows::core::HRESULT = windows::core::HRESULT(0x8007_0003_u32 as i32);
 
 static BOOT_LAUNCH: OnceLock<bool> = OnceLock::new();
 
 // Tells whether this run was started at Windows sign in, worked out once.
 pub fn is_boot_launch() -> bool {
-    *BOOT_LAUNCH.get_or_init(|| std::env::args().any(|a| a == "--from-boot"))
-}
-
-pub type StartupNote = Option<String>;
-
-// Tells whether a Startup Apps approval value marks the launcher as turned off.
-fn approval_disables(bytes: &[u8]) -> bool {
-    bytes.first().is_some_and(|b| b & 1 == 1)
-}
-
-// Returns the current user's registry root.
-fn hkcu() -> winreg::RegKey {
-    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+    *BOOT_LAUNCH.get_or_init(|| std::env::args().any(|a| a == BOOT_FLAG))
 }
 
 // Removes the launcher's value under a registry key, telling whether there was one.
 fn delete_app_value(subkey: &str) -> std::io::Result<bool> {
     use std::io::ErrorKind::NotFound;
 
-    let key = match hkcu().open_subkey_with_flags(subkey, winreg::enums::KEY_SET_VALUE) {
+    let key = match user_registry()?.open_subkey_with_flags(subkey, winreg::enums::KEY_SET_VALUE) {
         Ok(key) => key,
         Err(e) if e.kind() == NotFound => return Ok(false),
         Err(e) => return Err(e),
@@ -400,89 +405,206 @@ fn delete_app_value(subkey: &str) -> std::io::Result<bool> {
     }
 }
 
-// Tells whether the launcher is turned off in the Windows Startup Apps settings.
-fn disabled_in_startup_apps() -> bool {
-    hkcu()
-        .open_subkey(STARTUP_APPROVED_SUBKEY)
-        .and_then(|key| key.get_raw_value(APP_NAME))
-        .is_ok_and(|value| approval_disables(&value.bytes))
+// Removes the Run entry and its Startup Apps flag that started older versions at sign in.
+fn drop_run_value() {
+    for subkey in [RUN_SUBKEY, STARTUP_APPROVED_SUBKEY] {
+        match delete_app_value(subkey) {
+            Ok(true) => log::info!("[startup] Removed the old {APP_NAME} entry under {subkey}."),
+            Ok(false) => {}
+            Err(e) => log::warn!("[startup] The old {APP_NAME} entry under {subkey} could not be removed: {e}"),
+        }
+    }
 }
 
-// Returns the command that starts this exe at sign in, marked with the boot flag.
-fn boot_command() -> Result<String, String> {
-    let exe =
-        std::env::current_exe().map_err(|e| format!("could not resolve launcher path: {e}"))?;
-    Ok(format!("\"{}\" --from-boot", exe.to_string_lossy()))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Task {
+    Main,
+    Startup,
 }
 
-// Writes the launcher's command to the Run registry key.
-fn write_run_value(command: &str) -> Result<(), String> {
-    hkcu()
-        .create_subkey(RUN_SUBKEY)
-        .and_then(|(key, _)| key.set_value(APP_NAME, &command))
-        .map_err(|e| format!("could not write the Windows sign in entry: {e}"))
+impl Task {
+    // Returns the task's name for a user, which carries the user's SID.
+    fn name(self, sid: &str) -> String {
+        let base = match self {
+            Task::Main => MAIN_TASK,
+            Task::Startup => STARTUP_TASK,
+        };
+        format!("{base} {sid}")
+    }
+
+    // Returns the fixed arguments the task starts the launcher with.
+    fn arguments(self) -> &'static str {
+        match self {
+            Task::Main => FROM_TASK_FLAG,
+            Task::Startup => BOOT_FLAG,
+        }
+    }
 }
 
-// Reads the start-on-boot command registered for the launcher, if any.
-fn registered_boot_command() -> Option<String> {
-    hkcu().open_subkey(RUN_SUBKEY).ok()?.get_value::<String, _>(APP_NAME).ok()
+// Tells whether a SID is the plain text Windows writes, so it is safe inside a task's XML and security descriptor.
+fn plain_sid(sid: &str) -> bool {
+    let plain = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+    sid.strip_prefix("S-1-").is_some_and(plain)
 }
 
-// Fixes the start-on-boot entry when it drifted, or turns the switch off when Windows disabled it.
-pub fn heal_startup_registration(app: &App) {
-    let config = app.backend().config.clone();
-    if cfg!(debug_assertions) || config.get("behavior.startOnBoot") != Value::Bool(true) {
+// Builds a task's definition: this exe with fixed arguments as the user, at normal priority, with no time limit.
+fn task_xml(task: Task, exe: &Path, sid: &str, elevated: bool) -> String {
+    let triggers = match task {
+        Task::Main => String::new(),
+        Task::Startup => {
+            format!("<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>")
+        }
+    };
+    let level = if elevated { "HighestAvailable" } else { "LeastPrivilege" };
+    let command = escaped(&exe.to_string_lossy());
+    let folder = exe.parent().map_or_else(String::new, |dir| escaped(&dir.to_string_lossy()));
+    let arguments = task.arguments();
+    format!(
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\
+         <RegistrationInfo><Author>{DISPLAY_NAME}</Author></RegistrationInfo>{triggers}\
+         <Principals><Principal id=\"Author\"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType>\
+         <RunLevel>{level}</RunLevel></Principal></Principals>\
+         <Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>\
+         <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\
+         <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate>\
+         <StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\
+         <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>\
+         <AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden>\
+         <RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun>\
+         <ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>\
+         <Actions Context=\"Author\"><Exec><Command>\"{command}\"</Command><Arguments>{arguments}</Arguments>\
+         <WorkingDirectory>{folder}</WorkingDirectory></Exec></Actions></Task>"
+    )
+}
+
+// Returns an elevated task's security descriptor, under which the user may only read and run it, never change it.
+fn task_sddl(sid: &str) -> String {
+    format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;{sid})")
+}
+
+// Tells whether a path lies inside a folder, comparing without case and refusing a path that climbs out with "..".
+fn inside(path: &Path, folder: &Path) -> bool {
+    let climbs = path.components().any(|part| part == std::path::Component::ParentDir);
+    let (path, folder) = (path.to_string_lossy().to_lowercase(), folder.to_string_lossy().to_lowercase());
+    !climbs && !folder.is_empty() && path.starts_with(&format!("{}\\", folder.trim_end_matches('\\')))
+}
+
+// Tells whether only administrators can change this exe, in Program Files or a folder setup locked at a drive's top.
+pub(crate) fn exe_protected(exe: &Path) -> bool {
+    host::program_files().is_some_and(|folder| inside(exe, &folder))
+        || exe.parent().is_some_and(super::fs_util::locked_home)
+}
+
+// Tells whether the program a task starts is this exe, the way the task records it.
+fn same_exe(recorded: &str, exe: &Path) -> bool {
+    recorded.trim().trim_matches('"').to_lowercase() == exe.to_string_lossy().to_lowercase()
+}
+
+// Runs a job against the \Peebify task folder, starting COM on this thread for it and making the folder when asked.
+fn in_task_folder<T>(
+    make: bool,
+    job: impl FnOnce(&ITaskFolder) -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let joined = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let done = (|| {
+        let service: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }?;
+        let none = VARIANT::default();
+        unsafe { service.Connect(&none, &none, &none, &none) }?;
+        let folder = match unsafe { service.GetFolder(&BSTR::from(TASK_FOLDER)) } {
+            Ok(folder) => folder,
+            Err(_) if make => {
+                let root = unsafe { service.GetFolder(&BSTR::from(r"\")) }?;
+                unsafe { root.CreateFolder(&BSTR::from(TASK_FOLDER), &VARIANT::from(FOLDER_SDDL)) }?
+            }
+            Err(e) => return Err(e),
+        };
+        job(&folder)
+    })();
+    if joined {
+        unsafe { CoUninitialize() };
+    }
+    done
+}
+
+// Writes or rewrites one of the user's tasks for this exe, elevated or not.
+fn register(task: Task, exe: &Path, sid: &str, elevated: bool) -> Result<(), String> {
+    if !plain_sid(sid) {
+        return Err(format!("{sid} is not a user Windows names that way"));
+    }
+    in_task_folder(true, |folder| {
+        let none = VARIANT::default();
+        let sddl = if elevated { VARIANT::from(task_sddl(sid).as_str()) } else { VARIANT::default() };
+        let xml = BSTR::from(task_xml(task, exe, sid, elevated));
+        let flags = TASK_CREATE_OR_UPDATE.0;
+        let name = BSTR::from(task.name(sid));
+        unsafe { folder.RegisterTask(&name, &xml, flags, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &sddl) }.map(drop)
+    })
+    .map_err(|e| e.message())
+}
+
+// Deletes one of the user's tasks, counting a task or folder that is not there as done.
+fn remove(task: Task, sid: &str) -> Result<(), String> {
+    let deleted = in_task_folder(false, |folder| unsafe { folder.DeleteTask(&BSTR::from(task.name(sid)), 0) });
+    match deleted {
+        Err(e) if e.code() != FILE_NOT_FOUND && e.code() != PATH_NOT_FOUND => Err(e.message()),
+        _ => Ok(()),
+    }
+}
+
+// Writes the sign-in task while Start with Windows is on, elevated when this exe is protected, or removes it.
+fn set_startup_task(enable: bool) -> Result<(), String> {
+    let (Some(sid), Ok(exe)) = (session_sid(), std::env::current_exe()) else {
+        return Err("the Windows user or the launcher's own path is unknown".to_string());
+    };
+    if !enable {
+        return remove(Task::Startup, sid).map_err(|e| format!("could not remove the Windows sign in task: {e}"));
+    }
+    register(Task::Startup, &exe, sid, is_elevated() && exe_protected(&exe))
+        .map_err(|e| format!("could not write the Windows sign in task: {e}"))
+}
+
+// Adds or removes the launcher from Windows sign in, leaving it alone in a dev build.
+pub async fn manage_windows_startup(enable: bool) -> Result<(), String> {
+    if cfg!(debug_assertions) {
+        log::info!("[startup] A dev build leaves the Windows sign in task alone.");
+        return Ok(());
+    }
+    host::spawn_blocking(move || set_startup_task(enable)).await.map_err(|e| e.to_string())?
+}
+
+// Creates or repairs the user's tasks at an elevated start and removes the Run entry they replace.
+pub fn repair_tasks(app: &App) {
+    if cfg!(debug_assertions) || !is_elevated() {
         return;
     }
-    if disabled_in_startup_apps() {
-        log::info!(
-            "[startup] {APP_NAME} is turned off in Windows startup apps, so it will not start at \
-             sign in; turning the switch off to match"
-        );
-        config.set("behavior.startOnBoot", Value::Bool(false));
-        let _ = app.emit("settings-changed", serde_json::json!({ "key": "behavior.startOnBoot", "value": false }));
-        return;
-    }
-    let Ok(expected) = boot_command() else {
+    drop_run_value();
+    let on_boot = app.backend().config.get("behavior.startOnBoot") == Value::Bool(true);
+    let (Some(sid), Ok(exe)) = (session_sid(), std::env::current_exe()) else {
+        log::warn!("[startup] The Windows user or the launcher's own path is unknown, so its tasks were not checked.");
         return;
     };
-    if registered_boot_command().as_deref() == Some(expected.as_str()) {
-        return;
-    }
-    match write_run_value(&expected) {
-        Ok(()) => log::info!("[startup] re-registered start-on-boot as {expected}"),
-        Err(e) => log::warn!("[startup] failed to heal start-on-boot registration: {e}"),
-    }
-}
-
-// Adds or removes the launcher from Windows sign in, returning a note when Startup Apps still blocks it.
-pub async fn manage_windows_startup(enable: bool) -> Result<StartupNote, String> {
-    if enable {
-        write_run_value(&boot_command()?)?;
-        if !disabled_in_startup_apps() {
-            return Ok(None);
+    if !exe_protected(&exe) {
+        log::warn!(
+            "[startup] Others can change {}, so no task starts it as administrator and each start asks Windows.",
+            exe.display()
+        );
+        let started = in_task_folder(false, |folder| main_task(folder, sid).map(|(_, path)| path));
+        if started.is_ok_and(|path| same_exe(&path, &exe)) {
+            if let Err(e) = remove(Task::Main, sid) {
+                log::warn!("[startup] The task that starts Peebify as administrator could not be removed: {e}");
+            }
         }
-        return Ok(match delete_app_value(STARTUP_APPROVED_SUBKEY) {
-            Ok(_) => {
-                log::info!(
-                    "[startup] cleared the disabled flag Windows startup apps kept for {APP_NAME}"
-                );
-                None
-            }
-            Err(e) => {
-                log::warn!("[startup] could not clear the Windows startup apps flag: {e}");
-                Some(
-                    "Peebify was added to Windows sign in, but Windows startup apps still has it \
-                     turned off. Turn it on in Settings > Apps > Startup."
-                        .to_string(),
-                )
-            }
-        });
+    } else if session_user().is_some_and(|user| !user.own) {
+        log::info!("[startup] The administrator is not the signed-in user, so each start asks Windows.");
+    } else {
+        match register(Task::Main, &exe, sid, true) {
+            Ok(()) => log::info!("[startup] The task that starts Peebify as administrator is in place."),
+            Err(e) => log::warn!("[startup] The task that starts Peebify as administrator could not be written: {e}"),
+        }
     }
-
-    delete_app_value(RUN_SUBKEY)
-        .map_err(|e| format!("could not remove the Windows sign in entry: {e}"))?;
-    Ok(None)
+    if let Err(e) = set_startup_task(on_boot) {
+        log::warn!("[startup] {e}");
+    }
 }
 
 // ------------ Transfer Performance ------------
@@ -497,6 +619,8 @@ pub fn validation_workers() -> usize {
 static TRANSFERS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static TRANSFERS_IDLE: AtomicUsize = AtomicUsize::new(0);
 static COMPILES_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static COMPILE_HELD: AtomicBool = AtomicBool::new(false);
+static GAME_PLAYING: AtomicBool = AtomicBool::new(false);
 static HOLDING_AWAKE: Mutex<bool> = Mutex::new(false);
 
 const IDLE_PAUSED: u8 = 1;
@@ -524,8 +648,8 @@ pub fn connection_metered() -> bool {
 }
 
 // ------------ Power Throttling ------------
-// While a transfer or a shader compile runs Windows is asked not to throttle the launcher. With no job, Windows decides
-// while the window is shown, and the launcher runs in efficiency mode while it is hidden, minimized or resting.
+// A moving transfer or shader compile asks Windows not to throttle the launcher, unless a game plays or the PC is on
+// battery. Otherwise Windows decides, and a hidden, minimized or resting launcher with no job runs in efficiency mode.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Throttle {
@@ -536,26 +660,35 @@ enum Throttle {
 
 static THROTTLE: Mutex<Option<Throttle>> = Mutex::new(None);
 
-// Picks the power throttling mode from whether a job runs and whether the window is in the background.
-fn throttle_for(jobs: bool, backgrounded: bool) -> Throttle {
+// Picks the power throttling mode from whether a job moves, the window is in the background and jobs should stay calm.
+fn throttle_for(jobs: bool, backgrounded: bool, calm: bool) -> Throttle {
     match (jobs, backgrounded) {
-        (true, _) => Throttle::FullSpeed,
-        (false, false) => Throttle::Windows,
+        (true, _) if !calm => Throttle::FullSpeed,
+        (true, _) | (false, false) => Throttle::Windows,
         (false, true) => Throttle::Efficient,
     }
 }
 
-// Tells whether a transfer or a shader compile is running.
-fn jobs_active() -> bool {
-    TRANSFERS_ACTIVE.load(Ordering::SeqCst) > 0 || COMPILES_ACTIVE.load(Ordering::SeqCst) > 0
+// Tells whether any job moves, given the transfers, how many of them idle, the compiles and whether those are held.
+fn moving(transfers: usize, idle: usize, compiles: usize, held: bool) -> bool {
+    transfers > idle || (compiles > 0 && !held)
+}
+
+// Tells whether a transfer or a shader compile moves right now.
+fn jobs_moving() -> bool {
+    moving(
+        TRANSFERS_ACTIVE.load(Ordering::SeqCst),
+        TRANSFERS_IDLE.load(Ordering::SeqCst),
+        COMPILES_ACTIVE.load(Ordering::SeqCst),
+        COMPILE_HELD.load(Ordering::SeqCst),
+    )
 }
 
 // Asks Windows for the given power throttling mode and tells whether it agreed.
 fn apply_throttle(throttle: Throttle) -> bool {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
-        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_STATE,
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     };
 
     let (control, state) = match throttle {
@@ -587,8 +720,9 @@ fn apply_throttle(throttle: Throttle) -> bool {
 
 // Applies the power throttling mode that fits now, skipping the call when it is already set.
 pub fn refresh_throttle() {
-    let want = throttle_for(jobs_active(), super::window::is_backgrounded());
     let mut applied = THROTTLE.lock();
+    let calm = GAME_PLAYING.load(Ordering::SeqCst) || super::process::on_battery();
+    let want = throttle_for(jobs_moving(), super::window::is_backgrounded(), calm);
     if *applied == Some(want) {
         return;
     }
@@ -604,13 +738,18 @@ pub fn window_backgrounded(backgrounded: bool) {
     refresh_throttle();
 }
 
+// Notes whether a game plays, so transfers and the processor mode make room for it.
+pub fn game_playing(playing: bool) {
+    GAME_PLAYING.store(playing, Ordering::SeqCst);
+    super::http::shared_transfer().set_playing(playing);
+    refresh_throttle();
+}
+
 // Returns the channel to the thread that holds or releases the system sleep request.
 fn awake_channel() -> &'static std::sync::mpsc::Sender<bool> {
     use std::sync::mpsc;
     use std::sync::OnceLock;
-    use windows_sys::Win32::System::Power::{
-        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
-    };
+    use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
 
     static TX: OnceLock<mpsc::Sender<bool>> = OnceLock::new();
     TX.get_or_init(|| {
@@ -619,11 +758,7 @@ fn awake_channel() -> &'static std::sync::mpsc::Sender<bool> {
             .name("peebify-power".into())
             .spawn(move || {
                 while let Ok(keep_awake) = rx.recv() {
-                    let flags = if keep_awake {
-                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-                    } else {
-                        ES_CONTINUOUS
-                    };
+                    let flags = if keep_awake { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
                     if unsafe { SetThreadExecutionState(flags) } == 0 {
                         log::warn!("[perf] Could not update the system sleep request.");
                     }
@@ -644,11 +779,10 @@ pub fn transfers_active() -> usize {
     TRANSFERS_ACTIVE.load(Ordering::SeqCst)
 }
 
-// Holds the PC awake while a transfer moves or a compile runs, telling whether the request changed.
+// Holds the PC awake while a transfer or a compile moves, telling whether the request changed.
 fn refresh_awake() -> bool {
     let mut holding = HOLDING_AWAKE.lock();
-    let want = TRANSFERS_ACTIVE.load(Ordering::SeqCst) > TRANSFERS_IDLE.load(Ordering::SeqCst)
-        || COMPILES_ACTIVE.load(Ordering::SeqCst) > 0;
+    let want = jobs_moving();
     if want == *holding {
         return false;
     }
@@ -679,9 +813,7 @@ impl TransferGuard {
         }
         refresh_awake();
         refresh_throttle();
-        Self {
-            idle: AtomicU8::new(0),
-        }
+        Self { idle: AtomicU8::new(0) }
     }
 
     // Marks the transfer paused or moving, so a pause lets the PC sleep.
@@ -694,7 +826,7 @@ impl TransferGuard {
         self.set_idle_reason(IDLE_OFFLINE, offline);
     }
 
-    // Sets or clears one idle reason and updates the sleep request when the transfer's idle state flips.
+    // Sets or clears one idle reason and updates the sleep request and throttling when the transfer's idle state flips.
     fn set_idle_reason(&self, reason: u8, on: bool) {
         let before = if on {
             self.idle.fetch_or(reason, Ordering::SeqCst)
@@ -714,8 +846,9 @@ impl TransferGuard {
                     log::info!("[perf] Transfer moving again, holding the system awake.");
                 }
             }
-            None => {}
+            None => return,
         }
+        refresh_throttle();
     }
 }
 
@@ -733,11 +866,22 @@ impl Drop for TransferGuard {
     }
 }
 
+// Notes the running shader compile as held or moving again, so a held one lets the PC sleep.
+pub fn compile_held(held: bool) {
+    COMPILE_HELD.store(held, Ordering::SeqCst);
+    if refresh_awake() {
+        let request = if held { "released the" } else { "holding a" };
+        log::info!("[perf] Shader compile {}, {request} sleep request.", if held { "held" } else { "moving again" });
+    }
+    refresh_throttle();
+}
+
 pub struct CompileGuard;
 
 impl CompileGuard {
     // Counts a shader compile as running, holding the PC awake and unthrottled.
     pub fn acquire() -> Self {
+        COMPILE_HELD.store(false, Ordering::SeqCst);
         COMPILES_ACTIVE.fetch_add(1, Ordering::SeqCst);
         if refresh_awake() {
             log::info!("[perf] Shader compile started — holding the system awake.");
@@ -808,9 +952,7 @@ pub fn watch_suspend_resume() {
         let status = unsafe {
             PowerRegisterSuspendResumeNotification(
                 DEVICE_NOTIFY_CALLBACK,
-                (params as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS)
-                    .cast_mut()
-                    .cast(),
+                (params as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS).cast_mut().cast(),
                 &mut handle,
             )
         };
@@ -821,6 +963,196 @@ pub fn watch_suspend_resume() {
             );
         }
     });
+}
+
+// ------------ Elevation ------------
+// Whether the launcher runs as administrator, and whose desktop it serves: the user of the shell's Explorer, who is
+// not the elevated user when a standard account typed an administrator's password. Their registry hive follows.
+
+pub(crate) struct SessionUser {
+    pub(crate) sid: String,
+    pub(crate) own: bool,
+    token: Option<OwnedHandle>,
+}
+
+impl SessionUser {
+    // Returns the shell's token to act for this user with, or nothing when the launcher's own token stands for them.
+    pub(crate) fn token(&self) -> Option<std::os::windows::io::RawHandle> {
+        self.token.as_ref().filter(|_| !self.own).map(AsRawHandle::as_raw_handle)
+    }
+
+    // Returns the shell's token even for the launcher's own user, as it carries their normal, unelevated rights.
+    pub(crate) fn desktop_token(&self) -> Option<std::os::windows::io::RawHandle> {
+        self.token.as_ref().map(AsRawHandle::as_raw_handle)
+    }
+}
+
+struct Session {
+    user: Option<SessionUser>,
+    note: Option<&'static str>,
+}
+
+static SESSION: OnceLock<Session> = OnceLock::new();
+
+// Tells whether the launcher runs as administrator, worked out once.
+pub(crate) fn is_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(peebify_helpers::common::process::is_elevated)
+}
+
+// Returns the user whose desktop the launcher serves, worked out once and without logging, so the logger may ask.
+pub(crate) fn session_user() -> Option<&'static SessionUser> {
+    SESSION.get_or_init(read_session).user.as_ref()
+}
+
+// Returns the SID of the user whose desktop the launcher serves: the shell's user when elevated.
+pub(crate) fn session_sid() -> Option<&'static str> {
+    session_user().map(|user| user.sid.as_str())
+}
+
+// Logs whose desktop the launcher serves and anything that went wrong working it out.
+pub(crate) fn log_session_user() {
+    let session = SESSION.get_or_init(read_session);
+    if let Some(note) = session.note {
+        log::warn!("[elevation] {note}");
+    }
+    match &session.user {
+        Some(user) if user.own => log::info!("[elevation] The launcher serves its own Windows user."),
+        Some(user) => log::info!("[elevation] The launcher serves the desktop's user {}, not its own.", user.sid),
+        None => log::warn!("[elevation] The launcher's Windows user could not be read."),
+    }
+}
+
+// Works out the session user: the launcher's own when not elevated, else the shell's, with a note when it falls back.
+fn read_session() -> Session {
+    let own_sid = peebify_helpers::common::process::user_sid();
+    let own =
+        |sid: Option<String>, note| Session { user: sid.map(|sid| SessionUser { sid, own: true, token: None }), note };
+    if !is_elevated() {
+        return own(own_sid, None);
+    }
+    let Some(shell) = shell_token(TOKEN_ACCESS).or_else(|| shell_token(windows_sys::Win32::Security::TOKEN_QUERY))
+    else {
+        return own(own_sid, Some("The desktop shell's user could not be read, so the launcher's own user stands in."));
+    };
+    let Some(sid) = peebify_helpers::common::process::token_sid(shell.as_raw_handle()).filter(|sid| plain_sid(sid))
+    else {
+        return own(own_sid, Some("The desktop shell's user could not be read, so the launcher's own user stands in."));
+    };
+    let same = own_sid.as_deref() == Some(sid.as_str());
+    let token = primary_copy(&shell);
+    let note = (!same && token.is_none())
+        .then_some("The desktop user's token could not be copied, so their folders are looked up as the launcher's.");
+    Session { user: Some(SessionUser { sid, own: same, token }), note }
+}
+
+const TOKEN_ACCESS: u32 = windows_sys::Win32::Security::TOKEN_QUERY
+    | windows_sys::Win32::Security::TOKEN_DUPLICATE
+    | windows_sys::Win32::Security::TOKEN_IMPERSONATE;
+
+// Opens the desktop shell's process with the access asked, or nothing when no shell runs or it is refused.
+pub(crate) fn shell_process(access: u32) -> Option<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    let shell = unsafe { GetShellWindow() };
+    if shell.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(shell, &mut pid) };
+    let process = unsafe { OpenProcess(access, 0, pid) };
+    if pid == 0 || process.is_null() {
+        return None;
+    }
+    Some(unsafe { OwnedHandle::from_raw_handle(process) })
+}
+
+// Opens the desktop shell's process token with the access asked, or nothing when no shell runs or it is refused.
+fn shell_token(access: u32) -> Option<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::{OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let process = shell_process(PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let mut token = std::ptr::null_mut();
+    let opened = unsafe { OpenProcessToken(process.as_raw_handle(), access, &mut token) };
+    (opened != 0).then(|| unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+// Copies the shell's token into a primary token the launcher keeps, or nothing when Windows refuses.
+fn primary_copy(shell: &OwnedHandle) -> Option<OwnedHandle> {
+    use windows_sys::Win32::Security::{DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ASSIGN_PRIMARY};
+
+    let mut copy = std::ptr::null_mut();
+    let access = TOKEN_ACCESS | TOKEN_ASSIGN_PRIMARY;
+    let (source, level) = (shell.as_raw_handle(), SecurityImpersonation);
+    let made = unsafe { DuplicateTokenEx(source, access, std::ptr::null(), level, TokenPrimary, &mut copy) };
+    (made != 0).then(|| unsafe { OwnedHandle::from_raw_handle(copy) })
+}
+
+// Returns the session user's registry root: HKEY_CURRENT_USER when that is the launcher's own user, else HKEY_USERS.
+pub(crate) fn user_registry() -> std::io::Result<winreg::RegKey> {
+    user_hive("", "")
+}
+
+// Returns the session user's Software\Classes, which for another user lives in its own HKEY_USERS key.
+pub(crate) fn user_classes() -> std::io::Result<winreg::RegKey> {
+    user_hive("_Classes", r"Software\Classes")
+}
+
+// Opens the session user's hive under HKEY_USERS with a suffix, or this process's own HKEY_CURRENT_USER key.
+fn user_hive(suffix: &str, own_path: &str) -> std::io::Result<winreg::RegKey> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_USERS, KEY_READ, KEY_WRITE};
+    use winreg::RegKey;
+
+    let (root, path) = match session_user() {
+        Some(user) if !user.own => (RegKey::predef(HKEY_USERS), format!("{}{suffix}", user.sid)),
+        _ if own_path.is_empty() => return Ok(RegKey::predef(HKEY_CURRENT_USER)),
+        _ => (RegKey::predef(HKEY_CURRENT_USER), own_path.to_string()),
+    };
+    root.open_subkey_with_flags(&path, KEY_READ | KEY_WRITE).or_else(|_| root.open_subkey_with_flags(&path, KEY_READ))
+}
+
+// Runs a job on this thread with the desktop user's normal rights, or not at all when their token can't be borrowed.
+pub(crate) fn as_desktop_user<T>(job: impl FnOnce() -> T) -> Option<T> {
+    use windows_sys::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
+    if !is_elevated() || borrowing_rights() {
+        return Some(job());
+    }
+    let token = session_user()?.desktop_token()?;
+    if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
+        log::warn!("[elevation] Could not act as the desktop user: {}", std::io::Error::last_os_error());
+        return None;
+    }
+    let done = job();
+    if unsafe { RevertToSelf() } == 0 {
+        stop_borrowing();
+    }
+    Some(done)
+}
+
+// Tells whether this thread already acts as someone else, so a nested borrow neither repeats nor ends it early.
+fn borrowing_rights() -> bool {
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } == 0 {
+        return false;
+    }
+    drop(unsafe { OwnedHandle::from_raw_handle(token) });
+    true
+}
+
+// Drops this thread's borrowed rights another way after RevertToSelf failed, ending the launcher when that fails too.
+fn stop_borrowing() {
+    use windows_sys::Win32::System::Threading::SetThreadToken;
+    let error = std::io::Error::last_os_error();
+    if unsafe { SetThreadToken(std::ptr::null(), std::ptr::null_mut()) } != 0 {
+        log::error!("[elevation] Stopping acting as the desktop user failed ({error}), and a second way worked.");
+        return;
+    }
+    log::error!("[elevation] A thread could not stop acting as the desktop user ({error}), so the launcher ends.");
+    super::logger::flush();
+    std::process::exit(1);
 }
 
 // ------------ Single Instance ------------
@@ -867,10 +1199,10 @@ pub(crate) fn release() {
     HELD.lock().take();
 }
 
-// Returns the app identifier with the user's SID, which an elevated and a normal copy of one user share.
+// Returns the app identifier with the desktop user's SID, which an elevated and a normal copy on one desktop share.
 fn instance_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(|| match peebify_helpers::common::process::user_sid() {
+    ID.get_or_init(|| match session_sid() {
         Some(sid) => format!("{IDENTIFIER}-{sid}"),
         None => {
             log::warn!("The user's SID could not be read, so the single-instance names carry none.");
@@ -928,9 +1260,7 @@ impl Drop for Held {
 
 // Hands this start's folder and arguments to the running copy, logging when it cannot be reached.
 pub(crate) fn forward() {
-    let cwd = std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned();
-    let args: Vec<String> = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()).collect();
-    match forward_to(&names(instance_id()), &cwd, &args) {
+    match forward_within(FIND_TRIES, FIND_EVERY) {
         Sent::Delivered => {}
         Sent::NotFound => log::warn!("A launcher is already running, but its single-instance window was not found."),
         Sent::TimedOut => log::warn!(
@@ -940,15 +1270,138 @@ pub(crate) fn forward() {
     }
 }
 
+// Sends this start's folder and arguments to the running copy, looking for its window as many times as asked.
+fn forward_within(tries: u32, every: Duration) -> Sent {
+    let cwd = std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned();
+    let args: Vec<String> = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    forward_to(&names(instance_id()), &cwd, &args, tries, every)
+}
+
 // Sends the folder and arguments to the running copy's hidden window and reports how it went.
-fn forward_to(names: &Names, cwd: &str, args: &[String]) -> Sent {
+fn forward_to(names: &Names, cwd: &str, args: &[String], tries: u32, every: Duration) -> Sent {
     let payload = encode(cwd, args);
-    window::send_data(&names.class, &names.window, BAR_PAYLOAD, &payload, FIND_TRIES, FIND_EVERY, FORWARD_WAIT)
+    window::send_data(&names.class, &names.window, BAR_PAYLOAD, &payload, tries, every, FORWARD_WAIT)
 }
 
 // Builds the bar-separated payload with one closing NUL that every receiver reads.
 fn encode(cwd: &str, args: &[String]) -> Vec<u8> {
     format!("{cwd}|{}\0", args.join("|")).into_bytes()
+}
+
+// ------------ Elevated Start ------------
+// A first start without administrator rights hands itself on: through the user's task, which needs no prompt, and
+// then its request once the task's copy listens, or else through Windows' prompt. A declined prompt starts nothing.
+
+pub(crate) const ASKED_FLAG: &str = "--elevation-asked";
+const TASK_FIND_TRIES: u32 = 300;
+const TASK_FIND_EVERY: Duration = Duration::from_millis(100);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    Here,
+    Task,
+    Prompt,
+}
+
+// Picks how a first start goes on: here when elevated or already asked, by the prompt after a task, else by the task.
+fn route(elevated: bool, args: &[String]) -> Route {
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    if elevated || has(ASKED_FLAG) {
+        Route::Here
+    } else if has(FROM_TASK_FLAG) {
+        Route::Prompt
+    } else {
+        Route::Task
+    }
+}
+
+// Hands a first start that is not elevated to an elevated copy, telling whether this copy should now exit.
+pub(crate) fn hand_to_elevated() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let route = route(is_elevated(), &args);
+    if route == Route::Here {
+        if !is_elevated() {
+            log::warn!("[elevation] Windows started this copy unelevated after asking, so it runs as it is.");
+        }
+        return false;
+    }
+    release();
+    if route == Route::Task && start_by_task() {
+        let sent = forward_within(TASK_FIND_TRIES, TASK_FIND_EVERY);
+        if sent != Sent::Delivered {
+            log::warn!("[elevation] The copy the task started did not take this start ({sent:?}).");
+        }
+        return true;
+    }
+    ask_windows(args)
+}
+
+// Returns the user's main task with the program it starts.
+fn main_task(folder: &ITaskFolder, sid: &str) -> windows::core::Result<(IRegisteredTask, String)> {
+    let task = unsafe { folder.GetTask(&BSTR::from(Task::Main.name(sid))) }?;
+    let action = unsafe { task.Definition()?.Actions()?.get_Item(1)? }.cast::<IExecAction>()?;
+    let mut path = BSTR::new();
+    unsafe { action.Path(&mut path) }?;
+    Ok((task, path.to_string()))
+}
+
+// Runs the user's task when it starts this exe, telling whether it ran.
+fn start_by_task() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+
+    let (Some(sid), Ok(exe)) = (session_sid(), std::env::current_exe()) else {
+        return false;
+    };
+    let ran = in_task_folder(false, |folder| {
+        let (task, path) = main_task(folder, sid)?;
+        if !same_exe(&path, &exe) {
+            log::info!("[elevation] The task starts {path}, not this exe, so Windows is asked instead.");
+            return Ok(false);
+        }
+        // The task's copy starts in the background, so this start passes on its right to take the foreground.
+        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        unsafe { task.Run(&VARIANT::default()) }.map(|_| true)
+    });
+    ran.unwrap_or_else(|e| {
+        log::info!("[elevation] The user's task did not run ({}), so Windows is asked instead.", e.message());
+        false
+    })
+}
+
+// Asks Windows to start this exe as administrator with this start's arguments, telling whether this copy should exit.
+fn ask_windows(mut args: Vec<String>) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return run_here();
+    };
+    let folder = std::env::current_dir().ok().or_else(|| exe.parent().map(Path::to_path_buf)).unwrap_or_default();
+    args.push(ASKED_FLAG.to_string());
+    match super::process::start_elevated(&exe, &args, &folder) {
+        Ok(()) => {
+            log::info!("[elevation] Windows was asked to start the launcher as administrator.");
+            true
+        }
+        Err(ERROR_CANCELLED) => {
+            log::info!("[elevation] The administrator prompt was declined, so the launcher does not start.");
+            true
+        }
+        Err(code) => {
+            log::warn!("[elevation] Windows could not start the launcher as administrator (error {code}).");
+            run_here()
+        }
+    }
+}
+
+// Claims the single copy again to run without administrator rights, handing over to a copy that got there first.
+fn run_here() -> bool {
+    match claim() {
+        Claim::First => false,
+        Claim::Second => {
+            forward();
+            true
+        }
+    }
 }
 
 // ------------ The Receiver ------------
@@ -1040,7 +1493,7 @@ fn act(host: &App, state: &BackendState, request: Request) {
             state.window.quit_app();
         }
         Request::Show => state.window.show_asked(),
-        Request::Launch(game_id) => super::tray::launch_in_background(host, game_id),
+        Request::Launch(game_id) => super::tray::launch_in_background(host, game_id, true),
         Request::Open(page, game) => {
             let _ = host.emit("open-view", json!({ "page": page, "gameId": game }));
             state.window.show_asked();
@@ -1062,7 +1515,7 @@ pub(crate) fn serve_early_start(host: &App) {
 pub(crate) fn launch_at_start(host: &App) {
     let args: Vec<String> = std::env::args().collect();
     if let Some(game_id) = launch_target(&args) {
-        super::tray::launch_in_background(host, game_id);
+        super::tray::launch_in_background(host, game_id, true);
     }
 }
 
@@ -1169,17 +1622,80 @@ mod tests {
     }
 
     #[test]
-    fn startup_approval_odd_first_byte_means_disabled() {
-        assert!(approval_disables(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
-        assert!(approval_disables(&[0x07, 0, 0, 0]));
-        assert!(approval_disables(&[0x01]));
+    fn each_task_carries_the_users_sid_and_only_its_fixed_arguments() {
+        let sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        assert_eq!(Task::Main.name(sid), format!("Peebify Launcher {sid}"));
+        assert_eq!(Task::Startup.name(sid), format!("Peebify Launcher Startup {sid}"));
+        let exe = Path::new(r"C:\Program Files\Peebify & Co\Peebify Launcher.exe");
+        let main = task_xml(Task::Main, exe, sid, true);
+        assert!(main.contains(r#"<Command>"C:\Program Files\Peebify &amp; Co\Peebify Launcher.exe"</Command>"#));
+        assert!(main.contains("<Arguments>--from-task</Arguments>"));
+        assert!(main.contains(r"<WorkingDirectory>C:\Program Files\Peebify &amp; Co</WorkingDirectory>"));
+        assert!(main.contains(&format!("<UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType>")));
+        assert!(main.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(main.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority>"));
+        assert!(main.contains("<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>"));
+        assert!(main.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(!main.contains("<Triggers>") && !main.contains("RestartOnFailure"));
+        let startup = task_xml(Task::Startup, exe, sid, false);
+        assert!(startup.contains("<Arguments>--from-boot</Arguments>"));
+        assert!(startup.contains(&format!("<LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId>")));
+        assert!(startup.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert_eq!(task_sddl(sid), format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;{sid})"));
     }
 
     #[test]
-    fn startup_approval_even_or_missing_first_byte_means_enabled() {
-        assert!(!approval_disables(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
-        assert!(!approval_disables(&[0x06]));
-        assert!(!approval_disables(&[]));
+    fn only_a_plain_sid_goes_into_a_task() {
+        assert!(plain_sid("S-1-5-21-1004336348-1177238915-682003330-1001"));
+        assert!(plain_sid("S-1-5-18"));
+        for odd in ["", "S-1-", "S-1-5-21-1</UserId>", "S-1-5;(A;;GA;;;WD)", "s-1-5-18", "X-1-5-18"] {
+            assert!(!plain_sid(odd), "{odd}");
+        }
+    }
+
+    #[test]
+    fn only_an_exe_inside_program_files_counts_as_protected() {
+        let folder = Path::new(r"C:\Program Files");
+        assert!(inside(Path::new(r"C:\Program Files\Peebify Launcher\Peebify Launcher.exe"), folder));
+        let slashed = Path::new(r"C:\Program Files\");
+        assert!(inside(Path::new(r"c:\program files\Peebify Launcher\Peebify Launcher.exe"), slashed));
+        assert!(!inside(Path::new(r"C:\Program Files (x86)\Peebify\Peebify Launcher.exe"), folder));
+        assert!(!inside(Path::new(r"C:\Program Files\..\Users\me\Peebify Launcher.exe"), folder));
+        assert!(!inside(Path::new(r"C:\Users\me\AppData\Local\Programs\Peebify Launcher.exe"), folder));
+        assert!(!inside(Path::new(r"C:\Program Files"), folder));
+        assert!(!inside(Path::new(r"C:\Program Files\Peebify.exe"), Path::new("")));
+        assert!(!exe_protected(&std::env::temp_dir().join("Peebify Launcher.exe")));
+    }
+
+    #[test]
+    fn a_task_runs_this_exe_only_when_it_names_it() {
+        let exe = Path::new(r"C:\Program Files\Peebify Launcher\Peebify Launcher.exe");
+        assert!(same_exe(r#""C:\Program Files\Peebify Launcher\Peebify Launcher.exe""#, exe));
+        assert!(same_exe(r"c:\program files\peebify launcher\peebify launcher.exe", exe));
+        assert!(!same_exe(r#""D:\Peebify\target\debug\peebify-launcher.exe""#, exe));
+        assert!(!same_exe("", exe));
+    }
+
+    #[test]
+    fn a_first_start_goes_by_the_task_then_the_prompt_and_runs_once_elevated_or_asked() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(route(true, &args(&[])), Route::Here);
+        assert_eq!(route(true, &args(&[FROM_TASK_FLAG])), Route::Here);
+        assert_eq!(route(false, &args(&[])), Route::Task);
+        assert_eq!(route(false, &args(&["--launch", "hsr"])), Route::Task);
+        assert_eq!(route(false, &args(&[BOOT_FLAG])), Route::Task);
+        assert_eq!(route(false, &args(&[FROM_TASK_FLAG])), Route::Prompt);
+        assert_eq!(route(false, &args(&[BOOT_FLAG, ASKED_FLAG])), Route::Here);
+        assert_eq!(route(false, &args(&[FROM_TASK_FLAG, ASKED_FLAG])), Route::Here);
+        assert_eq!(route(false, &args(&["--elevation-asked=1"])), Route::Task);
+    }
+
+    #[test]
+    fn the_task_arguments_never_ask_for_anything_but_a_show() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(request(&args(&["launcher.exe", Task::Main.arguments()])), Request::Show);
+        assert_eq!(request(&args(&["launcher.exe", Task::Startup.arguments()])), Request::Show);
+        assert_eq!(request(&args(&["launcher.exe", ASKED_FLAG])), Request::Show);
     }
 
     #[test]
@@ -1194,18 +1710,32 @@ mod tests {
 
     #[test]
     fn a_job_runs_full_speed_and_the_background_runs_efficient() {
-        assert_eq!(throttle_for(true, false), Throttle::FullSpeed);
-        assert_eq!(throttle_for(true, true), Throttle::FullSpeed);
-        assert_eq!(throttle_for(false, false), Throttle::Windows);
-        assert_eq!(throttle_for(false, true), Throttle::Efficient);
+        for calm in [false, true] {
+            assert_eq!(throttle_for(false, false, calm), Throttle::Windows);
+            assert_eq!(throttle_for(false, true, calm), Throttle::Efficient);
+        }
+        assert_eq!(throttle_for(true, false, false), Throttle::FullSpeed);
+        assert_eq!(throttle_for(true, true, false), Throttle::FullSpeed);
+    }
+
+    #[test]
+    fn windows_decides_how_fast_a_job_runs_beside_a_game_or_on_battery() {
+        assert_eq!(throttle_for(true, false, true), Throttle::Windows);
+        assert_eq!(throttle_for(true, true, true), Throttle::Windows);
+    }
+
+    #[test]
+    fn only_a_job_that_moves_counts() {
+        assert!(moving(1, 0, 0, false) && moving(2, 1, 0, false) && moving(0, 0, 1, false));
+        assert!(!moving(0, 0, 0, false));
+        assert!(!moving(1, 1, 0, false), "a paused transfer lets the PC sleep");
+        assert!(!moving(0, 0, 1, true), "a held compile lets the PC sleep");
+        assert!(moving(1, 0, 1, true) && moving(1, 1, 1, false));
     }
 
     #[test]
     fn resume_message_reports_whole_seconds_asleep() {
-        assert_eq!(
-            resume_message(1_000_000, 1_125_900),
-            "[power] Resumed after 125s."
-        );
+        assert_eq!(resume_message(1_000_000, 1_125_900), "[power] Resumed after 125s.");
     }
 
     #[test]
@@ -1215,10 +1745,7 @@ mod tests {
 
     #[test]
     fn resume_message_clamps_a_backwards_clock() {
-        assert_eq!(
-            resume_message(2_000_000, 1_000_000),
-            "[power] Resumed after 0s."
-        );
+        assert_eq!(resume_message(2_000_000, 1_000_000), "[power] Resumed after 0s.");
     }
 
     // ------------ Single Instance Tests ------------
@@ -1293,6 +1820,16 @@ mod tests {
     }
 
     #[test]
+    fn a_test_run_serves_its_own_user_and_their_own_registry() {
+        let user = session_user().unwrap();
+        assert!(user.own && plain_sid(&user.sid));
+        assert_eq!(user.token(), None, "the launcher's own token stands for its own user");
+        assert_eq!(session_sid(), peebify_helpers::common::process::user_sid().as_deref());
+        assert!(user_registry().unwrap().open_subkey("Software").is_ok());
+        assert!(user_classes().is_ok());
+    }
+
+    #[test]
     fn the_instance_names_come_from_the_app_identifier() {
         assert_eq!(IDENTIFIER, "com.peebify.launcher");
         let real = names(IDENTIFIER);
@@ -1324,7 +1861,7 @@ mod tests {
         });
         assert!(open.recv_timeout(LONG_WAIT).unwrap());
 
-        assert_eq!(forward_to(&names, cwd, &args), Sent::Delivered);
+        assert_eq!(forward_to(&names, cwd, &args, FIND_TRIES, FIND_EVERY), Sent::Delivered);
         let got = got.lock().unwrap().clone();
         assert_eq!(got.len(), 1);
         let (kind, bytes) = &got[0];
@@ -1429,7 +1966,7 @@ mod tests {
     fn the_quit_flag_is_the_one_setup_passes() {
         let setup = include_str!("../../../../installer/src/win.rs");
         assert!(setup.contains(&format!("const QUIT_FOR_UPDATE_FLAG: &str = \"{QUIT_FOR_UPDATE_FLAG}\";")));
-        assert!(setup.contains("cmd.arg(QUIT_FOR_UPDATE_FLAG)"));
+        assert!(setup.contains("spawn_as_desktop_user(&path, &[QUIT_FOR_UPDATE_FLAG], dir)"));
     }
 
     #[test]

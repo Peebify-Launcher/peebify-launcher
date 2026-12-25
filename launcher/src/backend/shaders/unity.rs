@@ -23,8 +23,8 @@ const MIN_OBJECT_ENTRY: usize = 12;
 const BLOCK_CACHE: usize = 8;
 const MAX_DEPTH: usize = 10;
 const SKIPPED_EXTENSIONS: [&str; 22] = [
-    "ress", "ress~", "resource", "dll", "exe", "pdb", "json", "txt", "xml", "ini", "log", "png", "jpg",
-    "webp", "mp4", "usm", "wem", "bnk", "awb", "acb", "ogg", "wav",
+    "ress", "ress~", "resource", "dll", "exe", "pdb", "json", "txt", "xml", "ini", "log", "png", "jpg", "webp", "mp4",
+    "usm", "wem", "bnk", "awb", "acb", "ogg", "wav",
 ];
 const NOT_A_BUNDLE: &str = "its bundle header isn't one Peebify can read";
 const BUNDLE_MAGIC: &[u8] = b"UnityFS\0";
@@ -120,9 +120,7 @@ pub fn scan_file(path: &Path, stop: &AtomicBool) -> FileShaders {
             Some(mut bundle) => bundle.shaders(&mut disk, stop),
             None => return disk.failed.map_or(FileShaders::Unreadable(NOT_A_BUNDLE.into()), FileShaders::Failed),
         },
-        Some(Format::Serialized) => {
-            read_serialized(&mut FileSource { disk: &mut disk, len }, stop).unwrap_or_default()
-        }
+        Some(Format::Serialized) => read_serialized(&mut FileSource { disk: &mut disk, len }, stop).unwrap_or_default(),
         None => return FileShaders::NotUnity,
     };
     if stop.load(Ordering::Relaxed) {
@@ -340,7 +338,7 @@ fn looks_serialized(head: &[u8], len: u64) -> bool {
         let be64 = |at: usize| u64::from_be_bytes(head[at..at + 8].try_into().expect("8 bytes"));
         let file_size = be64(24);
         let data_offset = be64(32);
-        file_size == len && data_offset <= len && be(20) as u64 <= len
+        file_size == len && data_offset <= len && be(20) <= len
     } else {
         be(4) == len && be(12) <= len && be(0) <= len
     }
@@ -406,10 +404,7 @@ fn read_serialized(source: &mut dyn Source, stop: &AtomicBool) -> Option<Vec<Gro
         let group = if object.class == CLASS_SHADER {
             shader_containers(&bytes, file.big_endian)
         } else {
-            dxbc::carve(&bytes)
-                .into_iter()
-                .map(|c| c.bytes().to_vec())
-                .collect()
+            dxbc::carve(&bytes).into_iter().map(|c| c.bytes().to_vec()).collect()
         };
         if !group.is_empty() {
             groups.push(group);
@@ -505,11 +500,7 @@ fn object_table(metadata: &[u8], version: u32, big_endian: bool) -> Option<Vec<O
         if version == 15 || version == 16 {
             r.u8()?;
         }
-        objects.push(Object {
-            class,
-            offset,
-            size,
-        });
+        objects.push(Object { class, offset, size });
     }
     Some(objects)
 }
@@ -525,10 +516,7 @@ const MAX_SEGMENTS: usize = 16;
 // Returns a Shader object's distinct DXBC containers, searching the whole object when no blob is found.
 fn shader_containers(object: &[u8], big_endian: bool) -> Group {
     let Some(pieces) = find_blob(object, big_endian) else {
-        return dxbc::carve(object)
-            .into_iter()
-            .map(|c| c.bytes().to_vec())
-            .collect();
+        return dxbc::carve(object).into_iter().map(|c| c.bytes().to_vec()).collect();
     };
     let mut seen: HashSet<&[u8]> = HashSet::new();
     let mut out = Vec::new();
@@ -595,9 +583,9 @@ fn blob_at(object: &[u8], at: usize, big_endian: bool) -> Option<Vec<Vec<u8>>> {
 
 // Returns the D3D11 programs from a blob, decoding LZ4 ones, or nothing when a piece is out of bounds.
 fn d3d11_programs(pieces: &[Piece], blob: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let fits = pieces.iter().all(|p| {
-        p.offset as u64 + p.compressed as u64 <= blob.len() as u64 && p.decompressed as u64 <= MAX_OBJECT
-    });
+    let fits = pieces
+        .iter()
+        .all(|p| p.offset as u64 + p.compressed as u64 <= blob.len() as u64 && p.decompressed as u64 <= MAX_OBJECT);
     if !fits {
         return None;
     }
@@ -668,9 +656,9 @@ const PLAYER_LOG: &str = "Player.log";
 pub fn build_apis(data_dir: &Path) -> Vec<&'static str> {
     let loose = data_dir.join(MANAGERS);
     let found = match loose.is_file() {
-        true => Disk::open(&loose).ok().and_then(|(mut disk, len)| {
-            build_settings(&mut FileSource { disk: &mut disk, len })
-        }),
+        true => {
+            Disk::open(&loose).ok().and_then(|(mut disk, len)| build_settings(&mut FileSource { disk: &mut disk, len }))
+        }
         false => bundled_build_settings(&data_dir.join("data.unity3d")),
     };
     found.and_then(|(object, big_endian)| graphics_apis(&object, big_endian)).unwrap_or_default()
@@ -760,20 +748,9 @@ fn log_api(text: &str) -> Option<&'static str> {
     named.or_else(|| VULKAN_ONLY.iter().any(|mark| text.contains(mark)).then_some("vulkan"))
 }
 
-// Returns the user's LocalLow folder.
+// Returns the desktop user's LocalLow folder.
 pub(super) fn local_low() -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppDataLow, SHGetKnownFolderPath};
-
-    let mut path: *mut u16 = std::ptr::null_mut();
-    let found = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppDataLow, 0, std::ptr::null_mut(), &mut path) };
-    let dir = (found >= 0 && !path.is_null()).then(|| {
-        let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
-        PathBuf::from(std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(path, len) }))
-    });
-    unsafe { CoTaskMemFree(Some(path as *const _)) };
-    dir
+    crate::backend::system::host::local_app_data_low()
 }
 
 // ------------ Unity's Vulkan Pipeline Cache ------------
@@ -851,11 +828,7 @@ impl Bundle {
             header_end = align(header_end, 16);
         }
         let info_at_end = flags & 0x80 != 0;
-        let info_offset = if info_at_end {
-            file_len.checked_sub(info_compressed)?
-        } else {
-            header_end
-        };
+        let info_offset = if info_at_end { file_len.checked_sub(info_compressed)? } else { header_end };
         if info_offset + info_compressed > file_len {
             return None;
         }
@@ -867,11 +840,7 @@ impl Bundle {
         if !(0..=1_000_000).contains(&block_count) || block_count as usize > info.len() / 10 {
             return None;
         }
-        let mut data_at = if info_at_end {
-            header_end
-        } else {
-            header_end + info_compressed
-        };
+        let mut data_at = if info_at_end { header_end } else { header_end + info_compressed };
         if flags & 0x200 != 0 {
             data_at = align(data_at, 16);
         }
@@ -915,11 +884,7 @@ impl Bundle {
                 nodes.push(Node { offset, size, name });
             }
         }
-        Some(Bundle {
-            blocks,
-            nodes,
-            cache: VecDeque::new(),
-        })
+        Some(Bundle { blocks, nodes, cache: VecDeque::new() })
     }
 
     // Returns a decompressed data block, keeping the last few in a small cache.
@@ -946,11 +911,10 @@ impl Bundle {
         let mut pos = at;
         let end = at.checked_add(len as u64)?;
         while pos < end {
-            let index = self
-                .blocks
-                .partition_point(|b| b.stream_offset + b.uncompressed as u64 <= pos);
+            let index = self.blocks.partition_point(|b| b.stream_offset + b.uncompressed as u64 <= pos);
             let info = self.blocks.get(index)?;
-            let (start, file_offset, size, stored) = (info.stream_offset, info.file_offset, info.uncompressed as u64, info.flags & 0x3f == 0);
+            let (start, file_offset, size, stored) =
+                (info.stream_offset, info.file_offset, info.uncompressed as u64, info.flags & 0x3f == 0);
             let from = pos - start;
             if stored {
                 let take = (end - pos).min(size.checked_sub(from)?) as usize;
@@ -1591,7 +1555,7 @@ pub(super) mod tests {
         std::fs::write(&garbage, [&b"UnityFS\0"[..], &[0xee; 120]].concat()).unwrap();
         assert!(matches!(scan_file(&garbage, &go), FileShaders::Unreadable(why) if why == NOT_A_BUNDLE));
         let node = serialized(&[dxbc()]);
-        let whole = bundle(&[node.clone()]);
+        let whole = bundle(std::slice::from_ref(&node));
         std::fs::write(&garbage, &whole[..whole.len() - node.len() - 1]).unwrap();
         assert!(matches!(scan_file(&garbage, &go), FileShaders::Unreadable(_)), "cut short inside its block info");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1753,7 +1717,7 @@ pub(super) mod tests {
         let (cache, level, bundled) = (dir.join("data_0"), dir.join("level0"), dir.join("shaders.bundle"));
         std::fs::write(&cache, [7u8; 300]).unwrap();
         std::fs::write(&level, serialized(&[dxbc()])).unwrap();
-        std::fs::write(&bundled, [&BUNDLE_MAGIC[..], &[0xee; 60]].concat()).unwrap();
+        std::fs::write(&bundled, [BUNDLE_MAGIC, &[0xee; 60]].concat()).unwrap();
         assert_eq!(may_hold_shaders(&cache), Some(false));
         assert!(matches!(scan_file(&cache, &go), FileShaders::NotUnity));
         assert_eq!((may_hold_shaders(&level), may_hold_shaders(&bundled)), (Some(true), Some(true)));

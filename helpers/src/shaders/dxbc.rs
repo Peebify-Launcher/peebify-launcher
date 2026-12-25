@@ -114,7 +114,10 @@ pub type Counts = [u32; 4];
 impl Binding {
     // Tells whether the binding is any kind of UAV.
     pub fn is_uav(&self) -> bool {
-        matches!(self.kind, bind::UAV_TYPED | bind::UAV_STRUCTURED | bind::UAV_BYTEADDRESS..=bind::UAV_STRUCTURED_COUNTER)
+        matches!(
+            self.kind,
+            bind::UAV_TYPED | bind::UAV_STRUCTURED | bind::UAV_BYTEADDRESS..=bind::UAV_STRUCTURED_COUNTER
+        )
     }
 
     // Returns whether the binding is an SRV, UAV, CBV or sampler, or none for other kinds.
@@ -260,9 +263,7 @@ impl<'a> Container<'a> {
         if let Some(chunk) = self.chunk(b"ISG1") {
             return signature(chunk, 32, 4);
         }
-        self.chunk(b"ISGN")
-            .map(|c| signature(c, 24, 0))
-            .unwrap_or_default()
+        self.chunk(b"ISGN").map(|c| signature(c, 24, 0)).unwrap_or_default()
     }
 
     // Returns the output signature from whichever form the container has, or empty.
@@ -273,9 +274,7 @@ impl<'a> Container<'a> {
         if let Some(chunk) = self.chunk(b"OSG5") {
             return signature(chunk, 28, 4);
         }
-        self.chunk(b"OSGN")
-            .map(|c| signature(c, 24, 0))
-            .unwrap_or_default()
+        self.chunk(b"OSGN").map(|c| signature(c, 24, 0)).unwrap_or_default()
     }
 
     // Returns the patch constant signature, preferring the wide form, or empty.
@@ -283,9 +282,7 @@ impl<'a> Container<'a> {
         if let Some(chunk) = self.chunk(b"PSG1") {
             return signature(chunk, 32, 4);
         }
-        self.chunk(b"PCSG")
-            .map(|c| signature(c, 24, 0))
-            .unwrap_or_default()
+        self.chunk(b"PCSG").map(|c| signature(c, 24, 0)).unwrap_or_default()
     }
 
     // Returns the bindings from the reflection part, or from the declarations when it is stripped.
@@ -971,14 +968,34 @@ pub(crate) mod tests {
         use bind::*;
         let dcl = |opcode: u32, field: u32, len: u32| opcode | (field << 11) | (len << 24);
         let one = 1 << 20;
-        let sm50 = program(0, 0x50, &[
-            dcl(op::DCL_CONSTANT_BUFFER, 0, 4), 2 << 20, 0, 4,
-            dcl(op::DCL_SAMPLER, 0, 3), one, 1,
-            dcl(op::DCL_RESOURCE, 3, 4), one, 2, 0x5555,
-            dcl(op::DCL_RESOURCE, 4 | (4 << 5), 4), one, 3, 0x5555,
-            dcl(op::DCL_UAV_STRUCTURED, 1 << 12, 4), one, 1, 16,
-            dcl(op::DCL_RESOURCE_RAW, 0, 3), one, 4,
-        ]);
+        let sm50 = program(
+            0,
+            0x50,
+            &[
+                dcl(op::DCL_CONSTANT_BUFFER, 0, 4),
+                2 << 20,
+                0,
+                4,
+                dcl(op::DCL_SAMPLER, 0, 3),
+                one,
+                1,
+                dcl(op::DCL_RESOURCE, 3, 4),
+                one,
+                2,
+                0x5555,
+                dcl(op::DCL_RESOURCE, 4 | (4 << 5), 4),
+                one,
+                3,
+                0x5555,
+                dcl(op::DCL_UAV_STRUCTURED, 1 << 12, 4),
+                one,
+                1,
+                16,
+                dcl(op::DCL_RESOURCE_RAW, 0, 3),
+                one,
+                4,
+            ],
+        );
         let c = wrap(&[(b"SHDR", sm50)]);
         let got: Vec<(u32, u32, u32, u32, u32)> = Container::parse(&c)
             .unwrap()
@@ -997,11 +1014,32 @@ pub(crate) mod tests {
         assert_eq!(got, want, "a 2D texture, a 4-sample one and a structured UAV with a counter");
 
         let three = 3 << 20;
-        let sm51 = program(0, 0x51, &[
-            dcl(op::DCL_RESOURCE, 3, 7), three, 0, 3, 5, 0x5555, 2,
-            dcl(op::DCL_SAMPLER, 0, 6), three, 1, 0, u32::MAX, 1,
-            dcl(op::DCL_CONSTANT_BUFFER, 0, 7), three, 2, 1, 1, 8, 0,
-        ]);
+        let sm51 = program(
+            0,
+            0x51,
+            &[
+                dcl(op::DCL_RESOURCE, 3, 7),
+                three,
+                0,
+                3,
+                5,
+                0x5555,
+                2,
+                dcl(op::DCL_SAMPLER, 0, 6),
+                three,
+                1,
+                0,
+                u32::MAX,
+                1,
+                dcl(op::DCL_CONSTANT_BUFFER, 0, 7),
+                three,
+                2,
+                1,
+                1,
+                8,
+                0,
+            ],
+        );
         let c = wrap(&[(b"SHEX", sm51)]);
         let bindings = Container::parse(&c).unwrap().bindings();
         let ranges: Vec<(u32, u32, u32)> = bindings.iter().map(|b| (b.point, b.count, b.space)).collect();

@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
-use peebify_transfer::Sealed;
 use peebify_transfer::part::discard_part;
+use peebify_transfer::{Control, Sealed};
 use serde_json::json;
 
 use crate::backend::downloads::engine::JobCore;
@@ -85,36 +85,19 @@ pub async fn run_7z_extract(
     let mut tail = String::new();
     let mut buf = vec![0u8; 4096];
     loop {
-        let n = stdout
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("7z stdout read failed: {e}"))?;
+        let n = stdout.read(&mut buf).await.map_err(|e| format!("7z stdout read failed: {e}"))?;
         if n == 0 {
             break;
         }
         let text = String::from_utf8_lossy(&buf[..n]);
         let combined = format!("{tail}{text}");
-        if let Some(m) = percent_re
-            .captures_iter(&combined)
-            .last()
-            .and_then(|c| c[1].parse::<f64>().ok())
-        {
+        if let Some(m) = percent_re.captures_iter(&combined).last().and_then(|c| c[1].parse::<f64>().ok()) {
             on_percent(m);
         }
-        tail = combined
-            .chars()
-            .rev()
-            .take(8)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
+        tail = combined.chars().rev().take(8).collect::<String>().chars().rev().collect();
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("7z wait failed: {e}"))?;
+    let status = child.wait().await.map_err(|e| format!("7z wait failed: {e}"))?;
     let stderr_text = stderr_task.await.unwrap_or_default();
     if !status.success() {
         let code = status.code().unwrap_or(-1);
@@ -122,11 +105,7 @@ pub async fn run_7z_extract(
             "Process exited with code {code} ({}) while extracting {}: {}",
             seven_zip_exit_meaning(code),
             archive.display(),
-            if stderr_text.trim().is_empty() {
-                "unknown error"
-            } else {
-                stderr_text.trim()
-            }
+            if stderr_text.trim().is_empty() { "unknown error" } else { stderr_text.trim() }
         ));
     }
     Ok(())
@@ -154,19 +133,10 @@ pub async fn resolve_bundled_7z_binary() -> Result<PathBuf, String> {
     resolve_7z(false).await
 }
 
-// Looks for the bundled 7-Zip and, when allowed, one on the system path.
+// Looks for the bundled 7-Zip and, when allowed and not elevated, one on the system path.
 async fn resolve_7z(allow_system: bool) -> Result<PathBuf, String> {
-    #[cfg(debug_assertions)]
-    if let Ok(env_path) = std::env::var("PEEBIFY_7Z_PATH") {
-        if !env_path.is_empty() {
-            return Ok(PathBuf::from(env_path));
-        }
-    }
     if let Some(resource_dir) = crate::backend::system::host::resource_dir() {
-        for candidate in [
-            resource_dir.join("resources").join("7z.exe"),
-            resource_dir.join("7z.exe"),
-        ] {
+        for candidate in [resource_dir.join("resources").join("7z.exe"), resource_dir.join("7z.exe")] {
             if candidate.exists() {
                 return Ok(candidate);
             }
@@ -174,22 +144,21 @@ async fn resolve_7z(allow_system: bool) -> Result<PathBuf, String> {
     }
     if cfg!(debug_assertions) {
         let dev_resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
-        for candidate in [dev_resources.join("7z.exe")] {
+        {
+            let candidate = dev_resources.join("7z.exe");
             if candidate.exists() {
                 return Ok(candidate);
             }
         }
     }
-    if !allow_system {
+    if !allow_system || crate::backend::system::platform::is_elevated() {
         return Err(
             "The extractor bundled with Peebify is missing. Repair the launcher by reinstalling it, then try again."
                 .to_string(),
         );
     }
     let mut cmd = tokio::process::Command::new("where");
-    cmd.arg("7z")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    cmd.arg("7z").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     cmd.creation_flags(CREATE_NO_WINDOW);
     if let Ok(status) = cmd.status().await {
         if status.success() {
@@ -202,11 +171,7 @@ async fn resolve_7z(allow_system: bool) -> Result<PathBuf, String> {
 
 // Returns where each downloaded package part sits in the install folder.
 pub(super) fn downloaded_package_paths(install_path: &Path, parts: &[Entry]) -> Vec<PathBuf> {
-    parts
-        .iter()
-        .filter_map(|p| Path::new(&*p.path).file_name())
-        .map(|name| install_path.join(name))
-        .collect()
+    parts.iter().filter_map(|p| Path::new(&*p.path).file_name()).map(|name| install_path.join(name)).collect()
 }
 
 // Deletes the downloaded packages, ignoring those already gone.
@@ -252,17 +217,9 @@ pub(super) async fn split_archives(
     parts: &[Entry],
     sealed: Sealed,
 ) -> Result<(Vec<PathBuf>, Sealed), String> {
-    let dest_set: HashSet<String> = parts
-        .iter()
-        .map(|p| p.path.to_string())
-        .filter(|d| !d.is_empty())
-        .collect();
+    let dest_set: HashSet<String> = parts.iter().map(|p| p.path.to_string()).filter(|d| !d.is_empty()).collect();
     let disk_files: Vec<String> = std::fs::read_dir(install_path)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect()
-        })
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect())
         .unwrap_or_default();
 
     let seven_zip = resolve_7z_binary().await?;
@@ -289,9 +246,7 @@ pub(super) async fn split_archives(
             continue;
         }
         let stem = dest.rsplit_once('.').map(|(s, _)| s).unwrap_or(dest);
-        if dest_set.contains(&format!("{stem}.zip.001"))
-            || dest_set.contains(&format!("{stem}.7z.001"))
-        {
+        if dest_set.contains(&format!("{stem}.zip.001")) || dest_set.contains(&format!("{stem}.7z.001")) {
             continue;
         }
         let Ok(fp) = crate::backend::system::fs_util::safe_join(install_path, dest) else {
@@ -306,10 +261,7 @@ pub(super) async fn split_archives(
     archives.extend(standalone);
 
     if archives.is_empty() {
-        log::warn!(
-            "No archives (.zip / .zip.001 / .7z / .7z.001) found to extract for {}.",
-            job.profile_id()
-        );
+        log::warn!("No archives (.zip / .zip.001 / .7z / .7z.001) found to extract for {}.", job.profile_id());
         return Ok((Vec::new(), sealed));
     }
 
@@ -322,17 +274,11 @@ pub(super) async fn split_archives(
     );
 
     let total_archive_bytes: f64 = parts.iter().map(|p| p.size as f64).sum();
-    let extraction = Arc::new(Mutex::new(ExtractionProgress::new(
-        archives.len(),
-        archive_weights(&archives, parts),
-    )));
+    let extraction = Arc::new(Mutex::new(ExtractionProgress::new(archives.len(), archive_weights(&archives, parts))));
 
     let mut written = Vec::new();
     for archive in &archives {
-        let base_name = archive
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let base_name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         log::info!("Extracting package: {base_name}");
         let prior_percent = extraction.lock().percent_of(archive);
         job.emit_extraction_progress(
@@ -438,10 +384,7 @@ impl Extracted {
     // Lists the named files under the root, skipping names that would leave it.
     pub fn files<'a>(root: &Path, names: impl IntoIterator<Item = &'a str>) -> Self {
         Self::Files(
-            names
-                .into_iter()
-                .filter_map(|name| crate::backend::system::fs_util::safe_join(root, name).ok())
-                .collect(),
+            names.into_iter().filter_map(|name| crate::backend::system::fs_util::safe_join(root, name).ok()).collect(),
         )
     }
 }
@@ -472,10 +415,7 @@ pub async fn seal_extracted(written: Vec<Extracted>) -> Result<Sealed, String> {
     .map_err(|e| format!("flush task panicked: {e}"))?;
     let started = std::time::Instant::now();
     let sealed = ledger.seal().await?;
-    log::info!(
-        "Flushed {count} unpacked file(s) to disk in {:.1}s.",
-        started.elapsed().as_secs_f64()
-    );
+    log::info!("Flushed {count} unpacked file(s) to disk in {:.1}s.", started.elapsed().as_secs_f64());
     Ok(sealed)
 }
 
@@ -504,15 +444,8 @@ pub async fn unpacked_by_7z(seven_zip: &Path, archive: &Path, into: &Path) -> Ex
     match list_7z(seven_zip, archive).await {
         Ok(names) => Extracted::files(into, names.iter().map(String::as_str)),
         Err(why) => {
-            log::warn!(
-                "Could not list {} ({why}), so all of {} is flushed.",
-                archive.display(),
-                into.display()
-            );
-            Extracted::Tree {
-                root: into.to_path_buf(),
-                skip: Vec::new(),
-            }
+            log::warn!("Could not list {} ({why}), so all of {} is flushed.", archive.display(), into.display());
+            Extracted::Tree { root: into.to_path_buf(), skip: Vec::new() }
         }
     }
 }
@@ -647,12 +580,15 @@ async fn patch_file(hpatchz: &Path, job: &PatchJob) -> Result<Patched, String> {
         return Err("hpatchz reads one old file for one patch".to_string());
     }
     if is_directory_patch(&job.patch) {
-        return Err("the patch is a directory patch, which names its own files instead of writing the one it was fetched for".to_string());
+        return Err(
+            "the patch is a directory patch, which names its own files instead of writing the one it was fetched for"
+                .to_string(),
+        );
     }
     let mut reported = 0u64;
     loop {
         peebify_transfer::wait_while_paused(job.control.as_ref()).await;
-        if job.cancelled() {
+        if job.is_cancelled() {
             return Err(super::manifest::PATCH_CANCELLED.to_string());
         }
         let _ = std::fs::remove_file(&output.path);
@@ -675,7 +611,7 @@ async fn patch_file(hpatchz: &Path, job: &PatchJob) -> Result<Patched, String> {
             tokio::select! {
                 status = child.wait() => break Some(status.map_err(|e| format!("hpatchz wait failed: {e}"))?),
                 () = tokio::time::sleep(PATCH_POLL) => {
-                    if job.cancelled() || job.paused() {
+                    if job.is_cancelled() || job.is_paused() {
                         let _ = child.kill().await;
                         break None;
                     }
@@ -730,18 +666,14 @@ impl ExtractionProgress {
 
     // Returns the overall percent, weighted by size when every archive has a weight.
     fn overall_percent(&self) -> f64 {
-        let weighted = self.weights.len() == self.archive_count
-            && self.weights.values().all(|w| *w > 0.0);
+        let weighted = self.weights.len() == self.archive_count && self.weights.values().all(|w| *w > 0.0);
         if !weighted {
             let sum: f64 = self.per_archive.values().sum();
             return (sum / self.archive_count as f64).min(100.0);
         }
         let total: f64 = self.weights.values().sum();
-        let done: f64 = self
-            .per_archive
-            .iter()
-            .map(|(archive, pct)| self.weights.get(archive).copied().unwrap_or(0.0) * pct)
-            .sum();
+        let done: f64 =
+            self.per_archive.iter().map(|(archive, pct)| self.weights.get(archive).copied().unwrap_or(0.0) * pct).sum();
         (done / total).min(100.0)
     }
 
@@ -752,34 +684,21 @@ impl ExtractionProgress {
 
     // Records the archive's percent and returns overall progress with a smoothed speed and time left.
     pub(super) fn tick(&mut self, archive: &Path, archive_percent: f64, total_bytes: f64) -> ExtractionTick {
-        self.per_archive
-            .insert(archive.to_path_buf(), archive_percent.clamp(0.0, 100.0));
+        self.per_archive.insert(archive.to_path_buf(), archive_percent.clamp(0.0, 100.0));
         let percent = self.overall_percent();
         let unpacked = total_bytes * (percent / 100.0);
         let now = std::time::Instant::now();
         let dt = now.duration_since(self.last_tick_time).as_secs_f64();
         if dt >= 0.25 {
             let instant = ((unpacked - self.last_tick_bytes) / dt).max(0.0);
-            self.smoothed_speed = if self.smoothed_speed > 0.0 {
-                self.smoothed_speed * 0.6 + instant * 0.4
-            } else {
-                instant
-            };
+            self.smoothed_speed =
+                if self.smoothed_speed > 0.0 { self.smoothed_speed * 0.6 + instant * 0.4 } else { instant };
             self.last_tick_bytes = unpacked;
             self.last_tick_time = now;
         }
         let remaining = (total_bytes - unpacked).max(0.0);
-        let eta = if self.smoothed_speed > 0.0 {
-            remaining / self.smoothed_speed
-        } else {
-            0.0
-        };
-        ExtractionTick {
-            percent,
-            speed: self.smoothed_speed,
-            unpacked,
-            eta,
-        }
+        let eta = if self.smoothed_speed > 0.0 { remaining / self.smoothed_speed } else { 0.0 };
+        ExtractionTick { percent, speed: self.smoothed_speed, unpacked, eta }
     }
 }
 
@@ -795,10 +714,7 @@ pub(super) fn archive_weights(archives: &[PathBuf], parts: &[Entry]) -> HashMap<
     archives
         .iter()
         .map(|archive| {
-            let name = archive
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
+            let name = archive.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             let weight: u64 = match name.strip_suffix(".001") {
                 Some(stem) => sizes
                     .iter()
@@ -809,11 +725,7 @@ pub(super) fn archive_weights(archives: &[PathBuf], parts: &[Entry]) -> HashMap<
                     })
                     .map(|(_, size)| size)
                     .sum(),
-                None => sizes
-                    .iter()
-                    .filter(|(part, _)| *part == name)
-                    .map(|(_, size)| size)
-                    .sum(),
+                None => sizes.iter().filter(|(part, _)| *part == name).map(|(_, size)| size).sum(),
             };
             (archive.clone(), weight as f64)
         })
@@ -860,12 +772,8 @@ mod tests {
         let dir = PathBuf::from("C:/Games/Endfield");
         let game = dir.join("game.zip.001");
         let voice = dir.join("voice_en.zip");
-        let resources = [
-            res("game.zip.001", 20),
-            res("game.zip.002", 20),
-            res("voice_en.zip", 5),
-            res("unrelated.zip.001x", 99),
-        ];
+        let resources =
+            [res("game.zip.001", 20), res("game.zip.002", 20), res("voice_en.zip", 5), res("unrelated.zip.001x", 99)];
         let weights = archive_weights(&[game.clone(), voice.clone()], &resources);
         assert_eq!(weights[&game], 40.0);
         assert_eq!(weights[&voice], 5.0);
@@ -936,11 +844,19 @@ mod tests {
         let (job, written) = patch_job(&dir, &["old.bin"], false);
         assert_eq!(patch_file(&tool, &job).await, Ok(Patched::unchecked()));
         assert_eq!(std::fs::read(&job.outputs[0].path).unwrap(), b"hello brave world");
-        assert_eq!(written.load(std::sync::atomic::Ordering::SeqCst), 17, "the whole output is reported once it is written");
+        assert_eq!(
+            written.load(std::sync::atomic::Ordering::SeqCst),
+            17,
+            "the whole output is reported once it is written"
+        );
 
         dir.write("old.bin", b"HELLO WORLD");
         patch_file(&tool, &job).await.unwrap();
-        assert_eq!(std::fs::read(&job.outputs[0].path).unwrap(), b"HELLO brave WORLD", "another base gives another file, which the engine rejects");
+        assert_eq!(
+            std::fs::read(&job.outputs[0].path).unwrap(),
+            b"HELLO brave WORLD",
+            "another base gives another file, which the engine rejects"
+        );
 
         dir.write("old.bin", b"short");
         let refused = patch_file(&tool, &job).await.unwrap_err();
@@ -976,17 +892,9 @@ mod tests {
         let unpacked = dir.write("Game/data.bin", b"c");
         let packages = downloaded_package_paths(
             dir.path(),
-            &[
-                res("game.zip.001", 1),
-                res("sub/game.zip.002", 1),
-                res("", 0),
-                res("gone.zip", 1),
-            ],
+            &[res("game.zip.001", 1), res("sub/game.zip.002", 1), res("", 0), res("gone.zip", 1)],
         );
-        assert_eq!(
-            packages,
-            vec![first.clone(), second.clone(), dir.path().join("gone.zip")]
-        );
+        assert_eq!(packages, vec![first.clone(), second.clone(), dir.path().join("gone.zip")]);
         remove_downloaded_packages(&packages);
         assert!(!first.exists());
         assert!(!second.exists());

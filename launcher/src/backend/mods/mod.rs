@@ -6,7 +6,9 @@ pub(crate) mod files;
 pub(crate) mod fps_unlock;
 pub(crate) mod game_settings;
 pub(crate) mod gamebanana;
+pub(crate) mod paks;
 pub(crate) mod profiles;
+pub(crate) mod upscalers;
 pub(crate) mod xxmi;
 pub(crate) mod xxmi_tools;
 
@@ -15,66 +17,59 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::backend::library::game_profiles;
-use crate::backend::mods::files::{install_archive, mod_ids_for_folders, ArchiveOptions};
+use crate::backend::library::game_profiles::{self, GameProfile};
+use crate::backend::mods::files::{install_archive, ArchiveOptions};
 use crate::backend::system::fs_util::dialog::Pick;
 use crate::backend::system::fs_util::{self};
-use crate::backend::system::host::{self, App};
-use crate::backend::{arg_str, err_response, ok_with, resolve_profile};
+use crate::backend::system::host::{self, App, TypedEvent};
+use crate::backend::resolve_profile;
 
 const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(120);
 
 type ProgressMarks = std::collections::BTreeMap<String, (std::time::Instant, String)>;
 
-static LAST_PROGRESS: parking_lot::Mutex<ProgressMarks> =
-    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+static LAST_PROGRESS: parking_lot::Mutex<ProgressMarks> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 // Tells whether a progress update should go out now, holding back a repeat of the same message.
-fn progress_due(
-    last: &mut ProgressMarks,
-    game_id: &str,
-    message: &str,
-    done: bool,
-    now: std::time::Instant,
-) -> bool {
+fn progress_due(last: &mut ProgressMarks, game_id: &str, message: &str, done: bool, now: std::time::Instant) -> bool {
     if done {
         last.remove(game_id);
         return true;
     }
-    if last
-        .get(game_id)
-        .is_some_and(|(t, m)| m == message && now.duration_since(*t) < PROGRESS_INTERVAL)
-    {
+    if last.get(game_id).is_some_and(|(t, m)| m == message && now.duration_since(*t) < PROGRESS_INTERVAL) {
         return false;
     }
     last.insert(game_id.to_string(), (now, message.to_string()));
     true
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModProgress {
+    pub game_id: String,
+    pub message: String,
+    pub percentage: f64,
+    pub done: bool,
+    pub failed: bool,
+}
+
+// Builds a game's mod progress, where a percent outside 0 to 100 means done and one that is not a number shows as 0.
+fn progress_of(game_id: &str, message: &str, percent: f64) -> ModProgress {
+    ModProgress {
+        game_id: game_id.to_string(),
+        message: message.to_string(),
+        percentage: if percent.is_finite() { percent } else { 0.0 },
+        done: !(0.0..100.0).contains(&percent),
+        failed: percent < 0.0,
+    }
+}
+
 // Sends a mod progress event for a game, throttled, where a percent outside 0 to 100 means done.
 pub(crate) fn publish_progress(app: &App, game_id: &str, message: &str, percent: f64) {
-    let done = !(0.0..100.0).contains(&percent);
-
-    if !progress_due(
-        &mut LAST_PROGRESS.lock(),
-        game_id,
-        message,
-        done,
-        std::time::Instant::now(),
-    ) {
+    let progress = progress_of(game_id, message, percent);
+    if !progress_due(&mut LAST_PROGRESS.lock(), game_id, message, progress.done, std::time::Instant::now()) {
         return;
     }
-
-    let _ = app.emit(
-        "mods-progress",
-        json!({
-            "gameId": game_id,
-            "message": message,
-            "percentage": percent,
-            "done": done,
-            "failed": percent < 0.0,
-        }),
-    );
+    app.emit_typed(TypedEvent::ModsProgress(std::sync::Arc::new(progress)));
 }
 
 // Tells whether a game has mod progress showing that has not finished yet.
@@ -87,9 +82,12 @@ pub(crate) fn finish_progress(app: &App, game_id: &str, failed: bool) {
     publish_progress(app, game_id, "", if failed { -1.0 } else { 100.0 });
 }
 
-// Tells the Mods page that a game's mod list changed and should be read again.
+// Tells the Mods page that a game's mod list changed, and brings a pak game's own mods folder in line with it.
 pub(super) fn notify_mods_changed(app: &App, game_id: &str) {
     let _ = app.emit("mods-status-changed", json!({ "gameId": game_id }));
+    if game_profiles::known_profile(game_id).is_some_and(takes_paks) {
+        refresh_pak_mods(app, vec![game_id.to_string()]);
+    }
 }
 
 // ------------ Mod Folders and Library File ------------
@@ -115,43 +113,172 @@ const MAX_UNPACKED_BYTES: u64 = 30 << 30;
 
 const UNPACK_HEADROOM: u64 = 1 << 30;
 
-// Returns the mods folder under the user data folder, where the library file lives.
-fn mods_root(app: &App) -> PathBuf {
+// Returns the mods folder under the user data folder, where the library and profiles files live.
+pub(super) fn mods_root(app: &App) -> PathBuf {
     let state = app.backend();
     state.user_data.join("mods")
 }
 
-// Returns the folder the mod loader tools are installed in, from the settings.
+// Returns the folder the mod loader tools are installed in, from the settings, locking a chosen one on first use.
 pub(crate) fn toolchain_root(app: &App) -> PathBuf {
     let state = app.backend();
-    xxmi::root(&state.config, &state.user_data)
+    let root = xxmi::root(&state.config, &state.user_data);
+    if root != xxmi::default_root(&state.user_data) {
+        lock_tools_folder(&root);
+    }
+    root
+}
+
+static LOCKED_TOOLS: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+// Gives a chosen mod tools folder the mods folder's lock once per run, since the loader in it runs as administrator.
+pub(crate) fn lock_tools_folder(root: &Path) {
+    use crate::backend::system::platform;
+    let Some(sid) = platform::session_sid().filter(|_| platform::is_elevated()) else {
+        return;
+    };
+    let mut locked = LOCKED_TOOLS.lock();
+    if locked.iter().any(|done| done == root) || !root.is_dir() {
+        return;
+    }
+    match fs_util::lock_dir(root, &fs_util::Lock::runnable_by(sid)) {
+        Ok(true) => log::info!("mods: the tools folder {} is now writable by administrators only", root.display()),
+        Ok(false) => {}
+        Err(e) => log::warn!("mods: the tools folder could not be locked: {e}"),
+    }
+    locked.push(root.to_path_buf());
 }
 
 // Tells whether the master mod support switch is on.
 pub fn master_enabled(app: &App) -> bool {
-    app.backend()
-        .config
-        .get("behavior.modsEnabled")
-        == Value::Bool(true)
+    app.backend().config.get("behavior.modsEnabled") == Value::Bool(true)
+}
+
+// Tells whether the player wants mods in a game: it can take them, and the master and game switches are on.
+pub fn wanted_for(app: &App, profile_id: &str, profile: &GameProfile) -> bool {
+    let per_game = app.backend().config.get(&format!("games.{profile_id}.modsEnabled")) == Value::Bool(true);
+    game_profiles::mod_config(profile).is_some() && master_enabled(app) && per_game
 }
 
 // Tells whether mods will load for a game: master switch, game switch and its loader all present.
-pub fn active_for(app: &App, profile_id: &str, profile: &Value) -> bool {
-    let Some(variant) = game_profiles::mod_variant(profile) else {
+pub fn active_for(app: &App, profile_id: &str, profile: &GameProfile) -> bool {
+    let (Some(kind), Some(variant)) = (game_profiles::mod_kind(profile), game_profiles::mod_variant(profile)) else {
         return false;
     };
-    if !master_enabled(app) {
-        return false;
+    let per_game = app.backend().config.get(&format!("games.{profile_id}.modsEnabled")) == Value::Bool(true);
+    let tools = kind == game_profiles::ModKind::Pak || xxmi::variant_installed(&toolchain_root(app), variant);
+    active_decision(kind, master_enabled(app), per_game, tools)
+}
+
+// Tells whether a game's mods are on: both switches on, and XXMI's tools installed unless it takes pak mods.
+fn active_decision(kind: game_profiles::ModKind, master: bool, per_game: bool, tools_installed: bool) -> bool {
+    master && per_game && (kind == game_profiles::ModKind::Pak || tools_installed)
+}
+
+// Tells whether the game takes Unreal pak mods placed in its own folder instead of XXMI's loader.
+pub(crate) fn takes_paks(profile: &GameProfile) -> bool {
+    game_profiles::mod_kind(profile) == Some(game_profiles::ModKind::Pak)
+}
+
+// ------------ Pak Mods In The Game ------------
+// A pak game's mods reach its folder only here: mirrored before each launch and when a mods switch turns on, removed
+// when one turns off.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PakStep {
+    Sync,
+    Clear,
+}
+
+// Returns what a pak game's folder needs: its mods mirrored while they are on, removed while off.
+fn pak_step(active: bool) -> PakStep {
+    if active {
+        PakStep::Sync
+    } else {
+        PakStep::Clear
     }
-    if app
-        .backend()
-        .config
-        .get(&format!("games.{profile_id}.modsEnabled"))
-        != Value::Bool(true)
-    {
-        return false;
+}
+
+// Returns the event that tells a failed pak step: mods not loaded after a failed copy, still in after a failed clear.
+pub(crate) fn pak_failure_event(step: PakStep, game_id: &str, error: &str) -> (&'static str, Value) {
+    match step {
+        PakStep::Sync => ("mods-load-failed", json!({ "gameId": game_id, "error": error })),
+        PakStep::Clear => ("mods-notice", json!({ "gameId": game_id, "kind": "stillIn" })),
     }
-    xxmi::variant_installed(&toolchain_root(app), variant)
+}
+
+// Lists every game that takes pak mods.
+pub(crate) fn pak_games() -> Vec<String> {
+    game_profiles::GAME_IDS
+        .iter()
+        .filter(|id| takes_paks(game_profiles::profile(id)))
+        .map(|id| id.to_string())
+        .collect()
+}
+
+// Mirrors enabled mods or clears the mirror and returns the number of staged pak files.
+pub(crate) async fn tidy_pak_mods(app: &App, game_id: &str, install_root: &Path) -> Result<usize, (PakStep, String)> {
+    let profile = game_profiles::profile(game_id);
+    let Some(target) = paks::target_for(profile, install_root) else {
+        return Ok(0);
+    };
+    let _placing = files::lock_installs(game_id).await;
+    let mods_dir = game_profiles::mod_variant(profile)
+        .filter(|_| active_for(app, game_id, profile))
+        .map(|variant| xxmi::mods_dir(&toolchain_root(app), variant));
+    let step = pak_step(mods_dir.is_some());
+    let shown = target.clone();
+    let done = host::spawn_blocking(move || match mods_dir {
+        Some(source) => paks::sync(&source, &target).map(Some),
+        None => paks::clear(&target).map(|_| None),
+    })
+    .await
+    .map_err(|e| (step, e.to_string()))?;
+    match done {
+        Ok(Some(synced)) => {
+            let paks::Synced { packages, linked, copied, kept, removed } = synced;
+            log::info!(
+                "mods: {game_id} staged {packages} paks in {} \
+                 ({linked} linked, {copied} copied, {kept} kept, {removed} removed)",
+                shown.display()
+            );
+            Ok(packages)
+        }
+        Ok(None) => Ok(0),
+        Err(e) if step == PakStep::Sync => {
+            Err((step, format!("Peebify could not put its mods in {}: {e}", shown.display())))
+        }
+        Err(e) => Err((step, format!("Peebify could not take its mods out of {}: {e}", shown.display()))),
+    }
+}
+
+// Brings each installed pak game's folder in line with its mods switches, in the background.
+pub(crate) fn refresh_pak_mods(app: &App, game_ids: Vec<String>) {
+    let app = app.clone();
+    host::spawn(async move {
+        for game_id in game_ids {
+            let profile = game_profiles::profile(&game_id);
+            if app.backend().config.get(&format!("games.{game_id}.gamePath")).as_str().is_none_or(str::is_empty) {
+                continue;
+            }
+            let Some(root) = app.backend().game.resolve_install_root(&game_id, profile).await else {
+                continue;
+            };
+            match tidy_pak_mods(&app, &game_id, &root).await {
+                Err((PakStep::Clear, e)) => {
+                    log::warn!("mods: {e}");
+                    let (channel, payload) = pak_failure_event(PakStep::Clear, &game_id, &e);
+                    let _ = app.emit(channel, payload);
+                }
+                Err((PakStep::Sync, e)) => {
+                    log::warn!("mods: {e}");
+                    let payload = json!({ "gameId": game_id, "kind": "pakSyncFailed", "message": e });
+                    let _ = app.emit("mods-notice", payload);
+                }
+                Ok(_) => {}
+            }
+        }
+    });
 }
 
 // ------------ After A Game Update ------------
@@ -162,16 +289,18 @@ const NOTICE_AFTER_UPDATE: &str = "modsNoticeAfterUpdate";
 
 // Wakes the mod loader's updater and the GameBanana check for a modded game that was just updated.
 pub(crate) fn after_game_update(app: &App, game_id: &str) {
-    if !active_for(app, game_id, game_profiles::profile(game_id)) {
+    if !wanted_for(app, game_id, game_profiles::profile(game_id)) {
         return;
     }
     log::info!("mods: {game_id} was updated, so the mod tools and its GameBanana mods are checked now.");
     let key = format!("games.{game_id}.{NOTICE_AFTER_UPDATE}");
     crate::backend::system::config::set_config_value(app, &key, json!(true));
-    xxmi_tools::wake();
+    if !takes_paks(game_profiles::profile(game_id)) {
+        xxmi_tools::check_now();
+    }
     let (app, game_id) = (app.clone(), game_id.to_string());
     host::spawn(async move {
-        if let Err(e) = gamebanana::check_updates(&app, &[json!(game_id), json!(true)]).await {
+        if let Err(e) = gamebanana::check_updates(&app, Some(game_id.clone()), true).await {
             log::info!("mods: the GameBanana check after {game_id}'s update failed: {e}");
         }
     });
@@ -188,21 +317,15 @@ pub(crate) fn take_update_notice(app: &App, game_id: &str) -> bool {
 }
 
 // Returns the mod loader variant a game uses, or an error saying the game has no mod loader.
-pub(crate) fn variant_for(profile: &Value) -> Result<String, String> {
-    game_profiles::mod_variant(profile)
-        .map(str::to_string)
-        .ok_or_else(|| {
-            format!(
-                "Peebify has no mod loader for {}, so it can't use mods.",
-                game_profiles::display_name(profile)
-            )
-        })
+pub(crate) fn variant_for(profile: &GameProfile) -> Result<String, String> {
+    game_profiles::mod_variant(profile).map(str::to_string).ok_or_else(|| {
+        format!("Peebify has no mod loader for {}, so it can't use mods.", game_profiles::display_name(profile))
+    })
 }
 
 // Tells whether a mod folder name starts with the DISABLED mark, in any letter case.
 pub(crate) fn is_disabled_folder(name: &str) -> bool {
-    name.get(..DISABLED_MARK.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(DISABLED_MARK))
+    name.get(..DISABLED_MARK.len()).is_some_and(|p| p.eq_ignore_ascii_case(DISABLED_MARK))
 }
 
 // Returns the name a mod folder shows, without its DISABLED mark and the separators after it.
@@ -221,17 +344,14 @@ fn disabled_name(display: &str) -> String {
 
 // Returns a stable mod id made from the game and the mod's shown name, ignoring letter case.
 fn derived_mod_id(game_id: &str, display: &str) -> String {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     hasher.update(game_id.to_lowercase().as_bytes());
-    hasher.update([0u8]);
+    hasher.update(&[0u8]);
     hasher.update(display.to_lowercase().as_bytes());
-    let digest = hasher.finalize();
+    let digest = hasher.finish();
     let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_sha1_bytes(bytes)
-        .into_uuid()
-        .to_string()
+    bytes.copy_from_slice(&digest.as_ref()[..16]);
+    uuid::Builder::from_sha1_bytes(bytes).into_uuid().to_string()
 }
 
 // Returns a fresh mod id for a folder, varied by the attempt number when an id is already taken.
@@ -241,16 +361,12 @@ fn folder_mod_id(game_id: &str, folder: &str, attempt: u32) -> String {
 
 // Returns the mod id saved in a mod's library entry, or nothing when it has none.
 fn stored_mod_id(meta: Option<&Value>) -> Option<&str> {
-    meta.and_then(|m| m.get("modId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    meta.and_then(|m| m.get("modId")).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
 // Returns a mod's saved id, or the id derived from its shown name when none is saved.
 pub(crate) fn mod_id_of(game_id: &str, folder: &str, meta: Option<&Value>) -> String {
-    stored_mod_id(meta)
-        .map(str::to_string)
-        .unwrap_or_else(|| derived_mod_id(game_id, display_name_of(folder)))
+    stored_mod_id(meta).map(str::to_string).unwrap_or_else(|| derived_mod_id(game_id, display_name_of(folder)))
 }
 
 // Returns a folder name safe for Windows, falling back to Mod when nothing usable is left.
@@ -267,10 +383,7 @@ fn sanitize_folder_name(name: &str) -> String {
 fn claim_folder(mods_dir: &Path, desired: &str) -> Result<String, String> {
     let shown: std::collections::HashSet<String> = std::fs::read_dir(mods_dir)
         .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| display_name_of(&e.file_name().to_string_lossy()).to_lowercase())
-                .collect()
+            entries.flatten().map(|e| display_name_of(&e.file_name().to_string_lossy()).to_lowercase()).collect()
         })
         .unwrap_or_default();
     let taken = |name: &str| {
@@ -280,10 +393,7 @@ fn claim_folder(mods_dir: &Path, desired: &str) -> Result<String, String> {
     };
     let candidates = std::iter::once(desired.to_string())
         .chain((2..1000).map(|n| format!("{desired} ({n})")))
-        .chain(std::iter::once(format!(
-            "{desired} ({})",
-            chrono::Utc::now().timestamp()
-        )));
+        .chain(std::iter::once(format!("{desired} ({})", jiff::Timestamp::now().as_second())));
     for candidate in candidates {
         if taken(&candidate) {
             continue;
@@ -329,10 +439,7 @@ fn read_library(app: &App) -> Value {
 }
 
 // Returns the object stored under a key, putting an empty object there when it is missing or not one.
-fn object_at<'a>(
-    map: &'a mut serde_json::Map<String, Value>,
-    key: &str,
-) -> &'a mut serde_json::Map<String, Value> {
+fn object_at<'a>(map: &'a mut serde_json::Map<String, Value>, key: &str) -> &'a mut serde_json::Map<String, Value> {
     let slot = map.entry(key).or_insert_with(|| json!({}));
     if !slot.is_object() {
         *slot = json!({});
@@ -367,9 +474,7 @@ fn claim_game(library: &mut Value, game_id: &str, root: &str) -> bool {
         return true;
     };
 
-    let outgoing = top
-        .remove(game_id)
-        .filter(|entries| entries.as_object().is_some_and(|m| !m.is_empty()));
+    let outgoing = top.remove(game_id).filter(|entries| entries.as_object().is_some_and(|m| !m.is_empty()));
     let parked_games = object_at(top, PARKED_KEY);
     let parked = object_at(parked_games, game_id);
     let incoming = parked.remove(root).filter(Value::is_object);
@@ -469,9 +574,7 @@ fn rename_metadata_locked(app: &App, game_id: &str, moves: &[Toggled]) {
 // Removes the library entry of one mod folder.
 fn forget_metadata(app: &App, game_id: &str, folder: &str) {
     update_library(app, &format!("forget the metadata of {folder}"), |library| {
-        library[game_id]
-            .as_object_mut()
-            .is_some_and(|map| map.remove(folder).is_some())
+        library[game_id].as_object_mut().is_some_and(|map| map.remove(folder).is_some())
     });
 }
 
@@ -481,7 +584,7 @@ const THUMBNAIL_RECHECK_SECS: i64 = 7 * 24 * 60 * 60;
 
 // Lists the GameBanana mods of a game that still need a preview image looked up.
 pub(super) fn mods_missing_thumbnails(app: &App, game_id: &str) -> Vec<(String, u64)> {
-    missing_thumbnails_in(&read_library(app), game_id, chrono::Utc::now().timestamp())
+    missing_thumbnails_in(&read_library(app), game_id, jiff::Timestamp::now().as_second())
 }
 
 // Finds GameBanana mods without a preview that were not checked within the last week.
@@ -491,11 +594,8 @@ fn missing_thumbnails_in(library: &Value, game_id: &str, now: i64) -> Vec<(Strin
     };
     map.iter()
         .filter_map(|(folder, meta)| {
-            let has_thumbnail = meta
-                .get("thumbnailUrl")
-                .and_then(Value::as_str)
-                .map(|s| !s.is_empty())
-                .unwrap_or(false);
+            let has_thumbnail =
+                meta.get("thumbnailUrl").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false);
             if has_thumbnail {
                 return None;
             }
@@ -517,26 +617,17 @@ fn missing_thumbnails_in(library: &Value, game_id: &str, now: i64) -> Vec<(Strin
 }
 
 // Saves looked-up preview images for a game's mods, noting the time for mods that have none.
-pub(super) fn set_mod_thumbnails(
-    app: &App,
-    game_id: &str,
-    thumbnails: &[(String, Option<String>)],
-) {
+pub(super) fn set_mod_thumbnails(app: &App, game_id: &str, thumbnails: &[(String, Option<String>)]) {
     if thumbnails.is_empty() {
         return;
     }
     update_library(app, &format!("save the thumbnails for {game_id}"), |library| {
-        apply_thumbnails(library, game_id, thumbnails, chrono::Utc::now().timestamp())
+        apply_thumbnails(library, game_id, thumbnails, jiff::Timestamp::now().as_second())
     });
 }
 
 // Writes found preview links into the library and stamps the check time for those not found.
-fn apply_thumbnails(
-    library: &mut Value,
-    game_id: &str,
-    thumbnails: &[(String, Option<String>)],
-    now: i64,
-) -> bool {
+fn apply_thumbnails(library: &mut Value, game_id: &str, thumbnails: &[(String, Option<String>)], now: i64) -> bool {
     let Some(map) = library[game_id].as_object_mut() else {
         return false;
     };
@@ -564,154 +655,272 @@ fn size_of_meta(meta: Option<&Value>) -> Option<u64> {
     meta?.get("sizeBytes")?.as_u64()
 }
 
-// Returns the shown name of a mod, from its details or else its folder name.
-fn shown_name<'a>(folder: &'a str, meta: Option<&'a Value>) -> &'a str {
-    meta.and_then(|m| m.get("name")).and_then(Value::as_str).unwrap_or_else(|| display_name_of(folder))
-}
-
 // Returns the picture a mod shows: its GameBanana preview, else a preview file found in its folder.
-fn thumbnail_of(mods_dir: &Path, folder: &str, meta: Option<&Value>) -> Value {
-    let linked = meta.and_then(|m| m.get("thumbnailUrl")).filter(|url| url.as_str().is_some_and(|url| !url.is_empty()));
+fn thumbnail_of(mods_dir: &Path, folder: &str, meta: Option<&Value>) -> Option<String> {
+    let linked = meta.and_then(|m| m.get("thumbnailUrl")).and_then(Value::as_str).filter(|url| !url.is_empty());
     if let Some(url) = linked {
-        return url.clone();
+        return Some(url.to_string());
     }
     let file = meta.and_then(|m| m.get(PREVIEW_KEY)).and_then(Value::as_str).filter(|name| is_preview_name(name));
-    file.map_or(Value::Null, |name| json!(mods_dir.join(folder).join(name).to_string_lossy()))
+    file.map(|name| mods_dir.join(folder).join(name).to_string_lossy().into_owned())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModSourceKind {
+    #[default]
+    Archive,
+    Gamebanana,
+    Manual,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModSource {
+    pub kind: ModSourceKind,
+    pub gb_mod_id: Option<f64>,
+    pub gb_file_id: Option<f64>,
+    pub version: Option<String>,
+    pub thumbnail_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RabbitFx {
+    pub uses: bool,
+    pub has: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModEntry {
+    pub mod_id: String,
+    pub folder_name: String,
+    pub name: String,
+    pub enabled: bool,
+    pub size_bytes: Option<f64>,
+    pub source: ModSource,
+    pub version: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub keys: Vec<String>,
+    pub rabbitfx: Option<RabbitFx>,
+}
+
+// Reads where a mod came from out of its library record, a manual mod when it has none.
+fn source_of(source: Option<&Value>) -> ModSource {
+    let Some(source) = source else {
+        return ModSource { kind: ModSourceKind::Manual, ..ModSource::default() };
+    };
+    let text = |key: &str| source.get(key).and_then(Value::as_str).map(str::to_string);
+    ModSource {
+        kind: match source.get("kind").and_then(Value::as_str) {
+            Some("gamebanana") => ModSourceKind::Gamebanana,
+            Some("manual") => ModSourceKind::Manual,
+            _ => ModSourceKind::Archive,
+        },
+        gb_mod_id: source.get("gbModId").and_then(Value::as_f64),
+        gb_file_id: source.get("gbFileId").and_then(Value::as_f64),
+        version: text("version"),
+        thumbnail_url: text("thumbnailUrl"),
+    }
 }
 
 // Builds what the Mods page shows for one mod, filling gaps with the folder name and manual source.
-fn mod_view_json(game_id: &str, folder: &str, meta: Option<&Value>, mods_dir: &Path, clashes: Vec<String>) -> Value {
-    let display = display_name_of(folder).to_string();
-    json!({
-        "modId": mod_id_of(game_id, folder, meta),
-        "folderName": folder,
-        "name": meta
-            .and_then(|m| m.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or(&display),
-        "enabled": !is_disabled_folder(folder),
-        "sizeBytes": size_of_meta(meta),
-        "source": meta
-            .and_then(|m| m.get("source"))
-            .cloned()
-            .unwrap_or_else(|| json!({ "kind": "manual" })),
-        "version": meta.and_then(|m| m.get("version")).cloned().unwrap_or(Value::Null),
-        "installedAt": meta.and_then(|m| m.get("installedAt")).cloned().unwrap_or(Value::Null),
-        "thumbnailUrl": thumbnail_of(mods_dir, folder, meta),
-        "canRollBack": meta.is_some_and(files::can_roll_back),
-        "keys": meta.and_then(|m| m.get(KEYS_KEY)).cloned().unwrap_or_else(|| json!([])),
-        "clashesWith": clashes,
-    })
+fn mod_entry_of(game_id: &str, folder: &str, meta: Option<&Value>, mods_dir: &Path) -> ModEntry {
+    let text = |key: &str| meta.and_then(|m| m.get(key)).and_then(Value::as_str).map(str::to_string);
+    let keys = meta.and_then(|m| m.get(KEYS_KEY)).and_then(Value::as_array).into_iter().flatten();
+    let found = |key: &str| meta?.get(RABBITFX)?.get(key)?.as_bool();
+    ModEntry {
+        mod_id: mod_id_of(game_id, folder, meta),
+        folder_name: folder.to_string(),
+        name: text("name").unwrap_or_else(|| display_name_of(folder).to_string()),
+        enabled: !is_disabled_folder(folder),
+        size_bytes: size_of_meta(meta).map(|size| size as f64),
+        source: source_of(meta.and_then(|m| m.get("source"))),
+        version: text("version"),
+        thumbnail_url: thumbnail_of(mods_dir, folder, meta),
+        keys: keys.filter_map(Value::as_str).map(str::to_string).collect(),
+        rabbitfx: found("uses").zip(found("has")).map(|(uses, has)| RabbitFx { uses, has }),
+    }
 }
 
 // ------------ Mod Loader and Mod List Commands ------------
 // The commands behind the Mods page: mod loader status, installing and removing the loader, the master and
 // per-game switches, listing mods and importing an archive.
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModSupportedGame {
+    pub id: String,
+    pub variant: String,
+    pub kind: String,
+    pub game_banana_id: Option<f64>,
+    pub installed: bool,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModsStatus {
+    pub master_enabled: bool,
+    pub game_enabled: bool,
+    pub game_id: String,
+    pub supports_mods: bool,
+    pub experimental: bool,
+    pub staging_only: bool,
+    pub forces_dx11: bool,
+    pub loaded_in_game: bool,
+    pub variant: Option<String>,
+    pub kind: String,
+    pub toolchain_installed: bool,
+    pub toolchain_path: String,
+    pub is_default: bool,
+    pub versions: HashMap<String, String>,
+    pub tools_installing: bool,
+    pub tools_failed: bool,
+    pub progress_running: Option<bool>,
+    pub supported_games: Vec<ModSupportedGame>,
+    pub game_settings: Vec<game_settings::ModGameSetting>,
+    pub previous_version: Option<String>,
+    pub rabbitfx_page: Option<i64>,
+}
+
+impl Default for ModsStatus {
+    // Returns the status of a game without mod support, with the default mods folder.
+    fn default() -> ModsStatus {
+        ModsStatus {
+            master_enabled: false,
+            game_enabled: false,
+            game_id: String::new(),
+            supports_mods: false,
+            experimental: false,
+            staging_only: false,
+            forces_dx11: false,
+            loaded_in_game: false,
+            variant: None,
+            kind: String::new(),
+            toolchain_installed: false,
+            toolchain_path: String::new(),
+            is_default: true,
+            versions: HashMap::new(),
+            tools_installing: false,
+            tools_failed: false,
+            progress_running: None,
+            supported_games: Vec::new(),
+            game_settings: Vec::new(),
+            previous_version: None,
+            rabbitfx_page: None,
+        }
+    }
+}
+
+impl ModsStatus {
+    // Tells whether Peebify manages pak files for the game.
+    pub fn takes_paks(&self) -> bool {
+        self.kind == "pak"
+    }
+
+    // Tells whether a launch would load the game's mods as things stand: they are on and their tools are in place.
+    pub fn loads_mods(&self) -> bool {
+        self.game_enabled && self.toolchain_installed
+    }
+}
+
+// Returns the named game's profile or the active game's, giving the refusal's message for an unknown game.
+pub(crate) fn game_profile(app: &App, game_id: Option<&str>) -> Result<&'static GameProfile, String> {
+    resolve_profile(app, game_id).map_err(|refusal| refusal["error"].as_str().unwrap_or_default().to_string())
+}
+
+// Returns the word for how a game takes mods: pak files in its folder or XXMI's loader.
+fn kind_word(profile: &GameProfile) -> String {
+    if takes_paks(profile) { "pak" } else { "xxmi" }.to_string()
+}
+
+// Tells whether a copy of RabbitFX lies switched on straight in the Mods folder, where only the loader sees it.
+fn has_loose_rabbitfx(mods_dir: &Path) -> bool {
+    let mut files = Vec::new();
+    game_settings::ini_files(mods_dir, 0, &mut files);
+    files.iter().filter_map(|path| std::fs::read(path).ok()).any(|bytes| {
+        game_settings::namespace_of(&String::from_utf8_lossy(&bytes)).as_deref() == Some(RABBITFX)
+    })
+}
+
 // Returns mod loader status for a game: switches, installed tools, versions and supported games.
-pub(super) async fn mods_status(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn mods_status(app: &App, game_id: Option<String>) -> Result<ModsStatus, String> {
+    let profile = game_profile(app, game_id.as_deref())?;
     let profile_id = game_profiles::profile_id(profile).to_string();
     let root = toolchain_root(app);
     let versions = xxmi::installed_versions(&root);
 
     let config = &app.backend().config;
     let visible = config.get("library.visible");
-    let supported: Vec<Value> = game_profiles::GAME_IDS
+    let supported = game_profiles::GAME_IDS
         .iter()
         .filter(|id| game_profiles::listed(id, &visible))
         .filter_map(|id| {
             let p = game_profiles::profile(id);
             let variant = game_profiles::mod_variant(p)?;
-            Some(json!({
-                "id": id,
-                "variant": variant,
-                "gameBananaId": game_profiles::mod_gamebanana_id(p),
-                "installed": xxmi::variant_installed(&root, variant),
-                "enabled": config.get(&format!("games.{id}.modsEnabled")) == Value::Bool(true),
-            }))
+            Some(ModSupportedGame {
+                id: id.to_string(),
+                variant: variant.to_string(),
+                kind: kind_word(p),
+                game_banana_id: game_profiles::mod_gamebanana_id(p).map(|id| id as f64),
+                installed: takes_paks(p) || xxmi::variant_installed(&root, variant),
+                enabled: config.get(&format!("games.{id}.modsEnabled")) == Value::Bool(true),
+            })
         })
         .collect();
 
     let variant = game_profiles::mod_variant(profile);
-    let installed = variant
-        .map(|v| xxmi::variant_installed(&root, v))
-        .unwrap_or(false);
+    let installed = takes_paks(profile) || variant.is_some_and(|v| xxmi::variant_installed(&root, v));
+    let default_root = xxmi::default_root(&app.backend().user_data);
+    let loose = variant.is_some_and(|v| has_loose_rabbitfx(&xxmi::mods_dir(&root, v)));
 
-    let versions: serde_json::Map<String, Value> = versions
-        .into_iter()
-        .map(|(k, v)| (k, Value::String(v)))
-        .collect();
-
-    Ok(ok_with(json!({
-        "masterEnabled": master_enabled(app),
-        "gameEnabled": active_for(app, &profile_id, profile),
-        "gameId": profile_id,
-        "supportsMods": game_profiles::mod_config(profile).is_some(),
-        "experimental": game_profiles::mod_is_experimental(profile),
-        "forcesDx11": !game_profiles::mod_force_dx11_args(profile).is_empty(),
-        "loadedInGame": xxmi::loaded_in_game(&profile_id),
-        "gameSettings": game_settings::status(profile, config, &profile_id),
-        "variant": variant,
-        "toolchainInstalled": installed,
-        "toolchainPath": root.to_string_lossy(),
-        "isDefault": fs_util::same_path(
-            &root.to_string_lossy(),
-            &xxmi::default_root(&app.backend().user_data).to_string_lossy(),
-        ),
-        "versions": Value::Object(versions),
-        "previousVersion": variant.and_then(|v| xxmi_tools::previous_version(&root, v)),
-        "toolsInstalling": xxmi_tools::installing(),
-        "progressRunning": progress_running(&profile_id),
-        "supportedGames": supported,
-    })))
+    Ok(ModsStatus {
+        master_enabled: master_enabled(app),
+        game_enabled: wanted_for(app, &profile_id, profile),
+        supports_mods: game_profiles::mod_config(profile).is_some(),
+        experimental: game_profiles::mod_is_experimental(profile),
+        staging_only: game_profiles::mod_staging_only(profile),
+        forces_dx11: !game_profiles::mod_force_dx11_args(profile).is_empty(),
+        loaded_in_game: xxmi::loaded_in_game(&profile_id),
+        game_settings: game_settings::status(profile, config, &profile_id),
+        variant: variant.map(str::to_string),
+        kind: kind_word(profile),
+        toolchain_installed: installed,
+        toolchain_path: root.to_string_lossy().into_owned(),
+        is_default: fs_util::same_path(&root.to_string_lossy(), &default_root.to_string_lossy()),
+        versions: versions.into_iter().collect(),
+        previous_version: variant.and_then(|v| xxmi_tools::previous_version(&root, v)),
+        rabbitfx_page: game_profiles::mod_rabbitfx_page(profile).filter(|_| !loose).map(|id| id as i64),
+        tools_installing: xxmi_tools::installing(),
+        tools_failed: xxmi_tools::fetch_failed(),
+        progress_running: Some(progress_running(&profile_id)),
+        supported_games: supported,
+        game_id: profile_id,
+    })
 }
 
 // Turns mods on or off for one game and tells the shader service the settings changed.
-pub(crate) async fn set_game_mods_enabled(
-    app: &App,
-    args: &[Value],
-) -> Result<Value, String> {
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn set_game_mods_enabled(app: &App, game_id: Option<String>, enabled: bool) -> Result<(), String> {
+    let profile = game_profile(app, game_id.as_deref())?;
     let profile_id = game_profiles::profile_id(profile).to_string();
     if game_profiles::mod_config(profile).is_none() {
-        return Ok(err_response(format!(
-            "{} can't use mods.",
-            game_profiles::display_name(profile)
-        )));
+        return Err(format!("{} can't use mods.", game_profiles::display_name(profile)));
     }
-    let enabled = args.get(1) == Some(&Value::Bool(true));
 
-    app.backend()
-        .config
-        .set(&format!("games.{profile_id}.modsEnabled"), json!(enabled));
+    app.backend().config.set(&format!("games.{profile_id}.modsEnabled"), json!(enabled));
     app.backend().shaders.settings_changed();
-    if enabled {
-        xxmi_tools::wake();
+    if takes_paks(profile) {
+        refresh_pak_mods(app, vec![profile_id.clone()]);
+    } else if enabled {
+        xxmi_tools::check_now();
     }
 
-    log::info!(
-        "mods: {} for {profile_id}",
-        if enabled { "enabled" } else { "disabled" }
-    );
-    Ok(ok_with(json!({ "enabled": enabled })))
+    log::info!("mods: {} for {profile_id}", if enabled { "enabled" } else { "disabled" });
+    Ok(())
 }
 
 // Scans a game's mods folder, updates the library to match and returns the mod list.
-pub(super) async fn list_mods(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn list_mods(app: &App, game_id: Option<String>) -> Result<Vec<ModEntry>, String> {
+    let profile = game_profile(app, game_id.as_deref())?;
     let profile_id = game_profiles::profile_id(profile).to_string();
     let Ok(variant) = variant_for(profile) else {
-        return Ok(ok_with(json!({ "mods": [] })));
+        return Ok(Vec::new());
     };
 
     let mods_dir = xxmi::mods_dir(&toolchain_root(app), &variant);
@@ -738,50 +947,49 @@ pub(super) async fn list_mods(app: &App, args: &[Value]) -> Result<Value, String
         Ok(scan) => scan,
         Err(e) => {
             log::warn!("mods: could not list the mods for {profile_id}: {e}");
-            return Ok(err_response(e));
+            return Err(e);
         }
     };
     if let Some(e) = scan.unreadable {
-        return Ok(err_response(format!(
-            "Couldn't read the Mods folder at {}: {e}",
-            mods_dir.display()
-        )));
+        return Err(format!("Couldn't read the Mods folder at {}: {e}", mods_dir.display()));
     }
     if !scan.unmeasured.is_empty() {
         fill_sizes_in_background(app, &profile_id, mods_dir.clone(), scan.unmeasured);
     }
-    Ok(ok_with(json!({ "mods": scan.mods })))
+    Ok(scan.mods)
 }
 
-// Imports mod archives into a game, asking for files when none were given, and reports each result.
-pub(super) async fn import_mod_archive(app: &App, args: &[Value]) -> Result<Value, String> {
-    if !master_enabled(app) {
-        return Ok(err_response("Turn on mod support first."));
-    }
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
-    let profile_id = game_profiles::profile_id(profile).to_string();
-    let variant = match variant_for(profile) {
-        Ok(v) => v,
-        Err(e) => return Ok(err_response(e)),
-    };
+#[derive(Clone, Debug, PartialEq)]
+pub enum Imported {
+    Done { installed: Vec<String>, failed: Vec<String> },
+    Cancelled,
+}
 
-    let mut paths = profiles::string_list(args.get(1));
+// Imports mod archives into a game switched off and in no profile, asking for files when none were given.
+pub(crate) async fn import_mod_archive(
+    app: &App,
+    game_id: Option<String>,
+    paths: Option<Vec<String>>,
+) -> Result<Imported, String> {
+    if !master_enabled(app) {
+        return Err("Turn on mod support first.".to_string());
+    }
+    let profile = game_profile(app, game_id.as_deref())?;
+    let profile_id = game_profiles::profile_id(profile).to_string();
+    let variant = variant_for(profile)?;
+
+    let mut paths = paths.unwrap_or_default();
     let from_renderer = !paths.is_empty();
 
     if paths.is_empty() {
-        paths = crate::backend::system::fs_util::dialog::pick_files(
-            Pick {
-                title: "Choose mod archives".into(),
-                filters: &[("Mod archive", &["zip", "7z", "rar"])],
-                ..Pick::default()
-            },
-        )
+        paths = crate::backend::system::fs_util::dialog::pick_files(Pick {
+            title: "Choose mod archives".into(),
+            filters: &[("Mod archive", &["zip", "7z", "rar"])],
+            ..Pick::default()
+        })
         .await?;
         if paths.is_empty() {
-            return Ok(json!({ "success": false, "cancelled": true }));
+            return Ok(Imported::Cancelled);
         }
     }
 
@@ -791,10 +999,7 @@ pub(super) async fn import_mod_archive(app: &App, args: &[Value]) -> Result<Valu
     let kept = [toolchain_root(app), mods_root(app)];
     for (index, path) in paths.iter().enumerate() {
         let archive = PathBuf::from(path);
-        let label = archive
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.clone());
+        let label = archive.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
         let archive = if from_renderer {
             match importable_path(path, &kept) {
                 Ok(archive) => archive,
@@ -817,11 +1022,7 @@ pub(super) async fn import_mod_archive(app: &App, args: &[Value]) -> Result<Valu
             &variant,
             &archive,
             json!({ "kind": "archive" }),
-            ArchiveOptions {
-                label: None,
-                progress: Some((&message, from, to)),
-                disabled: false,
-            },
+            ArchiveOptions { label: None, progress: Some((&message, from, to)), disabled: true, in_parts: None },
         )
         .await
         {
@@ -835,17 +1036,11 @@ pub(super) async fn import_mod_archive(app: &App, args: &[Value]) -> Result<Valu
 
     if installed.is_empty() {
         finish_progress(app, &profile_id, true);
-        return Ok(err_response(failures.join("; ")));
+        return Err(failures.join("; "));
     }
     finish_progress(app, &profile_id, false);
-    let switched_on: Vec<String> = installed.iter().filter(|folder| !is_disabled_folder(folder)).cloned().collect();
-    let ids = mod_ids_for_folders(app, &profile_id, &switched_on);
-    profiles::add_to_active(app, &profile_id, &ids);
     notify_mods_changed(app, &profile_id);
-    Ok(ok_with(json!({
-        "installed": installed,
-        "failed": failures,
-    })))
+    Ok(Imported::Done { installed, failed: failures })
 }
 
 // Tells whether a mod folder name is a single plain name Windows will keep as written.
@@ -856,9 +1051,7 @@ fn is_valid_mod_folder(folder: &str) -> bool {
         && !folder.contains(':')
         && folder != "."
         && !folder.ends_with(['.', ' '])
-        && !folder
-            .chars()
-            .any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+        && !folder.chars().any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
 }
 
 const IMPORT_EXTENSIONS: [&str; 3] = ["zip", "7z", "rar"];
@@ -922,7 +1115,7 @@ pub(crate) struct ModView {
 // measures folder sizes in the background so the list shows up quickly.
 
 pub(super) struct Scan {
-    pub(super) mods: Vec<Value>,
+    pub(super) mods: Vec<ModEntry>,
     pub(super) changed: bool,
     pub(super) unmeasured: Vec<(String, i64)>,
     pub(super) unreadable: Option<String>,
@@ -939,10 +1132,7 @@ fn list_mod_folders(mods_dir: &Path) -> Listing {
             let variant_present = mods_dir.parent().is_some_and(Path::is_dir);
             let removed = missing && variant_present;
             if !removed {
-                log::warn!(
-                    "mods: cannot read {} ({e}), so the library is left as it is",
-                    mods_dir.display()
-                );
+                log::warn!("mods: cannot read {} ({e}), so the library is left as it is", mods_dir.display());
             }
             return (Vec::new(), removed, (!missing).then(|| e.to_string()), HashMap::new());
         }
@@ -974,7 +1164,7 @@ fn list_mod_folders(mods_dir: &Path) -> Listing {
 }
 
 // Returns a modified time in milliseconds, or zero when it cannot be read.
-fn modified_ms(meta: &std::fs::Metadata) -> i64 {
+pub(super) fn modified_ms(meta: &std::fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
@@ -985,7 +1175,10 @@ fn modified_ms(meta: &std::fs::Metadata) -> i64 {
 fn is_placeholder_entry(entry: &Value) -> bool {
     entry.as_object().is_some_and(|map| {
         map.keys().all(|k| {
-            matches!(k.as_str(), "modId" | "source" | "sizeBytes" | HASHES_KEY | KEYS_KEY | PREVIEW_KEY | SCANNED_KEY)
+            matches!(
+                k.as_str(),
+                "modId" | "source" | "sizeBytes" | HASHES_KEY | KEYS_KEY | PREVIEW_KEY | RABBITFX | SCANNED_KEY
+            )
         })
     }) && entry["source"]["kind"].as_str().unwrap_or("manual") == "manual"
 }
@@ -995,58 +1188,22 @@ fn needs_scan(meta: Option<&Value>, stamp: i64) -> bool {
     size_of_meta(meta).is_none()
         || meta.and_then(|m| m.get(SCANNED_KEY)).and_then(Value::as_i64) != Some(stamp)
         || meta.and_then(|m| m.get(HASHES_KEY)).is_none_or(|hashes| !hashes.is_array())
-}
-
-// Returns, for each switched-on mod, the shown names of the other switched-on mods that change the same textures.
-fn clashes_in(map: &serde_json::Map<String, Value>, folders: &[String]) -> HashMap<String, Vec<String>> {
-    let on: Vec<&String> = folders.iter().filter(|folder| !is_disabled_folder(folder)).collect();
-    let mut owners: HashMap<&str, Vec<&String>> = HashMap::new();
-    for &folder in &on {
-        let hashes = map.get(folder.as_str()).and_then(|meta| meta[HASHES_KEY].as_array());
-        for hash in hashes.into_iter().flatten().filter_map(Value::as_str) {
-            let list = owners.entry(hash).or_default();
-            if list.last() != Some(&folder) {
-                list.push(folder);
-            }
-        }
-    }
-    let mut clashes: HashMap<String, Vec<String>> = HashMap::new();
-    for shared in owners.values().filter(|list| list.len() > 1) {
-        for &folder in shared {
-            let names = clashes.entry(folder.clone()).or_default();
-            for &other in shared.iter().filter(|&&other| other != folder) {
-                let name = shown_name(other, map.get(other.as_str())).to_string();
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-        }
-    }
-    for names in clashes.values_mut() {
-        names.sort_by_key(|name| name.to_lowercase());
-    }
-    clashes
+        || meta.and_then(|m| m.get(RABBITFX)).is_none()
 }
 
 // Moves the details of folders renamed outside Peebify to their new name when the match is unambiguous.
 fn rekey_renamed(map: &mut serde_json::Map<String, Value>, folders: &[String]) -> bool {
     let present: std::collections::HashSet<&str> = folders.iter().map(String::as_str).collect();
-    let orphans: Vec<String> = map
-        .keys()
-        .filter(|key| !present.contains(key.as_str()))
-        .cloned()
-        .collect();
+    let orphans: Vec<String> = map.keys().filter(|key| !present.contains(key.as_str())).cloned().collect();
     if orphans.is_empty() {
         return false;
     }
     let key = |folder: &str| display_name_of(folder).to_ascii_lowercase();
-    let mut by_name: std::collections::HashMap<String, Vec<&String>> =
-        std::collections::HashMap::new();
+    let mut by_name: std::collections::HashMap<String, Vec<&String>> = std::collections::HashMap::new();
     for folder in folders {
         by_name.entry(key(folder)).or_default().push(folder);
     }
-    let mut orphan_names: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut orphan_names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for orphan in &orphans {
         *orphan_names.entry(key(orphan)).or_default() += 1;
     }
@@ -1061,8 +1218,7 @@ fn rekey_renamed(map: &mut serde_json::Map<String, Value>, folders: &[String]) -
         };
         let orphan_id = stored_mod_id(map.get(orphan));
         if map.get(target).is_some_and(|entry| {
-            !is_placeholder_entry(entry)
-                || stored_mod_id(Some(entry)).is_some_and(|id| Some(id) != orphan_id)
+            !is_placeholder_entry(entry) || stored_mod_id(Some(entry)).is_some_and(|id| Some(id) != orphan_id)
         }) {
             continue;
         }
@@ -1085,8 +1241,7 @@ fn assign_unique_ids(
     let mut used: std::collections::HashSet<String> = if listed {
         std::collections::HashSet::new()
     } else {
-        let present: std::collections::HashSet<&str> =
-            folders.iter().map(String::as_str).collect();
+        let present: std::collections::HashSet<&str> = folders.iter().map(String::as_str).collect();
         map.iter()
             .filter(|(folder, _)| !present.contains(folder.as_str()))
             .filter_map(|(_, meta)| stored_mod_id(Some(meta)).map(str::to_string))
@@ -1106,9 +1261,7 @@ fn assign_unique_ids(
     let mut changed = false;
     for folder in order {
         let stored = stored_mod_id(map.get(folder)).map(str::to_string);
-        let wanted = stored
-            .clone()
-            .unwrap_or_else(|| derived_mod_id(game_id, display_name_of(folder)));
+        let wanted = stored.clone().unwrap_or_else(|| derived_mod_id(game_id, display_name_of(folder)));
         let id = if used.contains(&wanted) {
             (0u32..)
                 .map(|attempt| folder_mod_id(game_id, folder, attempt))
@@ -1118,9 +1271,7 @@ fn assign_unique_ids(
             wanted
         };
         if stored.as_deref() != Some(id.as_str()) {
-            let entry = map
-                .entry(folder.clone())
-                .or_insert_with(|| json!({ "source": { "kind": "manual" } }));
+            let entry = map.entry(folder.clone()).or_insert_with(|| json!({ "source": { "kind": "manual" } }));
             if !entry.is_object() {
                 *entry = json!({ "source": { "kind": "manual" } });
             }
@@ -1149,20 +1300,17 @@ pub(super) fn scan_and_reconcile(game_id: &str, root: &str, mods_dir: &Path, lib
             changed = true;
         }
         changed |= assign_unique_ids(game_id, map, &folders, listed);
-        let mut clashes = clashes_in(map, &folders);
         for folder in &folders {
             let meta = map.get(folder);
             let stamp = stamps.get(folder).copied().unwrap_or(0);
             if needs_scan(meta, stamp) {
                 unmeasured.push((folder.clone(), stamp));
             }
-            let clashing = clashes.remove(folder).unwrap_or_default();
-            mods.push(mod_view_json(game_id, folder, meta, mods_dir, clashing));
+            mods.push(mod_entry_of(game_id, folder, meta, mods_dir));
         }
         let before = map.len();
         if listed {
-            let present: std::collections::HashSet<&str> =
-                folders.iter().map(String::as_str).collect();
+            let present: std::collections::HashSet<&str> = folders.iter().map(String::as_str).collect();
             map.retain(|folder, _| present.contains(folder.as_str()));
         }
         if map.len() != before {
@@ -1170,37 +1318,30 @@ pub(super) fn scan_and_reconcile(game_id: &str, root: &str, mods_dir: &Path, lib
         }
     }
 
-    mods.sort_by(|a, b| {
-        let name = |v: &Value| v["name"].as_str().unwrap_or_default().to_lowercase();
-        name(a).cmp(&name(b))
-    });
-    Scan {
-        mods,
-        changed,
-        unmeasured,
-        unreadable,
-    }
+    mods.sort_by_cached_key(|entry| entry.name.to_lowercase());
+    Scan { mods, changed, unmeasured, unreadable }
 }
 
 // Returns the game's mods as found on disk without saving any library changes.
-pub(super) fn scan_mods(app: &App, game_id: &str, mods_dir: &Path) -> Vec<Value> {
+pub(super) fn scan_mods(app: &App, game_id: &str, mods_dir: &Path) -> Vec<ModEntry> {
     let mut library = read_library(app);
     scan_and_reconcile(game_id, &library_root_key(app), mods_dir, &mut library).mods
 }
 
-static SIZING: parking_lot::Mutex<Option<std::collections::HashSet<String>>> =
-    parking_lot::Mutex::new(None);
+static SIZING: parking_lot::Mutex<Option<std::collections::HashSet<String>>> = parking_lot::Mutex::new(None);
 
 pub(super) static SIZING_FAILED: parking_lot::Mutex<std::collections::BTreeSet<String>> =
     parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
 // ------------ Scanning One Mod Folder ------------
 // One walk per changed mod gives its size, the texture hashes its [TextureOverride*] sections replace (to spot two
-// mods changing the same thing), the keys its [Key*] sections toggle with, and a preview picture beside it.
+// mods changing the same thing), its toggle keys, a preview picture, and whether it calls RabbitFX or is a copy of it.
 
 const HASHES_KEY: &str = "hashes";
 const KEYS_KEY: &str = "keys";
 const PREVIEW_KEY: &str = "preview";
+const RABBITFX: &str = "rabbitfx";
+const RABBITFX_CALLS: [&str; 3] = ["commandlist\\rabbitfx\\", "resource\\rabbitfx\\", "$\\rabbitfx\\"];
 const SCANNED_KEY: &str = "scannedAt";
 const MAX_HASHES: usize = 256;
 const MAX_KEYS: usize = 8;
@@ -1214,6 +1355,7 @@ struct FolderScan {
     hashes: std::collections::BTreeSet<String>,
     keys: Vec<String>,
     preview: Option<String>,
+    rabbitfx: RabbitFx,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1230,13 +1372,19 @@ fn is_preview_name(name: &str) -> bool {
     })
 }
 
-// Adds the texture hashes and toggle keys one ini file defines to the scan.
+// Adds the texture hashes and toggle keys one ini file defines to the scan, and what it has to do with RabbitFX.
 fn read_ini_marks(text: &str, scan: &mut FolderScan) {
+    let copy = game_settings::namespace_of(text).as_deref() == Some(RABBITFX);
+    scan.rabbitfx.has |= copy;
     let mut part = IniPart::Other;
     for raw in text.lines() {
         let line = raw.trim().trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with(';') {
             continue;
+        }
+        if !copy && !scan.rabbitfx.uses {
+            let lower = line.to_ascii_lowercase();
+            scan.rabbitfx.uses = RABBITFX_CALLS.iter().any(|call| lower.contains(call));
         }
         if let Some(rest) = line.strip_prefix('[') {
             let name = rest.split(']').next().unwrap_or_default().trim().to_ascii_lowercase();
@@ -1306,7 +1454,7 @@ fn walk_mod(dir: &Path, depth: usize, on: bool, scan: &mut FolderScan) {
     }
 }
 
-// Scans one mod folder for its size, texture hashes, toggle keys and preview picture.
+// Scans one mod folder for its size, texture hashes, toggle keys, RabbitFX use and preview picture.
 fn scan_folder(dir: &Path) -> FolderScan {
     let mut scan = FolderScan::default();
     walk_mod(dir, 0, true, &mut scan);
@@ -1317,6 +1465,7 @@ fn scan_folder(dir: &Path) -> FolderScan {
 fn record_scan(entry: &mut serde_json::Map<String, Value>, scan: FolderScan, stamp: i64) {
     entry.insert("sizeBytes".to_string(), json!(scan.size));
     entry.insert(HASHES_KEY.to_string(), json!(scan.hashes));
+    entry.insert(RABBITFX.to_string(), json!({ "uses": scan.rabbitfx.uses, "has": scan.rabbitfx.has }));
     entry.insert(SCANNED_KEY.to_string(), json!(stamp));
     if scan.keys.is_empty() {
         entry.remove(KEYS_KEY);
@@ -1346,11 +1495,13 @@ pub(super) fn fill_sizes_in_background(app: &App, game_id: &str, mods_dir: PathB
     let root = library_root_key(&app);
     host::spawn(async move {
         let scans: Vec<(String, i64, FolderScan)> = host::spawn_blocking(move || {
-            folders.into_iter().map(|(folder, stamp)| {
-                let scan = scan_folder(&mods_dir.join(&folder));
-                (folder, stamp, scan)
-            })
-            .collect()
+            folders
+                .into_iter()
+                .map(|(folder, stamp)| {
+                    let scan = scan_folder(&mods_dir.join(&folder));
+                    (folder, stamp, scan)
+                })
+                .collect()
         })
         .await
         .unwrap_or_default();
@@ -1412,6 +1563,64 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn suspended_games_are_excluded_from_mod_installs_and_background_staging() {
+        let games = pak_games();
+        for id in ["silverpalace", "nte", "nte-cn"] {
+            let profile = game_profiles::profile(id);
+            assert!(!takes_paks(profile));
+            assert!(variant_for(profile).is_err());
+            assert!(!games.iter().any(|game| game == id));
+        }
+    }
+
+    #[test]
+    fn a_pak_game_is_cleared_when_mods_are_off() {
+        assert_eq!(pak_step(true), PakStep::Sync);
+        assert_eq!(pak_step(false), PakStep::Clear);
+    }
+
+    #[test]
+    fn a_failed_copy_says_mods_did_not_load_and_a_failed_clear_says_they_are_still_in() {
+        let (channel, payload) = pak_failure_event(PakStep::Sync, "silverpalace", "disk full");
+        assert_eq!(channel, "mods-load-failed");
+        assert_eq!(payload, json!({ "gameId": "silverpalace", "error": "disk full" }));
+        let (channel, payload) = pak_failure_event(PakStep::Clear, "nte", "in use");
+        assert_eq!(channel, "mods-notice");
+        assert_eq!(payload, json!({ "gameId": "nte", "kind": "stillIn" }));
+    }
+
+    #[test]
+    fn missing_tools_leave_a_games_mods_on_but_not_active() {
+        use crate::backend::system::config::LauncherConfig;
+        use crate::backend::BackendState;
+
+        let dir = fs_util::TempDir::new("mods-without-tools");
+        let app = App::new();
+        let config = LauncherConfig::load(dir.path());
+        app.set_backend(BackendState::assemble(&app, dir.path().to_path_buf(), config));
+        let config = &app.backend().config;
+        config.set("behavior.modsEnabled", json!(true));
+        config.set("games.wuwa.modsEnabled", json!(true));
+        let read = || host::block_on(mods_status(&app, Some("wuwa".to_string()))).unwrap();
+        let status = read();
+        assert!(status.game_enabled && !status.toolchain_installed, "the switch stays on without the tools");
+        assert!(!active_for(&app, "wuwa", game_profiles::profile("wuwa")), "nothing loads without them");
+        assert!(!status.loads_mods());
+        config.set("games.wuwa.modsEnabled", json!(false));
+        assert!(!read().game_enabled);
+    }
+
+    #[test]
+    fn a_pak_game_needs_no_tools_to_be_active() {
+        use game_profiles::ModKind::{Pak, Xxmi};
+        assert!(active_decision(Pak, true, true, false));
+        assert!(!active_decision(Xxmi, true, true, false));
+        assert!(active_decision(Xxmi, true, true, true));
+        assert!(!active_decision(Pak, false, true, true));
+        assert!(!active_decision(Pak, true, false, true));
+    }
+
     // ------------ Mod Library Tests ------------
     // Unit tests for folder naming, importing by path, progress throttling, the disabled-folder rules and missing
     // previews.
@@ -1460,6 +1669,18 @@ mod tests {
         assert!(!last.contains_key("zzz"));
         assert!(progress_due(&mut last, "zzz", "a", false, start));
         assert!(progress_due(&mut last, "zzz", "b", false, start));
+    }
+
+    #[test]
+    fn mod_progress_ends_outside_zero_to_a_hundred_and_fails_below_zero() {
+        let running = progress_of("wuwa", "Copying", 40.0);
+        assert_eq!((running.percentage, running.done, running.failed), (40.0, false, false));
+        let done = progress_of("wuwa", "", 100.0);
+        assert_eq!((done.done, done.failed), (true, false));
+        let failed = progress_of("wuwa", "", -1.0);
+        assert_eq!((failed.done, failed.failed), (true, true));
+        let broken = progress_of("wuwa", "", f64::NAN);
+        assert_eq!((broken.percentage, broken.done, broken.failed), (0.0, true, false));
     }
 
     #[test]
@@ -1522,10 +1743,8 @@ mod tests {
             },
         });
         let missing = |library: &Value, now| {
-            let mut ids: Vec<u64> = missing_thumbnails_in(library, "genshin", now)
-                .into_iter()
-                .map(|(_, id)| id)
-                .collect();
+            let mut ids: Vec<u64> =
+                missing_thumbnails_in(library, "genshin", now).into_iter().map(|(_, id)| id).collect();
             ids.sort_unstable();
             ids
         };
@@ -1566,19 +1785,13 @@ mod tests {
 
         let mut map = serde_json::Map::new();
         map.insert("Ellen".into(), gb_entry("u1"));
-        map.insert(
-            "ellen".into(),
-            json!({ "source": { "kind": "manual" }, "sizeBytes": 4 }),
-        );
+        map.insert("ellen".into(), json!({ "source": { "kind": "manual" }, "sizeBytes": 4 }));
         assert!(rekey_renamed(&mut map, &["ellen".to_string()]));
         assert_eq!(map["ellen"]["modId"], "u1");
 
         let mut map = serde_json::Map::new();
         map.insert("Ellen".into(), gb_entry("u1"));
-        map.insert(
-            "DISABLED Ellen".into(),
-            json!({ "modId": "d", "source": { "kind": "manual" }, "sizeBytes": 4 }),
-        );
+        map.insert("DISABLED Ellen".into(), json!({ "modId": "d", "source": { "kind": "manual" }, "sizeBytes": 4 }));
         assert!(!rekey_renamed(&mut map, &["DISABLED Ellen".to_string()]));
         assert_eq!(map["DISABLED Ellen"]["modId"], "d");
 
@@ -1654,7 +1867,7 @@ mod tests {
         let scan = scan_and_reconcile("genshin", &old_key, &old_mods, &mut library);
         assert!(scan.changed);
         assert_eq!(library["_roots"]["genshin"], old_key.as_str());
-        assert_eq!(scan.mods[0]["modId"], "u1");
+        assert_eq!(scan.mods[0].mod_id, "u1");
 
         let new_mods = new_root.join("gimi").join("Mods");
         let scan = scan_and_reconcile("genshin", &new_key, &new_mods, &mut library);
@@ -1663,8 +1876,8 @@ mod tests {
         assert_eq!(library["_parked"]["genshin"][old_key.as_str()]["Ellen"]["modId"], "u1");
 
         let scan = scan_and_reconcile("genshin", &old_key, &old_mods, &mut library);
-        assert_eq!(scan.mods[0]["modId"], "u1");
-        assert_eq!(scan.mods[0]["source"]["kind"], "gamebanana");
+        assert_eq!(scan.mods[0].mod_id, "u1");
+        assert_eq!(scan.mods[0].source.kind, ModSourceKind::Gamebanana);
         assert_eq!(library["genshin"]["Ellen"]["modId"], "u1");
         assert!(library.get("_parked").is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1677,12 +1890,7 @@ mod tests {
     fn ids_by_folder(scan: &Scan) -> std::collections::BTreeMap<String, String> {
         scan.mods
             .iter()
-            .map(|m| {
-                (
-                    m["folderName"].as_str().unwrap().to_string(),
-                    m["modId"].as_str().unwrap().to_string(),
-                )
-            })
+            .map(|m| (m.folder_name.clone(), m.mod_id.clone()))
             .collect()
     }
 
@@ -1706,10 +1914,7 @@ mod tests {
         assert_ne!(ids["Keqing"], ids["DISABLED_Keqing"]);
         assert_eq!(ids["Keqing"], derived_mod_id("genshin", "Keqing"));
         assert!(scan.changed);
-        assert_eq!(
-            library["genshin"]["DISABLED_Keqing"]["modId"],
-            ids["DISABLED_Keqing"].as_str()
-        );
+        assert_eq!(library["genshin"]["DISABLED_Keqing"]["modId"], ids["DISABLED_Keqing"].as_str());
 
         let mut unsaved = json!({ "_roots": { "genshin": root } });
         let again = scan_and_reconcile("genshin", &root, &mods, &mut unsaved);
@@ -1722,10 +1927,8 @@ mod tests {
 
     #[test]
     fn a_shared_stored_id_is_split_once() {
-        let (dir, root, mods) = mods_dir_with(
-            "split-ids",
-            &["Keqing", "DISABLED Keqing", "Raiden", "DISABLED Raiden", "Ellen"],
-        );
+        let (dir, root, mods) =
+            mods_dir_with("split-ids", &["Keqing", "DISABLED Keqing", "Raiden", "DISABLED Raiden", "Ellen"]);
         let shared = derived_mod_id("genshin", "Keqing");
         let original = json!({
             "_roots": { "genshin": root },
@@ -1758,8 +1961,7 @@ mod tests {
 
     #[test]
     fn a_gamebanana_id_is_never_the_one_replaced() {
-        let (dir, root, mods) =
-            mods_dir_with("gb-keeps-id", &["Keqing", "DISABLED Keqing", "Ellen"]);
+        let (dir, root, mods) = mods_dir_with("gb-keeps-id", &["Keqing", "DISABLED Keqing", "Ellen"]);
         let mut library = json!({
             "_roots": { "genshin": root },
             "genshin": {
@@ -1788,34 +1990,63 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_that_calls_rabbitfx_is_told_apart_from_a_copy_of_it() {
+        let read = |text: &str| {
+            let mut scan = FolderScan::default();
+            read_ini_marks(text, &mut scan);
+            scan.rabbitfx
+        };
+        let uses = RabbitFx { uses: true, has: false };
+        assert_eq!(read("[TextureOverrideBody]\nrun = CommandList\\rabbitfx\\Run\n"), uses);
+        assert_eq!(read("[TextureOverrideBody]\nResource\\RabbitFX\\GlowMap = ref ResourceGlow\n"), uses);
+        let named = "; run = CommandList\\RabbitFX\\Run\n[ResourceGlow]\nfilename = Maps\\RabbitFX\\Glow.dds\n";
+        assert_eq!(read(named), RabbitFx::default());
+        let copy = "; RabbitFX v2.5\nnamespace = RabbitFX\n[Present]\nrun = CommandList\\RabbitFX\\Reset\n";
+        assert_eq!(read(copy), RabbitFx { uses: false, has: true });
+    }
+
+    #[test]
+    fn a_rabbitfx_file_loose_in_the_mods_folder_counts_only_while_it_is_on() {
+        let dir = std::env::temp_dir().join(format!("peebify-loose-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Laevatain")).unwrap();
+        std::fs::write(dir.join("Laevatain").join("mod.ini"), "namespace = RabbitFX\n").unwrap();
+        std::fs::write(dir.join("other.ini"), "namespace = Other\n").unwrap();
+        std::fs::write(dir.join("DISABLED_RabbitFX.ini"), "namespace = RabbitFX\n").unwrap();
+        assert!(!has_loose_rabbitfx(&dir));
+        std::fs::write(dir.join("RabbitFX.ini"), "; RabbitFX v2.5\nnamespace = RabbitFX\n").unwrap();
+        assert!(has_loose_rabbitfx(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_a_scan_found_about_rabbitfx_reaches_the_mod_list() {
+        let listed = |entry: &serde_json::Map<String, Value>| {
+            mod_entry_of("endfield", "Laevatain", Some(&Value::Object(entry.clone())), Path::new("")).rabbitfx
+        };
+        let mut entry = serde_json::Map::new();
+        assert_eq!(listed(&entry), None);
+        let rabbitfx = RabbitFx { uses: true, has: false };
+        record_scan(&mut entry, FolderScan { rabbitfx, ..FolderScan::default() }, 5);
+        assert_eq!(listed(&entry), Some(rabbitfx));
+        assert!(!needs_scan(Some(&Value::Object(entry.clone())), 5));
+        assert!(is_placeholder_entry(&Value::Object(entry)));
+    }
+
+    #[test]
     fn only_a_preview_picture_counts_as_the_thumbnail() {
         assert!(is_preview_name("preview.png") && is_preview_name("Preview.JPG") && is_preview_name("preview.webp"));
         assert!(!is_preview_name("preview.ini") && !is_preview_name("cover.png") && !is_preview_name("preview"));
     }
 
     #[test]
-    fn a_folder_is_scanned_again_when_its_time_changes_or_its_hashes_are_missing() {
-        let scanned = json!({ "sizeBytes": 10, "hashes": [], "scannedAt": 5 });
+    fn a_folder_is_scanned_again_when_its_time_changes_or_a_finding_is_missing() {
+        let rabbitfx = json!({ "uses": false, "has": false });
+        let scanned = json!({ "sizeBytes": 10, "hashes": [], "rabbitfx": rabbitfx, "scannedAt": 5 });
         assert!(!needs_scan(Some(&scanned), 5));
         assert!(needs_scan(Some(&scanned), 6));
-        assert!(needs_scan(Some(&json!({ "sizeBytes": 10, "scannedAt": 5 })), 5));
+        assert!(needs_scan(Some(&json!({ "sizeBytes": 10, "rabbitfx": rabbitfx, "scannedAt": 5 })), 5));
+        assert!(needs_scan(Some(&json!({ "sizeBytes": 10, "hashes": [], "scannedAt": 5 })), 5));
         assert!(needs_scan(None, 0));
-    }
-
-    #[test]
-    fn switched_on_mods_sharing_a_texture_name_each_other() {
-        let library = json!({
-            "Hat": { "name": "Red Hat", "hashes": ["aa", "bb"] },
-            "Cap": { "hashes": ["bb"] },
-            "DISABLED_Old": { "hashes": ["aa"] },
-            "Coat": { "hashes": ["cc"] },
-        });
-        let map = library.as_object().unwrap();
-        let folders: Vec<String> = ["Hat", "Cap", "DISABLED_Old", "Coat"].map(String::from).to_vec();
-        let clashes = clashes_in(map, &folders);
-        assert_eq!(clashes["Hat"], vec!["Cap".to_string()]);
-        assert_eq!(clashes["Cap"], vec!["Red Hat".to_string()]);
-        assert!(!clashes.contains_key("DISABLED_Old") && !clashes.contains_key("Coat"));
     }
 
     #[test]
@@ -1830,5 +2061,11 @@ mod tests {
         assert_eq!(scan.preview.as_deref(), Some("Preview.png"));
         assert!(scan.size > 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_derived_mod_id_keeps_its_known_value() {
+        assert_eq!(derived_mod_id("genshin", "Keqing"), "456e6da7-1bc4-59cd-8507-235ee28f6dd6");
+        assert_eq!(derived_mod_id("Genshin", "KEQING"), "456e6da7-1bc4-59cd-8507-235ee28f6dd6");
     }
 }

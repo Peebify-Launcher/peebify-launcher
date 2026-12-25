@@ -1,25 +1,25 @@
 // ------------ Game Manager ------------
 // Tracks which games are running for the rest of the launcher, and reads installed versions off disk.
-// Also answers the launch, running game, Steam, update check and game link commands.
+// Also answers the launch, running game, kill game, Steam, update check and game link commands.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use peebify_helpers::common::process::Owned;
+use peebify_helpers::front_end;
 use serde_json::{json, Value};
-use tokio::process::Child;
 
 use crate::backend::downloads::manifest;
 use crate::backend::downloads::validator::GAME_CONFIG_FILE;
 use crate::backend::library::playtime::{PlaytimeTracker, ProcessIdentity};
+use crate::backend::library::game_profiles::GameProfile;
 use crate::backend::library::{game_profiles, steam};
 use crate::backend::mods::{self, fps_unlock, xxmi};
-use crate::backend::system::config::LauncherConfig;
 use crate::backend::system::host::{self, App};
-use crate::backend::system::process::CREATE_NO_WINDOW;
 use crate::backend::system::{config, fs_util, platform, process};
 use crate::backend::{err_response, ok_with};
 use crate::views::text::{tv, Arg};
@@ -29,16 +29,13 @@ const PID_RECONFIRM_INTERVAL: Duration = Duration::from_secs(12);
 const LAUNCH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(90);
 const STEAM_LAUNCH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 const CUSTOM_LAUNCH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(6 * 60);
-const LAUNCH_SHIM: &str = peebify_helpers::common::ELEVATED_EXE;
 const STEAM_UPDATE_WATCH_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const PASSIVE_WATCH_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const LAUNCH_FAILED_GRACE: Duration = Duration::from_secs(3);
 const LAUNCH_HANDOFF_MAX_WAIT: Duration = Duration::from_secs(10 * 60);
 const LAUNCH_NEVER_STARTED: &str = "The game never started. It may have been cancelled at the Windows permission prompt or blocked by security software.";
-const STEAM_LAUNCH_NEVER_STARTED: &str =
-    "Steam never started the game. Check Steam for an update or a prompt.";
+const STEAM_LAUNCH_NEVER_STARTED: &str = "Steam never started the game. Check Steam for an update or a prompt.";
 const STEAM_LAUNCH_STILL_WAITING: &str = "Steam hasn't started the game yet. Check Steam for an update or a prompt. Peebify still tracks the game once Steam starts it.";
-const FPS_PROMPT_DECLINED: &str = "You declined the Windows prompt.";
 pub(super) const UPDATE_CACHE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MISSING_GRACE: Duration = Duration::from_secs(10);
 
@@ -139,20 +136,20 @@ pub struct GameManager {
     launching: Mutex<HashSet<String>>,
     pub(super) update_cache: Mutex<HashMap<String, (Value, Instant)>>,
     pub(super) update_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    armed: Mutex<HashMap<String, Armed>>,
 }
 
-struct LaunchingGuard {
+pub(crate) struct LaunchingGuard {
     manager: Arc<GameManager>,
     game_id: String,
 }
 
 impl Drop for LaunchingGuard {
-    // Clears the game's launching mark and refreshes the tray menu.
+    // Clears the game's launching mark, refreshes the tray menu and shows a closed launcher if the start failed.
     fn drop(&mut self) {
         self.manager.launching.lock().remove(&self.game_id);
         if let Some(state) = self.manager.app.try_backend() {
             state.window.update_tray_menu();
+            self.manager.reopen_if_closed();
         }
     }
 }
@@ -167,88 +164,63 @@ impl GameManager {
             launching: Mutex::new(HashSet::new()),
             update_cache: Mutex::new(HashMap::new()),
             update_locks: Mutex::new(HashMap::new()),
-            armed: Mutex::new(HashMap::new()),
         })
+    }
+
+    // Marks a game as starting until the guard goes, or returns nothing when it already is.
+    pub(crate) fn mark_launching(self: &Arc<Self>, game_id: &str) -> Option<LaunchingGuard> {
+        let marked = self.launching.lock().insert(game_id.to_string());
+        marked.then(|| LaunchingGuard { manager: Arc::clone(self), game_id: game_id.to_string() })
+    }
+
+    // Shows a launcher closed for a game that failed to start, unless another game is starting or running.
+    fn reopen_if_closed(&self) {
+        if !self.is_any_game_active() {
+            self.app.backend().window.reopen_after_failed_launch();
+        }
     }
 
     // Tells whether the game is launching, running or being actively watched.
     pub fn is_game_active_id(&self, game_id: &str) -> bool {
-        self.monitor
-            .lock()
-            .sessions
-            .get(game_id)
-            .is_some_and(GameSession::counts_as_active)
+        self.monitor.lock().sessions.get(game_id).is_some_and(GameSession::counts_as_active)
             || self.launching.lock().contains(game_id)
     }
 
     // Tells whether any game is launching, running or being actively watched.
     pub fn is_any_game_active(&self) -> bool {
-        self.monitor
-            .lock()
-            .sessions
-            .values()
-            .any(GameSession::counts_as_active)
-            || !self.launching.lock().is_empty()
+        !self.launching.lock().is_empty() || self.monitor.lock().sessions.values().any(GameSession::counts_as_active)
     }
 
     // Tells whether some other game is launching, running or being actively watched.
     fn has_other_session(&self, game_id: &str) -> bool {
-        self.monitor
-            .lock()
-            .sessions
-            .iter()
-            .any(|(id, session)| id != game_id && session.counts_as_active())
+        self.monitor.lock().sessions.iter().any(|(id, session)| id != game_id && session.counts_as_active())
             || self.launching.lock().iter().any(|id| id != game_id)
     }
 
     // Tells whether any game's process is running right now.
     pub fn is_game_running(&self) -> bool {
-        self.monitor
-            .lock()
-            .sessions
-            .values()
-            .any(GameSession::is_running)
+        self.monitor.lock().sessions.values().any(GameSession::is_running)
     }
 
     // Tells whether this game's process is running right now.
     pub fn is_game_running_id(&self, game_id: &str) -> bool {
-        self.monitor
-            .lock()
-            .sessions
-            .get(game_id)
-            .is_some_and(GameSession::is_running)
+        self.monitor.lock().sessions.get(game_id).is_some_and(GameSession::is_running)
     }
 
     // Returns the process id of the running game, or nothing when it is not running or unknown.
     pub fn running_pid(&self, game_id: &str) -> Option<u32> {
-        self.monitor
-            .lock()
-            .sessions
-            .get(game_id)
-            .filter(|s| s.is_running())
-            .and_then(|s| s.pid)
+        self.monitor.lock().sessions.get(game_id).filter(|s| s.is_running()).and_then(|s| s.pid)
     }
 
     // Returns one running game's id and process id, or nothing when no game runs.
     pub fn running_game(&self) -> Option<(String, Option<u32>)> {
-        self.monitor
-            .lock()
-            .sessions
-            .iter()
-            .find(|(_, s)| s.is_running())
-            .map(|(id, s)| (id.clone(), s.pid))
+        self.monitor.lock().sessions.iter().find(|(_, s)| s.is_running()).map(|(id, s)| (id.clone(), s.pid))
     }
 
     // Returns the ids of every running game, sorted.
     fn running_games(&self) -> Vec<String> {
-        let mut games: Vec<String> = self
-            .monitor
-            .lock()
-            .sessions
-            .iter()
-            .filter(|(_, s)| s.is_running())
-            .map(|(id, _)| id.clone())
-            .collect();
+        let mut games: Vec<String> =
+            self.monitor.lock().sessions.iter().filter(|(_, s)| s.is_running()).map(|(id, _)| id.clone()).collect();
         games.sort();
         games
     }
@@ -271,6 +243,50 @@ impl GameManager {
         }
     }
 
+    // Puts a pak game's mods in its folder before it starts, or takes them out, saying so when they could not go in.
+    async fn place_pak_mods(&self, profile_id: &str, profile: &'static GameProfile, install_root: &Path) {
+        let active = mods::active_for(&self.app, profile_id, profile);
+        if active {
+            mods::files::log_launch_state(&self.app, profile_id, profile);
+            if mods::take_update_notice(&self.app, profile_id) {
+                self.emit_game_event("mods-notice", json!({ "gameId": profile_id, "kind": "gameUpdated" })).await;
+            }
+        }
+        let (step, e) = match mods::tidy_pak_mods(&self.app, profile_id, install_root).await {
+            Ok(count) if count > 0 && game_profiles::mod_staging_only(profile) => {
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| {
+                    let payload = json!({ "gameId": profile_id, "kind": "stagedOnly" });
+                    let _ = self.app.emit("mods-notice", payload);
+                });
+                return;
+            }
+            Ok(_) => return,
+            Err(failure) => failure,
+        };
+        log::error!("mods: {e}");
+        if step == mods::PakStep::Sync {
+            if let Some(target) = mods::paks::target_for(profile, install_root) {
+                let _ = host::spawn_blocking(move || mods::paks::clear(&target)).await;
+            }
+        }
+        let (channel, payload) = mods::pak_failure_event(step, profile_id, &e);
+        self.emit_game_event(channel, payload).await;
+    }
+
+    // Tells whether mods are on for a game whose mod tools are missing.
+    fn lacks_mod_tools(&self, profile_id: &str, profile: &GameProfile) -> bool {
+        mods::wanted_for(&self.app, profile_id, profile) && !mods::active_for(&self.app, profile_id, profile)
+    }
+
+    // Gets a modded game's missing mod tools and tells why it must start without its mods when they can't be had.
+    async fn missing_mod_tools(&self, profile_id: &str, profile: &GameProfile) -> Option<String> {
+        if !self.lacks_mod_tools(profile_id, profile) {
+            return None;
+        }
+        xxmi::fetch_missing(&self.app, &mods::toolchain_root(&self.app), profile).await.err()
+    }
+
     // Sends an event to the UI, logging when it cannot be sent.
     async fn emit_game_event(&self, channel: &str, payload: Value) {
         if let Err(e) = self.app.emit(channel, payload.clone()) {
@@ -279,30 +295,19 @@ impl GameManager {
     }
 
     // Returns the graphics API the game will launch with, forcing DX11 while mods need it.
-    pub(crate) fn graphics_api(&self, profile_id: &str, profile: &Value) -> Option<String> {
-        if mods::active_for(&self.app, profile_id, profile)
-            && !game_profiles::mod_force_dx11_args(profile).is_empty()
-        {
+    pub(crate) fn graphics_api(&self, profile_id: &str, profile: &GameProfile) -> Option<String> {
+        if mods::active_for(&self.app, profile_id, profile) && !game_profiles::mod_force_dx11_args(profile).is_empty() {
             return Some("dx11".to_string());
         }
-        let by_api = profile.get("graphicsApiArgs")?;
-        Some(
-            match self
-                .config()
-                .get(&format!("games.{profile_id}.graphicsApi"))
-            {
-                Value::String(s) if by_api.get(&s).is_some() => s,
-                _ => profile
-                    .get("graphicsApiDefault")
-                    .and_then(Value::as_str)
-                    .unwrap_or("dx11")
-                    .to_string(),
-            },
-        )
+        let by_api = profile.graphics_api?;
+        Some(match self.config().get(&format!("games.{profile_id}.graphicsApi")) {
+            Value::String(s) if by_api.args_of(&s).is_some() => s,
+            _ => by_api.default.to_string(),
+        })
     }
 
     // Returns the launch arguments for the chosen graphics API, or none when the game has no choice.
-    fn graphics_api_args(&self, profile_id: &str, profile: &Value) -> Vec<String> {
+    fn graphics_api_args(&self, profile_id: &str, profile: &GameProfile) -> Vec<String> {
         if mods::active_for(&self.app, profile_id, profile) {
             let forced = game_profiles::mod_force_dx11_args(profile);
             if !forced.is_empty() {
@@ -311,28 +316,20 @@ impl GameManager {
             }
         }
 
-        let Some(by_api) = profile.get("graphicsApiArgs") else {
+        let Some(by_api) = profile.graphics_api else {
             return Vec::new();
         };
         let Some(choice) = self.graphics_api(profile_id, profile) else {
             return Vec::new();
         };
-        by_api
-            .get(&choice)
-            .and_then(Value::as_array)
-            .map(|args| {
-                args.iter()
-                    .filter_map(|a| a.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
+        by_api.args_of(&choice).map(|args| args.iter().map(|a| a.to_string()).collect()).unwrap_or_default()
     }
 
     // Finds the game's real install folder under its saved path and saves it when it differs.
     pub(crate) async fn resolve_install_root(
         &self,
         profile_id: &str,
-        profile: &'static Value,
+        profile: &'static GameProfile,
     ) -> Option<PathBuf> {
         let game_path_str = match self.config().get(&format!("games.{profile_id}.gamePath")) {
             Value::String(s) if !s.is_empty() => s,
@@ -345,7 +342,7 @@ impl GameManager {
         let game_path_for_walk = game_path_str.clone();
         let install_root = host::spawn_blocking(move || {
             if let Some(marker) = game_profiles::install_root_marker(profile) {
-                game_profiles::find_install_root_by_marker(Path::new(&game_path_for_walk), &marker, 4)
+                game_profiles::find_install_root_by_marker(Path::new(&game_path_for_walk), marker, 4)
             } else {
                 game_profiles::find_game_install_root(
                     Path::new(&game_path_for_walk),
@@ -365,36 +362,37 @@ impl GameManager {
         let install_root_str = install_root.to_string_lossy().to_string();
         if install_root_str != game_path_str {
             log::info!("Resolved {profile_id} install root: {install_root_str}");
-            config::set_config_value(
-                &self.app,
-                &format!("games.{profile_id}.gamePath"),
-                json!(install_root_str),
-            );
+            config::set_config_value(&self.app, &format!("games.{profile_id}.gamePath"), json!(install_root_str));
         }
         Some(install_root)
     }
 
-    // Returns the Steam app id when the game's install is a Steam copy.
-    pub async fn steam_app_id(&self, profile_id: &str, profile: &'static Value) -> Option<String> {
-        steam::app_id(profile)?;
-        let root = self.resolve_install_root(profile_id, profile).await?;
-        steam::detect(&root, profile)
-    }
-
     // Tells the UI whether the game is a Steam copy and whether Steam was found.
-    pub async fn steam_install_info(&self, target_game_id: Option<&str>) -> Value {
+    pub async fn steam_install_info(&self, target_game_id: Option<&str>) -> SteamCopy {
         let game_id = self.resolve_game_id(target_game_id);
         let profile = game_profiles::profile(&game_id);
         let profile_id = game_profiles::profile_id(profile).to_string();
 
-        let app_id = self.steam_app_id(&profile_id, profile).await;
-
-        ok_with(json!({
-            "gameId": profile_id,
-            "isSteamInstall": app_id.is_some(),
-            "steamFound": app_id.is_some() && steam::steam_exe().is_some(),
-        }))
+        let root = match steam::app_id(profile) {
+            Some(_) => self.resolve_install_root(&profile_id, profile).await,
+            None => None,
+        };
+        let is_steam_install = root.as_deref().is_some_and(|root| steam::detect(root, profile).is_some());
+        SteamCopy {
+            is_steam_install,
+            steam_found: is_steam_install && steam::steam_exe().is_some(),
+            in_library: root.is_some_and(|root| steam::in_library(&root, profile).is_some()),
+            takeover: profile.steam_takeover,
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SteamCopy {
+    pub is_steam_install: bool,
+    pub steam_found: bool,
+    pub in_library: bool,
+    pub takeover: bool,
 }
 
 // ------------ Version Helpers ------------
@@ -408,7 +406,7 @@ pub(in crate::backend) fn local_game_version_at(install_path: &Path) -> Option<S
 }
 
 // Returns the installed version the game's publisher reads off disk, or nothing without a path.
-pub(in crate::backend) fn local_game_version_for(profile: &Value, game_path: &str) -> Option<String> {
+pub(in crate::backend) fn local_game_version_for(profile: &GameProfile, game_path: &str) -> Option<String> {
     (!game_path.is_empty()).then(|| manifest::publisher(profile).installed_version(Path::new(game_path))).flatten()
 }
 
@@ -461,111 +459,152 @@ fn game(app: &App) -> Arc<GameManager> {
     app.backend().game.clone()
 }
 
-// Handles the launch command, refusing unknown games.
-pub(in crate::backend) async fn launch_game(app: &App, args: &[Value]) -> Result<Value, String> {
-    let target = args.first().and_then(|v| v.as_str()).map(str::to_string);
-    if let Some(refusal) = crate::backend::unknown_game_refusal(target.as_deref()) {
-        return Ok(refusal);
+// Refuses a game id that names no known game, letting an empty id stand for the active game.
+fn known_or_active(game_id: &str) -> Result<Option<&str>, String> {
+    match crate::backend::unknown_game_refusal(Some(game_id)) {
+        Some(refusal) => Err(crate::backend::refusal_text(&refusal)),
+        None => Ok(Some(game_id).filter(|id| !id.is_empty())),
     }
-    Ok(game(app).launch_game(target.as_deref()).await)
 }
 
-// Tells whether the given game runs, or lists every running game when none is given.
-pub(in crate::backend) async fn get_running_game(app: &App, args: &[Value]) -> Result<Value, String> {
-    let manager = game(app);
-    let Some(id) = crate::backend::arg_str(args, 0) else {
-        return Ok(running_game_reply(&manager.running_games()));
-    };
-    Ok(crate::backend::ok_with(json!({ "running": manager.is_game_running_id(id) })))
+// Handles the launch command, refusing unknown games, and tells whether Steam runs the game.
+pub(crate) async fn launch_game(app: &App, game_id: &str) -> Result<Launched, String> {
+    let target = known_or_active(game_id)?;
+    let reply = crate::backend::reply_result(game(app).launch_game(target, false).await)?;
+    Ok(Launched { via_steam: reply.get("viaSteam") == Some(&Value::Bool(true)) })
 }
 
-// Builds the reply listing the running games.
-fn running_game_reply(ids: &[String]) -> Value {
-    crate::backend::ok_with(json!({
-        "running": !ids.is_empty(),
-        "runningIds": ids,
-    }))
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Launched {
+    pub via_steam: bool,
+}
+
+// Lists the ids of every running game.
+pub(crate) fn get_running_game(app: &App) -> Vec<String> {
+    game(app).running_games()
+}
+
+// Handles the kill game command, refusing a missing or unknown game.
+pub(crate) async fn kill_game(app: &App, game_id: &str) -> Result<(), String> {
+    if game_id.is_empty() {
+        return Err("No game was named.".to_string());
+    }
+    known_or_active(game_id)?;
+    crate::backend::reply_result(game(app).kill_game(game_id).await).map(drop)
 }
 
 // Handles the Steam install question for a game, refusing unknown games.
-pub(in crate::backend) async fn get_steam_install(app: &App, args: &[Value]) -> Result<Value, String> {
-    let target = args.first().and_then(|v| v.as_str()).map(str::to_string);
-    if let Some(refusal) = crate::backend::unknown_game_refusal(target.as_deref()) {
-        return Ok(refusal);
-    }
-    Ok(game(app).steam_install_info(target.as_deref()).await)
+pub(crate) async fn get_steam_install(app: &App, game_id: &str) -> Result<SteamCopy, String> {
+    let target = known_or_active(game_id)?;
+    Ok(game(app).steam_install_info(target).await)
 }
 
 // Handles the update check command, treating a forced check as a manual one.
-pub(in crate::backend) async fn check_for_updates(app: &App, args: &[Value]) -> Result<Value, String> {
-    let target = args.first().and_then(|v| v.as_str()).map(str::to_string);
-    if let Some(refusal) = crate::backend::unknown_game_refusal(target.as_deref()) {
-        return Ok(refusal);
+pub(crate) async fn check_for_updates(app: &App, game_id: &str, force: bool) -> Result<GameUpdate, String> {
+    let target = known_or_active(game_id)?;
+    let reason = if force { "manual" } else { "ui" };
+    game_update(&game(app).check_for_updates(force, target, reason).await)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PreDownload {
+    pub version: String,
+    pub bytes: Option<f64>,
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GameUpdateVersions {
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub predownload: Option<PreDownload>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GameUpdate {
+    pub available: bool,
+    pub versions: GameUpdateVersions,
+}
+
+// Reads the pre-download an update check offers, or none when no version is named.
+fn predownload_of(check: &Value) -> Option<PreDownload> {
+    let offer = check.get("predownload")?;
+    let version = offer.get("version").and_then(Value::as_str).filter(|v| !v.trim().is_empty())?.to_string();
+    let bytes = offer.get("downloadBytes").and_then(Value::as_f64).filter(|b| *b > 0.0);
+    Some(PreDownload { version, bytes, done: offer.get("done") == Some(&Value::Bool(true)) })
+}
+
+// Reads the current and latest versions and any pre-download offer from an update check.
+pub(crate) fn update_versions(check: &Value) -> GameUpdateVersions {
+    let version = |name: &str| check.get(name).and_then(Value::as_str).map(str::to_string);
+    let (current_version, latest_version) = (version("currentVersion"), version("latestVersion"));
+    GameUpdateVersions { current_version, latest_version, predownload: predownload_of(check) }
+}
+
+// Reads an update check into whether one is available and its versions, or the check's error.
+pub(crate) fn game_update(check: &Value) -> Result<GameUpdate, String> {
+    if check.get("success") == Some(&Value::Bool(false)) || check.is_null() {
+        let error = crate::backend::refusal_text(check);
+        return Err(if error.is_empty() { crate::views::text::t("ipc.updateServerNoAnswer") } else { error });
     }
-    let force_check = args.get(1).and_then(Value::as_bool).unwrap_or(false);
-    let reason =
-        crate::backend::arg_str(args, 2).unwrap_or(if force_check { "manual" } else { "ui" });
-    Ok(game(app)
-        .check_for_updates(force_check, target.as_deref(), reason)
-        .await)
+    let available = check.get("updateAvailable") == Some(&Value::Bool(true));
+    Ok(GameUpdate { available, versions: update_versions(check) })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Social {
+    pub platform: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CommunityTool {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GameLinks {
+    pub socials: Vec<Social>,
+    pub community_tools: Vec<CommunityTool>,
 }
 
 // Returns every game's social links and official and community tools.
-pub(in crate::backend) async fn get_game_links() -> Result<Value, String> {
-    let mut links = serde_json::Map::new();
+pub(crate) fn get_game_links() -> HashMap<String, GameLinks> {
+    let mut links = HashMap::new();
     for id in game_profiles::GAME_IDS {
         let profile = game_profiles::profile(id);
-        let mut socials = Vec::new();
-        if let Some(map) = profile.get("socialUrls").and_then(|v| v.as_object()) {
-            for (platform, url) in map {
-                if let Some(url) = url.as_str().filter(|u| !u.is_empty()) {
-                    socials.push(json!({ "platform": platform, "url": url }));
-                }
-            }
-        }
+        let socials = profile
+            .social_urls
+            .iter()
+            .filter(|(_, url)| !url.is_empty())
+            .map(|(platform, url)| Social { platform: platform.to_string(), url: url.to_string() })
+            .collect();
+        let tools = profile
+            .official_tools
+            .iter()
+            .chain(profile.community_tools)
+            .map(|tool| CommunityTool { name: tool.name.to_string(), url: tool.url.to_string() })
+            .collect();
 
-        let mut tools = Vec::new();
-        if let Some(ct) = profile.get("communityTools").and_then(|v| v.as_object()) {
-            for group in ["official", "community"] {
-                if let Some(arr) = ct.get(group).and_then(|v| v.as_array()) {
-                    for t in arr {
-                        if let (Some(name), Some(url)) = (
-                            t.get("name").and_then(|v| v.as_str()),
-                            t.get("url").and_then(|v| v.as_str()),
-                        ) {
-                            tools.push(json!({ "name": name, "url": url }));
-                        }
-                    }
-                }
-            }
-        }
-
-        links.insert(
-            id.to_string(),
-            json!({ "socials": socials, "communityTools": tools }),
-        );
+        links.insert(id.to_string(), GameLinks { socials, community_tools: tools });
     }
-    Ok(ok_with(json!({ "links": links })))
+    links
 }
 
 // Opens the game's install folder, failing when no path is saved.
-pub(in crate::backend) async fn open_game_folder(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match crate::backend::known_profile_or_error(app, crate::backend::arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
-    let game_path = app
-        .backend()
-        .config
-        .get(&format!("games.{}.gamePath", game_profiles::profile_id(profile)));
+pub(crate) async fn open_game_folder(app: &App, game_id: &str) -> Result<(), String> {
+    let profile = crate::backend::known_profile_or_error(app, Some(game_id))
+        .map_err(|refusal| crate::backend::refusal_text(&refusal))?;
+    let game_path = app.backend().config.get(&format!("games.{}.gamePath", game_profiles::profile_id(profile)));
     let game_path = game_path.as_str().unwrap_or("");
     if game_path.is_empty() {
-        return Ok(err_response("Game path not configured."));
+        return Err("Game path not configured.".to_string());
     }
-    Ok(crate::backend::wrap_result(
-        "open-game-folder",
-        crate::backend::system::fs_util::dialog::open_folder(Path::new(game_path)),
-    ))
+    crate::backend::system::fs_util::dialog::open_folder(Path::new(game_path)).map_err(|e| {
+        log::error!("open-game-folder: {e}");
+        e
+    })
 }
 
 // ------------ Launching Games ------------
@@ -573,7 +612,7 @@ pub(in crate::backend) async fn open_game_folder(app: &App, args: &[Value]) -> R
 
 impl GameManager {
     // Starts a game with its mods, FPS unlocker and launcher of choice, or adopts a copy already running.
-    pub async fn launch_game(self: &Arc<Self>, target_game_id: Option<&str>) -> Value {
+    pub async fn launch_game(self: &Arc<Self>, target_game_id: Option<&str>, from_outside: bool) -> Value {
         let game_id = self.resolve_game_id(target_game_id);
         let profile = game_profiles::profile(&game_id);
         let profile_id = game_profiles::profile_id(profile).to_string();
@@ -591,13 +630,7 @@ impl GameManager {
             }
             None => {}
         }
-        if let Some(op) = self
-            .app
-            .backend()
-            .engine
-            .queue
-            .launch_blocker(&profile_id)
-        {
+        if let Some(op) = self.app.backend().engine.queue.launch_blocker(&profile_id) {
             log::warn!("Launch attempted while a {op} for {profile_id} is queued or running");
             return err_response(busy_launch_message(&display_name, &op));
         }
@@ -611,13 +644,9 @@ impl GameManager {
                 "{display_name}'s last update didn't finish. Finish the update before playing."
             ));
         }
-        if !self.launching.lock().insert(profile_id.clone()) {
+        let Some(_launching) = self.mark_launching(&profile_id) else {
             log::warn!("Launch attempted while {profile_id} is still starting");
             return err_response(format!("{display_name} is already starting."));
-        }
-        let _launching = LaunchingGuard {
-            manager: Arc::clone(self),
-            game_id: profile_id.clone(),
         };
         self.app.backend().window.update_tray_menu();
 
@@ -632,7 +661,7 @@ impl GameManager {
             );
             if self.adopt_running(&profile_id, proc_name, pid) {
                 self.handle_game_started(&profile_id).await;
-                if mods::active_for(&self.app, &profile_id, profile) {
+                if mods::wanted_for(&self.app, &profile_id, profile) {
                     let message = format!(
                         "{display_name} was already running, so mods were not loaded. Close it and start it from Peebify to play with mods."
                     );
@@ -647,18 +676,17 @@ impl GameManager {
             return ok_with(json!({ "viaSteam": false }));
         }
 
+        let tools_missing = self.missing_mod_tools(&profile_id, profile).await;
         let shaders = self.app.backend().shaders.clone();
         shaders.before_launch(&profile_id).await;
+        crate::backend::mods::upscalers::reapply(&self.app, &profile_id).await;
+        let tools_missing = tools_missing.filter(|_| self.lacks_mod_tools(&profile_id, profile));
 
         let publisher = manifest::publisher(profile);
-        let extras = Extras::read(&self.config(), &profile_id);
-        let unity = game_profiles::is_unity(profile);
         let (executable_path, mut launch_args) = game_profiles::resolve_launch(&install_root, profile);
         launch_args.extend(self.graphics_api_args(&profile_id, profile));
         launch_args.extend(publisher.launch_args(&self.app, profile, &install_root));
-        launch_args.extend(extras.display_args(unity));
-        if let Value::String(custom) = self.config().get(&format!("games.{profile_id}.launchArgs"))
-        {
+        if let Value::String(custom) = self.config().get(&format!("games.{profile_id}.launchArgs")) {
             launch_args.extend(split_launch_args(&custom));
         }
 
@@ -667,29 +695,22 @@ impl GameManager {
             return err_response("Game executable not found. Run a full repair from Settings.");
         }
 
-        let args_suffix = if launch_args.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", launch_args.join(" "))
-        };
+        let args_suffix = if launch_args.is_empty() { String::new() } else { format!(" {}", launch_args.join(" ")) };
 
         let custom_launcher = self.custom_launcher(&profile_id);
-        let via_steam = match custom_launcher {
+        let steam_target = match custom_launcher {
             Some(_) => None,
             None => self.steam_launch_target(&profile_id, &install_root, profile),
+        };
+        let (via_steam, with_overlay) = match profile.steam_takeover {
+            true => (None, steam_target),
+            false => (steam_target, None),
         };
         if let Some(refusal) = publisher.launch_refusal(&self.app, profile, &install_root, via_steam.is_some()) {
             return err_response(refusal);
         }
         let (readied, root) = (Arc::clone(&publisher), install_root.clone());
         let _ = host::spawn_blocking(move || readied.before_launch(profile, &root)).await;
-        if let Some(command) = &extras.before {
-            run_before(&profile_id, command, &install_root, &executable_path).await;
-        }
-        let unity = unity && custom_launcher.is_none();
-        if unity && extras.windowed() {
-            write_display(&publisher, profile, &extras);
-        }
         if fps_unlock::raises_setting(&self.app, &profile_id, profile) {
             let (publisher, root) = (Arc::clone(&publisher), install_root.clone());
             let raised = host::spawn_blocking(move || publisher.set_frame_rate(profile, &root))
@@ -710,8 +731,8 @@ impl GameManager {
         let steam_copy = steam::detect(&install_root, profile).is_some();
         let parent_launch = match game_profiles::launch_parent(profile) {
             Some(name) if custom_launcher.is_none() && via_steam.is_none() && !steam_copy => {
-                match through_launch_parent(&self.app, profile, name, &executable_path, &launch_args).await {
-                    Ok(launch) => Some(launch),
+                match through_launch_parent(&self.app, profile, name).await {
+                    Ok(parent) => Some(parent),
                     Err(e) => {
                         log::error!("Could not prepare the launch parent for {profile_id}: {e}");
                         return err_response(format!("{display_name} couldn't be started: {e}"));
@@ -721,23 +742,44 @@ impl GameManager {
             _ => None,
         };
         let front_end_launch = match game_profiles::front_end(profile, &executable_path) {
-            Some(front_end)
+            Some(spec)
                 if custom_launcher.is_none() && via_steam.is_none() && !steam_copy && parent_launch.is_none() =>
             {
-                let (root, args) = (&install_root, &launch_args);
-                match through_front_end(&self.app, profile, &front_end, root, &executable_path, args) {
-                    Ok(launch) => Some(launch),
-                    Err(e) => {
-                        log::error!("Could not prepare the official launcher for {profile_id}: {e}");
-                        return err_response(format!("{display_name} couldn't be started: {e}"));
-                    }
-                }
+                Some(through_front_end(profile, &spec, &install_root, &executable_path, &launch_args))
             }
             _ => None,
         };
 
+        let kept_out = {
+            let programs: Vec<&Path> = match (&custom_launcher, &via_steam, &parent_launch, &front_end_launch) {
+                (Some(launcher), _, _, _) => vec![launcher.as_path()],
+                (None, Some(_), _, _) => Vec::new(),
+                (None, None, Some(parent), _) => vec![executable_path.as_path(), parent.as_path()],
+                (None, None, None, Some(plan)) => vec![plan.launcher.as_path()],
+                (None, None, None, None) => vec![executable_path.as_path()],
+            };
+            from_outside && platform::is_elevated() && !process::beyond_user(&programs)
+        };
+        if kept_out {
+            log::warn!(
+                "[launch] {profile_id} was asked for from outside Peebify and would start with administrator rights \
+                 from a folder others can change, so it waits for Play"
+            );
+            let error = crate::views::text::t("app.launchFailed.pressPlay");
+            return json!({ "success": false, "error": error, "pressPlay": true });
+        }
+
+        if let Some((steam_exe, _)) = &with_overlay {
+            steam::wake(steam_exe).await;
+        }
+
         let mut mods_armed = false;
-        if mods::active_for(&self.app, &profile_id, profile) {
+        if game_profiles::mod_pak_dir(profile).is_some() {
+            self.place_pak_mods(&profile_id, profile, &install_root).await;
+        } else if let Some(e) = tools_missing {
+            log::error!("The mod tools for {profile_id} are missing, so it starts without mods: {e}");
+            self.emit_game_event("mods-load-failed", json!({ "gameId": profile_id, "error": e })).await;
+        } else if mods::wanted_for(&self.app, &profile_id, profile) {
             let state = self.app.backend();
             let root = xxmi::root(&state.config, &state.user_data);
             mods::files::log_launch_state(&self.app, &profile_id, profile);
@@ -756,7 +798,8 @@ impl GameManager {
             };
             if let Err(e) = adjusted {
                 log::warn!("mods: could not adjust {profile_id}'s game settings: {e}");
-                let message = format!("{display_name} is starting with its own settings, so some mods may not look right. {e}");
+                let message =
+                    format!("{display_name} is starting with its own settings, so some mods may not look right. {e}");
                 self.emit_game_event(
                     "mods-notice",
                     json!({ "gameId": profile_id, "kind": "settings", "message": message }),
@@ -766,35 +809,21 @@ impl GameManager {
 
             if custom_launcher.is_some() && !game_profiles::mod_force_dx11_args(profile).is_empty() {
                 log::warn!("mods: {profile_id} needs DX11 for mods, which its custom launcher isn't told");
-                self.emit_game_event("mods-notice", json!({ "gameId": profile_id, "kind": "customLauncher" }))
-                    .await;
+                self.emit_game_event("mods-notice", json!({ "gameId": profile_id, "kind": "customLauncher" })).await;
             }
 
             match xxmi::prepare_and_spawn(&self.app, &root, &install_root, profile, loader_wait).await {
                 Ok(()) => mods_armed = true,
                 Err(e) => {
                     log::error!("Mod loader failed to start for {profile_id}: {e}");
-                    self.emit_game_event(
-                        "mods-load-failed",
-                        json!({ "gameId": profile_id, "error": e }),
-                    )
-                    .await;
+                    self.emit_game_event("mods-load-failed", json!({ "gameId": profile_id, "error": e })).await;
                 }
             }
         }
 
         let unlock = match via_steam {
             Some(_) => None,
-            None => match fps_unlock::prepare(
-                &self.app,
-                &profile_id,
-                profile,
-                &executable_path,
-                &launch_args,
-                custom_launcher
-                    .is_some()
-                    .then(|| (game_profiles::client_process_name(profile), install_root.as_path())),
-            ) {
+            None => match fps_unlock::prepare(&self.app, &profile_id, profile) {
                 Ok(prepared) => prepared,
                 Err(e) => {
                     fps_unlock::report_failure(&self.app, &profile_id, &e);
@@ -802,43 +831,24 @@ impl GameManager {
                 }
             },
         };
-        let mut unlocked = unlock.is_some();
-        let via_helper = custom_launcher.is_none() && via_steam.is_none() && unlocked;
+        let unlocked = unlock.is_some();
 
-        let through_shim = unlock.is_none() && (parent_launch.is_some() || front_end_launch.is_some());
-        let layer_armed = crate::backend::shaders::recorder::prepare(
-            &self.app,
-            &profile_id,
-            &crate::backend::shaders::status::game_dir(&self.app, &profile_id),
-            &install_root,
-            mods_armed,
-            through_shim,
-        )
-        .await;
+        let handed_env = parent_launch.is_some() || front_end_launch.is_some();
+        let carries_env = unlock.is_none() && handed_env;
+        let shader_dir = crate::backend::shaders::status::game_dir(&self.app, &profile_id);
+        let recording = crate::backend::shaders::recorder::Launch {
+            dir: &shader_dir,
+            root: &install_root,
+            modded: mods_armed,
+            carries_env,
+        };
+        let layer_armed = crate::backend::shaders::recorder::prepare(&self.app, &profile_id, recording).await;
         let record_env = crate::backend::shaders::recorder::launch_env(&profile_id, layer_armed);
-        let env = EnvGuard::set(&extras.env);
         let child = match custom_launcher {
             Some(launcher) => {
-                if let Some(unlock) = &unlock {
-                    log::info!(
-                        "Starting the FPS unlocker first so it can attach once the game appears"
-                    );
-                    if let Err(e) = process::launch_game_via_shell(
-                        &unlock.helper,
-                        &unlock.arguments,
-                        unlock.helper.parent(),
-                    )
-                    .await
-                    {
-                        let reason = if e.declined {
-                            FPS_PROMPT_DECLINED.to_string()
-                        } else {
-                            e.message
-                        };
-                        fps_unlock::end_session(&self.app, &profile_id);
-                        fps_unlock::report_failure(&self.app, &profile_id, &reason);
-                        unlocked = false;
-                    }
+                if let Some(unlock) = unlock {
+                    log::info!("Starting the FPS unlocker first so it can attach once the game appears");
+                    fps_unlock::attach(unlock, game_profiles::client_process_name(profile), &install_root);
                 }
                 let launcher_args = match self.config().get(&format!("games.{profile_id}.customLauncherArgs")) {
                     Value::String(text) => split_launch_args(&text),
@@ -847,88 +857,58 @@ impl GameManager {
                 log::info!(
                     "Handing the launch to {}{}, which starts the game itself{}",
                     launcher.display(),
-                    if launcher_args.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" with {}", launcher_args.join(" "))
-                    },
-                    if launch_args.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (leaving{args_suffix} behind)")
-                    }
+                    if launcher_args.is_empty() { String::new() } else { format!(" with {}", launcher_args.join(" ")) },
+                    if launch_args.is_empty() { String::new() } else { format!(" (leaving{args_suffix} behind)") }
                 );
-                let launched =
-                    process::launch_game_via_shell(&launcher, &launcher_args, launcher.parent())
-                        .await
-                        .map(|()| None);
-                launched
+                off_thread(move || {
+                    let cwd = launcher.parent().unwrap_or(&launcher);
+                    process::start_for_game(&launcher, &launcher_args, cwd, &[]).map(|_| None)
+                })
+                .await
             }
             None => match via_steam {
                 Some((steam_exe, app_id)) => {
                     log::info!("Launching game through Steam (app {app_id}):{args_suffix}");
                     steam::launch(&steam_exe, &app_id, &launch_args)
                         .await
-                        .map(Some)
-                        .map_err(|message| process::SpawnError {
-                            declined: false,
-                            message,
-                        })
+                        .map_err(|message| process::SpawnError { declined: false, message })
                 }
                 None => match (unlock, parent_launch, front_end_launch) {
                     (Some(unlock), _, _) => {
-                        log::info!(
-                            "Launching game through the FPS unlocker: {}{args_suffix}",
-                            executable_path.display()
-                        );
-                        process::launch_game_via_shell(
-                            &unlock.helper,
-                            &unlock.arguments,
-                            executable_path.parent(),
-                        )
-                        .await
-                        .map(|()| None)
+                        log::info!("Launching game with the FPS unlocker: {}{args_suffix}", executable_path.display());
+                        let (game, args) = (executable_path.clone(), launch_args.clone());
+                        off_thread(move || fps_unlock::launch(unlock, &game, &args).map(|()| None)).await
                     }
-                    (None, Some(parent_launch), _) => {
+                    (None, Some(parent), _) => {
                         log::info!(
                             "Launching game under its publisher's launcher: {}{args_suffix}",
                             executable_path.display()
                         );
-                        process::launch_game_via_shell(
-                            &parent_launch.helper,
-                            &with_env(&record_env, &parent_launch.arguments),
-                            executable_path.parent(),
-                        )
-                        .await
-                        .map(|()| None)
+                        let (game, args, env) = (executable_path.clone(), launch_args.clone(), record_env.clone());
+                        off_thread(move || start_under_stand_in(&parent, &game, &args, &env).map(|()| None)).await
                     }
-                    (None, None, Some(front_end_launch)) => {
+                    (None, None, Some(plan)) => {
                         log::info!(
                             "Launching game through its official launcher, kept out of sight: {}{args_suffix}",
                             executable_path.display()
                         );
-                        process::launch_game_via_shell(
-                            &front_end_launch.helper,
-                            &with_env(&record_env, &front_end_launch.arguments),
-                            executable_path.parent(),
-                        )
-                        .await
-                        .map(|()| None)
+                        start_front_end(plan, record_env.clone()).await.map(|()| None)
                     }
                     (None, None, None) => {
                         log::info!("Launching game from: {}{args_suffix}", executable_path.display());
-                        process::launch_game_via_shell(
-                            &executable_path,
-                            &launch_args,
-                            executable_path.parent(),
-                        )
+                        let (game, args) = (executable_path.clone(), launch_args.clone());
+                        off_thread(move || {
+                            if let Some((steam_exe, app_id)) = with_overlay {
+                                return steam::start_with_overlay(&steam_exe, &app_id, &game, &args).map(|()| None);
+                            }
+                            let cwd = game.parent().unwrap_or(&game);
+                            process::start_for_game(&game, &args, cwd, &[]).map(|_| None)
+                        })
                         .await
-                        .map(|()| None)
                     }
                 },
             },
         };
-        drop(env);
         let child = match child {
             Ok(child) => child,
             Err(e) => {
@@ -947,16 +927,12 @@ impl GameManager {
                         xxmi::kill_orphan_loader().await;
                     }
                 }
-                return err_response(launch_error(&display_name, &e, via_helper));
+                return err_response(launch_error(&display_name, &e));
             }
         };
 
         if mods_armed {
             xxmi::handed_off(&profile_id);
-        }
-        if extras.needs_watch(unity) {
-            let armed = Armed { extras, unity, install_dir: install_root.clone(), game_exe: executable_path.clone() };
-            self.arm_extras(&profile_id, armed);
         }
         self.begin_launch(&profile_id, proc_name, child, loader_wait, steam_launch);
         if unlocked {
@@ -967,10 +943,7 @@ impl GameManager {
 
     // Returns the user's custom launcher, warning and starting the game directly when it is missing.
     fn custom_launcher(&self, profile_id: &str) -> Option<PathBuf> {
-        let Value::String(configured) = self
-            .config()
-            .get(&format!("games.{profile_id}.customLauncher"))
-        else {
+        let Value::String(configured) = self.config().get(&format!("games.{profile_id}.customLauncher")) else {
             return None;
         };
         let trimmed = configured.trim();
@@ -983,13 +956,8 @@ impl GameManager {
             return Some(path);
         }
 
-        log::warn!(
-            "{profile_id}: the custom launcher {trimmed} is missing, starting the game directly"
-        );
-        let _ = self.app.emit(
-            "custom-launcher-missing",
-            json!({ "gameId": profile_id, "path": trimmed }),
-        );
+        log::warn!("{profile_id}: the custom launcher {trimmed} is missing, starting the game directly");
+        let _ = self.app.emit("custom-launcher-missing", json!({ "gameId": profile_id, "path": trimmed }));
         None
     }
 
@@ -998,13 +966,9 @@ impl GameManager {
         &self,
         profile_id: &str,
         install_root: &Path,
-        profile: &Value,
+        profile: &GameProfile,
     ) -> Option<(PathBuf, String)> {
-        if self
-            .config()
-            .get(&format!("games.{profile_id}.launchViaSteam"))
-            == Value::Bool(false)
-        {
+        if self.config().get(&format!("games.{profile_id}.launchViaSteam")) == Value::Bool(false) {
             if let Some((app_id, signal)) = steam::detect_signal(install_root, profile) {
                 log::info!(
                     "{profile_id}: Steam copy detected (app {app_id} via {signal}) but \
@@ -1032,17 +996,13 @@ impl GameManager {
         self: &Arc<Self>,
         game_id: &str,
         proc_name: String,
-        child: Option<Child>,
+        child: Option<process::ProcessHandle>,
         confirm_timeout: Duration,
         via_steam: bool,
     ) {
         {
             let mut monitor = self.monitor.lock();
-            if monitor
-                .sessions
-                .get(game_id)
-                .is_some_and(GameSession::is_running)
-            {
+            if monitor.sessions.get(game_id).is_some_and(GameSession::is_running) {
                 log::info!("{game_id} is already being watched, keeping that session");
                 return;
             }
@@ -1066,14 +1026,10 @@ impl GameManager {
     // Tracks a game already running outside Peebify, returning false if it is already tracked.
     fn adopt_running(self: &Arc<Self>, game_id: &str, proc_name: String, pid: u32) -> bool {
         let mut monitor = self.monitor.lock();
-        if monitor
-            .sessions
-            .get(game_id)
-            .is_some_and(GameSession::is_running)
-        {
+        if monitor.sessions.get(game_id).is_some_and(GameSession::is_running) {
             return false;
         }
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::backend::now_ms();
         monitor.sessions.insert(
             game_id.to_string(),
             GameSession {
@@ -1089,10 +1045,7 @@ impl GameManager {
 
     // Tells whether the game's last update stopped before it finished.
     pub fn update_left_unfinished(&self, game_id: &str) -> bool {
-        self.config()
-            .get(&crate::backend::downloads::commands::update_incomplete_key(game_id))
-            .as_bool()
-            == Some(true)
+        self.config().get(&crate::backend::downloads::commands::update_incomplete_key(game_id)).as_bool() == Some(true)
     }
 
     // Starts the process watch ticker if it is not running, else asks it to look right away.
@@ -1114,11 +1067,11 @@ impl GameManager {
         }));
     }
 
-    // Waits for the shell hand off and sets how long the game has to appear after it.
+    // Waits for the hand off to Steam and sets how long the game has to appear after it.
     fn watch_launch_handoff(
         self: &Arc<Self>,
         game_id: &str,
-        mut child: Child,
+        child: process::ProcessHandle,
         confirm_timeout: Duration,
         via_steam: bool,
     ) {
@@ -1126,16 +1079,15 @@ impl GameManager {
         let game_id = game_id.to_string();
         let spawned = Instant::now();
         host::spawn(async move {
-            let handed_off = match tokio::time::timeout(LAUNCH_HANDOFF_MAX_WAIT, child.wait()).await
-            {
-                Ok(Ok(status)) if !status.success() => {
-                    log::warn!("Shell hand-off for {game_id} failed ({status})");
+            let exited = host::spawn_blocking(move || child.wait(LAUNCH_HANDOFF_MAX_WAIT)).await.ok().flatten();
+            let handed_off = match exited {
+                Some(code) if code != 0 => {
+                    log::warn!("The hand-off for {game_id} failed (exit code {code})");
                     false
                 }
                 _ => true,
             };
-            let deadline =
-                handoff_deadline(spawned, Instant::now(), handed_off, confirm_timeout, via_steam);
+            let deadline = handoff_deadline(spawned, Instant::now(), handed_off, confirm_timeout, via_steam);
             if let Some(session) = me.monitor.lock().sessions.get_mut(&game_id) {
                 if !session.is_running() && !session.passive {
                     session.launch_deadline = Some(deadline);
@@ -1146,83 +1098,121 @@ impl GameManager {
     }
 }
 
-// Puts environment values after the shim's job name and before its arguments, which sets them for the game alone.
-fn with_env(env: &[(String, String)], arguments: &[String]) -> Vec<String> {
-    let env = env.iter().flat_map(|(name, value)| ["--env".to_string(), format!("{name}={value}")]);
-    let (job, rest) = arguments.split_at(arguments.len().min(1));
-    job.iter().cloned().chain(env).chain(rest.iter().cloned()).collect()
-}
-
-// Builds the launch shim call that starts the game under its publisher's launcher.
-async fn through_launch_parent(
-    app: &App,
-    profile: &Value,
-    parent_name: &str,
-    executable: &Path,
-    game_arguments: &[String],
-) -> Result<fps_unlock::Launch, String> {
-    let shim = fs_util::resource(LAUNCH_SHIM).ok_or("The launch shim is missing from this install.")?;
-    let (user_data, log_path) = {
-        let state = app.backend();
-        (state.user_data.clone(), state.logs_dir.join("launch-shim.log"))
-    };
+// Returns the kept copy of the publisher's launcher that the game starts under.
+async fn through_launch_parent(app: &App, profile: &GameProfile, parent_name: &str) -> Result<PathBuf, String> {
+    let user_data = app.backend().user_data.clone();
     let parent = crate::backend::games::hypergryph::launch_parent(&user_data, profile, parent_name).await?;
-    let elevated = |path: &Path| process::resolve_subst(path).to_string_lossy().to_string();
-    let mut arguments = vec![
-        peebify_helpers::common::MODE_SHIM.to_string(),
-        "--parent".to_string(),
-        elevated(&parent),
-        "--game".to_string(),
-        elevated(executable),
-        "--log".to_string(),
-        elevated(&log_path),
-    ];
-    arguments.push("--".to_string());
-    arguments.extend(game_arguments.iter().cloned());
-    Ok(fps_unlock::Launch { helper: process::resolve_subst(&shim), arguments })
+    Ok(process::resolve_subst(&parent))
 }
 
-// Builds the launch shim call that drives the game's official launcher out of sight.
+// Builds the plan for driving the game's official launcher out of sight.
 fn through_front_end(
-    app: &App,
-    profile: &Value,
-    front_end: &game_profiles::FrontEnd,
+    profile: &GameProfile,
+    spec: &game_profiles::FrontEnd,
     install_root: &Path,
     executable: &Path,
     game_arguments: &[String],
-) -> Result<fps_unlock::Launch, String> {
-    let shim = fs_util::resource(LAUNCH_SHIM).ok_or("The launch shim is missing from this install.")?;
-    let log_path = app.backend().logs_dir.join("launch-shim.log");
-    let ready_log = front_end.ready_log.iter().fold(install_root.to_path_buf(), |path, part| path.join(part));
-    let elevated = |path: &Path| process::resolve_subst(path).to_string_lossy().to_string();
-    let mut arguments = vec![
-        peebify_helpers::common::MODE_SHIM.to_string(),
-        "--front-end".to_string(),
-        elevated(executable),
-        "--client".to_string(),
-        game_profiles::client_process_name(profile).to_string(),
-        "--ready-log".to_string(),
-        elevated(&ready_log),
-        "--ready-line".to_string(),
-        front_end.ready_line.clone(),
-        "--button".to_string(),
-        front_end.button.clone(),
-        "--log".to_string(),
-        elevated(&log_path),
-    ];
-    arguments.push("--".to_string());
-    arguments.extend(game_arguments.iter().cloned());
-    Ok(fps_unlock::Launch { helper: process::resolve_subst(&shim), arguments })
+) -> front_end::Plan {
+    let ready_log = spec.ready_log.iter().fold(install_root.to_path_buf(), |path, part| path.join(part));
+    front_end::Plan {
+        launcher: process::resolve_subst(executable),
+        arguments: game_arguments.to_vec(),
+        client: game_profiles::client_process_name(profile).to_string(),
+        ready_log: process::resolve_subst(&ready_log),
+        ready_line: spec.ready_line.to_string(),
+        button: spec.button.to_string(),
+    }
 }
 
-// Returns the launch failure message, naming the FPS unlocker when its prompt was declined.
-fn launch_error(display_name: &str, error: &process::SpawnError, via_helper: bool) -> String {
-    match (error.declined, via_helper) {
-        (true, true) => format!(
-            "You declined the Windows prompt for the FPS unlocker, so {display_name} didn't start."
-        ),
-        (true, false) => format!("You declined the Windows prompt, so {display_name} didn't start."),
-        (false, _) => format!("Failed to launch: {}", error.message),
+// Runs a start off the async thread, turning a lost worker into a start error.
+async fn off_thread<T: Send + 'static>(
+    start: impl FnOnce() -> Result<T, process::SpawnError> + Send + 'static,
+) -> Result<T, process::SpawnError> {
+    host::spawn_blocking(start)
+        .await
+        .unwrap_or_else(|e| Err(process::SpawnError { declined: false, message: e.to_string() }))
+}
+
+// Logs the variables a game starts with that the launcher itself never carries.
+fn log_game_env(env: &[(String, String)]) {
+    for (name, value) in env {
+        log::info!("[launch] the game starts with {name}={value}");
+    }
+}
+
+// Starts the game under a suspended stand-in of its publisher's launcher, ending the stand-in once the game closes.
+fn start_under_stand_in(
+    parent: &Path,
+    game: &Path,
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<(), process::SpawnError> {
+    let folder = |path: &Path| path.parent().unwrap_or(path).to_path_buf();
+    let stand_in = process::start_program(parent, &[], &folder(parent), &[], true)?;
+    log::info!("[launch] stand-in {} started suspended", parent.display());
+    let game_process = match process::start_under(&stand_in, game, args, &folder(game), env) {
+        Ok(started) => started,
+        Err(error) => {
+            stand_in.terminate(1);
+            return Err(error);
+        }
+    };
+    log_game_env(env);
+    log::info!("[launch] {} started", game.display());
+    // A process started under another joins that process's job, so the stand-in joins Peebify's only after the game.
+    let job = process::Job::kill_on_close()
+        .inspect_err(|e| log::warn!("[launch] could not set up the job that ends the stand-in with Peebify: {e}"))
+        .ok();
+    if job.as_ref().is_some_and(|job| !job.hold(&stand_in)) {
+        log::warn!("[launch] could not tie the stand-in to Peebify's job");
+    }
+    let watched = std::thread::Builder::new().name("stand-in".to_string()).spawn(move || {
+        let code = game_process.wait(Duration::MAX).map_or_else(|| "unknown".to_string(), |code| code.to_string());
+        stand_in.terminate(0);
+        drop(job);
+        log::info!("[launch] the game closed with exit code {code}");
+    });
+    if let Err(e) = watched {
+        log::warn!("[launch] could not watch the game, so its stand-in was ended at once: {e}");
+    }
+    Ok(())
+}
+
+// Drives the game's official launcher out of sight on its own thread, answering once the launcher started or failed.
+async fn start_front_end(plan: front_end::Plan, env: Vec<(String, String)>) -> Result<(), process::SpawnError> {
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let driven = std::thread::Builder::new().name("front-end".to_string()).spawn(move || {
+        let mut tell = Some(tell);
+        let mut start = |plan: &front_end::Plan| {
+            let folder = plan.launcher.parent().unwrap_or(&plan.launcher);
+            let started = process::start_for_game(&plan.launcher, &plan.arguments, folder, &env);
+            if let Some(tell) = tell.take() {
+                let _ = tell.send(started.as_ref().map(|_| ()).map_err(Clone::clone));
+            }
+            let launcher = started.map_err(|error| error.message)?;
+            log_game_env(&env);
+            let pid = launcher.id();
+            Ok((Owned(launcher.into_raw()), pid))
+        };
+        let code = front_end::run(&plan, &mut start, &mut |line| log::info!("[front-end] {line}"));
+        log::info!("[front-end] finished with code {code}");
+    });
+    if let Err(e) = driven {
+        let message = format!("Peebify couldn't drive the official launcher ({e}).");
+        return Err(process::SpawnError { declined: false, message });
+    }
+    let stopped = || process::SpawnError {
+        declined: false,
+        message: "The official launcher's driver stopped before starting it.".to_string(),
+    };
+    told.await.unwrap_or_else(|_| Err(stopped()))
+}
+
+// Returns the launch failure message, naming a declined Windows prompt.
+fn launch_error(display_name: &str, error: &process::SpawnError) -> String {
+    match error.declined {
+        true => format!("You declined the Windows prompt, so {display_name} didn't start."),
+        false => format!("Failed to launch: {}", error.message),
     }
 }
 
@@ -1234,12 +1224,7 @@ fn handoff_deadline(
     confirm_timeout: Duration,
     via_steam: bool,
 ) -> Instant {
-    let deadline = now
-        + if handed_off {
-            confirm_timeout
-        } else {
-            LAUNCH_FAILED_GRACE
-        };
+    let deadline = now + if handed_off { confirm_timeout } else { LAUNCH_FAILED_GRACE };
     if via_steam {
         deadline.min(spawned + LAUNCH_HANDOFF_MAX_WAIT)
     } else {
@@ -1269,238 +1254,6 @@ pub(in crate::backend) fn split_launch_args(input: &str) -> Vec<String> {
     args
 }
 
-// ------------ Launch Extras ------------
-// The per-game additions to a launch: environment values, commands before the start and after the exit, a higher
-// priority, and for Unity games a window size and borderless mode written again once the game has started.
-
-const BEFORE_LAUNCH_WAIT: Duration = Duration::from_secs(60);
-const DISPLAY_REAPPLY_DELAY: Duration = Duration::from_secs(20);
-const SIZE_RANGE: std::ops::RangeInclusive<u32> = 320..=16384;
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Extras {
-    pub(super) env: Vec<(String, String)>,
-    pub(super) before: Option<String>,
-    pub(super) after: Option<String>,
-    pub(super) high_priority: bool,
-    pub(super) size: Option<(u32, u32)>,
-    pub(super) borderless: bool,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct Armed {
-    pub(super) extras: Extras,
-    pub(super) unity: bool,
-    pub(super) install_dir: PathBuf,
-    pub(super) game_exe: PathBuf,
-}
-
-impl Extras {
-    // Reads the game's launch extras from the config, skipping empty or unreadable values.
-    pub(super) fn read(config: &LauncherConfig, game_id: &str) -> Extras {
-        let value = |key: &str| config.get(&format!("games.{game_id}.{key}"));
-        let text = |key: &str| match value(key) {
-            Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
-            _ => None,
-        };
-        let on = |key: &str| matches!(value(key), Value::Bool(true)) || value(key) == Value::String("true".into());
-        Extras {
-            env: text("launchEnv").map(|text| parse_env(&text)).unwrap_or_default(),
-            before: text("beforeLaunch"),
-            after: text("afterExit"),
-            high_priority: on("highPriority"),
-            size: text("resolution").and_then(|text| parse_size(&text)),
-            borderless: on("borderless"),
-        }
-    }
-
-    // Tells whether the game should start in a window rather than full screen.
-    pub(super) fn windowed(&self) -> bool {
-        self.size.is_some() || self.borderless
-    }
-
-    // Returns the Unity arguments for the chosen window size and mode, none for other engines.
-    pub(super) fn display_args(&self, unity: bool) -> Vec<String> {
-        if !unity || !self.windowed() {
-            return Vec::new();
-        }
-        let mut args = Vec::new();
-        if let Some((width, height)) = self.size {
-            args.extend(["-screen-width".to_string(), width.to_string(), "-screen-height".to_string(), height.to_string()]);
-        }
-        if self.borderless {
-            args.push("-popupwindow".to_string());
-        }
-        args.extend(["-screen-fullscreen".to_string(), "0".to_string()]);
-        args
-    }
-
-    // Tells whether anything has to happen once the game runs or after it exits.
-    pub(super) fn needs_watch(&self, unity: bool) -> bool {
-        self.after.is_some() || self.high_priority || (unity && self.windowed())
-    }
-}
-
-// Reads KEY=VALUE pairs split like launch arguments, dropping any Windows would refuse.
-pub(super) fn parse_env(text: &str) -> Vec<(String, String)> {
-    split_launch_args(text)
-        .into_iter()
-        .filter_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
-            let key = key.trim();
-            let usable = !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0');
-            usable.then(|| (key.to_string(), value.to_string()))
-        })
-        .collect()
-}
-
-// Reads a window size written as width x height, or nothing when it is not a sensible size.
-pub(super) fn parse_size(text: &str) -> Option<(u32, u32)> {
-    let lowered = text.to_lowercase();
-    let (width, height) = lowered.split_once(['x', '×', '*'])?;
-    let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
-    (SIZE_RANGE.contains(&width) && SIZE_RANGE.contains(&height)).then_some((width, height))
-}
-
-// Replaces the install folder and game executable placeholders in a command.
-pub(super) fn expand(command: &str, install_dir: &Path, game_exe: &Path) -> String {
-    command
-        .replace("%install_dir%", &install_dir.to_string_lossy())
-        .replace("%game_exe%", &game_exe.to_string_lossy())
-}
-
-// Starts a command through the Windows command processor with no window, in the install folder.
-fn spawn_hidden(command: &str, install_dir: &Path) -> std::io::Result<tokio::process::Child> {
-    let shell = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
-    let mut cmd = tokio::process::Command::new(shell);
-    cmd.raw_arg(format!("/d /s /c \"{command}\""))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    if install_dir.is_dir() {
-        cmd.current_dir(install_dir);
-    }
-    cmd.spawn()
-}
-
-// Runs the before-launch command and waits up to a minute for it, starting the game either way.
-pub(super) async fn run_before(game_id: &str, command: &str, install_dir: &Path, game_exe: &Path) {
-    let expanded = expand(command, install_dir, game_exe);
-    log::info!("{game_id}: running the before-launch command");
-    match spawn_hidden(&expanded, install_dir) {
-        Ok(mut child) => match tokio::time::timeout(BEFORE_LAUNCH_WAIT, child.wait()).await {
-            Ok(Ok(status)) => log::info!("{game_id}: the before-launch command finished ({status})"),
-            Ok(Err(e)) => log::warn!("{game_id}: could not wait for the before-launch command: {e}"),
-            Err(_) => log::warn!(
-                "{game_id}: the before-launch command still runs after {} s, so the game starts anyway",
-                BEFORE_LAUNCH_WAIT.as_secs()
-            ),
-        },
-        Err(e) => log::warn!("{game_id}: the before-launch command could not start: {e}"),
-    }
-}
-
-// Raises a running game to above normal priority, telling whether Windows allowed it.
-fn raise_priority(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION,
-    };
-    let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return false;
-    }
-    let raised = unsafe { SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
-    unsafe { CloseHandle(handle) };
-    raised
-}
-
-pub(super) struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
-
-impl EnvGuard {
-    // Sets the game's environment values on the launcher for the start, so the game inherits them.
-    pub(super) fn set(env: &[(String, String)]) -> EnvGuard {
-        let saved = env
-            .iter()
-            .map(|(key, value)| {
-                let before = std::env::var_os(key);
-                std::env::set_var(key, value);
-                (key.clone(), before)
-            })
-            .collect();
-        EnvGuard(saved)
-    }
-}
-
-impl Drop for EnvGuard {
-    // Puts the launcher's own environment values back.
-    fn drop(&mut self) {
-        for (key, before) in self.0.drain(..).rev() {
-            match before {
-                Some(value) => std::env::set_var(&key, value),
-                None => std::env::remove_var(&key),
-            }
-        }
-    }
-}
-
-impl GameManager {
-    // Keeps a launch's extras until the game starts and exits.
-    pub(super) fn arm_extras(&self, game_id: &str, armed: Armed) {
-        self.armed.lock().insert(game_id.to_string(), armed);
-    }
-
-    // Raises the game's priority and writes its window settings again a little after it starts.
-    pub(super) fn extras_started(&self, game_id: &str, pid: Option<u32>) {
-        let Some(armed) = self.armed.lock().get(game_id).cloned() else {
-            return;
-        };
-        if armed.extras.high_priority {
-            match pid {
-                Some(pid) if raise_priority(pid) => log::info!("{game_id}: raised to above normal priority"),
-                _ => log::warn!("{game_id}: Windows did not let Peebify raise its priority (it may run as administrator)"),
-            }
-        }
-        if armed.unity && armed.extras.windowed() {
-            let (profile, size) = (game_profiles::profile(game_id), armed.extras.size);
-            host::spawn(async move {
-                tokio::time::sleep(DISPLAY_REAPPLY_DELAY).await;
-                let written = host::spawn_blocking(move || manifest::publisher(profile).set_display(profile, size, true));
-                if let Ok(Err(e)) = written.await {
-                    log::warn!("{}: could not write the window settings again: {e}", game_profiles::profile_id(profile));
-                }
-            });
-        }
-    }
-
-    // Runs the game's after-exit command, with no window and without waiting for it.
-    pub(super) fn extras_stopped(&self, game_id: &str) {
-        let Some(armed) = self.armed.lock().remove(game_id) else {
-            return;
-        };
-        let Some(command) = &armed.extras.after else {
-            return;
-        };
-        log::info!("{game_id}: running the after-exit command");
-        if let Err(e) = spawn_hidden(&expand(command, &armed.install_dir, &armed.game_exe), &armed.install_dir) {
-            log::warn!("{game_id}: the after-exit command could not start: {e}");
-        }
-    }
-
-    // Forgets a launch's extras when the game never started.
-    pub(super) fn drop_extras(&self, game_id: &str) {
-        self.armed.lock().remove(game_id);
-    }
-}
-
-// Writes the window settings into the game's own settings before a start, logging when it cannot.
-pub(super) fn write_display(publisher: &Arc<dyn manifest::Publisher>, profile: &Value, extras: &Extras) {
-    if let Err(e) = publisher.set_display(profile, extras.size, true) {
-        log::warn!("{}: could not write the window settings: {e}", game_profiles::profile_id(profile));
-    }
-}
-
 // ------------ Process Watching ------------
 // A ticker that notices when a game starts, stops or restarts itself, and picks up games that were already running when
 // Peebify opened. It checks every second while a game launches or is missing, and rests while Windows waits on it.
@@ -1521,7 +1274,7 @@ pub(super) struct ProcessWait {
 // Records when the watched process ended and wakes the ticker, called by Windows.
 unsafe extern "system" fn process_ended(context: *mut core::ffi::c_void, _timed_out: bool) {
     let ended = unsafe { &*(context as *const AtomicI64) };
-    ended.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+    ended.store(crate::backend::now_ms(), Ordering::SeqCst);
     CHECK_NOW.notify_one();
 }
 
@@ -1606,11 +1359,9 @@ impl GameManager {
                     if let Some(ended) = ended {
                         session.last_seen_ms = session.last_seen_ms.max(ended);
                     }
-                    let pid_alive = session.is_running()
-                        && ended.is_none()
-                        && session.pid.is_some_and(process::is_pid_alive);
-                    let reconfirm_due =
-                        session.last_pid_reconfirm.elapsed() >= PID_RECONFIRM_INTERVAL;
+                    let pid_alive =
+                        session.is_running() && ended.is_none() && session.pid.is_some_and(process::is_pid_alive);
+                    let reconfirm_due = session.last_pid_reconfirm.elapsed() >= PID_RECONFIRM_INTERVAL;
                     Some(Probe {
                         game_id: game_id.clone(),
                         proc_name: session.proc_name.clone(),
@@ -1621,18 +1372,12 @@ impl GameManager {
                 })
                 .collect()
         };
-        let held: Vec<String> = probes
-            .iter()
-            .filter(|probe| probe.missing)
-            .map(|probe| probe.game_id.clone())
-            .collect();
+        let held: Vec<String> =
+            probes.iter().filter(|probe| probe.missing).map(|probe| probe.game_id.clone()).collect();
         self.playtime.tick_holding(&held);
 
-        let names: Vec<String> = probes
-            .iter()
-            .filter(|probe| probe.by_name)
-            .map(|probe| probe.proc_name.clone())
-            .collect();
+        let names: Vec<String> =
+            probes.iter().filter(|probe| probe.by_name).map(|probe| probe.proc_name.clone()).collect();
         let Some(found) = process::pids_by_name(&names).await else {
             return true;
         };
@@ -1648,23 +1393,16 @@ impl GameManager {
             };
             match self.apply_probe(&probe.game_id, seen, pid, probe.by_name) {
                 Transition::Started => self.handle_game_started(&probe.game_id).await,
-                Transition::Stopped {
-                    duration_ms,
-                    ended_ms,
-                } => {
-                    self.handle_game_stopped(&probe.game_id, duration_ms, ended_ms)
-                        .await
+                Transition::Stopped { duration_ms, ended_ms } => {
+                    self.handle_game_stopped(&probe.game_id, duration_ms, ended_ms).await
                 }
-                Transition::LaunchFailed => {
-                    self.handle_launch_failed(&probe.game_id, probe.via_steam)
-                        .await
-                }
-                Transition::SteamStillStarting => {
-                    self.handle_steam_still_starting(&probe.game_id).await
-                }
+                Transition::LaunchFailed => self.handle_launch_failed(&probe.game_id, probe.via_steam).await,
+                Transition::SteamStillStarting => self.handle_steam_still_starting(&probe.game_id).await,
                 Transition::WatchExpired => {
                     log::info!("Stopped waiting for Steam to start {}", probe.game_id);
-                    self.drop_extras(&probe.game_id);
+                    if !self.is_any_game_active() {
+                        self.app.backend().window.exit_if_closed_for_game();
+                    }
                 }
                 Transition::None => {}
             }
@@ -1679,27 +1417,16 @@ impl GameManager {
     }
 
     // Applies one look to a game's session, ending it when stopped and noting a new process.
-    fn apply_probe(
-        &self,
-        game_id: &str,
-        seen: bool,
-        pid: Option<u32>,
-        by_name: bool,
-    ) -> Transition {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+    fn apply_probe(&self, game_id: &str, seen: bool, pid: Option<u32>, by_name: bool) -> Transition {
+        let now_ms = crate::backend::now_ms();
         let mut monitor = self.monitor.lock();
         let Some(session) = monitor.sessions.get_mut(game_id) else {
             return Transition::None;
         };
         let before = session.pid;
         let transition = fold_probe(session, seen, pid, by_name, now_ms, Instant::now());
-        let moved = session
-            .pid
-            .filter(|now| session.is_running() && before != Some(*now));
-        if matches!(
-            transition,
-            Transition::Stopped { .. } | Transition::LaunchFailed | Transition::WatchExpired
-        ) {
+        let moved = session.pid.filter(|now| session.is_running() && before != Some(*now));
+        if matches!(transition, Transition::Stopped { .. } | Transition::LaunchFailed | Transition::WatchExpired) {
             monitor.sessions.remove(game_id);
         }
         drop(monitor);
@@ -1726,7 +1453,8 @@ impl GameManager {
         if fps {
             fps_unlock::end_session(&self.app, game_id);
         }
-        let _ = self.app.emit("mods-notice", json!({ "gameId": game_id, "kind": "restarted", "mods": mods, "fps": fps }));
+        let _ =
+            self.app.emit("mods-notice", json!({ "gameId": game_id, "kind": "restarted", "mods": mods, "fps": fps }));
     }
 
     // Tells playtime which process the game now runs as and when it started.
@@ -1747,23 +1475,16 @@ impl GameManager {
             describe_games(&self.other_running_games(game_id))
         );
 
-        let proc_name = self
-            .monitor
-            .lock()
-            .sessions
-            .get(game_id)
-            .map(|session| session.proc_name.clone())
-            .unwrap_or_default();
+        let proc_name =
+            self.monitor.lock().sessions.get(game_id).map(|session| session.proc_name.clone()).unwrap_or_default();
         self.playtime.start_tracking(game_id, &proc_name);
         if let Some(pid) = pid {
             self.note_game_process(game_id, pid);
         }
-        self.extras_started(game_id, pid);
         crate::backend::library::discord::refresh(&self.app);
-        self.emit_game_event("game-started", json!({ "gameId": game_id, "pid": pid }))
-            .await;
+        self.emit_game_event("game-started", json!({ "gameId": game_id, "pid": pid })).await;
         let state = self.app.backend();
-        crate::backend::system::http::shared_transfer().set_playing(true);
+        crate::backend::system::platform::game_playing(true);
         state.overlay.on_game_started(game_id, pid);
         state.shaders.on_game_started(game_id, pid);
         state.window.update_tray_menu();
@@ -1772,17 +1493,9 @@ impl GameManager {
     }
 
     // Ends a game's session, saving playtime and tidying helpers, and reopens the window when all are closed.
-    async fn handle_game_stopped(
-        self: &Arc<Self>,
-        game_id: &str,
-        session_duration: i64,
-        ended_ms: i64,
-    ) {
-        let session_ms = self
-            .playtime
-            .stop_tracking_at(&self.app, game_id, ended_ms)
-            .unwrap_or(session_duration)
-            .max(0);
+    async fn handle_game_stopped(self: &Arc<Self>, game_id: &str, session_duration: i64, ended_ms: i64) {
+        let session_ms =
+            self.playtime.stop_tracking_at(&self.app, game_id, ended_ms).unwrap_or(session_duration).max(0);
         log::info!(
             "Game process stopped ({game_id}). Session duration: {}s, active: {}s, still running: {}",
             session_duration / 1000,
@@ -1794,9 +1507,7 @@ impl GameManager {
         xxmi::forget_in_game(&self.app, game_id);
         crate::backend::library::discord::refresh(&self.app);
         self.close_exit_companions(game_id).await;
-        self.extras_stopped(game_id);
-        self.emit_game_event("game-stopped", json!({ "gameId": game_id }))
-            .await;
+        self.emit_game_event("game-stopped", json!({ "gameId": game_id })).await;
         self.clear_update_cache(game_id);
 
         let state = self.app.backend();
@@ -1812,7 +1523,7 @@ impl GameManager {
                 }
             }
         }
-        crate::backend::system::http::shared_transfer().set_playing(self.is_any_game_active());
+        crate::backend::system::platform::game_playing(self.is_game_running());
         state.game_updater.on_game_stopped(game_id);
         state.shaders.on_game_stopped(game_id);
         state.window.update_tray_menu();
@@ -1823,10 +1534,7 @@ impl GameManager {
         if !self.is_any_game_active() {
             xxmi::kill_orphan_loader().await;
             crate::backend::mods::xxmi_tools::on_game_stopped(&self.app);
-            self.app
-                .backend()
-                .window
-                .exit_if_closed_for_game();
+            self.app.backend().window.exit_if_closed_for_game();
         } else {
             crate::backend::system::window::rest_while_playing(&self.app);
         }
@@ -1866,7 +1574,7 @@ impl GameManager {
                             GameSession {
                                 pid,
                                 started_at: Some(session.start_ms),
-                                last_seen_ms: chrono::Utc::now().timestamp_millis(),
+                                last_seen_ms: crate::backend::now_ms(),
                                 ..GameSession::new(session.proc_name.clone())
                             },
                         );
@@ -1882,17 +1590,17 @@ impl GameManager {
                     }
                     adopted.push(game_id);
                 } else {
-                    me.playtime.close_leftover(&me.app, &session);
+                    me.playtime.close_leftover(session);
                 }
             }
-            me.playtime.checkpoint();
+            me.playtime.retry_finished(&me.app);
             if !adopted.is_empty() {
                 me.resume_started(&adopted).await;
             }
         });
     }
 
-    // Tells the UI, overlay and tray about games picked up again after a restart.
+    // Tells the UI, transfers, shaders, overlay and tray about games picked up again after a restart.
     async fn resume_started(self: &Arc<Self>, adopted: &[String]) {
         for game_id in adopted {
             if !self.is_game_running_id(game_id) {
@@ -1903,8 +1611,9 @@ impl GameManager {
                 "Game process picked up again after a restart ({game_id}, pid {})",
                 pid.map_or_else(|| "unknown".to_string(), |p| p.to_string())
             );
-            self.emit_game_event("game-started", json!({ "gameId": game_id, "pid": pid }))
-                .await;
+            self.emit_game_event("game-started", json!({ "gameId": game_id, "pid": pid })).await;
+            crate::backend::system::platform::game_playing(true);
+            self.app.backend().shaders.on_game_started(game_id, pid);
         }
         crate::backend::system::window::rest_while_playing(&self.app);
         crate::backend::library::discord::refresh(&self.app);
@@ -1941,6 +1650,35 @@ impl GameManager {
             .max_by_key(|(_, t)| *t)
     }
 
+    // Force-stops the running game: its tracked pid first, else its client process inside the install folder.
+    pub(crate) async fn kill_game(&self, game_id: &str) -> Value {
+        let profile = game_profiles::profile(game_id);
+        let name = game_profiles::display_name(profile);
+        if !self.is_game_running_id(game_id) {
+            return err_response(format!("{name} isn't running."));
+        }
+        let mut ended = self.running_pid(game_id).is_some_and(process::terminate_pid);
+        if !ended {
+            let root = match self.config().get(&format!("games.{game_id}.gamePath")) {
+                Value::String(s) if !s.is_empty() => Some(PathBuf::from(s)),
+                _ => None,
+            };
+            if let Some(root) = root {
+                let client = game_profiles::client_process_name(profile);
+                ended = process::terminate_by_name_under(client, &root).await > 0;
+            }
+        }
+        if !ended {
+            log::warn!("Could not force-stop {game_id}");
+            return err_response(format!(
+                "Windows wouldn't let Peebify close {name}. It may be running as administrator."
+            ));
+        }
+        log::info!("Force-stopped {game_id} at the user's request");
+        check_now();
+        crate::backend::ok_response()
+    }
+
     // Closes the game's leftover helper processes once it exits, sparing the game itself.
     async fn close_exit_companions(&self, game_id: &str) {
         let profile = game_profiles::profile(game_id);
@@ -1966,15 +1704,11 @@ impl GameManager {
     // Reports that a launched game never started, with the reason for Steam or a direct start.
     async fn handle_launch_failed(self: &Arc<Self>, game_id: &str, via_steam: bool) {
         log::warn!("Launch of {game_id} never produced a running process");
-        self.drop_extras(game_id);
-        let reason = if via_steam {
-            STEAM_LAUNCH_NEVER_STARTED
-        } else {
-            LAUNCH_NEVER_STARTED
-        };
+        let reason = if via_steam { STEAM_LAUNCH_NEVER_STARTED } else { LAUNCH_NEVER_STARTED };
         let name = game_profiles::display_name(game_profiles::profile(game_id));
         let title = tv("app.launchFailed.title", &[("game", Arg::Text(name.to_string()))]);
         self.announce_stalled_launch(game_id, "game-launch-failed", reason, title).await;
+        self.reopen_if_closed();
     }
 
     // Reports that Steam has not started the game yet while it keeps watching for it.
@@ -2001,8 +1735,7 @@ impl GameManager {
         if !self.is_any_game_active() {
             xxmi::kill_orphan_loader().await;
         }
-        self.emit_game_event(event, json!({ "gameId": game_id, "reason": reason }))
-            .await;
+        self.emit_game_event(event, json!({ "gameId": game_id, "reason": reason })).await;
         let open = platform::open_link("home", Some(game_id));
         platform::notify(&self.app, platform::Toast::new(format!("launch-{game_id}"), title, reason).opens(open));
         self.app.backend().window.update_tray_menu();
@@ -2057,16 +1790,9 @@ fn fold_probe(
                 return Transition::None;
             }
             let ended_ms = session.last_seen_ms.max(start);
-            Transition::Stopped {
-                duration_ms: ended_ms - start,
-                ended_ms,
-            }
+            Transition::Stopped { duration_ms: ended_ms - start, ended_ms }
         }
-        (None, false)
-            if session
-                .launch_deadline
-                .is_some_and(|deadline| now >= deadline) =>
-        {
+        (None, false) if session.launch_deadline.is_some_and(|deadline| now >= deadline) => {
             if session.passive {
                 Transition::WatchExpired
             } else if session.via_steam && session.handed_off {
@@ -2100,23 +1826,16 @@ fn process_identity(pid: u32) -> Option<ProcessIdentity> {
         let mut code: u32 = 0;
         let alive = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
         let image = process::image_path(handle);
-        let zero = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-        let timed =
-            GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+        let timed = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
         CloseHandle(handle);
         if !alive || !timed {
             return None;
         }
         let image = Path::new(&image?).file_name()?.to_string_lossy().to_string();
         let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-        Some(ProcessIdentity {
-            image,
-            created_ms: (ticks / 10_000) as i64 - UNIX_EPOCH_MS,
-        })
+        Some(ProcessIdentity { image, created_ms: (ticks / 10_000) as i64 - UNIX_EPOCH_MS })
     }
 }
 
@@ -2132,11 +1851,7 @@ mod tests {
     // Covers the process watch's ticks, session tracking and how update checks share their results and locks.
 
     pub(super) fn session(passive: bool, deadline: Option<Instant>) -> GameSession {
-        GameSession {
-            launch_deadline: deadline,
-            passive,
-            ..GameSession::new("Client-Win64-Shipping.exe".to_string())
-        }
+        GameSession { launch_deadline: deadline, passive, ..GameSession::new("Client-Win64-Shipping.exe".to_string()) }
     }
 
     #[test]
@@ -2194,10 +1909,7 @@ mod tests {
         assert_eq!(deadline, spawned + LAUNCH_HANDOFF_MAX_WAIT);
         let mut launch = session(false, Some(deadline));
         launch.via_steam = true;
-        assert!(matches!(
-            fold_probe(&mut launch, false, None, true, 0, now),
-            Transition::SteamStillStarting
-        ));
+        assert!(matches!(fold_probe(&mut launch, false, None, true, 0, now), Transition::SteamStillStarting));
         assert!(launch.passive);
         let slow = spawned + Duration::from_secs(7 * 60);
         assert_eq!(
@@ -2206,78 +1918,16 @@ mod tests {
         );
     }
 
-    // ------------ Launch Extras Tests ------------
-    // Environment pairs, window sizes, placeholders and the Unity arguments each choice gives.
-
-    #[test]
-    fn environment_pairs_keep_quoted_values_and_drop_bad_keys() {
-        let pairs = parse_env(r#"DXVK_HUD=1 NAME="two words" =x novalue EMPTY="#);
-        let expected = [("DXVK_HUD", "1"), ("NAME", "two words"), ("EMPTY", "")];
-        let expected: Vec<(String, String)> = expected.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        assert_eq!(pairs, expected);
-    }
-
-    #[test]
-    fn the_recorders_variable_goes_to_the_shim_for_the_game_alone_and_never_into_the_launcher() {
-        let shim: Vec<String> =
-            ["shim", "--parent", "P.exe", "--game", "G.exe", "--", "-arg"].map(String::from).to_vec();
-        let env = crate::backend::shaders::recorder::launch_env("endfield", true);
-        let handed = with_env(&env, &shim);
-        let pairs = ["--env", "PEEBIFY_VK_RECORD=1", "--env", "PEEBIFY_VK_RECORD_GAME=endfield"].map(String::from);
-        assert_eq!(handed[0], peebify_helpers::common::MODE_SHIM, "the job name stays first");
-        assert_eq!(handed[1..5], pairs);
-        assert_eq!(handed[5..], shim[1..], "the shim's own arguments and the game's follow unchanged");
-        assert_eq!(with_env(&crate::backend::shaders::recorder::launch_env("endfield", false), &shim), shim);
-        assert!(std::env::var_os("PEEBIFY_VK_RECORD").is_none(), "nothing set on the launcher itself");
-    }
-
-    #[test]
-    fn a_window_size_needs_two_sensible_numbers() {
-        assert_eq!(parse_size("1920x1080"), Some((1920, 1080)));
-        assert_eq!(parse_size(" 2560 X 1440 "), Some((2560, 1440)));
-        assert_eq!(parse_size("1280×720"), Some((1280, 720)));
-        assert_eq!(parse_size("10x10"), None);
-        assert_eq!(parse_size("wide"), None);
-    }
-
-    #[test]
-    fn placeholders_become_the_install_folder_and_the_game() {
-        let line = expand("\"%game_exe%\" in %install_dir%", Path::new(r"C:\Games\G"), Path::new(r"C:\Games\G\g.exe"));
-        assert_eq!(line, r#""C:\Games\G\g.exe" in C:\Games\G"#);
-    }
-
-    #[test]
-    fn only_a_unity_game_with_a_choice_gets_window_arguments() {
-        let sized = Extras { size: Some((1600, 900)), ..Extras::default() };
-        let words = ["-screen-width", "1600", "-screen-height", "900", "-screen-fullscreen", "0"];
-        assert_eq!(sized.display_args(true), words);
-        assert!(sized.display_args(false).is_empty());
-        let borderless = Extras { borderless: true, ..Extras::default() };
-        assert_eq!(borderless.display_args(true), ["-popupwindow", "-screen-fullscreen", "0"]);
-        assert!(Extras::default().display_args(true).is_empty());
-        assert!(!Extras::default().needs_watch(true));
-        assert!(sized.needs_watch(true) && !sized.needs_watch(false));
-    }
-
     // ------------ Process Watching Tests ------------
 
     #[test]
     fn a_game_that_restarts_itself_keeps_its_session() {
         let now = Instant::now();
         let mut game = session(false, None);
-        assert!(matches!(
-            fold_probe(&mut game, true, Some(7), true, 1_000, now),
-            Transition::Started
-        ));
-        assert!(matches!(
-            fold_probe(&mut game, true, None, false, 60_000, now),
-            Transition::None
-        ));
+        assert!(matches!(fold_probe(&mut game, true, Some(7), true, 1_000, now), Transition::Started));
+        assert!(matches!(fold_probe(&mut game, true, None, false, 60_000, now), Transition::None));
         let gone = now + Duration::from_secs(1);
-        assert!(matches!(
-            fold_probe(&mut game, false, None, true, 61_000, gone),
-            Transition::None
-        ));
+        assert!(matches!(fold_probe(&mut game, false, None, true, 61_000, gone), Transition::None));
         assert!(matches!(
             fold_probe(&mut game, false, None, true, 66_000, gone + Duration::from_secs(5)),
             Transition::None
@@ -2301,10 +1951,7 @@ mod tests {
         fold_probe(&mut game, false, None, true, 61_000, gone);
         assert!(matches!(
             fold_probe(&mut game, false, None, true, 71_000, gone + MISSING_GRACE),
-            Transition::Stopped {
-                duration_ms: 59_000,
-                ended_ms: 60_000,
-            }
+            Transition::Stopped { duration_ms: 59_000, ended_ms: 60_000 }
         ));
     }
 
@@ -2313,17 +1960,11 @@ mod tests {
         let now = Instant::now();
         let mut launch = session(false, Some(now));
         launch.via_steam = true;
-        assert!(matches!(
-            fold_probe(&mut launch, false, None, true, 0, now),
-            Transition::SteamStillStarting
-        ));
+        assert!(matches!(fold_probe(&mut launch, false, None, true, 0, now), Transition::SteamStillStarting));
         assert!(launch.passive);
         assert!(!launch.counts_as_active());
         assert_eq!(launch.launch_deadline, Some(now + STEAM_UPDATE_WATCH_TIMEOUT));
-        assert!(matches!(
-            fold_probe(&mut launch, true, Some(9), true, 1_000, now),
-            Transition::Started
-        ));
+        assert!(matches!(fold_probe(&mut launch, true, Some(9), true, 1_000, now), Transition::Started));
     }
 
     #[test]
@@ -2332,25 +1973,16 @@ mod tests {
         let mut launch = session(false, Some(now));
         launch.via_steam = true;
         launch.handed_off = false;
-        assert!(matches!(
-            fold_probe(&mut launch, false, None, true, 0, now),
-            Transition::LaunchFailed
-        ));
+        assert!(matches!(fold_probe(&mut launch, false, None, true, 0, now), Transition::LaunchFailed));
     }
 
     #[test]
     fn passive_watch_expires_quietly_instead_of_failing() {
         let now = Instant::now();
         let mut watch = session(true, Some(now));
-        assert!(matches!(
-            fold_probe(&mut watch, false, None, true, 0, now),
-            Transition::WatchExpired
-        ));
+        assert!(matches!(fold_probe(&mut watch, false, None, true, 0, now), Transition::WatchExpired));
         let mut launch = session(false, Some(now));
-        assert!(matches!(
-            fold_probe(&mut launch, false, None, true, 0, now),
-            Transition::LaunchFailed
-        ));
+        assert!(matches!(fold_probe(&mut launch, false, None, true, 0, now), Transition::LaunchFailed));
     }
 
     #[test]
@@ -2358,16 +1990,28 @@ mod tests {
         let now = Instant::now();
         let mut watch = session(true, Some(now + STEAM_UPDATE_WATCH_TIMEOUT));
         assert!(!watch.counts_as_active());
-        assert!(matches!(
-            fold_probe(&mut watch, false, None, true, 0, now),
-            Transition::None
-        ));
-        assert!(matches!(
-            fold_probe(&mut watch, true, Some(42), true, 1_000, now),
-            Transition::Started
-        ));
+        assert!(matches!(fold_probe(&mut watch, false, None, true, 0, now), Transition::None));
+        assert!(matches!(fold_probe(&mut watch, true, Some(42), true, 1_000, now), Transition::Started));
         assert!(watch.is_running());
         assert!(watch.counts_as_active());
         assert_eq!(watch.pid, Some(42));
+    }
+
+    #[test]
+    fn an_update_check_reads_its_versions_and_offer_or_its_error() {
+        let check = serde_json::json!({
+            "success": true,
+            "updateAvailable": true,
+            "currentVersion": "1.0",
+            "latestVersion": "1.1",
+            "predownload": { "version": "1.2", "downloadBytes": 0, "done": true }
+        });
+        let update = game_update(&check).unwrap();
+        assert!(update.available);
+        assert_eq!(update.versions.latest_version.as_deref(), Some("1.1"));
+        assert_eq!(update.versions.predownload, Some(PreDownload { version: "1.2".into(), bytes: None, done: true }));
+        let refused = serde_json::json!({ "success": false, "error": "Offline" });
+        assert_eq!(game_update(&refused), Err("Offline".to_string()));
+        assert!(predownload_of(&serde_json::json!({ "predownload": { "version": " " } })).is_none());
     }
 }

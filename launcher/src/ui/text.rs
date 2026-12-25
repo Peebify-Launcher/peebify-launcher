@@ -5,11 +5,9 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, Ordering};
 
-use windows::UI::Composition::CompositionDrawingSurface;
+use windows::core::{Interface, BOOL, HRESULT, HSTRING};
 use windows::Win32::Foundation::{DWRITE_E_NOFONT, E_NOTIMPL, E_POINTER, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -17,21 +15,19 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteFactory1, IDWriteFactory6, IDWriteFontCollection, IDWriteRenderingParams, IDWriteTextFormat,
-    IDWriteTextLayout, IDWriteTextLayout1, DWRITE_FACTORY_TYPE, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS, DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
-    DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WHOLE_WORD,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory1, IDWriteFontCollection, IDWriteRenderingParams,
+    IDWriteTextFormat, IDWriteTextLayout, IDWriteTextLayout1, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS,
+    DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PIXEL_GEOMETRY_FLAT,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WHOLE_WORD,
 };
 use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
-use windows::core::{Interface, BOOL, GUID, HRESULT, HSTRING};
+use windows::UI::Composition::CompositionDrawingSurface;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::devices::Generation;
-use crate::runs::{self, Axis, Base, Dressed, Faces, Run, Trim, CODE, MONO, VARIABLE};
-use crate::thread::find_function;
+use crate::runs::{self, Base, Dressed, Faces, Run, Trim, CODE, MONO};
 use crate::{Color, Rect};
 
 const FALLBACK_FAMILY: &str = "Segoe UI";
@@ -41,6 +37,7 @@ const ROOM_SLACK: f32 = 1.0 / 64.0;
 const SPILL_SLACK: f32 = 0.5;
 const ELLIPSIS: &str = "\u{2026}";
 const KEPT_LAYOUTS: usize = 32;
+const KEPT_PROBES: usize = 16;
 const TEXT_GAMMA: (f32, f32, f32) = (2.2, 0.5, 1.0);
 
 // ------------ Looks ------------
@@ -77,20 +74,12 @@ pub struct TextLook {
     pub break_anywhere: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WeightRoute {
-    #[default]
-    Classic,
-    Axis,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Measured {
     pub width: f32,
     pub height: f32,
     pub lines: u32,
     pub min_width: f32,
-    pub overhang: f32,
     pub baseline: f32,
 }
 
@@ -102,41 +91,37 @@ pub(crate) struct Drawn {
     pub height: i32,
 }
 
-// ------------ Weights And Links ------------
-// Which route draws weight 500 (classic matching or the font's weight axis), chosen once for the process before the
-// first text is drawn, and which link run a point in a text's box is over, in CSS px from the box's corner.
+// ------------ Links ------------
+// Which link run a point in a text's box is over, in CSS px from the box's corner.
 
-static ROUTE: AtomicU8 = AtomicU8::new(0);
-
-// Chooses for the whole process whether weight 500 is drawn by classic matching or the weight axis.
-pub fn set_weight_route(route: WeightRoute) {
-    ROUTE.store(u8::from(route == WeightRoute::Axis), Ordering::Relaxed);
+thread_local! {
+    static LINKED: RefCell<Option<(TextLook, u32, Laid)>> = const { RefCell::new(None) };
 }
 
-// Returns the weight route chosen for the process, classic unless the axis was set.
-fn weight_route() -> WeightRoute {
-    if ROUTE.load(Ordering::Relaxed) == 1 {
-        WeightRoute::Axis
-    } else {
-        WeightRoute::Classic
-    }
-}
-
-// Returns the link run under a point in a text's box, none when the text has no links.
+// Returns the link run under a point in a text's box, laying the text out only when it is not the last one asked.
 pub fn hit_run(look: &TextLook, scale: f32, x: f32, y: f32) -> Option<u32> {
     if !look.runs.iter().any(|run| run.link.is_some()) {
         return None;
     }
     let scale = usable(scale);
-    let found = GEOMETRY.try_with(|kept| {
-        let mut kept = kept.try_borrow_mut().ok()?;
-        if kept.is_none() {
-            *kept = Writer::open().ok();
+    let found = LINKED.try_with(|linked| {
+        let mut linked = linked.try_borrow_mut().ok()?;
+        if !linked.as_ref().is_some_and(|(kept, at, _)| *at == scale.to_bits() && kept == look) {
+            *linked = None;
+            let laid = GEOMETRY.try_with(|kept| {
+                let mut kept = kept.try_borrow_mut().ok()?;
+                if kept.is_none() {
+                    *kept = Writer::open().ok();
+                }
+                kept.as_mut()?.lay(look, scale).ok()
+            });
+            let laid = laid.ok().flatten()?;
+            if look.centered {
+                unsafe { laid.layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) }.ok()?;
+            }
+            *linked = Some((look.clone(), scale.to_bits(), laid));
         }
-        let laid = kept.as_mut()?.lay(look, scale).ok()?;
-        if look.centered {
-            unsafe { laid.layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) }.ok()?;
-        }
+        let (_, _, laid) = linked.as_ref()?;
         runs::link_at(&laid.layout, look, &laid.dressed.shaped, x * scale, y * scale)
     });
     found.ok().flatten()
@@ -154,10 +139,10 @@ pub(crate) struct Text {
 }
 
 impl Text {
-    // Measures a look at a scale, giving an empty size when DirectWrite is unavailable or fails.
-    pub(crate) fn measure(&mut self, look: &TextLook, scale: f32) -> Measured {
+    // Measures a look at a scale, apart from kept layouts when only probing a width, or empty when DirectWrite fails.
+    pub(crate) fn measure(&mut self, look: &TextLook, scale: f32, probe: bool) -> Measured {
         let measured = match self.writer() {
-            Some(writer) => writer.measure(look, usable(scale)),
+            Some(writer) => writer.measure(look, usable(scale), probe),
             None => return Measured::default(),
         };
         measured.unwrap_or_else(|code| {
@@ -255,10 +240,10 @@ pub(crate) fn tune(context: &ID2D1DeviceContext) {
 struct Writer {
     factory: IDWriteFactory,
     fonts: IDWriteFontCollection,
-    typographic: Option<Option<IDWriteFontCollection>>,
     families: Vec<(&'static [&'static str], String)>,
     formats: HashMap<Key, Format>,
     laid: Vec<(TextLook, u32, Laid)>,
+    probes: Vec<(TextLook, u32, Laid)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -289,20 +274,8 @@ fn generic(name: &str) -> &str {
 impl Writer {
     // Makes the shared DirectWrite factory and reads the system font collection.
     fn open() -> Result<Writer, HRESULT> {
-        type CreateFactory = unsafe extern "system" fn(DWRITE_FACTORY_TYPE, *const GUID, *mut *mut c_void) -> HRESULT;
-        let Some(found) = find_function("dwrite.dll", "DWriteCreateFactory") else {
-            return Err(E_NOTIMPL);
-        };
-        let create = unsafe { std::mem::transmute::<usize, CreateFactory>(found) };
-        let mut raw = std::ptr::null_mut();
-        let result = unsafe { create(DWRITE_FACTORY_TYPE_SHARED, &IDWriteFactory::IID, &mut raw) };
-        if result.is_err() {
-            return Err(result);
-        }
-        if raw.is_null() {
-            return Err(E_POINTER);
-        }
-        let factory = unsafe { IDWriteFactory::from_raw(raw) };
+        let made = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) };
+        let factory: IDWriteFactory = made.map_err(|error| error.code())?;
         PARAMS.with(|kept| {
             if kept.borrow().is_none() {
                 *kept.borrow_mut() = Some(made_params(&factory));
@@ -311,8 +284,8 @@ impl Writer {
         let mut fonts = None;
         unsafe { factory.GetSystemFontCollection(&mut fonts, false) }.map_err(|error| error.code())?;
         let fonts = fonts.ok_or(E_POINTER)?;
-        let (families, formats, laid) = (Vec::new(), HashMap::new(), Vec::new());
-        Ok(Writer { factory, fonts, typographic: None, families, formats, laid })
+        let (families, formats, laid, probes) = (Vec::new(), HashMap::new(), Vec::new(), Vec::new());
+        Ok(Writer { factory, fonts, families, formats, laid, probes })
     }
 
     // Returns a family's index in the system fonts, none when Windows does not have it.
@@ -335,9 +308,9 @@ impl Writer {
     }
 
     // Returns the cached text format for a font, size, weight and language, with its ascent and descent.
-    fn format(&mut self, font: &Font, scale: f32, language: &Cow<'static, str>) -> Result<Format, HRESULT> {
+    fn format(&mut self, font: &Font, scale: f32, language: Cow<'static, str>) -> Result<Format, HRESULT> {
         let size = font.size * scale;
-        let (family, language) = (self.family(font.stack), language.clone());
+        let family = self.family(font.stack);
         let key = Key { family, size: size.to_bits(), weight: font.weight, language };
         if let Some(format) = self.formats.get(&key) {
             return Ok(format.clone());
@@ -375,35 +348,18 @@ impl Writer {
         Ok((f32::from(metrics.ascent) / em, f32::from(metrics.descent) / em))
     }
 
-    // Returns the typographic system font collection that exposes weight axes, none on older Windows.
-    fn typographic(&mut self) -> Option<IDWriteFontCollection> {
-        if self.typographic.is_none() {
-            let six = self.factory.cast::<IDWriteFactory6>().ok();
-            let model = DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC;
-            let fonts = six.and_then(|six| unsafe { six.GetSystemFontCollection(false, model) }.ok());
-            self.typographic = Some(fonts.and_then(|fonts| fonts.cast::<IDWriteFontCollection>().ok()));
-        }
-        self.typographic.clone().flatten()
-    }
-
-    // Works out the mono and code families, code metrics and weight axis a look's runs need.
+    // Works out the mono and code families, code metrics and mono chip format a look's runs need.
     fn faces(&mut self, look: &TextLook, scale: f32) -> Result<Faces, HRESULT> {
         let (mono, code) = (self.family(MONO), self.family(CODE));
         let coded = look.runs.iter().any(|run| run.code && run.chip.is_none());
         let code_metrics =
             if coded { self.metrics(&code, DWRITE_FONT_WEIGHT(400)).unwrap_or(CODE_METRICS) } else { CODE_METRICS };
         let mono_format = if look.runs.iter().any(|run| run.mono && run.chip.is_some()) {
-            Some(self.format(&Font { stack: MONO, ..look.font }, scale, &look.language)?.format)
+            Some(self.format(&Font { stack: MONO, ..look.font }, scale, look.language.clone())?.format)
         } else {
             None
         };
-        let family = self.family(look.font.stack);
-        let axis = if weight_route() == WeightRoute::Axis && family.starts_with(VARIABLE) && runs::medium(look) {
-            self.typographic().map(|fonts| Axis { fonts, opsz: runs::optical(&family) })
-        } else {
-            None
-        };
-        Ok(Faces { mono, code, code_metrics, mono_format, axis })
+        Ok(Faces { mono, code, code_metrics, mono_format })
     }
 }
 
@@ -432,7 +388,7 @@ impl Writer {
         } else {
             look
         };
-        let format = self.format(&look.font, scale, &look.language)?;
+        let format = self.format(&look.font, scale, look.language.clone())?;
         let faces = self.faces(look, scale)?;
         let size = look.font.size * scale;
         let shaped = runs::shape(look);
@@ -506,13 +462,12 @@ impl Writer {
         Ok(Some(TextLook { text: format!("{prefix}{ELLIPSIS}"), ..plain }))
     }
 
-    // Measures a look's size, lines, narrowest width and overhang, and keeps the layout for drawing.
-    fn measure(&mut self, look: &TextLook, scale: f32) -> Result<Measured, HRESULT> {
+    // Measures a look's size, lines and narrowest width, and keeps the layout for drawing.
+    fn measure(&mut self, look: &TextLook, scale: f32, probe: bool) -> Result<Measured, HRESULT> {
         let laid = self.lay(look, scale)?;
         let trimmed = look.trim == Trim::Ellipsis;
         let min_width =
             if trimmed { 0.0 } else { unsafe { laid.layout.DetermineMinWidth() }.map_err(|error| error.code())? };
-        let overhang = unsafe { laid.layout.GetOverhangMetrics() }.map_err(|error| error.code())?;
         let width = if trimmed { laid.metrics.width.min(laid.box_w) } else { laid.metrics.width };
         let width = (width / scale * 64.0).round() / 64.0 * scale;
         let measured = Measured {
@@ -520,29 +475,33 @@ impl Writer {
             height: laid.box_h / scale,
             lines: laid.lines,
             min_width: min_width / scale,
-            overhang: overhang.right.max(0.0) / scale,
             baseline: laid.baseline / scale,
         };
-        self.keep(look, scale, laid);
+        match probe {
+            true => keep(&mut self.probes, KEPT_PROBES, look, scale, laid),
+            false => keep(&mut self.laid, KEPT_LAYOUTS, look, scale, laid),
+        }
         Ok(measured)
     }
 
-    // Keeps a measured layout for drawing, dropping the oldest once 32 are kept.
-    fn keep(&mut self, look: &TextLook, scale: f32, laid: Laid) {
-        self.laid.retain(|(kept, at, _)| !(*at == scale.to_bits() && kept == look));
-        if self.laid.len() >= KEPT_LAYOUTS {
-            self.laid.remove(0);
-        }
-        self.laid.push((look.clone(), scale.to_bits(), laid));
-    }
-
-    // Takes the kept layout for a look and scale, or lays it out afresh.
+    // Takes the kept layout for a look and scale, measured or probed, or lays it out afresh.
     fn kept(&mut self, look: &TextLook, scale: f32) -> Result<Laid, HRESULT> {
-        match self.laid.iter().position(|(kept, at, _)| *at == scale.to_bits() && kept == look) {
-            Some(at) => Ok(self.laid.remove(at).2),
-            None => self.lay(look, scale),
+        for list in [&mut self.laid, &mut self.probes] {
+            if let Some(at) = list.iter().position(|(kept, at, _)| *at == scale.to_bits() && kept == look) {
+                return Ok(list.remove(at).2);
+            }
         }
+        self.lay(look, scale)
     }
+}
+
+// Keeps a measured layout for drawing in a list, dropping the list's oldest once it holds its most.
+fn keep(list: &mut Vec<(TextLook, u32, Laid)>, most: usize, look: &TextLook, scale: f32, laid: Laid) {
+    list.retain(|(kept, at, _)| !(*at == scale.to_bits() && kept == look));
+    if list.len() >= most {
+        list.remove(0);
+    }
+    list.push((look.clone(), scale.to_bits(), laid));
 }
 
 // Adds a break opportunity after each hyphen that comes before a letter or digit.
@@ -808,10 +767,6 @@ fn position(layout: &IDWriteTextLayout, index: usize) -> (f32, DWRITE_HIT_TEST_M
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Graphics::DirectWrite::{
-        IDWriteTextLayout4, DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE,
-    };
-
     use super::*;
 
     // ------------ Text Tests ------------
@@ -857,35 +812,46 @@ mod tests {
     fn one_css_size_at_two_scales_is_two_formats() {
         let mut text = Text::default();
         let toast = look("Screenshot saved", None, true);
-        let at_one = text.measure(&toast, 1.0);
-        let at_half = text.measure(&toast, 1.5);
-        text.measure(&toast, 1.0);
+        let at_one = text.measure(&toast, 1.0, false);
+        let at_half = text.measure(&toast, 1.5, false);
+        text.measure(&toast, 1.0, false);
         assert_eq!(writer(&mut text).formats.len(), 2);
         assert!(at_one.width > 0.0 && (at_one.width - at_half.width).abs() < 2.0, "{at_one:?} {at_half:?}");
         let mut half_size = toast.clone();
         half_size.font.size = 6.5;
-        text.measure(&half_size, 2.0);
+        text.measure(&half_size, 2.0, false);
         assert_eq!(writer(&mut text).formats.len(), 2);
         let mut japanese = toast.clone();
         japanese.language = Cow::Owned("ja-jp".to_string());
-        text.measure(&japanese, 1.0);
+        text.measure(&japanese, 1.0, false);
         assert_eq!(writer(&mut text).formats.len(), 3);
         japanese.language = Cow::Borrowed("ja-jp");
-        text.measure(&japanese, 1.0);
+        text.measure(&japanese, 1.0, false);
         assert_eq!(writer(&mut text).formats.len(), 3);
         assert_eq!(hit_run(&toast, 1.0, 4.0, 4.0), None);
     }
 
     #[test]
-    fn a_long_unbroken_word_is_kept_whole_and_its_overhang_is_measured() {
+    fn width_probes_never_push_out_a_measured_layout() {
+        let mut text = Text::default();
+        let toast = look("Screenshot saved", None, true);
+        text.measure(&toast, 1.0, false);
+        for width in 0..40 {
+            text.measure(&look("Screenshot saved", Some(20.0 + width as f32), true), 1.0, true);
+        }
+        let writer = writer(&mut text);
+        assert!(writer.laid.iter().any(|(kept, _, _)| *kept == toast));
+        assert_eq!((writer.laid.len(), writer.probes.len()), (1, KEPT_PROBES));
+    }
+
+    #[test]
+    fn a_long_unbroken_word_is_kept_whole() {
         let mut text = Text::default();
         for scale in SCALES {
-            let measured = text.measure(&look(&path(), Some(300.0), true), scale);
+            let measured = text.measure(&look(&path(), Some(300.0), true), scale, false);
             assert_eq!(measured.lines, 1, "at {scale}");
             assert!(measured.min_width > 300.0, "at {scale}: {measured:?}");
             assert!((measured.width - measured.min_width).abs() < 1.0, "at {scale}: {measured:?}");
-            let spill = measured.width - 300.0;
-            assert!(measured.overhang >= spill - 0.5 && measured.overhang <= spill + 2.0, "at {scale}: {measured:?}");
         }
     }
 
@@ -912,7 +878,7 @@ mod tests {
     fn a_text_left_free_to_wrap_in_a_huge_room_is_drawn_only_as_wide_as_its_words() {
         let mut text = Text::default();
         for scale in SCALES {
-            let open = text.measure(&look("Language", None, false), scale);
+            let open = text.measure(&look("Language", None, false), scale, false);
             let plan = writer(&mut text).plan(&look("Language", Some(100_000.0), false), scale).expect("planned");
             let width = plan.ink_w.ceil() as i32 + plan.pad.left + plan.pad.right;
             let room = writer(&mut text).lay(&look("Language", Some(100_000.0), false), scale).expect("laid").box_w;
@@ -927,15 +893,15 @@ mod tests {
     #[test]
     fn newlines_and_runs_of_spaces_are_kept() {
         let mut text = Text::default();
-        let single = text.measure(&look("a b", None, false), 1.0);
-        let triple = text.measure(&look("a   b", None, false), 1.0);
+        let single = text.measure(&look("a b", None, false), 1.0, false);
+        let triple = text.measure(&look("a   b", None, false), 1.0, false);
         assert!(triple.width > single.width + 4.0, "{single:?} {triple:?}");
-        let bare = text.measure(&look("a", None, false), 1.0);
-        let leading = text.measure(&look("   a", None, false), 1.0);
+        let bare = text.measure(&look("a", None, false), 1.0, false);
+        let leading = text.measure(&look("   a", None, false), 1.0, false);
         assert!(leading.width > bare.width + 4.0, "{bare:?} {leading:?}");
-        let two = text.measure(&look("Recording started\nMicrophone not found", Some(400.0), true), 1.0);
+        let two = text.measure(&look("Recording started\nMicrophone not found", Some(400.0), true), 1.0, false);
         assert_eq!(two.lines, 2);
-        let blank = text.measure(&look("first\n\nthird", Some(400.0), true), 1.0);
+        let blank = text.measure(&look("first\n\nthird", Some(400.0), true), 1.0, false);
         assert_eq!(blank.lines, 3);
         assert!((blank.height - 3.0 * TOAST_LINE).abs() < 0.01, "{blank:?}");
     }
@@ -944,12 +910,12 @@ mod tests {
     fn a_text_box_matches_the_web_page_within_one_pixel() {
         let mut text = Text::default();
         for scale in SCALES {
-            let open = text.measure(&look("Screenshot saved", None, true), scale);
-            let fitted = text.measure(&look("Screenshot saved", Some(open.width), true), scale);
+            let open = text.measure(&look("Screenshot saved", None, true), scale, false);
+            let fitted = text.measure(&look("Screenshot saved", Some(open.width), true), scale, false);
             assert_eq!(fitted.lines, 1, "at {scale}");
             let one = (fitted.height + TOAST_FRAME) * scale;
             assert!((one - (TOAST_LINE + TOAST_FRAME) * scale).abs() <= 1.0, "at {scale}: {one}");
-            let two = text.measure(&look("Recording started\nMicrophone not found", Some(400.0), true), scale);
+            let two = text.measure(&look("Recording started\nMicrophone not found", Some(400.0), true), scale, false);
             let two = (two.height + TOAST_FRAME) * scale;
             assert!((two - (2.0 * TOAST_LINE + TOAST_FRAME) * scale).abs() <= 1.0, "at {scale}: {two}");
         }
@@ -989,19 +955,19 @@ mod tests {
     #[test]
     fn a_trimmed_text_keeps_one_line_and_a_clamped_text_its_lines_and_both_draw_the_ellipsis() {
         let mut text = Text::default();
-        let natural = text.measure(&look(&long(), None, false), 1.5);
-        let cut = text.measure(&trimmed(120.0, Trim::Ellipsis), 1.5);
+        let natural = text.measure(&look(&long(), None, false), 1.5, false);
+        let cut = text.measure(&trimmed(120.0, Trim::Ellipsis), 1.5, false);
         assert_eq!(cut.lines, 1);
         assert!(cut.width <= 120.5 && cut.width > 90.0 && natural.width > 300.0, "{cut:?} {natural:?}");
         assert_eq!(cut.min_width, 0.0);
         assert!((cut.height - TOAST_LINE).abs() < 0.01, "{cut:?}");
-        let open = text.measure(&look(&long(), Some(160.0), false), 1.5);
-        let two = text.measure(&trimmed(160.0, Trim::Lines(2)), 1.5);
+        let open = text.measure(&look(&long(), Some(160.0), false), 1.5, false);
+        let two = text.measure(&trimmed(160.0, Trim::Lines(2)), 1.5, false);
         assert!(open.lines > 2, "{open:?}");
         assert_eq!(two.lines, 2);
         assert!((two.height - 2.0 * TOAST_LINE).abs() < 0.01, "{two:?}");
-        assert_eq!(text.measure(&trimmed(160.0, Trim::Lines(40)), 1.5).lines, open.lines);
-        assert_eq!(text.measure(&trimmed(160.0, Trim::Lines(0)), 1.5).lines, open.lines);
+        assert_eq!(text.measure(&trimmed(160.0, Trim::Lines(40)), 1.5, false).lines, open.lines);
+        assert_eq!(text.measure(&trimmed(160.0, Trim::Lines(0)), 1.5, false).lines, open.lines);
         let plan = writer(&mut text).plan(&trimmed(160.0, Trim::Lines(2)), 1.5).expect("planned");
         assert!((plan.box_h - 2.0 * TOAST_LINE * 1.5).abs() < 0.01 && plan.bands.len() == 1);
         assert!(plan.pad.bottom as f32 <= 13.0 * 1.5 + 1.0, "{}", plan.pad.bottom);
@@ -1016,40 +982,5 @@ mod tests {
             let signed = laid.dressed.shaped.units.last() == Some(&0x2026);
             assert_eq!(signed, case.trim == Trim::Ellipsis, "{:?}", case.trim);
         }
-    }
-
-    fn axes_at(look: &TextLook) -> Vec<(u32, f32)> {
-        let laid = layout(look, 1.0, 400.0).expect("laid");
-        let along: IDWriteTextLayout4 = laid.cast().expect("layout 4");
-        let count = unsafe { along.GetFontAxisValueCount(0) } as usize;
-        let mut values = vec![DWRITE_FONT_AXIS_VALUE::default(); count];
-        unsafe { along.GetFontAxisValues(0, &mut values, None) }.expect("axes");
-        values.iter().map(|value| (value.axisTag.0, value.value)).collect()
-    }
-
-    #[test]
-    fn the_weight_route_puts_medium_weight_on_the_font_axis_only_when_chosen() {
-        let regular = look("Library", None, false);
-        let medium = TextLook { font: Font { weight: 500, ..regular.font }, ..regular.clone() };
-        let display_font = Font { stack: &["Segoe UI Variable Display", "Segoe UI"], ..medium.font };
-        let display = TextLook { font: display_font, ..medium.clone() };
-        let mut mixed = look("Library and Mods", None, false);
-        mixed.runs.push(Run { range: 0..7, weight: Some(500), ..Run::default() });
-        let variable = writer(&mut Text::default()).family(SANS).starts_with(VARIABLE);
-        set_weight_route(WeightRoute::Axis);
-        let (along, shown, run) = (axes_at(&medium), axes_at(&display), axes_at(&mixed));
-        let regular = axes_at(&regular);
-        set_weight_route(WeightRoute::Classic);
-        let classic = axes_at(&medium);
-        let (wght, opsz) = (DWRITE_FONT_AXIS_TAG_WEIGHT.0, DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE.0);
-        if variable {
-            assert_eq!(along, [(wght, 500.0), (opsz, 10.5)]);
-            assert_eq!(shown, [(wght, 500.0), (opsz, 36.0)]);
-            assert_eq!(run, [(wght, 500.0), (opsz, 10.5)]);
-        } else {
-            assert!(along.is_empty() && shown.is_empty() && run.is_empty());
-        }
-        assert!(regular.is_empty() && classic.is_empty(), "{regular:?} {classic:?}");
-        assert_eq!(weight_route(), WeightRoute::Classic);
     }
 }

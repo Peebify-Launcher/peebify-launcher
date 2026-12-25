@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-const KINDS: [&str; 8] = ["noHeader", "longBlock", "missing", "multi", "doc", "trailing", "inBody", "crlf"];
+const KINDS: [&str; 8] = ["noHeader", "longBlock", "missing", "multi", "block", "trailing", "inBody", "crlf"];
 const SKIPPED_DIRS: [&str; 2] = ["target", "dist"];
 const CRATE_ROOTS: [&str; 4] = ["lib.rs", "main.rs", "mod.rs", "build.rs"];
 const NOT_MACROS: [&str; 12] =
@@ -39,6 +39,7 @@ enum Line {
     Code,
     Attr,
     Comment,
+    Doc,
     Header,
 }
 
@@ -127,7 +128,7 @@ pub fn main(args: &[String]) {
     for (kind, count) in KINDS.iter().zip(counts) {
         println!("  {kind:<10} {count}");
     }
-    println!("  {:<10} {notes} single comment lines inside function bodies, allowed (not a failure)", "bodyNotes");
+    println!("  {:<10} {notes} allowed notes inside function bodies", "bodyNotes");
     let total: usize = counts.iter().sum();
     if total > 0 {
         crate::fail("comments", &format!("{total} problems"));
@@ -192,8 +193,8 @@ fn check(src: &str, file_test: bool) -> Report {
         report.add(1, "crlf", "the file has CRLF line endings".into());
     }
     for c in &comments {
-        if let Some(what) = doc_kind(c) {
-            report.add(c.line, "doc", format!("{what}; use a plain // line"));
+        if c.block && !is_doc(c) {
+            report.add(c.line, "block", "use a line comment for non-documentation text".into());
         }
         if c.trailing {
             report.add(c.line, "trailing", "a comment after code on the same line".into());
@@ -201,28 +202,18 @@ fn check(src: &str, file_test: bool) -> Report {
     }
     let claimed = check_functions(&lines, &parsed.fns, &mut report);
     check_headers(&lines, &claimed, parsed.preamble, &mut report);
-    check_bodies(&lines, &parsed.bodies, &mut report);
+    check_bodies(&lines, &parsed.bodies, &text, &mut report);
     report.violations.sort_by_key(|v| v.line);
     report
 }
 
-// Names the kind of doc or block comment this is, or nothing for a plain // line.
-fn doc_kind(c: &Comment) -> Option<&'static str> {
+// Distinguishes Rust documentation from ordinary comments and decorative rules.
+fn is_doc(c: &Comment) -> bool {
     let t = c.text.as_str();
-    if c.block {
-        return Some(match t {
-            _ if t.starts_with("/*!") => "a /*! */ doc comment",
-            _ if t.starts_with("/**") && !t.starts_with("/***") && !t.starts_with("/**/") => "a /** */ doc comment",
-            _ => "a block comment",
-        });
-    }
-    if t.starts_with("//!") {
-        Some("a //! doc comment")
-    } else if t.starts_with("///") && !t.starts_with("////") {
-        Some("a /// doc comment")
-    } else {
-        None
-    }
+    t.starts_with("//!")
+        || t.starts_with("/*!")
+        || (t.starts_with("///") && !t.starts_with("////"))
+        || (t.starts_with("/**") && !t.starts_with("/***") && !t.starts_with("/**/"))
 }
 
 // Tells whether a comment line is a `// ------------ Title ------------` header.
@@ -234,16 +225,18 @@ fn is_header(text: &str) -> bool {
     lead >= 3 && tail >= 3 && inner.starts_with(' ') && inner.ends_with(' ') && !inner.trim().is_empty()
 }
 
-// Reports each checked function without exactly one comment line above it, and returns the lines functions claim.
+// Reports each checked function without documentation or one explanatory line, and returns the lines functions claim.
 fn check_functions(lines: &[Line], fns: &[FnItem], report: &mut Report) -> HashSet<usize> {
     let mut claimed = HashSet::new();
     for f in fns.iter().filter(|f| !f.nested) {
         let mut above = Vec::new();
+        let mut documented = false;
         let mut under_header = false;
         let mut l = f.line - 1;
         while l > 0 {
             match lines[l] {
                 Line::Attr => {}
+                Line::Doc => documented = true,
                 Line::Comment => above.push(l),
                 Line::Header => {
                     under_header = true;
@@ -256,7 +249,7 @@ fn check_functions(lines: &[Line], fns: &[FnItem], report: &mut Report) -> HashS
         if under_header {
             above.truncate(1);
         }
-        if f.checked {
+        if f.checked && !documented {
             match above.len() {
                 0 => report.add(f.line, "missing", format!("fn {} has no comment line above it", f.name)),
                 1 => {}
@@ -299,8 +292,9 @@ fn check_headers(lines: &[Line], claimed: &HashSet<usize>, preamble: usize, repo
     }
 }
 
-// Reports runs of two or more comment lines inside function bodies and counts the single lines as notes.
-fn check_bodies(lines: &[Line], bodies: &[(usize, usize)], report: &mut Report) {
+// Allows one short note or up to three lines explaining a contract the code relies on.
+fn check_bodies(lines: &[Line], bodies: &[(usize, usize)], text: &str, report: &mut Report) {
+    let notes: Vec<_> = text.lines().collect();
     let mut inside = vec![false; lines.len()];
     for &(open, close) in bodies {
         if close > open + 1 {
@@ -314,7 +308,14 @@ fn check_bodies(lines: &[Line], bodies: &[(usize, usize)], report: &mut Report) 
         match run {
             0 => {}
             1 => report.body_notes += 1,
-            n => report.add(l, "inBody", format!("{n} comment lines in a row inside a function body; the most is one")),
+            2..=3
+                if ["// Invariant ", "// Windows ", "// Recovery ", "// SAFETY:"]
+                    .iter()
+                    .any(|prefix| notes[l - 1].trim_start().starts_with(prefix)) =>
+            {
+                report.body_notes += 1
+            }
+            n => report.add(l, "inBody", format!("{n} lines need a short contract note or a separate section")),
         }
         l += run.max(1);
     }
@@ -330,9 +331,15 @@ fn line_kinds(text: &str, tokens: &[Token], comments: &[Comment], attrs: &[bool]
         lines[token.line..=token.end].fill(Line::Code);
     }
     for c in comments {
-        for l in c.line..=c.end {
-            if lines[l] == Line::Blank {
-                lines[l] = if !c.block && is_header(&c.text) { Line::Header } else { Line::Comment };
+        for line in &mut lines[c.line..=c.end] {
+            if *line == Line::Blank {
+                *line = if is_doc(c) {
+                    Line::Doc
+                } else if !c.block && is_header(&c.text) {
+                    Line::Header
+                } else {
+                    Line::Comment
+                };
             }
         }
     }
@@ -750,16 +757,31 @@ mod tests {
     }
 
     #[test]
-    fn doc_block_and_trailing_comments_are_reported() {
+    fn rustdoc_is_allowed_and_ordinary_block_and_trailing_comments_are_reported() {
         let found = file_kinds(&[
             "/// Doc.",
+            "/// Second line.",
             "fn a() {}",
             "//! Inner.",
             "/* block */",
             "/** Doc. */",
+            "fn b() {}",
             "const X: u8 = 1; // why",
         ]);
-        assert_eq!(found, ["doc", "doc", "doc", "doc", "trailing"]);
+        assert_eq!(found, ["block", "trailing"]);
+    }
+
+    #[test]
+    fn short_contract_notes_are_allowed() {
+        let src = file(&[
+            "// Runs.",
+            "fn run() {",
+            "    // Invariant one writer owns the file.",
+            "    // A checkpoint drains it before returning.",
+            "}",
+        ])
+        .join("\n");
+        assert!(check(&src, false).violations.is_empty());
     }
 
     #[test]

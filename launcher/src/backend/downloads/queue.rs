@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use crate::backend::system::fs_util;
-use crate::backend::system::host::{self, App};
+use crate::backend::system::host::{self, App, TypedEvent};
 use crate::views::text::{has, t, tv, Arg};
 
 type JobFuture = Pin<Box<dyn Future<Output = Value> + Send + 'static>>;
@@ -65,13 +65,7 @@ impl Transfer {
     }
 
     // Returns the rate and window to log when a minute passed, the speed fell sharply or pause flipped.
-    fn observe(
-        &mut self,
-        job: &Job,
-        paused: bool,
-        backgrounded: bool,
-        now: Instant,
-    ) -> Option<(f64, Duration)> {
+    fn observe(&mut self, job: &Job, paused: bool, backgrounded: bool, now: Instant) -> Option<(f64, Duration)> {
         self.settle(now);
         let same_stage = job.phase == self.phase && job.kind == self.kind;
         if same_stage && self.phase == Phase::Downloading && job.downloaded > self.last_bytes {
@@ -91,14 +85,8 @@ impl Transfer {
         }
         let elapsed = now.saturating_duration_since(self.since);
         let secs = elapsed.as_secs_f64();
-        let rate = if secs > 0.0 {
-            (job.downloaded - self.bytes_then) / secs / MIB
-        } else {
-            0.0
-        };
-        let dropped = self.last_rate > 0.0
-            && elapsed >= THROUGHPUT_DROP_WINDOW
-            && rate < self.last_rate * 0.1;
+        let rate = if secs > 0.0 { (job.downloaded - self.bytes_then) / secs / MIB } else { 0.0 };
+        let dropped = self.last_rate > 0.0 && elapsed >= THROUGHPUT_DROP_WINDOW && rate < self.last_rate * 0.1;
         if !(flipped || dropped || elapsed >= THROUGHPUT_LOG_INTERVAL) {
             return None;
         }
@@ -115,20 +103,17 @@ struct TransferSummary {
     active: Duration,
 }
 
-static THROUGHPUT_LOG: Mutex<Vec<Transfer>> = Mutex::new(Vec::new());
-static TRANSFER_SUMMARIES: Mutex<Vec<TransferSummary>> = Mutex::new(Vec::new());
-
 // Logs a game's transfer speed now and then, and keeps a summary of the bytes moved when the job ends.
-fn log_throughput(job: &Job, paused: bool, terminal: bool) {
+fn log_throughput(board: &mut Board, job: &Job, paused: bool, terminal: bool) {
     let now = Instant::now();
-    let mut log_state = THROUGHPUT_LOG.lock();
+    let log_state = &mut board.transfers;
     let idx = log_state.iter().position(|t| t.game_id == job.game_id);
     if terminal {
         if let Some(i) = idx {
             let mut transfer = log_state.remove(i);
             transfer.settle(now);
             if transfer.moved > 0.0 {
-                let mut summaries = TRANSFER_SUMMARIES.lock();
+                let summaries = &mut board.summaries;
                 summaries.retain(|s| s.game_id != job.game_id);
                 summaries.push(TransferSummary {
                     game_id: job.game_id.clone(),
@@ -160,14 +145,15 @@ fn log_throughput(job: &Job, paused: bool, terminal: bool) {
 }
 
 // Drops a game's speed tracking and its saved transfer summary before a fresh job starts.
-fn forget_transfer(game_id: &str) {
-    THROUGHPUT_LOG.lock().retain(|t| t.game_id != game_id);
-    TRANSFER_SUMMARIES.lock().retain(|s| s.game_id != game_id);
+fn forget_transfer(app: &App, game_id: &str) {
+    let mut board = app.board().lock();
+    board.transfers.retain(|t| t.game_id != game_id);
+    board.summaries.retain(|s| s.game_id != game_id);
 }
 
 // Takes out a game's transfer summary so the finish line can report it, or None if nothing moved.
-fn take_transfer_summary(game_id: &str) -> Option<TransferSummary> {
-    let mut summaries = TRANSFER_SUMMARIES.lock();
+fn take_transfer_summary(app: &App, game_id: &str) -> Option<TransferSummary> {
+    let summaries = &mut app.board().lock().summaries;
     let i = summaries.iter().position(|s| s.game_id == game_id)?;
     Some(summaries.remove(i))
 }
@@ -192,11 +178,7 @@ fn outcome_of(result: &Value) -> String {
         "deferred".to_string()
     } else if result.get("cancelled") == Some(&Value::Bool(true)) {
         "cancelled".to_string()
-    } else if let Some(error) = result
-        .get("error")
-        .and_then(Value::as_str)
-        .filter(|e| !e.is_empty())
-    {
+    } else if let Some(error) = result.get("error").and_then(Value::as_str).filter(|e| !e.is_empty()) {
         format!("failed ({})", error.trim_end_matches('.'))
     } else if result.is_null() {
         "finished".to_string()
@@ -216,11 +198,7 @@ fn transfer_note(summary: Option<TransferSummary>) -> String {
         Some(s) if s.moved > 0.0 => {
             let secs = s.active.as_secs_f64();
             let avg = if secs > 0.0 { s.moved / secs / MIB } else { 0.0 };
-            format!(
-                ", downloaded {:.2} GB in {} (avg {avg:.1} MB/s)",
-                s.moved / GIB,
-                format_elapsed(s.active)
-            )
+            format!(", downloaded {:.2} GB in {} (avg {avg:.1} MB/s)", s.moved / GIB, format_elapsed(s.active))
         }
         _ => String::new(),
     }
@@ -262,9 +240,8 @@ enum Pick {
 impl QueueState {
     // Returns the download, repair or move for this game that stops it from launching, if any.
     fn launch_blocker(&self, game_id: &str) -> Option<&str> {
-        let blocks = |m: &&JobMeta| {
-            m.game_id == game_id && matches!(m.op_type.as_str(), "download" | "repair" | "move")
-        };
+        let blocks =
+            |m: &&JobMeta| m.game_id == game_id && matches!(m.op_type.as_str(), "download" | "repair" | "move");
         self.current
             .iter()
             .chain(self.pending.iter().map(|j| &j.meta))
@@ -282,10 +259,7 @@ impl QueueState {
     // Tells whether a download for this game is running, parked or waiting in the queue.
     fn has_download_for(&self, game_id: &str) -> bool {
         self.download_in_flight(game_id)
-            || self
-                .pending
-                .iter()
-                .any(|j| j.meta.game_id == game_id && j.meta.op_type == "download")
+            || self.pending.iter().any(|j| j.meta.game_id == game_id && j.meta.op_type == "download")
     }
 
     // Moves the current job to the parked list if it is the given job, remembering whether it was paused.
@@ -310,11 +284,7 @@ impl QueueState {
     // Chooses the next job, preferring the newest parked one unless a prioritized pending job comes first.
     fn pick_next(&self, prefer_pending: bool) -> Pick {
         if let (true, Some(first)) = (prefer_pending, self.pending.first()) {
-            return match self
-                .parked
-                .iter()
-                .position(|m| m.game_id == first.meta.game_id)
-            {
+            return match self.parked.iter().position(|m| m.game_id == first.meta.game_id) {
                 Some(i) => Pick::Resume(i),
                 None => Pick::Fresh(0),
             };
@@ -340,12 +310,7 @@ impl OperationQueue {
     pub fn new(app: App) -> Arc<Self> {
         Arc::new(Self {
             app,
-            state: Mutex::new(QueueState {
-                seq: 0,
-                current: None,
-                pending: Vec::new(),
-                parked: Vec::new(),
-            }),
+            state: Mutex::new(QueueState { seq: 0, current: None, pending: Vec::new(), parked: Vec::new() }),
             on_resume_parked: Mutex::new(None),
         })
     }
@@ -367,9 +332,11 @@ impl OperationQueue {
 
     // Tells whether this game has a job waiting in the queue, of the given type when one is named.
     pub fn has_pending(&self, game_id: &str, op_type: Option<&str>) -> bool {
-        self.state.lock().pending.iter().any(|j| {
-            j.meta.game_id == game_id && op_type.map(|t| j.meta.op_type == t).unwrap_or(true)
-        })
+        self.state
+            .lock()
+            .pending
+            .iter()
+            .any(|j| j.meta.game_id == game_id && op_type.map(|t| j.meta.op_type == t).unwrap_or(true))
     }
 
     // Tells whether this game has a job of the given type running, waiting or parked.
@@ -421,16 +388,9 @@ impl OperationQueue {
     // Returns the running or parked job id and the job kind the status board should show for a game.
     fn live(&self, game_id: &str) -> Live {
         let state = self.state.lock();
-        let running = state
-            .current
-            .iter()
-            .chain(state.parked.iter())
-            .find(|m| m.game_id == game_id);
+        let running = state.current.iter().chain(state.parked.iter()).find(|m| m.game_id == game_id);
         let queued = || state.pending.iter().map(|j| &j.meta).find(|m| m.game_id == game_id);
-        Live {
-            running: running.map(|m| m.id),
-            kind: running.or_else(queued).map(|m| m.kind.clone()),
-        }
+        Live { running: running.map(|m| m.id), kind: running.or_else(queued).map(|m| m.kind.clone()) }
     }
 
     // Queues a job and starts it when the queue is free, joining an existing download for the same game.
@@ -447,9 +407,7 @@ impl OperationQueue {
             let mut state = self.state.lock();
             if op_type == "download" && state.has_download_for(game_id) {
                 drop(state);
-                log::info!(
-                    "A download for {game_id} is already running or queued, so the new request joins it."
-                );
+                log::info!("A download for {game_id} is already running or queued, so the new request joins it.");
                 let _ = tx.send(already_queued(game_id));
                 return rx;
             }
@@ -480,18 +438,16 @@ impl OperationQueue {
     pub fn cancel_pending(&self, game_id: &str, op_type: Option<&str>) -> bool {
         let removed = {
             let mut state = self.state.lock();
-            let idx = state.pending.iter().position(|j| {
-                j.meta.game_id == game_id && op_type.map(|t| j.meta.op_type == t).unwrap_or(true)
-            });
+            let idx = state
+                .pending
+                .iter()
+                .position(|j| j.meta.game_id == game_id && op_type.map(|t| j.meta.op_type == t).unwrap_or(true));
             idx.map(|i| state.pending.remove(i))
         };
         let Some(job) = removed else {
             return false;
         };
-        log::info!(
-            "Removed queued {} for {game_id} (cancelled while waiting).",
-            job.meta.op_type
-        );
+        log::info!("Removed queued {} for {game_id} (cancelled while waiting).", job.meta.op_type);
         let _ = job.tx.send(json!({
             "success": false,
             "cancelled": true,
@@ -583,12 +539,14 @@ impl OperationQueue {
             }
             Next::Fresh(meta, run, tx) => {
                 log::info!("Starting {} for {}.", meta.op_type, meta.game_id);
-                forget_transfer(&meta.game_id);
+                forget_transfer(&self.app, &meta.game_id);
                 self.emit_status();
                 let queue = Arc::clone(self);
                 host::spawn(async move {
                     let started = Instant::now();
+                    crate::backend::mods::upscalers::put_back(&queue.app, &meta.game_id).await;
                     let result = run.await;
+                    crate::backend::mods::upscalers::reapply(&queue.app, &meta.game_id).await;
                     log::info!(
                         "Finished {} for {} (job #{}) in {}: {}{}.",
                         meta.op_type,
@@ -596,7 +554,7 @@ impl OperationQueue {
                         meta.id,
                         format_elapsed(started.elapsed()),
                         outcome_of(&result),
-                        transfer_note(take_transfer_summary(&meta.game_id))
+                        transfer_note(take_transfer_summary(&queue.app, &meta.game_id))
                     );
                     if !queue.has_pending(&meta.game_id, None) {
                         close_silent_job(&queue.app, &meta, &result);
@@ -627,10 +585,10 @@ impl OperationQueue {
         if host::exiting() {
             return;
         }
-        let Some(path) = SAVED_PATH.lock().clone() else {
+        let mut saved = self.app.saved_queue().lock();
+        let Some(path) = saved.path.clone() else {
             return;
         };
-        let mut last = LAST_SAVED.lock();
         let (current, parked, pending) = {
             let state = self.state.lock();
             let pending: Vec<JobMeta> = state.pending.iter().map(|j| j.meta.clone()).collect();
@@ -638,15 +596,14 @@ impl OperationQueue {
         };
         let current_paused = current
             .as_ref()
-            .is_some_and(|m| BOARD.lock().jobs.iter().any(|j| j.game_id == m.game_id && j.paused));
-        let restoring = RESTORING.lock().clone();
-        let jobs = saved_jobs(current.as_ref().map(|m| (m, current_paused)), &parked, &pending, &restoring);
+            .is_some_and(|m| self.app.board().lock().jobs.iter().any(|j| j.game_id == m.game_id && j.paused));
+        let jobs = saved_jobs(current.as_ref().map(|m| (m, current_paused)), &parked, &pending, &saved.restoring);
         let bytes = saved_file(&jobs);
-        if last.as_deref() == Some(bytes.as_slice()) {
+        if saved.last.as_deref() == Some(bytes.as_slice()) {
             return;
         }
         match fs_util::write_atomic(&path, &bytes) {
-            Ok(()) => *last = Some(bytes),
+            Ok(()) => saved.last = Some(bytes),
             Err(e) => log::warn!("[queue] Could not save the download queue: {e}"),
         }
     }
@@ -656,11 +613,7 @@ impl OperationQueue {
         let (pending, parked): (Vec<(String, String)>, Vec<String>) = {
             let state = self.state.lock();
             (
-                state
-                    .pending
-                    .iter()
-                    .map(|j| (j.meta.game_id.clone(), j.meta.kind.clone()))
-                    .collect(),
+                state.pending.iter().map(|j| (j.meta.game_id.clone(), j.meta.kind.clone())).collect(),
                 state.parked.iter().map(|m| m.game_id.clone()).collect(),
             )
         };
@@ -684,8 +637,6 @@ pub fn already_queued(game_id: &str) -> Value {
 // ------------ Status Board ------------
 // What the UI sees. Workers publish updates here and they are merged into one list of jobs sent to the frontend,
 // so a late or stray event cannot bring a finished job back.
-
-const EVENT: &str = "download-queue-state";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -726,10 +677,7 @@ impl Phase {
 
     // Tells whether the phase ends the job, as done, cancelled, deferred or error do.
     pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Phase::Done | Phase::Cancelled | Phase::Deferred | Phase::Error
-        )
+        matches!(self, Phase::Done | Phase::Cancelled | Phase::Deferred | Phase::Error)
     }
 }
 
@@ -851,42 +799,69 @@ struct Job {
     network_parked: bool,
     held_for_game: bool,
     checking: bool,
-    cleaned: [f64; 4],
+    cleaned: [f64; 2],
 }
 
-const CLEANED_KEYS: [&str; 4] = ["freedBytes", "freedFiles", "unknownBytes", "unknownFiles"];
+const CLEANED_KEYS: [&str; 2] = ["freedBytes", "freedFiles"];
+
+// One job as the UI reads it, sent as it is in every queue snapshot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueueJob {
+    pub id: String,
+    pub game_id: String,
+    pub kind: String,
+    pub base_kind: Option<String>,
+    pub phase: String,
+    pub total: f64,
+    pub downloaded: f64,
+    pub percent: f64,
+    pub speed: f64,
+    pub network_speed: f64,
+    pub disk_speed: f64,
+    pub eta_secs: f64,
+    pub paused: bool,
+    pub error: Option<String>,
+    pub error_code: Option<String>,
+    pub message: Option<String>,
+    pub warning: bool,
+    pub parked: bool,
+    pub waiting_network: bool,
+    pub network_parked: bool,
+    pub held_for_game: bool,
+    pub checking: bool,
+    pub freed_bytes: f64,
+    pub freed_files: f64,
+}
 
 impl Job {
-    // Turns the job into the JSON the UI reads, with its clean-up counts.
-    fn to_json(&self) -> Value {
-        let mut job = json!({
-            "id": self.game_id,
-            "gameId": self.game_id,
-            "kind": self.kind,
-            "baseKind": self.base,
-            "phase": self.phase.as_str(),
-            "total": self.total,
-            "downloaded": self.downloaded,
-            "percent": self.percent,
-            "speed": self.speed,
-            "networkSpeed": self.network_speed,
-            "diskSpeed": self.disk_speed,
-            "etaSecs": self.eta_secs,
-            "paused": self.paused,
-            "error": self.error,
-            "errorCode": self.error_code,
-            "message": self.message,
-            "warning": self.warning,
-            "parked": self.parked,
-            "waitingNetwork": self.waiting_network,
-            "networkParked": self.network_parked,
-            "heldForGame": self.held_for_game,
-            "checking": self.checking,
-        });
-        for (key, value) in CLEANED_KEYS.iter().zip(self.cleaned) {
-            job[*key] = json!(value);
+    // Turns the job into the row the UI reads, with its clean-up counts.
+    fn view(&self) -> QueueJob {
+        QueueJob {
+            id: self.game_id.clone(),
+            game_id: self.game_id.clone(),
+            kind: self.kind.clone(),
+            base_kind: Some(self.base.clone()),
+            phase: self.phase.as_str().to_string(),
+            total: self.total,
+            downloaded: self.downloaded,
+            percent: self.percent,
+            speed: self.speed,
+            network_speed: self.network_speed,
+            disk_speed: self.disk_speed,
+            eta_secs: self.eta_secs,
+            paused: self.paused,
+            error: self.error.clone(),
+            error_code: self.error_code.clone(),
+            message: self.message.clone(),
+            warning: self.warning,
+            parked: self.parked,
+            waiting_network: self.waiting_network,
+            network_parked: self.network_parked,
+            held_for_game: self.held_for_game,
+            checking: self.checking,
+            freed_bytes: self.cleaned[0],
+            freed_files: self.cleaned[1],
         }
-        job
     }
 }
 
@@ -896,26 +871,18 @@ struct Live {
     kind: Option<String>,
 }
 
-struct Board {
+#[derive(Default)]
+pub(in crate::backend) struct Board {
     jobs: Vec<Job>,
     emitted: Vec<Job>,
     ended: Vec<(String, u64)>,
+    transfers: Vec<Transfer>,
+    summaries: Vec<TransferSummary>,
 }
-
-static EMITTING: Mutex<()> = Mutex::new(());
-static BOARD: Mutex<Board> = Mutex::new(Board {
-    jobs: Vec::new(),
-    emitted: Vec::new(),
-    ended: Vec::new(),
-});
 
 // Reads a finite number from the payload, keeping the previous value when it is missing.
 fn num(payload: &Value, key: &str, prev: f64) -> f64 {
-    payload
-        .get(key)
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite())
-        .unwrap_or(prev)
+    payload.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(prev)
 }
 
 // Returns the trimmed message of a finished job, or None for any other phase or an empty message.
@@ -923,12 +890,7 @@ fn done_message(payload: &Value, phase: Phase) -> Option<String> {
     if phase != Phase::Done {
         return None;
     }
-    payload
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    payload.get("message").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 // Returns the fixed kind a repair, move or uninstall event always shows, or None for downloads.
@@ -952,32 +914,20 @@ fn resolve(
 ) -> Job {
     let terminal = update.phase.is_terminal();
     let held = prev.filter(|p| {
-        (update.paused || update.resumed)
-            && !terminal
-            && !p.phase.is_terminal()
-            && p.phase != Phase::Queued
+        (update.paused || update.resumed) && !terminal && !p.phase.is_terminal() && p.phase != Phase::Queued
     });
     let phase = held.map_or(update.phase, |p| p.phase);
     let fixed = source_kind(source);
-    let base = [
-        fixed,
-        live_kind,
-        prev.map(|p| p.base.as_str()),
-        update.kind.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|k| !k.is_empty())
-    .unwrap_or("install")
-    .to_string();
+    let base = [fixed, live_kind, prev.map(|p| p.base.as_str()), update.kind.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|k| !k.is_empty())
+        .unwrap_or("install")
+        .to_string();
     let kind = match (fixed, held) {
         (Some(fixed), _) => fixed.to_string(),
         (None, Some(p)) => p.kind.clone(),
-        (None, None) => update
-            .kind
-            .clone()
-            .filter(|k| !k.is_empty())
-            .unwrap_or_else(|| base.clone()),
+        (None, None) => update.kind.clone().filter(|k| !k.is_empty()).unwrap_or_else(|| base.clone()),
     };
     let paused = update.paused && !terminal;
     Job {
@@ -1001,11 +951,7 @@ fn resolve(
         warning: phase == Phase::Done && update.warning,
         phase,
         total: num(payload, "totalBytes", prev.map_or(0.0, |p| p.total)),
-        downloaded: num(
-            payload,
-            "processedBytes",
-            prev.map_or(0.0, |p| p.downloaded),
-        ),
+        downloaded: num(payload, "processedBytes", prev.map_or(0.0, |p| p.downloaded)),
         percent: num(payload, "percentage", prev.map_or(0.0, |p| p.percent)),
         speed: num(payload, "speed", prev.map_or(0.0, |p| p.speed)),
         network_speed: num(payload, "networkSpeed", prev.map_or(0.0, |p| p.network_speed)),
@@ -1022,8 +968,8 @@ fn resolve(
 }
 
 // Builds the jobs snapshot sent to the UI.
-fn snapshot(jobs: &[Job]) -> Value {
-    json!({ "jobs": jobs.iter().map(Job::to_json).collect::<Vec<_>>() })
+fn snapshot(jobs: &[Job]) -> Arc<[QueueJob]> {
+    jobs.iter().map(Job::view).collect()
 }
 
 // Tells whether two jobs look the same on screen, ignoring tiny speed and time changes.
@@ -1086,30 +1032,16 @@ impl Board {
         update: &Update,
         payload: &Value,
         live: &Live,
-    ) -> Option<(Job, Vec<Value>)> {
+    ) -> Option<(Job, Vec<Arc<[QueueJob]>>)> {
         let terminal = update.phase.is_terminal();
         if !self.admits(game_id, source, terminal, live) {
-            log::debug!(
-                "Dropped a late {source} event for {game_id} ({}) after its job ended.",
-                update.phase.as_str()
-            );
+            log::debug!("Dropped a late {source} event for {game_id} ({}) after its job ended.", update.phase.as_str());
             return None;
         }
         let idx = self.jobs.iter().position(|j| j.game_id == game_id);
-        let job = resolve(
-            idx.map(|i| &self.jobs[i]),
-            game_id,
-            source,
-            update,
-            payload,
-            live.kind.as_deref(),
-        );
+        let job = resolve(idx.map(|i| &self.jobs[i]), game_id, source, update, payload, live.kind.as_deref());
         let unchanged = !terminal
-            && self
-                .emitted
-                .iter()
-                .find(|j| j.game_id == game_id)
-                .is_some_and(|last| looks_unchanged(&job, last));
+            && self.emitted.iter().find(|j| j.game_id == game_id).is_some_and(|last| looks_unchanged(&job, last));
         match idx {
             Some(i) => self.jobs[i] = job.clone(),
             None => self.jobs.push(job.clone()),
@@ -1133,15 +1065,8 @@ impl Board {
 
     // Tells whether this job left its game on the board without ever sending a final event.
     fn needs_closing(&self, game_id: &str, job_id: u64) -> bool {
-        let ended_it = self
-            .ended
-            .iter()
-            .any(|(g, id)| g == game_id && *id == job_id);
-        !ended_it
-            && self
-                .jobs
-                .iter()
-                .any(|j| j.game_id == game_id && !j.phase.is_terminal())
+        let ended_it = self.ended.iter().any(|(g, id)| g == game_id && *id == job_id);
+        !ended_it && self.jobs.iter().any(|j| j.game_id == game_id && !j.phase.is_terminal())
     }
 
     // Takes a game's queued row off the board and tells whether there was one.
@@ -1155,54 +1080,50 @@ impl Board {
 }
 
 // Sends a queue snapshot to the UI.
-fn emit(app: &App, snap: Value) {
-    let _ = app.emit(EVENT, snap);
+fn emit(app: &App, snap: Arc<[QueueJob]>) {
+    app.emit_typed(TypedEvent::Queue(snap));
 }
 
 // Returns the queue's live job for a game, or an empty one when the backend is not ready.
 fn live_job(app: &App, game_id: &str) -> Live {
-    app.try_backend()
-        .map(|state| state.engine.queue.live(game_id))
-        .unwrap_or_default()
+    app.try_backend().map(|state| state.engine.queue.live(game_id)).unwrap_or_default()
 }
 
-// Takes the lock that keeps queue events going out in the order they were made.
-pub fn in_order() -> parking_lot::MutexGuard<'static, ()> {
-    EMITTING.lock()
+// Takes the app's lock that keeps queue events going out in the order they were made.
+pub fn in_order(app: &App) -> parking_lot::MutexGuard<'_, ()> {
+    app.queue_order().lock()
 }
 
 // Publishes a job update for the game named in the payload, taking the order lock itself.
 pub fn publish(app: &App, source: &str, update: impl Into<Update>, payload: Value) {
-    publish_in_order(&in_order(), app, source, update, payload);
+    publish_in_order(&in_order(app), app, source, update, payload);
 }
 
 // Publishes a job update under an order lock the caller already holds, ignoring payloads without a game.
 pub fn publish_in_order(
-    _order: &parking_lot::MutexGuard<'static, ()>,
+    _order: &parking_lot::MutexGuard<'_, ()>,
     app: &App,
     source: &str,
     update: impl Into<Update>,
     payload: Value,
 ) {
-    let Some(game_id) = payload
-        .get("gameId")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let Some(game_id) = payload.get("gameId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string)
     else {
         return;
     };
     let update = update.into();
     let live = live_job(app, &game_id);
-    let was_paused = BOARD.lock().jobs.iter().any(|j| j.game_id == game_id && j.paused);
-    let was_ended = BOARD.lock().jobs.iter().any(|j| j.game_id == game_id && j.phase.is_terminal());
-    let Some((job, snaps)) = BOARD
-        .lock()
-        .apply(&game_id, source, &update, &payload, &live)
-    else {
-        return;
+    let (was_paused, was_ended, job, snaps) = {
+        let mut board = app.board().lock();
+        let previous = board.jobs.iter().find(|j| j.game_id == game_id);
+        let paused = previous.is_some_and(|j| j.paused);
+        let ended = previous.is_some_and(|j| j.phase.is_terminal());
+        let Some((job, snaps)) = board.apply(&game_id, source, &update, &payload, &live) else {
+            return;
+        };
+        log_throughput(&mut board, &job, job.paused, job.phase.is_terminal());
+        (paused, ended, job, snaps)
     };
-    log_throughput(&job, job.paused, job.phase.is_terminal());
     for snap in snaps {
         emit(app, snap);
     }
@@ -1265,16 +1186,18 @@ pub(crate) struct Headline {
 }
 
 // Returns the job under way that the tray names: the first on the board that is neither waiting nor ended.
-pub(crate) fn headline() -> Option<Headline> {
-    let board = BOARD.lock();
+pub(crate) fn headline(queue: &OperationQueue) -> Option<Headline> {
+    let app = &queue.app;
+    let board = app.board().lock();
     let job = board.jobs.iter().find(|j| !j.phase.is_terminal() && j.phase != Phase::Queued && !j.parked)?;
     let kind = if job.base.is_empty() { &job.kind } else { &job.base };
     Some(Headline { game_id: job.game_id.clone(), kind: kind.clone(), percent: job.percent, paused: job.paused })
 }
 
 // Counts the jobs on the board that have not ended.
-pub(crate) fn jobs_left() -> usize {
-    BOARD.lock().jobs.iter().filter(|j| !j.phase.is_terminal()).count()
+pub(crate) fn jobs_left(queue: &OperationQueue) -> usize {
+    let app = &queue.app;
+    app.board().lock().jobs.iter().filter(|j| !j.phase.is_terminal()).count()
 }
 
 // Returns the event source a job type reports its progress on.
@@ -1306,7 +1229,7 @@ fn closing_update(meta: &JobMeta, result: &Value) -> (Update, Value) {
 
 // Closes a job on the board that ended without its own final event, logging a warning.
 fn close_silent_job(app: &App, meta: &JobMeta, result: &Value) {
-    if !BOARD.lock().needs_closing(&meta.game_id, meta.id) {
+    if !app.board().lock().needs_closing(&meta.game_id, meta.id) {
         return;
     }
     let (update, payload) = closing_update(meta, result);
@@ -1345,7 +1268,7 @@ fn queued_job(game_id: &str, kind: &str) -> Job {
         network_parked: false,
         held_for_game: false,
         checking: false,
-        cleaned: [0.0; 4],
+        cleaned: [0.0; 2],
     }
 }
 
@@ -1364,9 +1287,9 @@ fn merge_pending(jobs: &mut Vec<Job>, pending: &[(String, String)], parked: &[St
 
 // Brings the queued and parked jobs onto the board and sends the new snapshot.
 pub fn sync_pending(app: &App, pending: &[(String, String)], parked: &[String]) {
-    let _in_order = EMITTING.lock();
+    let _in_order = in_order(app);
     let snap = {
-        let mut board = BOARD.lock();
+        let mut board = app.board().lock();
         merge_pending(&mut board.jobs, pending, parked);
         snapshot(&board.jobs)
     };
@@ -1374,8 +1297,8 @@ pub fn sync_pending(app: &App, pending: &[(String, String)], parked: &[String]) 
 }
 
 // Returns the current list of jobs on the status board.
-pub async fn get_state() -> Result<Value, String> {
-    Ok(crate::backend::ok_with(snapshot(&BOARD.lock().jobs)))
+pub(crate) fn state(app: &App) -> Arc<[QueueJob]> {
+    snapshot(&app.board().lock().jobs)
 }
 
 // ------------ Saved Queue ------------
@@ -1444,9 +1367,12 @@ impl SavedJob {
     }
 }
 
-static SAVED_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
-static LAST_SAVED: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-static RESTORING: Mutex<Vec<SavedJob>> = Mutex::new(Vec::new());
+#[derive(Default)]
+pub(in crate::backend) struct SavedQueue {
+    path: Option<std::path::PathBuf>,
+    last: Option<Vec<u8>>,
+    restoring: Vec<SavedJob>,
+}
 
 // Adds the job to the list unless the list already holds the same type of job for its game.
 fn push_unique(jobs: &mut Vec<SavedJob>, job: SavedJob) {
@@ -1524,23 +1450,25 @@ fn merge_restoring(jobs: &mut Vec<Job>, restoring: &[SavedJob]) {
 }
 
 // Reads the queue saved before the last exit, keeps its jobs for the restore and shows them as queued at once.
-pub fn load_saved(dir: &std::path::Path) {
+pub fn load_saved(app: &App, dir: &std::path::Path) {
     let path = dir.join(SAVED_FILE);
     let jobs = read_saved(&path);
     if !jobs.is_empty() {
         let names: Vec<String> = jobs.iter().map(|j| format!("{} {}", j.kind, j.game_id)).collect();
         log::info!("[queue] {} saved job(s) wait to be restored: {}.", jobs.len(), names.join(", "));
     }
-    *SAVED_PATH.lock() = Some(path);
-    merge_restoring(&mut BOARD.lock().jobs, &jobs);
-    *RESTORING.lock() = jobs;
+    merge_restoring(&mut app.board().lock().jobs, &jobs);
+    let mut saved = app.saved_queue().lock();
+    saved.path = Some(path);
+    saved.restoring = jobs;
 }
 
 // Deletes the saved queue file and forgets the jobs waiting to be restored.
-pub fn wipe_saved() {
-    RESTORING.lock().clear();
-    *LAST_SAVED.lock() = None;
-    if let Some(path) = SAVED_PATH.lock().as_ref() {
+pub fn wipe_saved(app: &App) {
+    let mut saved = app.saved_queue().lock();
+    saved.restoring.clear();
+    saved.last = None;
+    if let Some(path) = saved.path.as_ref() {
         match std::fs::remove_file(path) {
             Ok(()) => log::info!("[queue] Saved download queue cleared"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1562,18 +1490,19 @@ fn has_live_job(app: &App, game_id: &str) -> bool {
 }
 
 // Returns the first job still waiting to be restored, if any.
-pub fn next_restoring() -> Option<SavedJob> {
-    RESTORING.lock().first().cloned()
+pub fn next_restoring(app: &App) -> Option<SavedJob> {
+    app.saved_queue().lock().restoring.first().cloned()
 }
 
 // Returns the game's job of that type still waiting to be restored, with its latest pause, if any.
-pub fn restoring_job(game_id: &str, op_type: &str) -> Option<SavedJob> {
-    RESTORING.lock().iter().find(|j| j.game_id == game_id && j.op_type == op_type).cloned()
+pub fn restoring_job(app: &App, game_id: &str, op_type: &str) -> Option<SavedJob> {
+    app.saved_queue().lock().restoring.iter().find(|j| j.game_id == game_id && j.op_type == op_type).cloned()
 }
 
 // Takes a job off the restore list once it is queued or dropped, telling whether it was still there.
-pub fn finish_restoring(game_id: &str, op_type: &str) -> bool {
-    let mut list = RESTORING.lock();
+pub fn finish_restoring(app: &App, game_id: &str, op_type: &str) -> bool {
+    let mut saved = app.saved_queue().lock();
+    let list = &mut saved.restoring;
     let before = list.len();
     list.retain(|j| !(j.game_id == game_id && j.op_type == op_type));
     before != list.len()
@@ -1581,12 +1510,12 @@ pub fn finish_restoring(game_id: &str, op_type: &str) -> bool {
 
 // Drops a saved job that no longer applies, logging why and clearing its queued row unless a live job holds the game.
 pub fn drop_restored(app: &App, job: &SavedJob, reason: &str) {
-    finish_restoring(&job.game_id, &job.op_type);
+    finish_restoring(app, &job.game_id, &job.op_type);
     log::info!("[queue] The saved {} for {} was not restored: {reason}.", job.kind, job.game_id);
     if !has_live_job(app, &job.game_id) {
-        let _in_order = EMITTING.lock();
+        let _in_order = in_order(app);
         let snap = {
-            let mut board = BOARD.lock();
+            let mut board = app.board().lock();
             board.forget_queued(&job.game_id).then(|| snapshot(&board.jobs))
         };
         if let Some(snap) = snap {
@@ -1599,7 +1528,8 @@ pub fn drop_restored(app: &App, job: &SavedJob, reason: &str) {
 // Takes a game's jobs of these types off the restore list when the user cancels them, telling whether there were any.
 pub fn cancel_restoring(app: &App, game_id: &str, op_types: &[&str], source: &str) -> bool {
     let removed = {
-        let mut list = RESTORING.lock();
+        let mut saved = app.saved_queue().lock();
+        let list = &mut saved.restoring;
         let before = list.len();
         list.retain(|j| !(j.game_id == game_id && op_types.contains(&j.op_type.as_str())));
         before != list.len()
@@ -1621,7 +1551,8 @@ pub fn pause_restoring(app: &App, game_id: &str, op_types: &[&str], paused: bool
         return false;
     }
     let found = {
-        let mut list = RESTORING.lock();
+        let mut saved = app.saved_queue().lock();
+        let list = &mut saved.restoring;
         let mut found = false;
         for job in list.iter_mut().filter(|j| j.game_id == game_id && op_types.contains(&j.op_type.as_str())) {
             job.paused = paused;
@@ -1633,9 +1564,9 @@ pub fn pause_restoring(app: &App, game_id: &str, op_types: &[&str], paused: bool
         return false;
     }
     {
-        let _in_order = EMITTING.lock();
+        let _in_order = in_order(app);
         let snap = {
-            let mut board = BOARD.lock();
+            let mut board = app.board().lock();
             for job in board.jobs.iter_mut().filter(|j| j.game_id == game_id && j.phase == Phase::Queued) {
                 job.paused = paused;
             }
@@ -1657,30 +1588,27 @@ mod tests {
     // Covers how status updates are routed and how the queue picks the next job.
 
     fn live(running: Option<u64>, kind: Option<&str>) -> Live {
-        Live {
-            running,
-            kind: kind.map(str::to_string),
-        }
+        Live { running, kind: kind.map(str::to_string) }
+    }
+
+    #[test]
+    fn concurrent_apps_do_not_share_the_same_games_progress() {
+        let a = App::new();
+        let b = App::new();
+        let payload = json!({"gameId":"hsr"});
+        publish(&a, "download-progress", Phase::Patching, payload.clone());
+        publish(&b, "download-progress", Phase::Downloading, payload.clone());
+        publish(&a, "download-progress", Update::new(Phase::Downloading).paused(true), payload);
+        assert_eq!(a.board().lock().jobs[0].phase, Phase::Patching);
+        assert_eq!(b.board().lock().jobs[0].phase, Phase::Downloading);
     }
 
     fn board() -> Board {
-        Board {
-            jobs: Vec::new(),
-            emitted: Vec::new(),
-            ended: Vec::new(),
-        }
+        Board::default()
     }
 
-    fn send(
-        board: &mut Board,
-        source: &str,
-        update: impl Into<Update>,
-        payload: Value,
-        live: &Live,
-    ) -> Option<Job> {
-        board
-            .apply("wuwa", source, &update.into(), &payload, live)
-            .map(|(job, _)| job)
+    fn send(board: &mut Board, source: &str, update: impl Into<Update>, payload: Value, live: &Live) -> Option<Job> {
+        board.apply("wuwa", source, &update.into(), &payload, live).map(|(job, _)| job)
     }
 
     fn fresh(source: &str, update: impl Into<Update>, live_kind: Option<&str>) -> Job {
@@ -1734,13 +1662,7 @@ mod tests {
     fn a_failure_word_in_the_status_never_ends_the_job() {
         let mut b = board();
         let running = live(Some(3), Some("update"));
-        send(
-            &mut b,
-            "download-progress",
-            Phase::Downloading,
-            json!({ "status": "Downloading Patch 1.2" }),
-            &running,
-        );
+        send(&mut b, "download-progress", Phase::Downloading, json!({ "status": "Downloading Patch 1.2" }), &running);
         let job = send(
             &mut b,
             "download-progress",
@@ -1790,9 +1712,8 @@ mod tests {
             .expect("event accepted");
         assert_eq!(job.phase, Phase::Cancelled);
         assert!(job.error.is_none());
-        assert_eq!(snaps[0]["jobs"][0]["phase"], json!("cancelled"));
-        assert_eq!(snaps[0]["jobs"][0]["kind"], json!("cleanup"));
-        assert_eq!(snaps[1]["jobs"], json!([]));
+        assert_eq!((snaps[0][0].phase.as_str(), snaps[0][0].kind.as_str()), ("cancelled", "cleanup"));
+        assert!(snaps[1].is_empty());
         assert_eq!(outcome_of(&json!({ "success": false, "cancelled": true })), "cancelled");
     }
 
@@ -1815,13 +1736,7 @@ mod tests {
     fn a_paused_job_keeps_its_stage_and_a_resume_goes_on_in_it() {
         let mut b = board();
         let running = live(Some(6), Some("update"));
-        send(
-            &mut b,
-            "download-progress",
-            Phase::Scanning,
-            json!({ "status": "Checking existing files..." }),
-            &running,
-        );
+        send(&mut b, "download-progress", Phase::Scanning, json!({ "status": "Checking existing files..." }), &running);
         let paused = send(
             &mut b,
             "download-progress",
@@ -1840,37 +1755,20 @@ mod tests {
         )
         .expect("event accepted");
         assert_eq!((resumed.phase, resumed.paused), (Phase::Scanning, false));
-        let next = send(
-            &mut b,
-            "download-progress",
-            Phase::Downloading,
-            json!({}),
-            &running,
-        )
-        .expect("event accepted");
+        let next = send(&mut b, "download-progress", Phase::Downloading, json!({}), &running).expect("event accepted");
         assert_eq!(next.phase, Phase::Downloading);
 
         let mut r = board();
         let repair = live(Some(7), Some("repair"));
         send(&mut r, "repair-progress", Phase::Verifying, json!({}), &repair);
-        let resumed = send(
-            &mut r,
-            "repair-progress",
-            Update::new(Phase::Repairing).resumed(),
-            json!({}),
-            &repair,
-        )
-        .expect("event accepted");
+        let resumed = send(&mut r, "repair-progress", Update::new(Phase::Repairing).resumed(), json!({}), &repair)
+            .expect("event accepted");
         assert_eq!(resumed.phase, Phase::Verifying);
     }
 
     #[test]
     fn a_pause_keeps_the_activity_kind_and_a_new_job_takes_the_phase_sent() {
-        let verifying = fresh(
-            "download-progress",
-            Update::new(Phase::Verifying).kind("verify"),
-            Some("install"),
-        );
+        let verifying = fresh("download-progress", Update::new(Phase::Verifying).kind("verify"), Some("install"));
         let paused = resolve(
             Some(&verifying),
             "wuwa",
@@ -1879,10 +1777,7 @@ mod tests {
             &json!({}),
             Some("install"),
         );
-        assert_eq!(
-            (paused.phase, paused.kind.as_str(), paused.base.as_str()),
-            (Phase::Verifying, "verify", "install")
-        );
+        assert_eq!((paused.phase, paused.kind.as_str(), paused.base.as_str()), (Phase::Verifying, "verify", "install"));
         let queued = fresh("download-progress", Phase::Queued, Some("install"));
         let first = resolve(
             Some(&queued),
@@ -1906,37 +1801,16 @@ mod tests {
 
     #[test]
     fn a_lost_connection_flags_the_job_without_changing_its_phase() {
-        let job = fresh(
-            "download-progress",
-            Update::new(Phase::Downloading).waiting_network(true),
-            None,
-        );
+        let job = fresh("download-progress", Update::new(Phase::Downloading).waiting_network(true), None);
         assert!(job.waiting_network);
         assert_eq!(job.phase, Phase::Downloading);
-        let job = fresh(
-            "repair-progress",
-            Update::new(Phase::Repairing).waiting_network(true),
-            None,
-        );
+        let job = fresh("repair-progress", Update::new(Phase::Repairing).waiting_network(true), None);
         assert!(job.waiting_network);
         assert!(
-            !fresh(
-                "download-progress",
-                Update::new(Phase::Downloading)
-                    .waiting_network(true)
-                    .paused(true),
-                None
-            )
-            .waiting_network
+            !fresh("download-progress", Update::new(Phase::Downloading).waiting_network(true).paused(true), None)
+                .waiting_network
         );
-        assert!(
-            !fresh(
-                "download-progress",
-                Update::new(Phase::Error).waiting_network(true),
-                None
-            )
-            .waiting_network
-        );
+        assert!(!fresh("download-progress", Update::new(Phase::Error).waiting_network(true), None).waiting_network);
         assert!(!fresh("download-progress", Phase::Downloading, None).waiting_network);
         let parked = fresh(
             "download-progress",
@@ -1950,10 +1824,7 @@ mod tests {
     #[test]
     fn only_a_finished_job_carries_its_message() {
         let payload = json!({ "message": "  Cleared 2 leftover update folders.  " });
-        assert_eq!(
-            done_message(&payload, Phase::Done).as_deref(),
-            Some("Cleared 2 leftover update folders.")
-        );
+        assert_eq!(done_message(&payload, Phase::Done).as_deref(), Some("Cleared 2 leftover update folders."));
         assert_eq!(done_message(&payload, Phase::Repairing), None);
         assert_eq!(done_message(&payload, Phase::Error), None);
         assert_eq!(done_message(&json!({ "message": " " }), Phase::Done), None);
@@ -1966,34 +1837,16 @@ mod tests {
         assert!(done.warning);
         assert_eq!(done.kind, "move");
         assert!(!fresh("move-progress", Phase::Done, None).warning);
-        assert!(
-            !fresh(
-                "move-progress",
-                Update::new(Phase::Downloading).warning(true),
-                None
-            )
-            .warning
-        );
+        assert!(!fresh("move-progress", Update::new(Phase::Downloading).warning(true), None).warning);
     }
 
     #[test]
     fn a_failed_job_carries_its_error() {
-        let job = resolve(
-            None,
-            "wuwa",
-            "download-progress",
-            &Phase::Error.into(),
-            &json!({ "error": "Disk full." }),
-            None,
-        );
+        let job =
+            resolve(None, "wuwa", "download-progress", &Phase::Error.into(), &json!({ "error": "Disk full." }), None);
         assert_eq!(job.error.as_deref(), Some("Disk full."));
-        assert_eq!(
-            fresh("download-progress", Phase::Error, None).error.as_deref(),
-            Some("Operation failed")
-        );
-        assert!(fresh("download-progress", Phase::Cancelled, None)
-            .error
-            .is_none());
+        assert_eq!(fresh("download-progress", Phase::Error, None).error.as_deref(), Some("Operation failed"));
+        assert!(fresh("download-progress", Phase::Cancelled, None).error.is_none());
     }
 
     #[test]
@@ -2002,9 +1855,9 @@ mod tests {
         let failed = resolve(None, "wuwa", "repair-progress", &Phase::Error.into(), &payload, None);
         assert_eq!(failed.error.as_deref(), Some("Update first."));
         assert_eq!(failed.error_code.as_deref(), Some("repairNeedsUpdate"));
-        let snapshot = failed.to_json();
-        assert_eq!(snapshot["errorCode"], json!("repairNeedsUpdate"));
-        assert_eq!(snapshot["error"], json!("Update first."));
+        let snapshot = failed.view();
+        assert_eq!(snapshot.error_code.as_deref(), Some("repairNeedsUpdate"));
+        assert_eq!(snapshot.error.as_deref(), Some("Update first."));
         let running = resolve(None, "wuwa", "repair-progress", &Phase::Repairing.into(), &payload, None);
         assert!(running.error_code.is_none());
         let plain = resolve(
@@ -2015,16 +1868,13 @@ mod tests {
             &json!({ "error": "Disk full.", "errorCode": null }),
             None,
         );
-        assert_eq!(plain.to_json()["errorCode"], Value::Null);
+        assert_eq!(plain.view().error_code, None);
     }
 
     #[test]
     fn the_base_kind_comes_from_the_queue_and_outlasts_a_verify_stage() {
         let checking = fresh("download-progress", Phase::Scanning, Some("update"));
-        assert_eq!(
-            (checking.kind.as_str(), checking.base.as_str()),
-            ("update", "update")
-        );
+        assert_eq!((checking.kind.as_str(), checking.base.as_str()), ("update", "update"));
         let verifying = resolve(
             Some(&checking),
             "wuwa",
@@ -2033,42 +1883,19 @@ mod tests {
             &json!({}),
             Some("update"),
         );
-        assert_eq!(
-            (verifying.kind.as_str(), verifying.base.as_str()),
-            ("verify", "update")
-        );
-        let snapshot = verifying.to_json();
-        assert_eq!(snapshot["kind"], json!("verify"));
-        assert_eq!(snapshot["baseKind"], json!("update"));
-        let done = resolve(
-            Some(&verifying),
-            "wuwa",
-            "download-progress",
-            &Phase::Done.into(),
-            &json!({}),
-            None,
-        );
+        assert_eq!((verifying.kind.as_str(), verifying.base.as_str()), ("verify", "update"));
+        let snapshot = verifying.view();
+        assert_eq!((snapshot.kind.as_str(), snapshot.base_kind.as_deref()), ("verify", Some("update")));
+        let done = resolve(Some(&verifying), "wuwa", "download-progress", &Phase::Done.into(), &json!({}), None);
         assert_eq!((done.kind.as_str(), done.base.as_str()), ("update", "update"));
 
-        let verify = fresh(
-            "download-progress",
-            Update::new(Phase::Verifying).kind("verify"),
-            Some("verify"),
-        );
+        let verify = fresh("download-progress", Update::new(Phase::Verifying).kind("verify"), Some("verify"));
         assert_eq!((verify.kind.as_str(), verify.base.as_str()), ("verify", "verify"));
-        let queued = fresh(
-            "download-progress",
-            Update::new(Phase::Queued).kind("update"),
-            None,
-        );
+        let queued = fresh("download-progress", Update::new(Phase::Queued).kind("update"), None);
         assert_eq!(queued.base, "update");
         let unknown = fresh("download-progress", Phase::Downloading, None);
         assert_eq!((unknown.kind.as_str(), unknown.base.as_str()), ("install", "install"));
-        let repair = fresh(
-            "repair-progress",
-            Update::new(Phase::Repairing).kind("verify"),
-            Some("update"),
-        );
+        let repair = fresh("repair-progress", Update::new(Phase::Repairing).kind("verify"), Some("update"));
         assert_eq!((repair.kind.as_str(), repair.base.as_str()), ("repair", "repair"));
     }
 
@@ -2081,35 +1908,16 @@ mod tests {
         assert!(b.jobs.is_empty());
 
         assert!(send(&mut b, "download-progress", Phase::Verifying, json!({}), &running).is_none());
-        assert!(send(
-            &mut b,
-            "download-progress",
-            Phase::Verifying,
-            json!({}),
-            &live(None, None)
-        )
-        .is_none());
+        assert!(send(&mut b, "download-progress", Phase::Verifying, json!({}), &live(None, None)).is_none());
         assert!(b.jobs.is_empty(), "no ghost job is left behind");
 
-        assert!(send(
-            &mut b,
-            "uninstall-progress",
-            Phase::Downloading,
-            json!({}),
-            &live(None, None)
-        )
-        .is_some());
+        assert!(send(&mut b, "uninstall-progress", Phase::Downloading, json!({}), &live(None, None)).is_some());
         let outside = live(None, None);
         assert!(send(&mut b, "uninstall-progress", Phase::Done, json!({}), &outside).is_some());
 
-        assert!(send(
-            &mut b,
-            "download-progress",
-            Phase::Downloading,
-            json!({}),
-            &live(Some(8), Some("update"))
-        )
-        .is_some());
+        assert!(
+            send(&mut b, "download-progress", Phase::Downloading, json!({}), &live(Some(8), Some("update"))).is_some()
+        );
         assert!(b.ended.is_empty());
         assert_eq!(b.jobs[0].base, "update");
     }
@@ -2127,19 +1935,11 @@ mod tests {
             restart: None,
         };
         assert!(b.needs_closing("wuwa", 9));
-        let (update, payload) = closing_update(
-            &meta,
-            &json!({ "success": false, "error": "No install manifest found." }),
-        );
+        let (update, payload) =
+            closing_update(&meta, &json!({ "success": false, "error": "No install manifest found." }));
         assert_eq!(update.phase(), Phase::Error);
         let (job, _) = b
-            .apply(
-                "wuwa",
-                source_of(&meta.op_type),
-                &update,
-                &payload,
-                &live(Some(9), Some("cleanup")),
-            )
+            .apply("wuwa", source_of(&meta.op_type), &update, &payload, &live(Some(9), Some("cleanup")))
             .expect("event accepted");
         assert_eq!(job.error.as_deref(), Some("No install manifest found."));
         assert_eq!(job.kind, "cleanup");
@@ -2172,20 +1972,11 @@ mod tests {
     }
 
     fn pending(id: u64, game_id: &str, op_type: &str) -> PendingJob {
-        PendingJob {
-            meta: meta(id, game_id, op_type),
-            run: Box::pin(async { Value::Null }),
-            tx: oneshot::channel().0,
-        }
+        PendingJob { meta: meta(id, game_id, op_type), run: Box::pin(async { Value::Null }), tx: oneshot::channel().0 }
     }
 
     fn state(pending: Vec<PendingJob>, parked: Vec<JobMeta>) -> QueueState {
-        QueueState {
-            seq: 0,
-            current: None,
-            pending,
-            parked,
-        }
+        QueueState { seq: 0, current: None, pending, parked }
     }
 
     #[test]
@@ -2203,20 +1994,15 @@ mod tests {
         );
         assert!(matches!(s.pick_next(true), Pick::Resume(1)));
         assert!(matches!(s.pick_next(false), Pick::Resume(1)));
-        let free = state(
-            vec![pending(3, "zzz", "download"), pending(2, "wuwa", "move")],
-            vec![meta(4, "wuwa", "download")],
-        );
+        let free =
+            state(vec![pending(3, "zzz", "download"), pending(2, "wuwa", "move")], vec![meta(4, "wuwa", "download")]);
         assert!(matches!(free.pick_next(true), Pick::Fresh(0)));
         assert!(matches!(free.pick_next(false), Pick::Resume(0)));
     }
 
     #[test]
     fn the_job_parked_last_resumes_first() {
-        let s = state(
-            Vec::new(),
-            vec![meta(1, "a", "download"), meta(2, "b", "download")],
-        );
+        let s = state(Vec::new(), vec![meta(1, "a", "download"), meta(2, "b", "download")]);
         assert!(matches!(s.pick_next(false), Pick::Resume(1)));
     }
 
@@ -2248,8 +2034,8 @@ mod tests {
             .expect("event accepted");
         assert_eq!(job.phase, Phase::Deferred);
         assert!(job.error.is_none());
-        assert_eq!(snaps[0]["jobs"][0]["phase"], json!("deferred"));
-        assert_eq!(snaps[1]["jobs"], json!([]));
+        assert_eq!(snaps[0][0].phase, "deferred");
+        assert!(snaps[1].is_empty());
     }
 
     #[test]
@@ -2261,10 +2047,8 @@ mod tests {
 
     #[test]
     fn launch_blockers_are_the_games_own_file_changing_ops() {
-        let mut s = state(
-            vec![pending(2, "zzz", "cleanup"), pending(3, "wuwa", "move")],
-            vec![meta(1, "genshin", "download")],
-        );
+        let mut s =
+            state(vec![pending(2, "zzz", "cleanup"), pending(3, "wuwa", "move")], vec![meta(1, "genshin", "download")]);
         s.current = Some(meta(4, "hsr", "repair"));
         assert_eq!(s.launch_blocker("genshin"), Some("download"));
         assert_eq!(s.launch_blocker("wuwa"), Some("move"));
@@ -2308,23 +2092,19 @@ mod tests {
             network_parked: false,
             held_for_game: false,
             checking: false,
-            cleaned: [0.0; 4],
+            cleaned: [0.0; 2],
         }
     }
 
     #[test]
     fn merged_snapshots_flag_parked_jobs_and_clear_the_flag_once_they_leave() {
         let mut jobs = vec![job(Phase::Downloading, 0.0)];
-        merge_pending(
-            &mut jobs,
-            &[("zzz".to_string(), "install".to_string())],
-            &["wuwa".to_string()],
-        );
+        merge_pending(&mut jobs, &[("zzz".to_string(), "install".to_string())], &["wuwa".to_string()]);
         assert_eq!(jobs.len(), 2);
         assert!(jobs[0].parked);
         assert_eq!(jobs[1].phase, Phase::Queued);
         assert!(!jobs[1].parked);
-        assert_eq!(jobs[0].to_json()["parked"], json!(true));
+        assert!(jobs[0].view().parked);
         merge_pending(&mut jobs, &[], &[]);
         assert!(!jobs[0].parked);
         assert_eq!(jobs.len(), 2);
@@ -2334,20 +2114,13 @@ mod tests {
     fn throughput_logs_on_the_heartbeat_and_on_flips_only() {
         let t0 = Instant::now();
         let mut t = Transfer::new(&job(Phase::Downloading, 0.0), false, false, t0);
-        assert!(t
-            .observe(&job(Phase::Downloading, 100.0 * MIB), false, false, t0 + Duration::from_secs(30))
-            .is_none());
-        let (rate, elapsed) = t
-            .observe(&job(Phase::Downloading, 600.0 * MIB), false, false, t0 + Duration::from_secs(60))
-            .unwrap();
+        assert!(t.observe(&job(Phase::Downloading, 100.0 * MIB), false, false, t0 + Duration::from_secs(30)).is_none());
+        let (rate, elapsed) =
+            t.observe(&job(Phase::Downloading, 600.0 * MIB), false, false, t0 + Duration::from_secs(60)).unwrap();
         assert_eq!(elapsed, Duration::from_secs(60));
         assert!((rate - 10.0).abs() < 1e-9);
-        assert!(t
-            .observe(&job(Phase::Downloading, 650.0 * MIB), false, true, t0 + Duration::from_secs(65))
-            .is_some());
-        assert!(t
-            .observe(&job(Phase::Downloading, 700.0 * MIB), true, true, t0 + Duration::from_secs(70))
-            .is_some());
+        assert!(t.observe(&job(Phase::Downloading, 650.0 * MIB), false, true, t0 + Duration::from_secs(65)).is_some());
+        assert!(t.observe(&job(Phase::Downloading, 700.0 * MIB), true, true, t0 + Duration::from_secs(70)).is_some());
     }
 
     #[test]
@@ -2355,9 +2128,7 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Transfer::new(&job(Phase::Downloading, 0.0), false, false, t0);
         t.observe(&job(Phase::Downloading, 300.0 * MIB), false, false, t0 + Duration::from_secs(30));
-        assert!(t
-            .observe(&job(Phase::Verifying, 0.0), false, false, t0 + Duration::from_secs(40))
-            .is_none());
+        assert!(t.observe(&job(Phase::Verifying, 0.0), false, false, t0 + Duration::from_secs(40)).is_none());
         assert_eq!(t.since, t0 + Duration::from_secs(40));
         t.observe(&job(Phase::Verifying, 900.0 * MIB), false, false, t0 + Duration::from_secs(50));
         assert!((t.moved - 300.0 * MIB).abs() < 1e-6);
@@ -2380,15 +2151,9 @@ mod tests {
     fn job_outcomes_read_the_result_fields() {
         assert_eq!(outcome_of(&json!({ "success": true })), "completed");
         assert_eq!(outcome_of(&json!({ "success": false, "cancelled": true })), "cancelled");
-        assert_eq!(
-            outcome_of(&json!({ "success": false, "error": "Disk full." })),
-            "failed (Disk full)"
-        );
+        assert_eq!(outcome_of(&json!({ "success": false, "error": "Disk full." })), "failed (Disk full)");
         assert_eq!(outcome_of(&Value::Null), "finished");
-        assert_eq!(
-            outcome_of(&json!({ "success": false, "deferredBusy": "A game is running." })),
-            "deferred"
-        );
+        assert_eq!(outcome_of(&json!({ "success": false, "deferredBusy": "A game is running." })), "deferred");
         assert_eq!(format_elapsed(Duration::from_secs(1384)), "23m04s");
         assert_eq!(format_elapsed(Duration::from_secs(3725)), "1h02m05s");
     }
@@ -2397,11 +2162,7 @@ mod tests {
     // Which jobs are kept across a restart, in what order, and how the saved file is read back.
 
     fn restartable(id: u64, game_id: &str, op_type: &str, kind: &str, args: Value) -> JobMeta {
-        JobMeta {
-            kind: kind.to_string(),
-            restart: Some(args),
-            ..meta(id, game_id, op_type)
-        }
+        JobMeta { kind: kind.to_string(), restart: Some(args), ..meta(id, game_id, op_type) }
     }
 
     fn saved(game_id: &str, op_type: &str, kind: &str, paused: bool) -> SavedJob {
@@ -2424,12 +2185,7 @@ mod tests {
         let waiting = restartable(4, "r1999", "predownload", "predownload", json!({ "gameId": "r1999" }));
         let paused_waiting =
             restartable(5, "dna", "download", "install", json!({ "gameId": "dna", "startPaused": true }));
-        let jobs = saved_jobs(
-            Some((&current, true)),
-            &[parked_old, parked_new],
-            &[waiting, paused_waiting],
-            &[],
-        );
+        let jobs = saved_jobs(Some((&current, true)), &[parked_old, parked_new], &[waiting, paused_waiting], &[]);
         let order: Vec<(&str, bool)> = jobs.iter().map(|j| (j.game_id.as_str(), j.paused)).collect();
         assert_eq!(order, [("pgr", true), ("bd2", false), ("gf2", true), ("r1999", false), ("dna", true)]);
         assert_eq!(jobs[0].args["installPath"], json!("D:\\PGR"));
@@ -2518,9 +2274,44 @@ mod tests {
         );
         assert_eq!(b.jobs.len(), 2, "a game already on the board keeps its own row");
         assert_eq!((b.jobs[1].phase, b.jobs[1].paused), (Phase::Queued, true));
-        assert_eq!(b.jobs[1].to_json()["kind"], json!("install"));
+        assert_eq!(b.jobs[1].view().kind, "install");
         assert!(!b.forget_queued("wuwa"), "a running row is never dropped");
         assert!(b.forget_queued("pgr"));
         assert_eq!(b.jobs.len(), 1);
+    }
+
+    #[test]
+    fn each_app_keeps_its_own_saved_queue() {
+        let tmp = fs_util::TempDir::new("saved-queue-apps");
+        std::fs::write(tmp.path().join(SAVED_FILE), saved_file(&[saved("pgr", "download", "install", true)])).unwrap();
+        let (a, b) = (App::new(), App::new());
+        load_saved(&a, tmp.path());
+        assert_eq!(next_restoring(&a).map(|j| j.game_id), Some("pgr".to_string()));
+        assert!(next_restoring(&b).is_none(), "another app has nothing to restore");
+        let shown: Vec<(String, bool)> = super::state(&a).iter().map(|j| (j.phase.clone(), j.paused)).collect();
+        assert_eq!(shown, [("queued".to_string(), true)]);
+        assert!(super::state(&b).is_empty());
+        assert!(finish_restoring(&a, "pgr", "download"));
+        assert!(!finish_restoring(&a, "pgr", "download"));
+    }
+
+    #[test]
+    fn a_snapshot_goes_out_typed_and_only_when_the_board_changed() {
+        let app = App::new();
+        let seen = Arc::new(Mutex::new(Vec::<Arc<[QueueJob]>>::new()));
+        let log = Arc::clone(&seen);
+        app.subscribe_typed(move |event| {
+            if let TypedEvent::Queue(jobs) = event {
+                log.lock().push(Arc::clone(jobs));
+            }
+        });
+        let payload = json!({ "gameId": "hsr", "processedBytes": 10, "totalBytes": 40, "percentage": 25 });
+        publish(&app, "download-progress", Phase::Downloading, payload.clone());
+        publish(&app, "download-progress", Phase::Downloading, payload);
+        assert_eq!(seen.lock().len(), 1, "an unchanged job is not sent again");
+        let job = seen.lock()[0][0].clone();
+        assert_eq!((job.id.as_str(), job.game_id.as_str(), job.base_kind.as_deref()), ("hsr", "hsr", Some("install")));
+        assert_eq!((job.phase.as_str(), job.downloaded, job.total, job.percent), ("downloading", 10.0, 40.0, 25.0));
+        assert_eq!(*seen.lock()[0], *super::state(&app));
     }
 }

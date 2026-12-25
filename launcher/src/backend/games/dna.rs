@@ -4,13 +4,13 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::BoxFuture;
-use peebify_transfer::Sealed;
+use futures_util::future::BoxFuture;
 use peebify_transfer::part::with_suffix;
+use peebify_transfer::Sealed;
 use serde_json::{json, Value};
 
 use crate::backend::downloads::engine::{JobCore, JobKind};
@@ -19,8 +19,8 @@ use crate::backend::downloads::install::{package_preview, Preview};
 use crate::backend::downloads::manifest::{
     json_u64, Before, Container, Cx, Entry, Hash, Leftover, Leftovers, Manifest, Policy, Publisher, Unpacked, Unpacker,
 };
-use crate::backend::downloads::validator::{self, Triage};
-use crate::backend::library::game_profiles::{self, profile_str};
+use crate::backend::downloads::validator::{self, Record, Triage};
+use crate::backend::library::game_profiles::{self, DnaFeed, EndpointList, GameProfile, Install};
 use crate::backend::library::launch::local_game_version_at;
 use crate::backend::library::news::{article, as_i64, as_str, envelope, local_month_day, slide, MAX_ITEMS, MAX_SLIDES};
 use crate::backend::system::{fs_util, host, http};
@@ -30,23 +30,25 @@ pub const PATCH_DIR: &str = "PeebifyPatch";
 pub const HPATCHZ: &str = "hpatchz.exe";
 
 // Returns the profile's CDN mirrors without trailing slashes, keeping https ones.
-pub fn cdns(profile: &Value) -> Vec<String> {
-    game_profiles::endpoint_list(profile, "dnaCdns")
+pub fn cdns(profile: &GameProfile) -> Vec<String> {
+    game_profiles::endpoint_list(profile, EndpointList::DnaCdns)
         .into_iter()
         .map(|cdn| cdn.trim_end_matches('/').to_string())
         .filter(|cdn| cdn.starts_with("https://"))
         .collect()
 }
 
-// Returns the profile's package path on the CDN, or an error when the setting is missing.
-fn package_root(profile: &Value) -> Result<&str, String> {
-    match profile_str(profile, "dnaPackagePath").trim_matches('/') {
-        "" => Err(format!(
-            "{} is missing its dnaPackagePath setting.",
-            game_profiles::display_name(profile)
-        )),
-        root => Ok(root),
+// Returns the game's Duet Night Abyss feed settings, or an error when the game is not on that feed.
+fn feed(profile: &GameProfile) -> Result<DnaFeed, String> {
+    match profile.install {
+        Install::Dna(feed) => Ok(feed),
+        _ => Err(format!("{} has no Duet Night Abyss feed settings.", game_profiles::display_name(profile))),
     }
+}
+
+// Returns the profile's package path on the CDN, or an error when the game is not on that feed.
+fn package_root(profile: &GameProfile) -> Result<&'static str, String> {
+    Ok(feed(profile)?.package_path.trim_matches('/'))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,9 +60,8 @@ pub struct Build {
 
 // Reads the latest build from the version manifest, rejecting a version that does not match its number.
 pub fn build_from(body: &Value) -> Result<Build, String> {
-    let latest = json_u64(body.get("latest_version"))
-        .filter(|v| *v > 0)
-        .ok_or("the version manifest has no latest_version")?;
+    let latest =
+        json_u64(body.get("latest_version")).filter(|v| *v > 0).ok_or("the version manifest has no latest_version")?;
     let number = as_str(body.get("latest_version_number")).trim().to_string();
     let well_formed = !number.is_empty()
         && number.split('.').count() <= 2
@@ -69,9 +70,7 @@ pub fn build_from(body: &Value) -> Result<Build, String> {
         return Err(format!("the version manifest has a malformed latest_version_number ({number:?})"));
     }
     if !latest.to_string().starts_with(&number.replace('.', "")) {
-        return Err(format!(
-            "the version manifest's latest_version {latest} does not belong to version {number}"
-        ));
+        return Err(format!("the version manifest's latest_version {latest} does not belong to version {number}"));
     }
     let min_supported = json_u64(body.get("min_supported_version")).unwrap_or(0);
     Ok(Build { latest, number, min_supported })
@@ -107,10 +106,7 @@ pub fn package_from(body: &Value, version: u64, full: bool, folder_urls: &[Strin
     if !plain {
         return Err(format!("the archive record names an unexpected file ({file_name:?})"));
     }
-    let md5 = as_str(info.get("md5")).trim().to_ascii_lowercase();
-    if md5.len() != 32 || !md5.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("the archive record has no usable MD5".to_string());
-    }
+    let md5 = Hash::md5(as_str(info.get("md5")).trim()).ok_or("the archive record has no usable MD5")?.expected();
     let download_bytes = json_u64(info.get("size")).filter(|s| *s > 0).ok_or("the archive record has no size")?;
     let install_bytes = json_u64(body.get("new_size")).unwrap_or(0);
     Ok(Package {
@@ -125,7 +121,7 @@ pub fn package_from(body: &Value, version: u64, full: bool, folder_urls: &[Strin
 }
 
 // Fetches a JSON file from the first mirror that answers, returning the last error when all fail.
-async fn get_json_from_any(profile: &Value, rel: &str) -> Result<Value, String> {
+async fn get_json_from_any(profile: &GameProfile, rel: &str) -> Result<Value, String> {
     let mirrors = cdns(profile);
     if mirrors.is_empty() {
         return Err(format!("{} has no download mirrors configured.", game_profiles::display_name(profile)));
@@ -141,13 +137,13 @@ async fn get_json_from_any(profile: &Value, rel: &str) -> Result<Value, String> 
 }
 
 // Fetches and reads the CDN's version manifest for the latest build.
-pub async fn fetch_build(profile: &Value) -> Result<Build, String> {
+pub async fn fetch_build(profile: &GameProfile) -> Result<Build, String> {
     let root = package_root(profile)?;
     build_from(&get_json_from_any(profile, &format!("{root}/VersionManifest.json")).await?)
 }
 
 // Fetches the archive record of the full archive, or of the diff from a given build.
-async fn fetch_package_at(profile: &Value, build: &Build, from: Option<u64>) -> Result<Package, String> {
+async fn fetch_package_at(profile: &GameProfile, build: &Build, from: Option<u64>) -> Result<Package, String> {
     let root = package_root(profile)?;
     let dir = package_dir(build, from);
     let body = get_json_from_any(profile, &format!("{root}/{dir}/HPatchDiffMd5.json")).await?;
@@ -156,7 +152,12 @@ async fn fetch_package_at(profile: &Value, build: &Build, from: Option<u64>) -> 
 }
 
 // Picks the diff archive from the installed build when one exists, else the full archive.
-pub async fn fetch_package(profile: &Value, build: &Build, installed: Option<u64>, repair: bool) -> Result<Package, String> {
+pub async fn fetch_package(
+    profile: &GameProfile,
+    build: &Build,
+    installed: Option<u64>,
+    repair: bool,
+) -> Result<Package, String> {
     let patchable = installed.filter(|v| !repair && *v >= build.min_supported && *v < build.latest);
     if let Some(from) = patchable {
         match fetch_package_at(profile, build, Some(from)).await {
@@ -185,29 +186,23 @@ pub fn write_installed_version(game_path: &Path, version: u64) -> Result<(), Str
         .map_err(|e| format!("Could not record the installed Duet Night Abyss version: {e}"))
 }
 
-// Normalises a listed path to forward slashes, rejecting empty, dot or parent parts.
-fn listed_path(raw: &str) -> Option<String> {
-    let path = raw.trim().trim_start_matches(['/', '\\']).replace('\\', "/");
-    (!path.is_empty() && !path.split('/').any(|part| part.is_empty() || part == "." || part == "..")).then_some(path)
-}
-
-// Returns a list entry's MD5 when it is 32 hex characters.
-fn listed_md5(entry: &Value) -> Option<&str> {
-    let md5 = as_str(entry.get("md5")).trim();
-    (md5.len() == 32 && md5.chars().all(|c| c.is_ascii_hexdigit())).then_some(md5)
-}
-
 // Yields each safe path and valid MD5 from a Hash.json body, skipping bad entries.
-fn listed(body: &Value) -> impl Iterator<Item = (String, &str)> {
-    body.as_object().into_iter().flatten().filter_map(|(path, entry)| Some((listed_path(path)?, listed_md5(entry)?)))
+fn listed(body: &Value) -> impl Iterator<Item = (String, Hash)> + '_ {
+    body.as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(path, entry)| Some((fs_util::listed_path(path)?, Hash::md5(as_str(entry.get("md5")).trim())?)))
 }
 
 // Turns a Hash.json body into sorted entries, taking each size from the file on disk or zero.
 pub fn files_from(body: &Value, game_path: &Path) -> Vec<Entry> {
     let mut files: Vec<Entry> = listed(body)
-        .map(|(path, md5)| {
-            let size = fs_util::safe_join(game_path, &path).ok().and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file());
-            Entry::new(path, size.map_or(0, |m| m.len()), Hash::parse(md5), "")
+        .map(|(path, hash)| {
+            let size = fs_util::safe_join(game_path, &path)
+                .ok()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .filter(|m| m.is_file());
+            Entry::new(path, size.map_or(0, |m| m.len()), hash, "")
         })
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -220,7 +215,7 @@ fn hash_list_rel(root: &str, number: &str, version: u64) -> String {
 }
 
 // Fetches the latest build's file list off the async runtime, failing when it is empty.
-async fn fetch_files(profile: &Value, build: &Build, game_path: &Path) -> Result<Vec<Entry>, String> {
+async fn fetch_files(profile: &GameProfile, build: &Build, game_path: &Path) -> Result<Vec<Entry>, String> {
     let root = package_root(profile)?;
     let rel = hash_list_rel(root, &build.number, build.latest);
     let body = get_json_from_any(profile, &rel).await?;
@@ -238,7 +233,7 @@ async fn fetch_files(profile: &Value, build: &Build, game_path: &Path) -> Result
 // The size of the full archive.
 
 // Returns the install preview with the full archive's download and installed size.
-pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
+pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
     let package = fetch_package(profile, &fetch_build(profile).await?, None, false).await?;
     Ok(package_preview(package.version.to_string(), package.download_bytes, package.install_bytes, 1))
 }
@@ -295,7 +290,12 @@ impl Publisher for Dna {
                 .map(str::to_string)
                 .collect();
             let url = package.urls.first().ok_or("no download mirror for the archive")?;
-            let part = Entry::new(format!("{PATCH_DIR}/{}", package.file_name), package.download_bytes, Hash::parse(&package.md5), url.as_str());
+            let part = Entry::new(
+                format!("{PATCH_DIR}/{}", package.file_name),
+                package.download_bytes,
+                Hash::parse(&package.md5),
+                url.as_str(),
+            );
             let unpack = Hpatch { hpatchz, md5: package.md5, bytes: package.install_bytes, full: package.full };
             manifest.containers = vec![Container { parts: vec![part], unpack: Some(Arc::new(unpack)), room }];
             manifest.mirrors = folders;
@@ -304,14 +304,18 @@ impl Publisher for Dna {
     }
 
     // Trusts an archive already noted as whole at its expected size, so it is not hashed again.
-    fn triage(&self, dir: &Path, files: &[Entry]) -> Triage {
+    fn triage(&self, _record: &Record, dir: &Path, files: &[Entry]) -> Triage {
         let noted = |part: &Entry| {
             fs_util::safe_join(dir, &part.path).is_ok_and(|path| {
                 std::fs::metadata(&path).is_ok_and(|meta| meta.len() == part.size)
-                    && std::fs::read_to_string(with_suffix(&path, VERIFIED_SUFFIX)).is_ok_and(|note| note.trim() == part.hash.expected())
+                    && std::fs::read_to_string(with_suffix(&path, VERIFIED_SUFFIX))
+                        .is_ok_and(|note| note.trim() == part.hash.expected())
             })
         };
-        Triage { trusted: files.iter().filter(|f| noted(f)).map(|f| fs_util::manifest_key(&f.path)).collect(), ..Triage::default() }
+        Triage {
+            trusted: files.iter().filter(|f| noted(f)).map(|f| fs_util::manifest_key(&f.path)).collect(),
+            ..Triage::default()
+        }
     }
 
     // Records the installed build and game config, then removes the patch folder.
@@ -323,25 +327,35 @@ impl Publisher for Dna {
         sealed: &'a Sealed,
     ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            write_installed_version(dir, manifest.version.parse().map_err(|_| format!("{:?} is not a build number.", manifest.version))?)?;
+            write_installed_version(
+                dir,
+                manifest.version.parse().map_err(|_| format!("{:?} is not a build number.", manifest.version))?,
+            )?;
             validator::update_game_config_file(sealed, dir, &manifest.version)?;
             let patch_dir = dir.join(PATCH_DIR);
             match std::fs::remove_dir_all(&patch_dir) {
                 Ok(()) => log::info!("Removed {} now that the build is installed.", patch_dir.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => log::warn!("Could not remove {} after installing ({e}); it is safe to delete by hand.", patch_dir.display()),
+                Err(e) => log::warn!(
+                    "Could not remove {} after installing ({e}); it is safe to delete by hand.",
+                    patch_dir.display()
+                ),
             }
             Ok(true)
         })
     }
 
     // Returns the latest build number from the version manifest.
-    fn latest<'a>(&'a self, profile: &'a Value, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+    fn latest<'a>(&'a self, profile: &'a GameProfile, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move { Ok(json!({ "version": fetch_build(profile).await?.latest.to_string() })) })
     }
 
-    // Sizes the Arknights download and install for the preview.
-    fn preview<'a>(&'a self, profile: &'a Value, _quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+    // Sizes the game's download and install for the preview.
+    fn preview<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        _quality: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Preview, String>> {
         Box::pin(preview(profile))
     }
 
@@ -418,9 +432,11 @@ impl Unpacker for Hpatch {
             let baseline = match full {
                 true => {
                     let (dir, patch_dir) = (dir.to_path_buf(), patch_dir.clone());
-                    host::spawn_blocking(move || fs_util::directory_size(&dir).saturating_sub(fs_util::directory_size(&patch_dir)))
-                        .await
-                        .unwrap_or(0)
+                    host::spawn_blocking(move || {
+                        fs_util::directory_size(&dir).saturating_sub(fs_util::directory_size(&patch_dir))
+                    })
+                    .await
+                    .unwrap_or(0)
                 }
                 false => 0,
             };
@@ -457,7 +473,10 @@ impl Unpacker for Hpatch {
             }
             patched?;
             report(100.0);
-            Ok(Unpacked { written: Extracted::Tree { root: dir.to_path_buf(), skip: vec![patch_dir] }, files: Vec::new() })
+            Ok(Unpacked {
+                written: Extracted::Tree { root: dir.to_path_buf(), skip: vec![patch_dir] },
+                files: Vec::new(),
+            })
         })
     }
 }
@@ -497,10 +516,7 @@ fn bytes_written(install_path: &Path, patch_dir: &Path, full: bool) -> u64 {
     if full {
         fs_util::directory_size(install_path).saturating_sub(fs_util::directory_size(patch_dir))
     } else {
-        patch_temp_dirs(install_path)
-            .iter()
-            .map(|dir| fs_util::directory_size(dir))
-            .sum()
+        patch_temp_dirs(install_path).iter().map(|dir| fs_util::directory_size(dir)).sum()
     }
 }
 
@@ -520,8 +536,11 @@ pub fn build_number(version: u64) -> Option<String> {
 fn protected(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     let name = parts.last().copied().unwrap_or_default();
-    let kept_folder = |part: &&str| ["Saved", "Logs", "Log", PATCH_DIR].iter().any(|kept| part.eq_ignore_ascii_case(kept));
-    name.eq_ignore_ascii_case(VERSION_FILE) || name.to_ascii_lowercase().ends_with(".log") || parts.iter().any(kept_folder)
+    let kept_folder =
+        |part: &&str| ["Saved", "Logs", "Log", PATCH_DIR].iter().any(|kept| part.eq_ignore_ascii_case(kept));
+    name.eq_ignore_ascii_case(VERSION_FILE)
+        || name.to_ascii_lowercase().ends_with(".log")
+        || parts.iter().any(kept_folder)
 }
 
 // Names the files the old list has and the new one lacks, failing when it would drop over half.
@@ -547,27 +566,19 @@ pub fn dropped(previous: &Value, current: &Value) -> Result<Vec<String>, String>
 }
 
 // Fetches both builds' file lists at once and names the files the newer one drops.
-async fn dropped_since(profile: &Value, previous: u64, current: u64) -> Result<Vec<String>, String> {
+async fn dropped_since(profile: &GameProfile, previous: u64, current: u64) -> Result<Vec<String>, String> {
     let root = package_root(profile)?;
     let (Some(old_number), Some(new_number)) = (build_number(previous), build_number(current)) else {
         return Err("a build number does not name its version".to_string());
     };
     let (old_rel, new_rel) = (hash_list_rel(root, &old_number, previous), hash_list_rel(root, &new_number, current));
-    let (old, new) = futures::join!(get_json_from_any(profile, &old_rel), get_json_from_any(profile, &new_rel));
+    let (old, new) = futures_util::join!(get_json_from_any(profile, &old_rel), get_json_from_any(profile, &new_rel));
     dropped(&old?, &new?)
 }
 
 // ------------ News ------------
 // The official launcher reads two small feeds from the CDN: notices (title + link) and head images (the banner carousel). Each entry carries
 // every language and an end time. The site's news list fills the rest of the panel.
-
-// Returns the current Unix time in seconds, or zero when the clock is before 1970.
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
 
 // Tells whether a feed entry has no end time or ends in the future.
 fn live(entry: &Value, now: i64) -> bool {
@@ -579,10 +590,7 @@ fn live(entry: &Value, now: i64) -> bool {
 
 // Returns the entry content for the given language, or None when it has none.
 fn in_language<'a>(content: Option<&'a Value>, language: &str) -> Option<&'a Value> {
-    content?
-        .as_array()?
-        .iter()
-        .find(|c| as_str(c.get("language")).eq_ignore_ascii_case(language))
+    content?.as_array()?.iter().find(|c| as_str(c.get("language")).eq_ignore_ascii_case(language))
 }
 
 // Returns an https image URL, upgrading plain http only for the studio's own CDN hosts.
@@ -621,7 +629,7 @@ pub fn notices_from(feed: &Value, language: &str, now: i64) -> Vec<Value> {
             Some((at, article(title, link, local_month_day(at))))
         })
         .collect();
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
     rows.into_iter().map(|(_, row)| row).take(MAX_ITEMS).collect()
 }
 
@@ -634,7 +642,7 @@ pub fn slides_from(feed: &Value, language: &str, now: i64) -> Vec<Value> {
         .filter(|(_, entry)| live(entry, now))
         .map(|(_, entry)| (as_i64(entry.get("_incrementId")), entry))
         .collect();
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut seen: Vec<String> = Vec::new();
     let mut slides = Vec::new();
     for (_, entry) in entries {
@@ -676,14 +684,14 @@ pub fn site_news_from(body: &Value, site: &str) -> Vec<Value> {
             Some((at, article(title, format!("{site}/en/#/news/content?id={id}"), local_month_day(at))))
         })
         .collect();
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
     rows.into_iter().map(|(_, row)| row).take(MAX_ITEMS).collect()
 }
 
-// Posts the news list request to the game's site, failing when its settings are missing.
-async fn fetch_site_news(profile: &Value) -> Result<Value, String> {
-    let site = profile_str(profile, "dnaSiteUrl").trim_end_matches('/');
-    let category = profile_str(profile, "dnaNewsCategory");
+// Posts the news list request to the game's site, failing when its settings are not usable.
+async fn fetch_site_news(dna: DnaFeed) -> Result<Value, String> {
+    let site = dna.site_url.trim_end_matches('/');
+    let category = dna.news_category;
     if !site.starts_with("https://") || category.is_empty() || !category.chars().all(|c| c.is_ascii_digit()) {
         return Err("profile is missing the news site settings".to_string());
     }
@@ -704,21 +712,19 @@ async fn fetch_site_news(profile: &Value) -> Result<Value, String> {
 }
 
 // Gathers notices, banners and site news at once, failing only when all three come back empty.
-pub async fn get_news(profile: &Value) -> Result<Value, String> {
-    let language = match profile_str(profile, "dnaNewsLanguage") {
-        "" => "EN",
-        language => language,
-    };
-    let (notice_feed, image_feed, site) = futures::join!(
+pub async fn get_news(profile: &GameProfile) -> Result<Value, String> {
+    let dna = feed(profile)?;
+    let language = dna.news_language;
+    let (notice_feed, image_feed, site) = futures_util::join!(
         get_json_from_any(profile, "OperationLauncherNotice/OperationLauncherNoticeProductionGlobalonline.json"),
         get_json_from_any(profile, "OperationLauncherHeadImage/OperationLauncherHeadImageProductionGlobalonline.json"),
-        fetch_site_news(profile),
+        fetch_site_news(dna),
     );
-    let now = now_secs();
+    let now = jiff::Timestamp::now().as_second();
     let notices = notice_feed.as_ref().map(|f| notices_from(f, language, now)).unwrap_or_default();
     let slides = image_feed.as_ref().map(|f| slides_from(f, language, now)).unwrap_or_default();
     let news = match &site {
-        Ok(body) => site_news_from(body, profile_str(profile, "dnaSiteUrl")),
+        Ok(body) => site_news_from(body, dna.site_url),
         Err(e) => {
             log::warn!("news: Duet Night Abyss site list failed ({e})");
             Vec::new()
@@ -750,7 +756,8 @@ mod tests {
 
     #[test]
     fn the_manifest_is_read_and_its_version_must_match_its_folder() {
-        let body = json!({ "latest_version": "16001", "latest_version_number": "1.6", "min_supported_version": "15001" });
+        let body =
+            json!({ "latest_version": "16001", "latest_version_number": "1.6", "min_supported_version": "15001" });
         assert_eq!(build_from(&body).unwrap(), build());
         let mismatched = json!({ "latest_version": "17001", "latest_version_number": "1.6" });
         assert!(build_from(&mismatched).is_err());
@@ -771,14 +778,18 @@ mod tests {
             "hdiff_file": { "name": "full_16001.hdiff", "md5": "1E60CDB01710F9F973ED14B50E0246BC", "size": 29723552214u64 },
             "new_size": 32637177238u64
         });
-        let folders = vec!["https://a.example/p/1.6/16001/full_16001".to_string(), "https://b.example/p/1.6/16001/full_16001".to_string()];
+        let folders = vec![
+            "https://a.example/p/1.6/16001/full_16001".to_string(),
+            "https://b.example/p/1.6/16001/full_16001".to_string(),
+        ];
         let package = package_from(&body, 16001, true, &folders).unwrap();
         assert_eq!(package.md5, "1e60cdb01710f9f973ed14b50e0246bc");
         assert_eq!(package.download_bytes, 29723552214);
         assert_eq!(package.install_bytes, 32637177238);
         assert_eq!(package.urls[1], "https://b.example/p/1.6/16001/full_16001/full_16001.hdiff");
 
-        let escaping = json!({ "hdiff_file": { "name": "../evil.hdiff", "md5": "1e60cdb01710f9f973ed14b50e0246bc", "size": 1 } });
+        let escaping =
+            json!({ "hdiff_file": { "name": "../evil.hdiff", "md5": "1e60cdb01710f9f973ed14b50e0246bc", "size": 1 } });
         assert!(package_from(&escaping, 1, true, &folders).is_err());
         let no_md5 = json!({ "hdiff_file": { "name": "full_1.hdiff", "md5": "nope", "size": 1 } });
         assert!(package_from(&no_md5, 1, true, &folders).is_err());
@@ -786,7 +797,9 @@ mod tests {
 
     #[test]
     fn only_https_mirrors_are_used() {
-        let profile = json!({ "dnaCdns": ["https://a.example/", "http://b.example", " https://c.example "] });
+        let mirrors = &["https://a.example/", "http://b.example", " https://c.example "];
+        let feed = DnaFeed { cdns: mirrors, package_path: "", site_url: "", news_category: "", news_language: "" };
+        let profile = GameProfile { install: Install::Dna(feed), ..GameProfile::BLANK };
         assert_eq!(cdns(&profile), vec!["https://a.example".to_string(), "https://c.example".to_string()]);
     }
 
@@ -832,12 +845,15 @@ mod tests {
     }
 
     fn hash_list(paths: &[&str]) -> Value {
-        Value::Object(paths.iter().map(|p| (p.to_string(), json!({ "md5": "3ef374f8f7eb44d211bcc0c063a520d9" }))).collect())
+        Value::Object(
+            paths.iter().map(|p| (p.to_string(), json!({ "md5": "3ef374f8f7eb44d211bcc0c063a520d9" }))).collect(),
+        )
     }
 
     #[test]
     fn files_the_new_build_drops_are_named_except_saves_logs_and_the_version_file() {
-        let shared = ["/EM.exe", "/EM/Content/Paks/pakchunk0-WindowsNoEditor.pak", "/EM/Binaries/Win64/EM-Win64-Shipping.exe"];
+        let shared =
+            ["/EM.exe", "/EM/Content/Paks/pakchunk0-WindowsNoEditor.pak", "/EM/Binaries/Win64/EM-Win64-Shipping.exe"];
         let mut old: Vec<&str> = shared.to_vec();
         old.extend([
             "/EM/Binaries/Win64/amd_fidelityfx_dx12.dll",
@@ -854,7 +870,10 @@ mod tests {
         let gone = dropped(&hash_list(&old), &new).unwrap();
         assert_eq!(
             gone,
-            ["EM/Binaries/Win64/amd_fidelityfx_dx12.dll", "EM/Plugins/HeroUSDKPlugin/Resources/Web/Config/channelInitConfig"]
+            [
+                "EM/Binaries/Win64/amd_fidelityfx_dx12.dll",
+                "EM/Plugins/HeroUSDKPlugin/Resources/Web/Config/channelInitConfig"
+            ]
         );
     }
 
@@ -874,7 +893,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(PATCH_DIR)).unwrap();
         let part = Entry::new("PeebifyPatch/full_1.hdiff", 5, Hash::parse("5d41402abc4b2a76b9719d911017c592"), "");
         let archive = dir.join(PATCH_DIR).join("full_1.hdiff");
-        let trusted = |part: &Entry| Dna.triage(&dir, std::slice::from_ref(part)).trusted.len();
+        let trusted = |part: &Entry| Dna.triage(&Record::default(), &dir, std::slice::from_ref(part)).trusted.len();
         std::fs::write(&archive, b"hello").unwrap();
         assert_eq!(trusted(&part), 0, "nothing vouches for it yet");
         std::fs::write(with_suffix(&archive, VERIFIED_SUFFIX), "5d41402abc4b2a76b9719d911017c592").unwrap();

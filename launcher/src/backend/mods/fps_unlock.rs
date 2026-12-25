@@ -1,20 +1,16 @@
 // ------------ FPS Unlocker ------------
-// Lets supported games run above their built in frame cap. The game is started through the elevated helper's fps job, which Windows asks permission for, and this file tracks its status so the UI can show it.
-// Used for games whose profile has fpsUnlock on; a game with fpsSetting instead has its own frame-rate option raised.
+// Lets games whose profile has fpsUnlock on run above their frame cap: the launcher starts or waits for the game, hooks
+// the stub DLL into its window and tracks the stub for the page. A game with fpsSetting has its own option raised.
 
-use std::path::{Path, PathBuf};
-
-pub use live::{holding, watch};
+pub use live::{attach, holding, launch, watch, Unlock};
 use peebify_helpers::fps::shared::{
     MAX_FPS, MIN_FPS, STATUS_ATTACHED, STATUS_FAILED, STATUS_INJECTING, STATUS_LAUNCHING, STATUS_READY,
 };
 use serde_json::{json, Value};
 
-use crate::backend::library::game_profiles;
+use crate::backend::library::game_profiles::{self, GameProfile};
 use crate::backend::system::host::App;
-use crate::backend::{err_response, ok_with, BackendState};
-
-const HELPER_NAME: &str = peebify_helpers::common::ELEVATED_EXE;
+use crate::backend::BackendState;
 
 const DEFAULT_FPS: i64 = 120;
 const DEFAULT_BACKGROUND_FPS: i64 = 30;
@@ -26,25 +22,18 @@ pub struct Settings {
     pub background_fps: i32,
 }
 
-pub struct Launch {
-    pub helper: PathBuf,
-    pub arguments: Vec<String>,
-}
-
 // Tells whether a game can use the unlocker: its profile allows it and it starts on its own.
-pub fn supported(profile: &Value) -> bool {
-    profile.get("fpsUnlock") == Some(&Value::Bool(true))
-        && game_profiles::launch_parent(profile).is_none()
-        && profile.get("frontEnd").is_none()
+pub fn supported(profile: &GameProfile) -> bool {
+    profile.fps_unlock && game_profiles::launch_parent(profile).is_none() && profile.front_end.is_none()
 }
 
 // Tells whether the page offers the unlock, through the helper or the game's own frame-rate option.
-fn offered(profile: &Value) -> bool {
+fn offered(profile: &GameProfile) -> bool {
     supported(profile) || game_profiles::frame_rate_setting(profile).is_some()
 }
 
 // Tells whether this launch should raise the game's own frame-rate option, which needs the unlock turned on.
-pub fn raises_setting(app: &App, game_id: &str, profile: &Value) -> bool {
+pub fn raises_setting(app: &App, game_id: &str, profile: &GameProfile) -> bool {
     game_profiles::frame_rate_setting(profile).is_some() && settings(&app.backend().config, game_id).enabled
 }
 
@@ -61,18 +50,9 @@ fn number(config: &crate::backend::system::config::LauncherConfig, key: &str, fa
 pub fn settings(config: &crate::backend::system::config::LauncherConfig, game_id: &str) -> Settings {
     let mods_on = config.get("behavior.modsEnabled") == Value::Bool(true);
     let enabled = mods_on && config.get(&format!("games.{game_id}.fpsUnlock")) == Value::Bool(true);
-    let target = number(
-        config,
-        &format!("games.{game_id}.fpsUnlockTarget"),
-        DEFAULT_FPS,
-    );
-    let power_save =
-        config.get(&format!("games.{game_id}.fpsUnlockPowerSave")) == Value::Bool(true);
-    let background = number(
-        config,
-        &format!("games.{game_id}.fpsUnlockBackgroundFps"),
-        DEFAULT_BACKGROUND_FPS,
-    );
+    let target = number(config, &format!("games.{game_id}.fpsUnlockTarget"), DEFAULT_FPS);
+    let power_save = config.get(&format!("games.{game_id}.fpsUnlockPowerSave")) == Value::Bool(true);
+    let background = number(config, &format!("games.{game_id}.fpsUnlockBackgroundFps"), DEFAULT_BACKGROUND_FPS);
     Settings {
         enabled,
         target_fps: clamp_fps(target),
@@ -113,63 +93,160 @@ fn remember_offset(app: &App, game_id: &str, site: u64, fingerprint: u64) {
     );
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FpsUnlockState {
+    #[default]
+    Idle,
+    Launching,
+    Attaching,
+    Locating,
+    Ready,
+    Failed,
+}
+
+impl FpsUnlockState {
+    pub const ALL: [FpsUnlockState; 6] = [
+        FpsUnlockState::Idle,
+        FpsUnlockState::Launching,
+        FpsUnlockState::Attaching,
+        FpsUnlockState::Locating,
+        FpsUnlockState::Ready,
+        FpsUnlockState::Failed,
+    ];
+
+    // Returns the state's name in the unlocker's status events.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FpsUnlockState::Idle => "idle",
+            FpsUnlockState::Launching => "launching",
+            FpsUnlockState::Attaching => "attaching",
+            FpsUnlockState::Locating => "locating",
+            FpsUnlockState::Ready => "ready",
+            FpsUnlockState::Failed => "failed",
+        }
+    }
+
+    // Returns the state the page shows for a helper status code.
+    fn of(status: u32) -> FpsUnlockState {
+        match status {
+            STATUS_LAUNCHING => FpsUnlockState::Launching,
+            STATUS_INJECTING => FpsUnlockState::Attaching,
+            STATUS_ATTACHED => FpsUnlockState::Locating,
+            STATUS_READY => FpsUnlockState::Ready,
+            STATUS_FAILED => FpsUnlockState::Failed,
+            _ => FpsUnlockState::Idle,
+        }
+    }
+}
+
+impl std::str::FromStr for FpsUnlockState {
+    type Err = ();
+
+    // Reads a state from its name in a status event, refusing a name it does not know.
+    fn from_str(value: &str) -> Result<FpsUnlockState, ()> {
+        FpsUnlockState::ALL.into_iter().find(|state| state.as_str() == value).ok_or(())
+    }
+}
+
 // Returns the state name the page shows for a helper status code.
 fn status_label(status: u32) -> &'static str {
-    match status {
-        STATUS_LAUNCHING => "launching",
-        STATUS_INJECTING => "attaching",
-        STATUS_ATTACHED => "locating",
-        STATUS_READY => "ready",
-        STATUS_FAILED => "failed",
-        _ => "idle",
+    FpsUnlockState::of(status).as_str()
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FpsSession {
+    pub state: FpsUnlockState,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FpsUnlock {
+    pub supported: bool,
+    pub fixed_fps: Option<f64>,
+    pub enabled: bool,
+    pub target_fps: f64,
+    pub power_save: bool,
+    pub background_fps: f64,
+    pub session: FpsSession,
+    pub applies_next_launch: bool,
+}
+
+impl Default for FpsUnlock {
+    // Returns the FPS unlock settings a game starts with: off, 120 fps and 30 fps in the background.
+    fn default() -> FpsUnlock {
+        FpsUnlock {
+            supported: false,
+            fixed_fps: None,
+            enabled: false,
+            target_fps: DEFAULT_FPS as f64,
+            power_save: false,
+            background_fps: DEFAULT_BACKGROUND_FPS as f64,
+            session: FpsSession::default(),
+            applies_next_launch: false,
+        }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FpsUnlockPatch {
+    pub enabled: Option<bool>,
+    pub target_fps: Option<f64>,
+    pub power_save: Option<bool>,
+    pub background_fps: Option<f64>,
 }
 
 // Logs and announces that the unlocker could not start, so the game runs at its normal rate.
 pub fn report_failure(app: &App, game_id: &str, error: &str) {
     log::error!("[fps] could not start the unlocker for {game_id}: {error}");
-    let _ = app.emit(
-        "fps-unlock-status",
-        json!({ "gameId": game_id, "state": "failed", "error": error }),
-    );
+    let _ = app.emit("fps-unlock-status", json!({ "gameId": game_id, "state": "failed", "error": error }));
 }
 
 // Tells the page that a game's unlocker is idle again.
 fn emit_idle(app: &App, game_id: &str) {
-    let _ = app.emit(
-        "fps-unlock-status",
-        json!({ "gameId": game_id, "state": "idle", "error": null }),
-    );
+    let _ = app.emit("fps-unlock-status", json!({ "gameId": game_id, "state": "idle", "error": null }));
 }
 
 mod live {
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
 
     use parking_lot::Mutex;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
+    use peebify_helpers::common::process::{find_processes_under, game_window_thread, is_running, root_forms};
+    use peebify_helpers::common::process::{Hook, PinnedLibrary};
     use peebify_helpers::fps::section::{publish_settings, SectionView, Signal};
     use peebify_helpers::fps::shared::{
-        SIGNAL_EVENT_NAME, STATUS_FAILED, STATUS_IDLE, STATUS_READY, STOP_ENDED, STOP_NONE,
-        STOP_PAUSED, STUB_NAME,
+        Shared, SIGNAL_EVENT_NAME, STATUS_ATTACHED, STATUS_FAILED, STATUS_IDLE, STATUS_INJECTING, STATUS_LAUNCHING,
+        STATUS_READY, STOP_ENDED, STOP_NONE, STOP_PAUSED, STUB_NAME,
     };
 
+    use super::{cached_hint, remember_offset, settings, status_label, FpsSession, FpsUnlockState};
     use crate::backend::system::host::{self, App};
-    use super::{cached_hint, remember_offset, settings, status_label, Launch, HELPER_NAME};
+    use crate::backend::system::process::{self, ProcessHandle, SpawnError};
 
     const STATUS_POLL: Duration = Duration::from_millis(400);
-    const STATUS_WATCH_LIMIT: Duration = Duration::from_secs(6 * 60);
     const STATUS_WATCH_HARD_LIMIT: Duration = Duration::from_secs(12 * 60);
-    const NEVER_STARTED: &str =
-        "The unlocker never started. The Windows prompt may have been declined.";
     const STALLED: &str = "The unlocker stopped responding before it could attach to the game.";
+
+    const PROCESS_TIMEOUT: Duration = Duration::from_secs(6 * 60);
+    const WINDOW_TIMEOUT: Duration = Duration::from_secs(240);
+    const READY_TIMEOUT: Duration = Duration::from_secs(60);
+    const POLL: Duration = Duration::from_millis(250);
 
     struct Session {
         game_id: String,
-        section: SectionView,
+        section: Arc<SectionView>,
         signal: Option<Signal>,
+    }
+
+    pub struct Unlock {
+        game_id: String,
+        section: Arc<SectionView>,
+        stub: PathBuf,
+        stub_sum: [u8; 32],
     }
 
     // Returns the single unlock session shared by the whole launcher.
@@ -178,88 +255,162 @@ mod live {
         SESSION.get_or_init(|| Mutex::new(None))
     }
 
-    // Sets up shared memory for the helper and returns how to start or attach it, or nothing when off.
-    pub fn prepare(
-        app: &App,
-        game_id: &str,
-        executable: &std::path::Path,
-        game_arguments: &[String],
-        attach_to: Option<(&str, &std::path::Path)>,
-    ) -> Result<Option<Launch>, String> {
+    // Sets up the shared memory the stub reads and returns the unlock, or nothing when the unlocker is off.
+    pub fn prepare(app: &App, game_id: &str) -> Result<Option<Unlock>, String> {
         let config = app.backend().config.clone();
         let settings = settings(&config, game_id);
         if !settings.enabled {
             return Ok(None);
         }
 
-        let helper = crate::backend::system::fs_util::resource(HELPER_NAME)
-            .ok_or("The FPS unlocker's helper is missing from this install.")?;
-        let helper = crate::backend::system::process::resolve_subst(&helper);
-        if !helper.with_file_name(STUB_NAME).is_file() {
-            return Err("The FPS unlocker's stub is missing from this install.".to_string());
-        }
-        let stub_sum = crate::backend::system::process::hook_dll_sha256(&helper.with_file_name(STUB_NAME))?;
+        let stub = crate::backend::system::fs_util::resource(STUB_NAME)
+            .ok_or("The FPS unlocker's stub is missing from this install.")?;
+        let stub = process::resolve_subst(&stub);
+        let stub_sum = peebify_helpers::common::checksum_argument(process::hook_dll_sha256(&stub)?)?;
 
-        let section = SectionView::create().map_err(|code| {
-            format!("Could not set up the unlocker's shared memory (error {code}).")
-        })?;
+        let section = Arc::new(
+            SectionView::create()
+                .map_err(|code| format!("Could not set up the unlocker's shared memory (error {code})."))?,
+        );
+        let signal = Signal::open_or_create(SIGNAL_EVENT_NAME);
         let shared = section.shared();
         shared.initialize();
 
         let (site, fingerprint) = cached_hint(&config, game_id);
         shared.hint_rva.store(site, Ordering::Relaxed);
-        shared
-            .hint_fingerprint
-            .store(fingerprint, Ordering::Relaxed);
+        shared.hint_fingerprint.store(fingerprint, Ordering::Relaxed);
         publish_settings(&section, settings.target_fps, settings.background_fps);
 
-        *session().lock() = Some(Session {
-            game_id: game_id.to_string(),
-            section,
-            signal: Signal::open_or_create(SIGNAL_EVENT_NAME).ok(),
-        });
-
-        let mut arguments = match attach_to {
-            Some((process, root)) => vec![
-                peebify_helpers::common::MODE_FPS.to_string(),
-                "--attach".to_string(),
-                process.to_string(),
-                "--root".to_string(),
-                crate::backend::system::process::resolve_subst(root).to_string_lossy().to_string(),
-            ],
-            None => vec![
-                peebify_helpers::common::MODE_FPS.to_string(),
-                "--game".to_string(),
-                crate::backend::system::process::resolve_subst(executable)
-                    .to_string_lossy()
-                    .to_string(),
-            ],
-        };
-        arguments.extend(["--dll-sha256".to_string(), stub_sum]);
-        if attach_to.is_none() && !game_arguments.is_empty() {
-            arguments.push("--".to_string());
-            arguments.extend(game_arguments.iter().cloned());
-        }
+        *session().lock() =
+            Some(Session { game_id: game_id.to_string(), section: Arc::clone(&section), signal: signal.ok() });
 
         log::info!(
-            "[fps] {game_id} {} the unlocker at {} FPS{}, {}",
-            match attach_to {
-                Some((process, _)) => format!("waiting for {process} to attach"),
-                None => "launching through".to_string(),
-            },
+            "[fps] {game_id} unlocks to {} FPS{}, {}",
             settings.target_fps,
             if settings.background_fps > 0 {
                 format!(" (background {})", settings.background_fps)
             } else {
                 String::new()
             },
-            if site != 0 {
-                "reusing the cached offset"
-            } else {
-                "scanning for the offset"
-            }
+            if site != 0 { "reusing the cached offset" } else { "scanning for the offset" }
         );
-        Ok(Some(Launch { helper, arguments }))
+        Ok(Some(Unlock { game_id: game_id.to_string(), section, stub, stub_sum }))
+    }
+
+    // Starts the game as Peebify's own child and hooks the stub in once its window opens, failing when it can't start.
+    pub fn launch(unlock: Unlock, program: &Path, args: &[String]) -> Result<(), SpawnError> {
+        let shared = unlock.section.shared();
+        shared.clear_error();
+        shared.status.store(STATUS_LAUNCHING, Ordering::Release);
+        let cwd = program.parent().unwrap_or(program);
+        let game = process::start_for_game(program, args, cwd, &[])?;
+        shared.game_pid.store(game.id(), Ordering::Release);
+        log::info!("[fps] {} started the game (pid {}) to unlock it", unlock.game_id, game.id());
+        run(unlock, move |_| Ok(game));
+        Ok(())
+    }
+
+    // Waits, out of the way, for a game another program starts from its install folder, then hooks the stub in.
+    pub fn attach(unlock: Unlock, process_name: &str, root: &Path) {
+        let shared = unlock.section.shared();
+        shared.clear_error();
+        shared.status.store(STATUS_LAUNCHING, Ordering::Release);
+        let (name, roots) = (process_name.to_string(), root_forms(&process::resolve_subst(root)));
+        log::info!("[fps] {} waits for {name} to start so it can attach", unlock.game_id);
+        run(unlock, move |shared| wait_for_process(shared, &name, &roots));
+    }
+
+    // Runs the unlock on its own thread, from finding the game to a ready stub, noting any failure for the page.
+    fn run(unlock: Unlock, find: impl FnOnce(&Shared) -> Result<ProcessHandle, String> + Send + 'static) {
+        let (name, section) = (format!("fps-unlock-{}", unlock.game_id), unlock.section.clone());
+        let spawned = std::thread::Builder::new().name(name).spawn(move || {
+            let shared = unlock.section.shared();
+            let outcome = find(shared).and_then(|game| {
+                shared.game_pid.store(game.id(), Ordering::Release);
+                let thread = wait_for_window(shared, &game)?;
+                inject(shared, thread, &game, &unlock)?;
+                wait_until_ready(shared, &game)
+            });
+            if let Err(error) = outcome {
+                shared.fail(&error);
+            }
+        });
+        if let Err(error) = spawned {
+            section.shared().fail(&format!("The unlocker could not start its thread ({error})."));
+        }
+    }
+
+    // Tells whether the launcher has asked the unlocker to stop.
+    fn called_off(shared: &Shared) -> bool {
+        shared.stop.load(Ordering::Acquire) != STOP_NONE
+    }
+
+    // Waits for the named game process to appear under its install folder, giving up on stop or timeout.
+    fn wait_for_process(shared: &Shared, name: &str, roots: &[String]) -> Result<ProcessHandle, String> {
+        let deadline = Instant::now() + PROCESS_TIMEOUT;
+        loop {
+            if let Some(game) = find_processes_under(name, roots).first().and_then(|&pid| process::open_pid(pid)) {
+                return Ok(game);
+            }
+            if called_off(shared) {
+                return Err("The unlocker was stopped before the game started.".to_string());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("{name} never started, so the unlocker could not attach."));
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    // Waits for the game's window and returns the thread that owns it, failing if the game closes first.
+    fn wait_for_window(shared: &Shared, game: &ProcessHandle) -> Result<u32, String> {
+        let deadline = Instant::now() + WINDOW_TIMEOUT;
+        loop {
+            if let Some(thread) = game_window_thread(game.id()) {
+                return Ok(thread);
+            }
+            if !is_running(game.raw()) || called_off(shared) {
+                return Err("The game closed before the unlocker could attach.".to_string());
+            }
+            if Instant::now() >= deadline {
+                return Err("The game never opened a window, so the unlocker could not attach.".to_string());
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    // Hooks the checked stub DLL into the game's window thread and waits for the stub to report in.
+    fn inject(shared: &Shared, thread: u32, game: &ProcessHandle, unlock: &Unlock) -> Result<(), String> {
+        if thread == 0 {
+            return Err("The game's window closed before the unlocker could attach.".to_string());
+        }
+        let library = PinnedLibrary::open_checked(&unlock.stub, &unlock.stub_sum)?;
+        Hook { library: &library, export: c"WndProc", who: "unlocker" }.attach(
+            thread,
+            game.raw(),
+            || shared.status.store(STATUS_INJECTING, Ordering::Release),
+            || matches!(shared.status.load(Ordering::Acquire), STATUS_ATTACHED | STATUS_READY | STATUS_FAILED),
+            || called_off(shared),
+        )
+    }
+
+    // Waits for the stub to find the frame-rate setting, treating a closed game or a stop as done.
+    fn wait_until_ready(shared: &Shared, game: &ProcessHandle) -> Result<(), String> {
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            match shared.status.load(Ordering::Acquire) {
+                STATUS_READY => return Ok(()),
+                STATUS_FAILED => return Err(shared.error_message()),
+                _ => {}
+            }
+            if !is_running(game.raw()) || called_off(shared) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("The unlocker could not find the game's frame-rate setting.".to_string());
+            }
+            std::thread::sleep(POLL);
+        }
     }
 
     // Sends a game's current unlocker settings to its running helper.
@@ -269,11 +420,7 @@ mod live {
             return;
         };
         let settings = settings(config, game_id);
-        publish_settings(
-            &session.section,
-            settings.target_fps,
-            settings.background_fps,
-        );
+        publish_settings(&session.section, settings.target_fps, settings.background_fps);
         if let Some(signal) = &session.signal {
             signal.raise();
         }
@@ -288,24 +435,16 @@ mod live {
         let shared = session.section.shared();
         let holding = shared.status.load(Ordering::Acquire) == STATUS_READY;
         let next = if holding { STOP_PAUSED } else { STOP_ENDED };
-        if shared
-            .stop
-            .compare_exchange(STOP_NONE, next, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if shared.stop.compare_exchange(STOP_NONE, next, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
         if let Some(signal) = &session.signal {
             signal.raise();
         }
         if holding {
-            log::info!(
-                "[fps] {game_id} unlocker turned off while the game runs; its own cap is back"
-            );
+            log::info!("[fps] {game_id} unlocker turned off while the game runs; its own cap is back");
         } else {
-            log::info!(
-                "[fps] {game_id} unlocker turned off before it attached; it applies from the next launch"
-            );
+            log::info!("[fps] {game_id} unlocker turned off before it attached; it applies from the next launch");
         }
         true
     }
@@ -317,11 +456,7 @@ mod live {
             return false;
         };
         let shared = session.section.shared();
-        if shared
-            .stop
-            .compare_exchange(STOP_PAUSED, STOP_NONE, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if shared.stop.compare_exchange(STOP_PAUSED, STOP_NONE, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
         if let Some(signal) = &session.signal {
@@ -334,9 +469,9 @@ mod live {
     // Tells whether a game has an unlock session that has not been stopped.
     pub fn active(game_id: &str) -> bool {
         let session = session().lock();
-        session.as_ref().is_some_and(|s| {
-            s.game_id == game_id && s.section.shared().stop.load(Ordering::Acquire) == STOP_NONE
-        })
+        session
+            .as_ref()
+            .is_some_and(|s| s.game_id == game_id && s.section.shared().stop.load(Ordering::Acquire) == STOP_NONE)
     }
 
     // Tells whether the unlocker is attached and holding a game's frame rate right now.
@@ -368,20 +503,20 @@ mod live {
     }
 
     // Returns the current session's state and error for the page, idle when none is running.
-    pub fn snapshot() -> Value {
+    pub fn snapshot() -> FpsSession {
         let session = session().lock();
         let Some(session) = session.as_ref() else {
-            return json!({ "state": "idle", "error": null });
+            return FpsSession::default();
         };
         let shared = session.section.shared();
         if shared.stop.load(Ordering::Acquire) != STOP_NONE {
-            return json!({ "state": "idle", "error": null });
+            return FpsSession::default();
         }
         let status = shared.status.load(Ordering::Acquire);
-        json!({
-            "state": status_label(status),
-            "error": (status == STATUS_FAILED).then(|| shared.error_message()),
-        })
+        FpsSession {
+            state: FpsUnlockState::of(status),
+            error: (status == STATUS_FAILED).then(|| shared.error_message()),
+        }
     }
 
     // Watches the helper in the background, announcing each state change until it attaches or fails.
@@ -413,9 +548,7 @@ mod live {
                         STATUS_READY => {
                             remember_offset(&app, &game_id, reading.site, reading.fingerprint);
                             match reading.scan_micros {
-                                0 => log::info!(
-                                    "[fps] {game_id} reused the cached frame-rate offset"
-                                ),
+                                0 => log::info!("[fps] {game_id} reused the cached frame-rate offset"),
                                 micros => log::info!(
                                     "[fps] {game_id} found the frame-rate field in {} ms{}",
                                     micros / 1000,
@@ -450,11 +583,10 @@ mod live {
         });
     }
 
-    // Returns the message to give up with when the helper waited too long, or nothing when it may wait.
+    // Returns the message to give up with when the unlock waited too long, or nothing when it may wait.
     fn expired(status: u32, elapsed: Duration) -> Option<&'static str> {
         match status {
             STATUS_READY | STATUS_FAILED => None,
-            STATUS_IDLE if elapsed >= STATUS_WATCH_LIMIT => Some(NEVER_STARTED),
             _ if elapsed >= STATUS_WATCH_HARD_LIMIT => Some(STALLED),
             _ => None,
         }
@@ -498,22 +630,13 @@ mod live {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use peebify_helpers::fps::shared::{STATUS_ATTACHED, STATUS_LAUNCHING};
 
         #[test]
-        fn idle_helper_is_reported_only_after_the_watch_limit() {
-            assert_eq!(expired(STATUS_IDLE, Duration::from_secs(30)), None);
-            assert_eq!(expired(STATUS_IDLE, STATUS_WATCH_LIMIT), Some(NEVER_STARTED));
-        }
-
-        #[test]
-        fn helper_in_progress_gets_past_its_own_attach_wait() {
-            assert_eq!(expired(STATUS_LAUNCHING, STATUS_WATCH_LIMIT), None);
+        fn an_unlock_in_progress_gets_past_its_own_waits_before_it_counts_as_stalled() {
+            assert_eq!(expired(STATUS_IDLE, Duration::from_secs(6 * 60)), None);
+            assert_eq!(expired(STATUS_LAUNCHING, Duration::from_secs(6 * 60)), None);
             assert_eq!(expired(STATUS_ATTACHED, Duration::from_secs(11 * 60)), None);
-            assert_eq!(
-                expired(STATUS_LAUNCHING, STATUS_WATCH_HARD_LIMIT),
-                Some(STALLED)
-            );
+            assert_eq!(expired(STATUS_LAUNCHING, STATUS_WATCH_HARD_LIMIT), Some(STALLED));
         }
 
         #[test]
@@ -525,18 +648,11 @@ mod live {
 }
 
 // Prepares the unlocker for a launch when the game supports it, giving nothing otherwise.
-pub fn prepare(
-    app: &App,
-    game_id: &str,
-    profile: &Value,
-    executable: &Path,
-    game_arguments: &[String],
-    attach_to: Option<(&str, &Path)>,
-) -> Result<Option<Launch>, String> {
+pub fn prepare(app: &App, game_id: &str, profile: &GameProfile) -> Result<Option<Unlock>, String> {
     if !supported(profile) {
         return Ok(None);
     }
-    live::prepare(app, game_id, executable, game_arguments, attach_to)
+    live::prepare(app, game_id)
 }
 
 // Ends a game's unlock session and tells the page it is idle.
@@ -547,98 +663,71 @@ pub fn end_session(app: &App, game_id: &str) {
 }
 
 // Returns a game's unlocker settings and live session state for the page.
-pub(in crate::backend) async fn get_fps_unlock(app: &App, args: &[Value]) -> Result<Value, String> {
-    if let Some(refusal) = crate::backend::unknown_game_refusal(args.first().and_then(|v| v.as_str())) {
-        return Ok(refusal);
-    }
+pub(crate) async fn get_fps_unlock(app: &App, game_id: Option<String>) -> Result<FpsUnlock, String> {
     let state = app.backend();
-    let game_id = args
-        .first()
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| state.config.active_game_id());
+    let game_id = match game_id.filter(|id| !id.is_empty()) {
+        Some(id) if !game_profiles::is_known_game_id(&id) => {
+            return Err(format!("Unknown game \"{id}\". Select the game again and retry."));
+        }
+        Some(id) => id,
+        None => state.config.active_game_id(),
+    };
     let profile = game_profiles::profile(&game_id);
     let settings = settings(&state.config, &game_id);
-    let power_save = state
-        .config
-        .get(&format!("games.{game_id}.fpsUnlockPowerSave"))
-        == Value::Bool(true);
+    let power_save = state.config.get(&format!("games.{game_id}.fpsUnlockPowerSave")) == Value::Bool(true);
+    let background = number(&state.config, &format!("games.{game_id}.fpsUnlockBackgroundFps"), DEFAULT_BACKGROUND_FPS);
 
-    Ok(ok_with(json!({
-        "gameId": game_id,
-        "supported": offered(profile),
-        "fixedFps": game_profiles::frame_rate_setting(profile),
-        "enabled": settings.enabled,
-        "targetFps": settings.target_fps,
-        "powerSave": power_save,
-        "backgroundFps": number(
-            &state.config,
-            &format!("games.{game_id}.fpsUnlockBackgroundFps"),
-            DEFAULT_BACKGROUND_FPS,
-        ),
-        "session": live::snapshot(),
-        "appliesNextLaunch": applies_next_launch(state, &game_id),
-    })))
+    Ok(FpsUnlock {
+        supported: offered(profile),
+        fixed_fps: game_profiles::frame_rate_setting(profile).map(f64::from),
+        enabled: settings.enabled,
+        target_fps: f64::from(settings.target_fps),
+        power_save,
+        background_fps: background as f64,
+        session: live::snapshot(),
+        applies_next_launch: applies_next_launch(state, &game_id),
+    })
 }
 
-// Saves unlocker settings for a game and applies them to a running session where it can.
-pub(crate) async fn set_fps_unlock(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(game_id) = args.first().and_then(|v| v.as_str()) else {
-        return Ok(err_response("no game id"));
-    };
-    if !game_profiles::is_known_game_id(game_id) {
-        return Ok(err_response("unknown game id"));
+// Saves a game's unlocker settings, applies them live where it can, and tells whether they wait for the next launch.
+pub(crate) async fn set_fps_unlock(app: &App, game_id: String, patch: FpsUnlockPatch) -> Result<bool, String> {
+    if game_id.is_empty() {
+        return Err("no game id".to_string());
     }
-    if !offered(game_profiles::profile(game_id)) {
-        return Ok(err_response(
-            "The FPS unlocker isn't available for this game.",
-        ));
+    if !game_profiles::is_known_game_id(&game_id) {
+        return Err("unknown game id".to_string());
     }
-    let Some(patch) = args.get(1).and_then(Value::as_object) else {
-        return Ok(err_response("no settings given"));
-    };
+    if !offered(game_profiles::profile(&game_id)) {
+        return Err("The FPS unlocker isn't available for this game.".to_string());
+    }
 
     let state = app.backend();
-    for (key, value) in patch {
-        let (setting, stored) = match (key.as_str(), value) {
-            ("enabled", Value::Bool(on)) => ("fpsUnlock", json!(on)),
-            ("powerSave", Value::Bool(on)) => ("fpsUnlockPowerSave", json!(on)),
-            ("targetFps", value) => (
-                "fpsUnlockTarget",
-                json!(clamp_fps(value.as_i64().unwrap_or(DEFAULT_FPS))),
-            ),
-            ("backgroundFps", value) => (
-                "fpsUnlockBackgroundFps",
-                json!(clamp_fps(value.as_i64().unwrap_or(DEFAULT_BACKGROUND_FPS))),
-            ),
-            _ => continue,
-        };
-        state
-            .config
-            .set(&format!("games.{game_id}.{setting}"), stored);
+    let save = |setting: &str, stored: Value| state.config.set(&format!("games.{game_id}.{setting}"), stored);
+    if let Some(on) = patch.enabled {
+        save("fpsUnlock", json!(on));
+    }
+    if let Some(on) = patch.power_save {
+        save("fpsUnlockPowerSave", json!(on));
+    }
+    if let Some(fps) = patch.target_fps {
+        save("fpsUnlockTarget", json!(clamp_fps(fps.round() as i64)));
+    }
+    if let Some(fps) = patch.background_fps {
+        save("fpsUnlockBackgroundFps", json!(clamp_fps(fps.round() as i64)));
     }
 
-    let enabled = patch.get("enabled").and_then(Value::as_bool);
-    if enabled == Some(false) && live::stop(game_id) {
-        emit_idle(app, game_id);
+    if patch.enabled == Some(false) && live::stop(&game_id) {
+        emit_idle(app, &game_id);
     } else {
-        live::refresh(&state.config, game_id);
-        if enabled == Some(true) && live::resume(game_id) {
-            let _ = app.emit(
-                "fps-unlock-status",
-                json!({ "gameId": game_id, "state": "ready", "error": null }),
-            );
+        live::refresh(&state.config, &game_id);
+        if patch.enabled == Some(true) && live::resume(&game_id) {
+            let _ = app.emit("fps-unlock-status", json!({ "gameId": game_id, "state": "ready", "error": null }));
         }
     }
-    Ok(ok_with(json!({
-        "appliesNextLaunch": applies_next_launch(state, game_id),
-    })))
+    Ok(applies_next_launch(state, &game_id))
 }
 
 // Tells whether the unlocker is on but the running game will only get it from its next launch.
 fn applies_next_launch(state: &BackendState, game_id: &str) -> bool {
-    settings(&state.config, game_id).enabled
-        && state.game.is_game_active_id(game_id)
-        && !live::active(game_id)
+    settings(&state.config, game_id).enabled && state.game.is_game_active_id(game_id) && !live::active(game_id)
 }

@@ -1,18 +1,19 @@
 // ------------ Frames ------------
-// The launcher's own windows: the main window with its caption strips and resize borders, the drawer panel, and
-// showing, hiding, minimising, maximising and bringing them forward.
+// The launcher's own windows: the main window with its caption strips and resize borders, the drawer panel, a fixed
+// window of one size, and showing, hiding, minimising, maximising, resizing and bringing them forward.
 
 use std::cell::RefCell;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, GetForegroundWindow, IsZoomed, SetForegroundWindow, ShowWindow, SHOW_WINDOW_CMD, SM_CXPADDEDBORDER,
-    SM_CXSIZEFRAME, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SYSTEM_METRICS_INDEX,
+    ClipCursor, GetForegroundWindow, IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, SHOW_WINDOW_CMD,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNA, SYSTEM_METRICS_INDEX,
 };
 
 use crate::event::Hit;
-use crate::scene::{NodeId, Scene};
+use crate::scene::Scene;
 use crate::surface::{self, WindowEvent};
 use crate::thread::{find_function, Ui};
 use crate::window::{self, Answers, WindowId};
@@ -75,6 +76,39 @@ fn resize_border() -> i32 {
     }
 }
 
+// ------------ Fixed Windows ------------
+// A frameless window of one size that minimises but neither resizes nor maximises, dragged by its caption strips like
+// the main window. Its size changes only when its views ask, keeping its top-left corner.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FixedSpec<'a> {
+    pub title: &'a str,
+    pub rect: Px,
+    pub icon: Option<isize>,
+    pub border: Option<u32>,
+}
+
+// Opens a fixed-size frameless window with its icon, border colour and event handler.
+pub fn open_fixed(ui: &mut Ui, spec: &FixedSpec, on: fn(&mut Ui, WindowId, WindowEvent)) -> Option<WindowId> {
+    surface::open_fixed(ui, spec.title, spec.rect, fixed_answers(), (spec.icon, spec.border), on)
+}
+
+// Returns a fixed window's answers: frameless with no resize border, activating, closing by event.
+fn fixed_answers() -> Answers {
+    Answers { frameless: true, activates: true, close_event: true, ..Answers::default() }
+}
+
+// Queues a new client size in CSS px for the window at its scale, keeping where its top-left corner is.
+pub fn resize(ui: &mut Ui, window: WindowId, width: f32, height: f32) {
+    let Some(hwnd) = window::hwnd(ui, window) else {
+        return;
+    };
+    let scale = window::scale(ui, window);
+    let (w, h) = ((width * scale).round() as i32, (height * scale).round() as i32);
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    ui.effect(move || unsafe { SetWindowPos(HWND(hwnd as _), None, 0, 0, w, h, flags) }, |_, _| {});
+}
+
 // ------------ Showing And Sizing ------------
 // Each a call Windows answers with window messages before it returns, so it is queued as an effect; the pane's shown
 // flag changes at once, so the next flush draws for it. Bringing a window forward is answered at once.
@@ -97,6 +131,11 @@ fn toggled(maximized: bool) -> (SHOW_WINDOW_CMD, bool) {
     } else {
         (SW_MAXIMIZE, true)
     }
+}
+
+// Lets flushes draw the window while it is still hidden, so its first screen is ready before it shows.
+pub fn draw_hidden(ui: &mut Ui, window: WindowId) {
+    surface::set_shown(ui, window, true);
 }
 
 // Shows the window, activating it or leaving the current window active.
@@ -149,9 +188,11 @@ pub fn foreground(ui: &mut Ui, window: WindowId) -> bool {
 // Holes are the boxes over a caption strip that take the pointer, so their clicks are not window drags.
 // A node covering a whole strip hides the holes beneath it, so a viewer drags by its own header.
 
+type WindowRects = (WindowId, (u32, u64), Vec<Rect>);
+
 thread_local! {
     static STRIPS: RefCell<Vec<(WindowId, Vec<Rect>)>> = const { RefCell::new(Vec::new()) };
-    static FOUND: RefCell<Vec<(WindowId, (u32, u64), Vec<Rect>)>> = const { RefCell::new(Vec::new()) };
+    static FOUND: RefCell<Vec<WindowRects>> = const { RefCell::new(Vec::new()) };
 }
 
 // Sets the caption strips that drag the window, for its procedure and for finding holes.
@@ -174,6 +215,9 @@ pub(crate) fn holes(scene: &Scene, window: WindowId) -> Option<Vec<Rect>> {
         kept.iter().find(|(id, _)| *id == window).map(|(_, strips)| strips.clone())
     });
     let strips = strips.ok().flatten().unwrap_or_default();
+    if strips.is_empty() {
+        return forgotten(window).then(Vec::new);
+    }
     let mark = (scene.serial, scene.changes());
     let same = |(id, seen, kept): &(WindowId, (u32, u64), Vec<Rect>)| *id == window && *seen == mark && *kept == strips;
     let known = FOUND.try_with(|found| found.try_borrow().is_ok_and(|found| found.iter().any(same)));
@@ -190,6 +234,23 @@ pub(crate) fn holes(scene: &Scene, window: WindowId) -> Option<Vec<Rect>> {
     Some(holes)
 }
 
+// Drops what is kept of a closed window's caption strips and holes.
+pub(crate) fn forget(window: WindowId) {
+    let _ = STRIPS.try_with(|kept| kept.try_borrow_mut().map(|mut kept| kept.retain(|(id, _)| *id != window)));
+    forgotten(window);
+}
+
+// Drops the holes last found for a window, telling whether there were any kept.
+fn forgotten(window: WindowId) -> bool {
+    let dropped = FOUND.try_with(|found| {
+        let mut found = found.try_borrow_mut().ok()?;
+        let before = found.len();
+        found.retain(|(id, _, _)| *id != window);
+        Some(found.len() != before)
+    });
+    dropped.ok().flatten().unwrap_or(false)
+}
+
 // Finds the boxes over the strips that take the pointer, dropping those a later cover hides.
 fn covering(scene: &Scene, strips: &[Rect]) -> Vec<Rect> {
     let mut found: Vec<Rect> = Vec::new();
@@ -203,7 +264,7 @@ fn covering(scene: &Scene, strips: &[Rect]) -> Vec<Rect> {
             continue;
         }
         if input.hit == Hit::Box {
-            if let Some(rect) = bounds(scene, id).filter(|rect| strips.iter().any(|strip| overlaps(strip, rect))) {
+            if let Some(rect) = scene.bounds(id).filter(|rect| strips.iter().any(|strip| overlaps(strip, rect))) {
                 if strips.iter().any(|strip| holds(&rect, strip)) {
                     found.retain(|hole| !overlaps(hole, &rect));
                 } else {
@@ -216,19 +277,6 @@ fn covering(scene: &Scene, strips: &[Rect]) -> Vec<Rect> {
         waiting.extend(under.chain(tops.iter().filter(|top| children.contains(top))).rev().copied());
     }
     found
-}
-
-// Returns a node's laid box transformed to window space, as its bounding rectangle.
-fn bounds(scene: &Scene, id: NodeId) -> Option<Rect> {
-    let laid = scene.laid(id)?;
-    let world = scene.world(id);
-    let corners = [(0.0, 0.0), (laid.w, 0.0), (0.0, laid.h), (laid.w, laid.h)]
-        .map(|(x, y)| (x * world.M11 + y * world.M21 + world.M31, x * world.M12 + y * world.M22 + world.M32));
-    let left = corners.iter().map(|corner| corner.0).fold(f32::INFINITY, f32::min);
-    let top = corners.iter().map(|corner| corner.1).fold(f32::INFINITY, f32::min);
-    let right = corners.iter().map(|corner| corner.0).fold(f32::NEG_INFINITY, f32::max);
-    let bottom = corners.iter().map(|corner| corner.1).fold(f32::NEG_INFINITY, f32::max);
-    Some(Rect { x: left, y: top, w: right - left, h: bottom - top })
 }
 
 // Tells whether two rectangles overlap by more than an edge.
@@ -248,12 +296,14 @@ fn holds(outer: &Rect, inner: &Rect) -> bool {
 mod tests {
     use std::time::Duration;
 
+    use crate::scene::NodeId;
+
     use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowLongPtrW, GetWindowRect, SendMessageW, GWL_EXSTYLE, GWL_STYLE, HTBOTTOMRIGHT, HTCAPTION,
-        HTCLIENT, HTLEFT, HTTOP, MA_NOACTIVATE, MINMAXINFO, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCHITTEST,
-        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        GetClientRect, GetWindowLongPtrW, GetWindowRect, SendMessageW, GWL_EXSTYLE, GWL_STYLE, HTBOTTOMRIGHT,
+        HTCAPTION, HTCLIENT, HTLEFT, HTTOP, MA_NOACTIVATE, MINMAXINFO, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
+        WM_NCHITTEST, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     use crate::event::Input;
@@ -295,6 +345,24 @@ mod tests {
     fn hit(hwnd: isize, x: i32, y: i32) -> u32 {
         let lparam = ((y as u32 as isize) << 16) | (x as u16 as isize);
         unsafe { SendMessageW(HWND(hwnd as _), WM_NCHITTEST, None, Some(LPARAM(lparam))) }.0 as u32
+    }
+
+    #[test]
+    fn holes_are_kept_only_for_windows_with_strips_and_forgotten_when_they_close() {
+        let (scene, _) = scene();
+        let (bare, framed) = (WindowId(9_001), WindowId(9_002));
+        let kept = |window: WindowId| FOUND.with(|found| found.borrow().iter().any(|(id, _, _)| *id == window));
+        assert_eq!((holes(&scene, bare), kept(bare)), (None, false));
+        STRIPS.with(|strips| strips.borrow_mut().push((framed, vec![STRIP])));
+        assert!(holes(&scene, framed).is_some() && kept(framed));
+        assert_eq!(holes(&scene, framed), None);
+        STRIPS.with(|strips| strips.borrow_mut().retain(|(id, _)| *id != framed));
+        assert_eq!((holes(&scene, framed), kept(framed)), (Some(Vec::new()), false));
+        assert_eq!(holes(&scene, framed), None);
+        STRIPS.with(|strips| strips.borrow_mut().push((framed, vec![STRIP])));
+        holes(&scene, framed);
+        forget(framed);
+        assert!(!kept(framed) && STRIPS.with(|strips| strips.borrow().iter().all(|(id, _)| *id != framed)));
     }
 
     #[test]
@@ -402,6 +470,35 @@ mod tests {
         });
         seat::settled(&running);
         assert_eq!(hit(hwnd, px(100.0), px(16.0)), 0);
+        assert!(running.stop(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_fixed_window_minimises_but_has_no_sizing_frame_or_maximise_and_drags_by_its_strips() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME};
+        let fixed = fixed_answers();
+        assert!(fixed.frameless && fixed.activates && fixed.close_event);
+        assert_eq!((fixed.border, fixed.min), (0, (0, 0)));
+        let running = seat::started();
+        let (window, hwnd) = seat::ask(&running, |ui| {
+            let named = title("fixed");
+            let spec = FixedSpec { title: &named, rect: Px { x: 0, y: 0, w: 600, h: 400 }, icon: None, border: None };
+            let window = open_fixed(ui, &spec, ignore).unwrap();
+            set_caption(ui, window, &[at(0.0, 0.0, 200.0, 40.0)]);
+            (window, window::hwnd(ui, window).unwrap())
+        });
+        seat::settled(&running);
+        let (style, ex) = styles(hwnd);
+        assert_eq!(style & (WS_CAPTION | WS_MINIMIZEBOX).0, (WS_CAPTION | WS_MINIMIZEBOX).0);
+        assert_eq!(style & (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_VISIBLE).0, 0);
+        assert_eq!(ex & WS_EX_APPWINDOW.0, WS_EX_APPWINDOW.0);
+        seat::ask(&running, move |ui| {
+            let scale = window::scale(ui, window);
+            let px = |css: f32| (css * scale).round() as i32;
+            assert_eq!(hit(hwnd, px(100.0), px(20.0)), HTCAPTION);
+            assert_eq!((hit(hwnd, 1, 200), hit(hwnd, 580, 1), hit(hwnd, 599, 399)), (HTCLIENT, HTCLIENT, HTCLIENT));
+            surface::close(ui, window);
+        });
         assert!(running.stop(Duration::from_secs(10)));
     }
 

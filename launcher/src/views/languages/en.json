@@ -14,8 +14,6 @@
     "done": "Done",
     "back": "Back",
     "next": "Next",
-    "no": "No",
-    "yes": "Yes",
     "ok": "OK",
     "retry": "Retry",
     "remove": "Remove",
@@ -47,12 +45,7 @@
     "cancelling": "Cancelling…",
     "updating": "Updating…",
     "checking": "Checking…",
-    "checkForUpdates": "Check for updates",
     "previous": "Previous",
-    "refresh": "Refresh",
-    "rename": "Rename",
-    "duplicate": "Duplicate",
-    "apply": "Apply",
     "download": "Download",
     "openFolder": "Open folder",
     "sort": "Sort",
@@ -116,9 +109,6 @@
       "launcher": {
         "title": "About",
         "subtitle": "Version, credits, and troubleshooting."
-      },
-      "shaders": {
-        "subtitle": "Pre-compiling, the compile queue, recording, and sharing."
       }
     },
     "groups": {
@@ -127,8 +117,6 @@
       "gameBanana": "GameBanana",
       "recording": "Recording",
       "dangerZone": "Danger zone",
-      "modSupport": "Mod support",
-      "fpsUnlock": "Frame rate",
       "languageAndStartup": "Language and startup",
       "windowBehavior": "Window behavior",
       "sidebar": "Sidebar",
@@ -166,7 +154,7 @@
       },
       "closeAction": {
         "title": "When you press close",
-        "description": "The X button in the top-right corner."
+        "description": "The X button in the top-right corner. Close waits for a running game to exit."
       },
       "minimizeAction": {
         "title": "When you press minimize",
@@ -421,9 +409,6 @@
       "installUnfinished": "Install unfinished",
       "notInstalled": "Not installed"
     },
-    "mods": {
-      "enableModSupport": "Enable mod support"
-    },
     "voicePacks": {
       "loading": "Loading packs",
       "loadFailed": "Could not load the pack list. Check your connection and try again.",
@@ -438,21 +423,9 @@
     },
     "fpsUnlock": {
       "noCap": "No cap",
-      "status": {
-        "launching": "Starting the game",
-        "attaching": "Attaching",
-        "locating": "Finding the setting",
-        "ready": "Active"
-      },
-      "title": "Unlock the frame rate",
-      "description": "{game} caps at 60. Unlocking it needs admin permissions on game start.",
-      "settingDescription": "Sets {game}'s own frame rate option to {fps} before each launch.",
       "nextLaunch": "Takes effect the next time you start {game}.",
       "capTitle": "Frame rate cap",
-      "capDescription": "Unlocks the 60 fps ceiling.",
-      "fpsUnit": "fps",
       "tabbedOut": "While tabbed out",
-      "tabbedOutDescription": "Keeps fans quiet.",
       "tabbedOutAria": "Frame rate while tabbed out"
     },
     "overlay": {
@@ -587,6 +560,7 @@
     "location": {
       "title": "Install location",
       "steamCopy": "This is the Steam copy, so move it from Steam under Properties, Installed Files, then use Locate to point Peebify at the new folder.",
+      "steamLeaving": "Peebify moves this Steam copy to its own folder once Steam has no game or download running.",
       "description": "Move the game to another folder, or point Peebify at a copy you installed or moved by hand.",
       "move": "Move…",
       "locate": "Locate…"
@@ -641,7 +615,17 @@
     "steam": {
       "title": "Launch through Steam",
       "found": "This is the Steam copy of {game}. Starting it through Steam keeps the overlay, controller settings and Steam playtime working.",
+      "direct": "This is the Steam edition of {game}. Peebify starts it with Steam's overlay and skips the publisher's launcher.",
       "notFound": "This is the Steam copy of {game}, but Steam itself couldn't be found on this PC, so the game is started directly."
+    },
+    "addToSteam": {
+      "title": "Add to Steam",
+      "description": "Adds {game} to your Steam library as a non-Steam game. Close Steam first.",
+      "add": "Add",
+      "added": "Added to Steam",
+      "addedText": "{game} shows in your Steam library next time Steam starts.",
+      "already": "Already in Steam",
+      "alreadyText": "{game} is already in your Steam library."
     },
     "launchArgs": {
       "title": "Custom launch arguments",
@@ -658,43 +642,6 @@
       "argsDescription": "Sent to the program when you press Start.",
       "argsPlaceholder": "e.g. --direct-launch"
     },
-    "advanced": {
-      "title": "Advanced",
-      "summary": "Environment variables, commands, priority and overlay.",
-      "summaryWindow": "Environment variables, commands, priority, overlay and window size.",
-      "env": {
-        "title": "Environment variables",
-        "description": "KEY=VALUE pairs the game starts with, separated by spaces.",
-        "placeholder": "e.g. DXVK_HUD=1"
-      },
-      "before": {
-        "title": "Before launch",
-        "description": "Runs first, for up to a minute. %install_dir% and %game_exe% stand for the game's folder and program.",
-        "placeholder": "e.g. \"C:\\Tools\\start.bat\""
-      },
-      "after": {
-        "title": "After the game closes",
-        "description": "Runs once the game has exited.",
-        "placeholder": "e.g. \"C:\\Tools\\stop.bat\""
-      },
-      "priority": {
-        "title": "High priority",
-        "description": "Gives the game more CPU time than other apps while it runs."
-      },
-      "overlay": {
-        "title": "In-game overlay",
-        "description": "Shows Peebify's overlay and its shortcuts while this game runs."
-      },
-      "size": {
-        "title": "Window size",
-        "description": "Starts the game in a window of this size.",
-        "placeholder": "e.g. 1920x1080"
-      },
-      "borderless": {
-        "title": "Borderless window",
-        "description": "Starts the game in a window without a frame."
-      }
-    },
     "uninstall": {
       "discardTitle": "Discard download",
       "uninstallTitle": "Uninstall game",
@@ -702,14 +649,31 @@
       "steamCopy": "Hands the uninstall to Steam and removes the game from Peebify. Playtime and settings are kept.",
       "description": "Permanently delete the installed game files. Playtime and settings are kept.",
       "discard": "Discard"
+    },
+    "upscalers": {
+      "title": "Upscalers",
+      "kinds": {
+        "dlss": "DLSS Super Resolution",
+        "dlssG": "DLSS Frame Generation",
+        "dlssD": "DLSS Ray Reconstruction",
+        "fsrDx12": "FSR 3.1 (DirectX 12)",
+        "fsrVulkan": "FSR 3.1 (Vulkan)",
+        "xess": "XeSS",
+        "xessDx11": "XeSS (DirectX 11)",
+        "xell": "XeLL",
+        "xessFg": "XeSS Frame Generation"
+      },
+      "gamesOwnPlain": "Game's own",
+      "own": "Swap in another version from DLSS Swapper's list.",
+      "swapped": "Swapped. It comes back after updates and repairs.",
+      "swapping": "Swapping…",
+      "listFailed": "Couldn't load the version list"
     }
   },
   "mods": {
     "previewUnavailable": "Preview unavailable",
     "imageCounter": "{index} of {total}",
     "toast": {
-      "installedTitle": "Mod installed",
-      "installedText": "{name} is switched on and ready for {game}.",
       "updatedTitle": "Mod updated"
     },
     "page": {
@@ -726,40 +690,20 @@
         "riskTitle": "Mods can get your account banned",
         "turnOn": "Turn on mod support",
         "enabledTitle": "Mod support is on",
-        "enabledText": "Pick a game to get started. The first time a game starts with mods, Windows will ask for permission."
-      },
-      "picker": {
-        "noSupport": "No mod support",
-        "notInstalled": "{variant} · not installed",
-        "installing": "{variant} · installing",
-        "ready": "{variant} · ready",
-        "on": "{variant} · on"
+        "enabledText": "Pick a game to get started."
       },
       "unsupported": {
-        "title": "Mods aren't available for {game}",
         "noLoader": "No one has made a mod loader for this game yet, so there's nothing for Peebify to use."
       },
       "setup": {
-        "title": "Setup",
-        "summaryNotInstalled": "The mod tools aren't installed yet",
-        "summaryInstalling": "Installing the mod tools…",
-        "summaryOn": "{version} installed, mods on for {game}",
-        "summaryOff": "{version} installed, mods off for {game}",
         "useMods": "Use mods in {game}",
-        "useModsNoTools": "Peebify installs the mod tools on its own, so this turns on once they are ready.",
-        "useModsExperimental": "This game is experimental! The mod loader is less reliable here than on the others.",
-        "useModsDescription": "The mod loader starts just before the game, so Windows will ask for permission. Only the mods you switch on get loaded in.",
         "dx11Title": "DirectX is locked to DX11",
         "dx11Description": "The mod tools only work with DX11, so {game} always launches with DX11 while mods are on.",
-        "rescanTitle": "Refresh the mod list",
-        "rescanDescription": "Look for mods added, removed or renamed outside Peebify, such as in the Mods folder.",
         "loaderSettingDescription": "{description} Takes effect the next time the game starts.",
         "msUnit": "ms",
-        "folderTitle": "Mod tools folder",
         "folderDefault": "{path} (Peebify's own folder)",
         "change": "Change…",
         "rollBackTitle": "Previous loader version",
-        "rollBackDescription": "Go back to {version} if the newest loader breaks your mods. Peebify keeps it until a newer one comes out.",
         "rollBack": "Roll back"
       },
       "view": {
@@ -770,10 +714,9 @@
       },
       "toasts": {
         "folderChangedTitle": "Mod tools folder changed",
+        "folderChangedPak": "Peebify now uses {path} for mod files.",
         "folderChangedFound": "Peebify now uses {path}. The {variant} tools are already in it.",
-        "folderChangedMissing": "Peebify now uses {path}. The {variant} tools aren't in it yet, so Peebify will install them there on its own.",
-        "rolledBackTitle": "Mod loader rolled back",
-        "rolledBackText": "{game} uses the previous loader version from its next start."
+        "folderChangedMissing": "Peebify now uses {path}. The {variant} tools aren't in it yet, so Peebify will install them there on its own."
       },
       "confirm": {
         "changeFolderTitle": "Use a different mod tools folder?",
@@ -785,125 +728,25 @@
       }
     },
     "hub": {
-      "importMod": "Import mod…",
-      "updateAll": "Update all ({count})",
       "dropToImport": "Drop the file to import it",
-      "rescan": {
-        "updatedTitle": "Mod list updated",
-        "updatedText": "Found {changes}.",
-        "newMods_one": "{count} new mod",
-        "newMods_other": "{count} new mods",
-        "goneMods_one": "{count} mod gone",
-        "goneMods_other": "{count} mods gone",
-        "switched_one": "{count} switched on or off",
-        "switched_other": "{count} switched on or off",
-        "renamed_one": "{count} renamed",
-        "renamed_other": "{count} renamed",
-        "listSeparator": ", ",
-        "listLast": "{rest} and {last}",
-        "nothingTitle": "Nothing changed",
-        "nothingText": "The {game} mods folder still matches what's listed here."
-      },
       "stillInstallingTitle": "A mod is still installing",
       "stillInstallingText": "Wait for it to finish, then try again.",
-      "importedTitle_one": "Installed {count} mod",
-      "importedTitle_other": "Installed {count} mods",
-      "variantsOff_one": "One other variant was left off so it doesn't clash.",
-      "variantsOff_other": "{count} other variants were left off so they don't clash.",
       "nothingInstalled": "Nothing was installed",
       "notModFileTitle": "That isn't a mod file",
       "notModFileText": "Try a .zip, .7z or .rar file, or a mod folder, instead.",
-      "checkFailedTitle": "Could not check for updates",
-      "checkFailedText": "GameBanana did not answer. Try again in a moment.",
-      "updatesAvailable_one": "{count} update available",
-      "updatesAvailable_other": "{count} updates available",
-      "allCurrentTitle": "Everything is current",
-      "allCurrentText": "Your {game} mods match the newest files on GameBanana.",
-      "updatedNewest": "{name} now has the newest file from GameBanana.",
-      "rolledBackTitle": "Update rolled back",
-      "rolledBackText": "{name} has the files from before its last update again.",
       "updatedAllTitle_one": "Updated {count} mod",
       "updatedAllTitle_other": "Updated {count} mods",
       "nothingUpdated": "Nothing was updated",
-      "updatedAllText": "{game} has the newest files from GameBanana.",
-      "updatedAllFailed": "Check the notifications above for what went wrong.",
-      "uninstallTitle": "Uninstall \"{name}\"?",
-      "uninstallMessage": "This moves the mod files to the Recycle Bin."
-    },
-    "list": {
-      "sort": {
-        "name": "Sort by name",
-        "newest": "Newest first",
-        "largest": "Largest first"
-      },
-      "loading": "Loading mods",
-      "searchPlaceholder": "Search your mods…",
-      "searchLabel": "Search mods",
-      "noMatches": "Nothing matches. Try a different search to see every mod again.",
-      "toggleEnable": "Enable {name}",
-      "toggleInclude": "Include {name} in {profile}",
-      "inProfile": {
-        "title": "Mods in Profile",
-        "pickProfile": "Pick a profile to see the mods in it.",
-        "readError": "Couldn't read the mods folder.",
-        "empty": "Add installed mods from the menu on each row, or drag them here."
-      },
-      "installed": {
-        "title": "Mods Installed",
-        "readError": "Peebify couldn't read the {game} mods folder. If it's on another drive, check that the drive is connected.",
-        "empty": "No mods for {game} on this PC. Import a .zip, .7z or .rar file, drop one onto this window.",
-        "emptyBrowse": "No mods for {game} on this PC. Import a .zip, .7z or .rar file, drop one onto this window, or find something new in Browse.",
-        "browseMods": "Browse mods"
-      }
+      "updatedAllFailed": "Check the notifications above for what went wrong."
     },
     "row": {
       "source": {
-        "gamebanana": "GameBanana",
-        "archive": "Imported",
-        "manual": "Added manually"
-      },
-      "updateVersionTitle": "Version {version} is on GameBanana",
-      "updateTitle": "A newer file is on GameBanana",
-      "fileRemoved": "Pick a file",
-      "fileRemovedTitle": "The installed file was removed from GameBanana. Pick another one there.",
-      "updateBadgeVersion": "Update v{version}",
-      "more": "More for {name}",
-      "removeFromProfile": "Remove from profile",
-      "showInBrowse": "Show in Browse",
-      "rollBack": "Roll back update",
-      "addTo": "Add to {profile}",
-      "nameWithKeys": "{name} · Keys: {keys}",
-      "clash": "Overlaps",
-      "clashTip": "Changes the same textures as {names}. Switch one off if either looks wrong."
+        "gamebanana": "GameBanana"
+      }
     },
     "profiles": {
-      "title": "Profiles",
-      "newProfile": "New profile",
-      "active": "Active profile",
-      "installedCount_one": "{count} installed mod",
-      "installedCount_other": "{count} installed mods",
-      "installedSuffix_one": "installed mod",
-      "installedSuffix_other": "installed mods",
-      "namePlaceholder": "Profile name",
-      "none": "No profiles yet.",
       "missing_one": "{count} mod in this profile is no longer installed.",
-      "missing_other": "{count} mods in this profile are no longer installed.",
-      "applying": "Applying…",
-      "needOne": "You need at least one profile",
-      "partOn_one": "{count} on",
-      "partOn_other": "{count} on",
-      "partOff_one": "{count} off",
-      "partOff_other": "{count} off",
-      "partMissing_one": "{count} no longer installed",
-      "partMissing_other": "{count} no longer installed",
-      "offNote": "Mods load once they are turned on for this game.",
-      "nothingNeeded": "Nothing needed changing.",
-      "summaryWithNote": "{summary}. {note}",
-      "switchedTo": "Switched to {name}",
-      "alreadyApplied": "{name} was already applied",
-      "deleteTitle": "Delete the \"{name}\" profile?",
-      "deleteMessage": "This only forgets the list of mods. None of your mod files are deleted, and whatever is switched on right now stays on.",
-      "deleteConfirm": "Delete profile"
+      "missing_other": "{count} mods in this profile are no longer installed."
     },
     "browse": {
       "sort": {
@@ -950,6 +793,118 @@
       "previous": "Previous image",
       "next": "Next image",
       "alt": "{title}, image {index} of {total}"
+    },
+    "card": {
+      "off": "Mods are off",
+      "getting": "Getting {loader} ready…",
+      "failed": "Couldn't get {loader}",
+      "noMods": "No mods yet",
+      "count_one": "{on} of {count} mod on",
+      "count_other": "{on} of {count} mods on",
+      "running": "Running · {count}",
+      "line": "{count} · {tail}",
+      "experimental": "Experimental",
+      "selected": "{on} of {count} selected",
+      "stagingOnly": "No built-in mod loader",
+      "more": "More for {game}",
+      "moreTip": "More",
+      "refresh": "Refresh mod list",
+      "openFolder": "Open mods folder",
+      "advanced": "Advanced…"
+    },
+    "strip": {
+      "label": "Games",
+      "on": "{game}, mods on",
+      "off": "{game}, mods off"
+    },
+    "fps": {
+      "value": "{fps} FPS",
+      "title": "Frame rate unlock",
+      "description": "Lifts the game's 60 FPS cap.",
+      "setting": "Sets the game's own frame rate to {fps}.",
+      "settingNextStart": "Sets the game's own frame rate to {fps} from the next start."
+    },
+    "library": {
+      "fromFile": "Added from a file",
+      "gameBananaVersion": "GameBanana · v{version}",
+      "addMod": "Add mod",
+      "search": "Search this profile",
+      "remove": "Remove {name} from {profile}",
+      "updates_one": "{count} mod has an update",
+      "updates_other": "{count} mods have updates",
+      "updateAll": "Update all",
+      "rabbitfx_one": "{count} mod needs RabbitFX to look right",
+      "rabbitfx_other": "{count} mods need RabbitFX to look right",
+      "getRabbitfx": "Get RabbitFX",
+      "turnOnRabbitfx": "Turn on RabbitFX",
+      "emptyTitle": "No mods in {profile}",
+      "emptyText": "Add mods you have installed, or find new ones on GameBanana.",
+      "noMatchTitle": "No mods match that",
+      "noMatchText": "Try another name, or clear the search.",
+      "browse": "Browse GameBanana"
+    },
+    "profile": {
+      "button": "Profile: {name}",
+      "menu": "Profiles",
+      "onCount": "{count} on",
+      "delete": "Delete {name}",
+      "deleteAsk": "Delete {name}?",
+      "keep": "Keep",
+      "new": "New profile"
+    },
+    "add": {
+      "none": "Add mods",
+      "add_one": "Add {count} mod",
+      "add_other": "Add {count} mods",
+      "title": "Add mods to {profile}",
+      "installed": "Installed on this PC",
+      "search": "Search your mods",
+      "inProfile": "In profile",
+      "uninstall": "Uninstall {name}",
+      "noneLocal": "No mods installed for this game",
+      "fromFile": "Add from a file"
+    },
+    "newProfile": {
+      "title": "New profile",
+      "label": "Profile name",
+      "placeholder": "For example, Exploration",
+      "taken": "You already have a profile with that name",
+      "create": "Create"
+    },
+    "advanced": {
+      "title": "Advanced",
+      "subtitle": "{game} · {tail}",
+      "pakTail": "pak mods, no mod tools needed",
+      "stagingOnly": "Peebify places mod files in the game folder only",
+      "loader": "Mod loader",
+      "gameSettings": "Game settings",
+      "gallery": "GameBanana",
+      "files": "Files",
+      "folder": "Mods folder",
+      "rollBackText": "{version} is kept from before the last update.",
+      "turnOffTitle": "Turn off mod support",
+      "turnOffText": "Stops mods in every game.",
+      "turnOff": "Turn off"
+    },
+    "notice": {
+      "toolsReady": "{loader} is ready",
+      "someFailed": "Some mods couldn't be switched",
+      "deleted": "Deleted {name}",
+      "nowInUse": "{name} is now in use.",
+      "created": "Created {name}",
+      "refreshed": "Mod list refreshed",
+      "found_one": "{count} mod found.",
+      "found_other": "{count} mods found.",
+      "imported_one": "{name} is in your mods list",
+      "imported_other": "{count} mods are in your mods list",
+      "updated": "Updated {name}",
+      "removed": "Removed {name} from {profile}",
+      "added_one": "Added {count} mod to {profile}",
+      "added_other": "Added {count} mods to {profile}",
+      "uninstalled": "Uninstalled {name}",
+      "recycled": "Moved to the Recycle Bin.",
+      "rolledBack": "Rolled back to {version}",
+      "installed": "Installed {name}"
     }
   },
   "overlay": {
@@ -998,36 +953,11 @@
       "modsOff": "Mods are turned off for this game. Turn them on in the launcher, then restart the game to browse mods here."
     },
     "mods": {
-      "uninstallConfirm": "Uninstall? This moves the mod files to the Recycle Bin.",
-      "modSupportOff": "Mod support is off for this game. The mod loader injects when the game starts, so switch it on in the launcher and start the game again.",
-      "loaderLoaded": "{loader} · loaded",
-      "loaderNotInstalled": "{loader} · not installed",
-      "switchOnFailed": "{name} could not be switched on",
-      "switchOffFailed": "{name} could not be switched off",
-      "profileSwitchFailed": "Some mods in {profile} did not switch",
-      "useMod": "Use {name}",
-      "profiles": "Profiles",
-      "activeProfile": "Active profile",
-      "profileName": "Profile name",
-      "noProfiles": "No profiles yet.",
-      "applying": "Applying…",
-      "deleteProfileConfirm": "Delete {profile}?",
-      "newProfile": "New",
-      "rename": "Rename",
-      "duplicate": "Duplicate",
-      "missing_one": "{count} mod in this profile is no longer installed.",
-      "missing_other": "{count} mods in this profile are no longer installed.",
-      "pending_one": "{count} change saved. Press <key>{key}</key> in the game to load it. It also loads on its own the next time the game starts.",
-      "pending_other": "{count} changes saved. Press <key>{key}</key> in the game to load them. They also load on their own the next time the game starts.",
-      "nextLaunch_one": "{count} change saved. Mods aren't loaded in this session, so it applies on the next launch.",
-      "nextLaunch_other": "{count} changes saved. Mods aren't loaded in this session, so they apply on the next launch.",
-      "offInGame": "Mods stay in the game until it restarts.",
-      "filter_one": "Filter {count} mod",
-      "filter_other": "Filter {count} mods",
-      "pickProfile": "Pick a profile to see the mods in it.",
-      "profileEmpty": "Add installed mods from the menu on each row, or drag them here.",
-      "noMatch": "Nothing matches that.",
-      "noneInstalled": "No mods are installed for this game. The Mods gallery tab can add some."
+      "pending_one": "Press <key>{key}</key> in the game to load {count} change",
+      "pending_other": "Press <key>{key}</key> in the game to load {count} changes",
+      "nextStart_one": "{count} change applies the next time you start {game}",
+      "nextStart_other": "{count} changes apply the next time you start {game}",
+      "off": "Mods are off for {game}. Turn them on in the launcher, then restart the game."
     },
     "settings": {
       "shortcutCapturing": "{label}: press the new shortcut, or Escape to keep the current one",
@@ -1071,9 +1001,7 @@
       "desktop": "Desktop",
       "mic": "Microphone",
       "game": "Game",
-      "discord": "Discord",
-      "gameOnly": "Game only",
-      "discordOnly": "Discord only"
+      "discord": "Discord"
     }
   },
   "hud": {
@@ -1109,11 +1037,7 @@
       "moveGame": "Move game",
       "discardDownload": "Discard download",
       "uninstallGame": "Uninstall game",
-      "addToSteam": "Add to Steam",
-      "steamAdded": "Added to Steam",
-      "steamAddedText": "{game} shows in your Steam library next time Steam starts.",
-      "steamAlready": "Already in Steam",
-      "steamAlreadyText": "{game} is already in your Steam library."
+      "killGame": "Kill game"
     },
     "news": {
       "title": "News & Notices",
@@ -1165,7 +1089,10 @@
   "layout": {
     "notifications": {
       "clearAll": "Clear all notifications",
-      "empty": "No notifications yet."
+      "clear": "Clear all",
+      "empty": "No notifications yet.",
+      "new": "New",
+      "earlier": "Earlier"
     },
     "offline": {
       "backOnline": "Back online",
@@ -1206,8 +1133,12 @@
     },
     "whatsNew": {
       "title": "Updated to v{version}",
+      "text": "See what changed in this version.",
       "noNotes": "Thanks for updating Peebify.",
-      "dismiss": "Dismiss what's new"
+      "open": "What's new",
+      "eyebrow": "What's new",
+      "dialogTitle": "Peebify {version}",
+      "allVersions": "All versions"
     }
   },
   "gallery": {
@@ -1431,23 +1362,39 @@
     }
   },
   "setup": {
-    "badge": "Setup",
-    "title": {
-      "games": "Which games do you play?"
+    "step": "Step {n} of {total}",
+    "welcome": {
+      "title": "Welcome to Peebify",
+      "text": "One launcher for all your gacha games. Pick what you play, make it yours, and you're in.",
+      "start": "Get started",
+      "defaults": "Use the defaults"
     },
-    "blurb": {
-      "games": "The ones you pick go in your sidebar. You can add the rest, reorder them, or change your mind at any time in Settings, under Games."
-    },
-    "status": {
-      "nothingPicked": "Nothing picked. Finish to show every game.",
+    "games": {
+      "title": "Which games do you play?",
+      "text": "Select the games you'd like to play, you can always adjust this later.",
+      "installed": "Installed",
+      "nothingPicked": "Nothing picked. Continue to show every game.",
       "picked_one": "{count} game selected",
       "picked_other": "{count} games selected"
     },
-    "action": {
-      "finish": "Finish"
+    "play": {
+      "title": "While you play",
+      "text": "Turn on the ones you'd like to use.",
+      "overlay": "Overlay",
+      "overlayHint": "Capture screenshots and clips, or change mods, without leaving the game.",
+      "opensOverlay": "Opens the overlay",
+      "replay": "Last 30 seconds",
+      "discord": "Discord status",
+      "discordHint": "Friends see the game you're in and your total time in it.",
+      "you": "You",
+      "online": "Online",
+      "playing": "Playing"
     },
-    "games": {
-      "installed": "Installed"
+    "done": {
+      "title": "You're all set",
+      "text": "Change any of this in Settings.",
+      "finish": "Finish",
+      "open": "Open Peebify"
     }
   },
   "install": {
@@ -1581,7 +1528,8 @@
     "launchFailed": {
       "title": "{game} didn't start",
       "titleUnknown": "The game didn't start",
-      "text": "The game was never launched, so no playtime was recorded."
+      "text": "The game was never launched, so no playtime was recorded.",
+      "pressPlay": "Press Play to start it."
     },
     "modsLoadFailed": {
       "title": "Mods didn't load",
@@ -1597,6 +1545,11 @@
       "unconfirmedText": "Peebify couldn't confirm mods loaded in {game}. If they don't show, start it again from Peebify.",
       "gameUpdatedTitle": "{game} was updated",
       "gameUpdatedText": "Some mods may need updates.",
+      "stagedTitle": "Mod files placed for {game}",
+      "stagedText": "Peebify has no loader for these mods. The game may ignore unsigned files even when selected.",
+      "pakSyncFailed": "Couldn't update the game's mod files",
+      "stillInTitle": "Mods are still in {game}",
+      "stillInText": "Peebify couldn't take its mods out of the game folder, so they may still load. It tries again the next time the game starts from Peebify.",
       "restartedTitle": "{game} restarted itself",
       "restartedMods": "Start it from Peebify again to get mods back.",
       "restartedFps": "Start it from Peebify again to get the FPS unlocker back.",
@@ -1612,6 +1565,7 @@
       "titleUnknown": "The game hasn't started yet",
       "text": "Steam hasn't started the game yet."
     },
+    "steamTakeover": "{game} is now in {folder} and updates through Peebify. Steam shows it as not installed.",
     "modToolsUpdating": {
       "title": "Updating the mod tools",
       "text": "{game} starts once the mod tools finish updating.",
@@ -1756,20 +1710,16 @@
       "saveSetting": "Save setting failed",
       "changeCustomLauncher": "Change the custom launcher failed",
       "saveFpsUnlock": "Save FPS unlocker setting failed",
+      "swapUpscaler": "Swap upscaler failed",
       "saveLoaderSetting": "Save mod loader setting failed",
       "importMod": "Import mod failed",
       "enableMod": "Enable mod failed",
       "disableMod": "Disable mod failed",
-      "enableMods": "Enable mods failed",
-      "disableMods": "Disable mods failed",
       "createProfile": "Create profile failed",
-      "renameProfile": "Rename profile failed",
       "deleteProfile": "Delete profile failed",
-      "duplicateProfile": "Duplicate profile failed",
       "updateProfile": "Update profile failed",
       "applyProfile": "Apply profile failed",
       "deleteMod": "Delete mod failed",
-      "rollBackMod": "Roll back failed",
       "rollBackModTools": "Loader roll back failed",
       "changeShortcut": "Change shortcut failed",
       "changeCapturesFolder": "Change captures folder failed",
@@ -1780,7 +1730,6 @@
       "resetModsFolder": "Reset mods folder failed",
       "saveWallpaper": "Save wallpaper failed",
       "saveGameIcon": "Save game icon failed",
-      "loadEarlierSessions": "Load earlier sessions failed",
       "removeSession": "Remove session failed",
       "download": "Download failed",
       "predownload": "Pre-download failed",
@@ -1801,6 +1750,7 @@
       "resumeInstall": "Resume install failed",
       "openGameFolder": "Open game folder failed",
       "addToSteam": "Add to Steam failed",
+      "killGame": "Kill game failed",
       "openScreenshotsFolder": "Open screenshots folder failed",
       "showInFolder": "Show in folder failed",
       "copy": "Copy failed",
@@ -1814,7 +1764,6 @@
       "clearShaders": "Clear shaders failed",
       "deleteShaderRecording": "Delete the recording failed",
       "setShaderCacheLimit": "Change the shader cache size failed",
-      "setShaderCleanup": "Change Windows disk cleanup failed",
       "queueShaders": "Change the compile queue failed",
       "updateCheck": "Update check failed"
     },
@@ -1872,6 +1821,11 @@
         "linked": "Linked your existing installation."
       },
       "locateFailed": "Couldn't locate {game}",
+      "kill": {
+        "title": "Kill {game}?",
+        "message": "The game closes at once, without saving.",
+        "confirm": "Kill game"
+      },
       "move": {
         "title": "Move {game}",
         "message": "Pick a new folder next. The game files are moved there and the old folder is removed once it's done.",
@@ -1965,7 +1919,6 @@
       "ko": "KR",
       "zh": "CN"
     },
-    "settingSaved": "Setting saved",
     "updateServerNoAnswer": "The update server did not answer.",
     "upNext": "Up next",
     "captures": {
@@ -2038,34 +1991,13 @@
       "gpu": "{gpu} · driver {version}",
       "driverUnknown": "unknown",
       "intel": "Experimental on Intel",
-      "intelTip": "Compiling shaders on Intel graphics is new and has had less testing.",
       "noGpu": "Shader pre-compilation needs an NVIDIA, AMD or Intel graphics card.",
       "loadFailed": "Couldn't load the shader status.",
       "retry": "Try again",
-      "noGpuText": "Your games still prepare their own shaders as they play. Nothing else changes.",
-      "refresh": "Refresh"
-    },
-    "library": {
-      "addReady": "Add all ready ({count})",
-      "compileQueue": "Compile queue ({count})",
-      "shown": "{shown} of {total} shown"
-    },
-    "table": {
-      "game": "Game",
-      "pipelines": "Pipelines",
-      "cache": "Cache",
-      "status": "Status"
-    },
-    "engine": {
-      "unity": "Unity",
-      "unreal": "Unreal Engine"
+      "noGpuText": "Your games still prepare their own shaders as they play."
     },
     "details": {
-      "known": "What Peebify knows",
-      "settings": "For this game",
-      "shaders": "Shaders",
-      "notes": "Notes",
-      "files": "Game files"
+      "shaders": "Shaders"
     },
     "cache": {
       "title": "Driver shader cache",
@@ -2074,7 +2006,6 @@
       "driverDefault": "driver default, {size}",
       "driverDefaultUnlimited": "driver default, no limit",
       "off": "cache turned off",
-      "change": "Change",
       "cantChange": "Peebify can only change NVIDIA's cache size.",
       "cantRead": "Peebify couldn't read the driver's cache size.",
       "perGame": "{size} per game",
@@ -2083,17 +2014,13 @@
         "unlimited": "Unlimited",
         "off": "Off"
       },
-      "waiting": "Waiting for Windows to ask for permission…",
+      "saving": "Saving…",
       "saved": "Saved. Games you start next use it.",
       "notSaved": "Not confirmed yet. It shows here once Windows has applied it.",
       "warnDefault": "The driver's default limit may push games out",
       "warnFull": "The cache is nearly full",
       "warnFixedFull": "The cache is nearly full, so the driver removes the files of the oldest games as new ones arrive",
       "linkMissing": "The driver's cache folder {dir} is a link to a drive that isn't connected. Reconnect that drive, or remove the link so the driver makes the folder again."
-    },
-    "cleanup": {
-      "saved": "Saved.",
-      "keep": "Keep compiled shaders"
     },
     "status": {
       "compiling": "Compiling {percent}%",
@@ -2223,25 +2150,22 @@
     "row": {
       "addToQueue": "Add to queue",
       "inQueueAt": "In queue · {position}",
-      "compileNow": "Compile now",
-      "queueFor": "Add {game} to the compile queue",
       "compileFor": "Compile {game} now",
       "stop": "Stop",
       "stopFor": "Stop compiling {game}",
       "progress": "{game} compile progress",
       "clear": "Clear",
-      "clearTip": "Compiles it again next time",
       "clearFor": "Clear {game}'s compiled shaders",
       "clearConfirmTitle": "Clear {game}'s compiled shaders?",
       "clearConfirmMessage": "Peebify forgets which of {game}'s shaders it compiled, so they compile again next time. Your graphics driver keeps its cache, but on NVIDIA drivers from 621 {game}'s Windows shader cache is deleted too.",
       "details": "Details",
       "detailsFor": "Show details for {game}",
       "hideFor": "Hide details for {game}",
-      "detailsRegion": "{game} details",
       "enableTitle": "Pre-compile {game}",
       "enableDescription": "Includes it in compiles before a launch and in the background.",
-      "clearDescription": "Forgets which of this game's shaders Peebify compiled, so they compile again. Your graphics driver keeps its cache, but on NVIDIA drivers from 621 the game's Windows shader cache is deleted too.",
-      "recordingTitle": "Recording"
+      "clearDescription": "Forgets what Peebify compiled, so it compiles again next time.",
+      "recordingTitle": "Recording",
+      "clearTitle": "Clear compiled shaders"
     },
     "record": {
       "full": "The recording reached its {size} limit, so nothing new is saved.",
@@ -2251,7 +2175,6 @@
         "notDirectX": "{game} isn't running on DirectX, so it can't be recorded.",
         "gpu": "Recording needs an NVIDIA, AMD or Intel graphics card.",
         "gpuVulkan": "Recording a Vulkan game needs an NVIDIA graphics card for now.",
-        "blocked": "peebify.net has paused recording for this game.",
         "protected": "{game}'s anti-cheat keeps the recorder out."
       },
       "onEmpty": "On. Nothing is saved until you start {game} from Peebify.",
@@ -2291,7 +2214,6 @@
       "block": {
         "notDx12": "{game} isn't running on DirectX 12, so the fix can't run.",
         "gpu": "The fix needs a graphics card with more than 8 GB of video memory.",
-        "blocked": "peebify.net has paused the traversal fix for this game.",
         "protected": "{game}'s anti-cheat keeps the fix out."
       },
       "confirmTitle": "Turn on the traversal fix for {game}?",
@@ -2299,16 +2221,9 @@
       "confirm": "Turn on the fix"
     },
     "scan": {
-      "found_one": "Found {n} shader in {withShaders} of {files} files.",
-      "found_other": "Found {n} shaders in {withShaders} of {files} files.",
-      "nothingUnreadable": "Its files are packed in a way Peebify can't read, so it compiles from recordings shared on peebify.net.",
-      "nothingFound": "Its files hold no DirectX 11 shaders Peebify can read.",
       "partial": "Only these built-in shaders compile ahead of time. Recording finds the rest.",
       "partialRecording": "Only these built-in shaders compile ahead of time. The rest are recorded as you play.",
-      "partialOnly": "Only these built-in shaders compile ahead of time.",
-      "never": "Not scanned yet.",
-      "unreadable_one": "{n} file could not be read.",
-      "unreadable_other": "{n} files could not be read."
+      "partialOnly": "Only these built-in shaders compile ahead of time."
     },
     "queue": {
       "pause": "Pause",
@@ -2325,7 +2240,6 @@
       "progressFiles": "{stage} · {percent}% · {done} of {total} files",
       "progressHanding": "{stage} · {percent}%",
       "rate": "{rate}/s",
-      "ratePerSecond": "{rate} pipelines per second",
       "left": "{time} left",
       "stalled_one": "No progress for {count} min",
       "stalled_other": "No progress for {count} min",
@@ -2351,8 +2265,6 @@
       "total": "about {time} in total",
       "notStarted": "not started",
       "plusPlans": "plus plans to build",
-      "dragSelect": "Drag to reorder, Ctrl or Shift-click to select",
-      "removeSelected": "Remove selected ({count})",
       "top": "Move to top",
       "topFor": "Move {game} to the top",
       "readyOne": "{game} is ready to compile.",
@@ -2371,25 +2283,10 @@
       },
       "memoryLimit": "memory limit: {n} of {max} threads",
       "memoryLimitTip_one": "The compile stays under its memory limit, so only {count} thread takes work right now. More start again as memory frees up.",
-      "memoryLimitTip_other": "The compile stays under its memory limit, so only {count} threads take work right now. More start again as memory frees up."
-    },
-    "finished": {
-      "done": "Done",
-      "doneSkipped_one": "Done. {n} pipeline was turned down or skipped.",
-      "doneSkipped_other": "Done. {n} pipelines were turned down or skipped.",
-      "nothing": "Nothing needed compiling",
-      "onlyRefused_one": "Only {n} pipeline the driver refused is left. The {kept} compiled before stay compiled.",
-      "onlyRefused_other": "Only {n} pipelines the driver refused are left. The {kept} compiled before stay compiled.",
-      "stopped": "Stopped. Add it again to carry on.",
-      "stoppedAt": "Stopped at {done} of {total}. Add it again to carry on.",
-      "scanned": "Scanned",
-      "unsupported": "Can't be compiled",
-      "notDirectX": "Not a DirectX game",
-      "needsRecording": "Waits for recordings shared on peebify.net",
-      "gpu": "Unsupported graphics card",
-      "notInstalled": "Not installed",
-      "cacheOff": "The driver's shader cache is turned off",
-      "cacheMissing": "The driver's cache folder can't be reached"
+      "memoryLimitTip_other": "The compile stays under its memory limit, so only {count} threads take work right now. More start again as memory frees up.",
+      "title": "Compile queue",
+      "start": "Start",
+      "compileAll": "Compile all"
     },
     "failure": {
       "dataFolderMissing": "The game's data folder wasn't found.",
@@ -2414,35 +2311,7 @@
       "noCacheFile": "The game hasn't made its Vulkan pipeline cache yet. Start it once, close it, then compile again.",
       "other": "Something went wrong. The log has the details."
     },
-    "compile": {
-      "never": "Not compiled on this PC yet.",
-      "lastTitle": "Last compile",
-      "firstTitle": "First compile",
-      "took": "took {time}",
-      "driver": "driver {version}",
-      "nothingFailed": "The driver accepted every pipeline it was offered.",
-      "refusedMany_one": "The driver turned down {n} pipeline. The game still builds it the first time it needs it, and a later driver may take it.",
-      "refusedMany_other": "The driver turned down {n} pipelines. The game still builds each of them the first time it needs one, and a later driver may take them.",
-      "refusedFew_one": "The driver turned down {n} pipeline.",
-      "refusedFew_other": "The driver turned down {n} pipelines.",
-      "unbuilt_one": "{n} pipeline waits because Peebify can't build it yet.",
-      "unbuilt_other": "{n} pipelines wait because Peebify can't build them yet.",
-      "crashed_one": "{n} pipeline was skipped because it crashes the graphics driver.",
-      "crashed_other": "{n} pipelines were skipped because they crash the graphics driver.",
-      "hung_one": "{n} pipeline was skipped because it hung the graphics driver.",
-      "hung_other": "{n} pipelines were skipped because they hung the graphics driver.",
-      "coverage": "Covers {percent}% of the shaders found.",
-      "leftOut_one": "{n} shader is left out because Peebify can't compile its stage ahead of time yet.",
-      "leftOut_other": "{n} shaders are left out because Peebify can't compile their stages ahead of time yet.",
-      "leftOutRecording": "Anything new you play is added at the next compile.",
-      "cache": "Added {size} to the driver's shader cache.",
-      "gamePrepares": "The game may still prepare a few shaders itself when it starts. That's normal and doesn't mean the compile failed.",
-      "estimate": "Takes about {time}.",
-      "cacheEstimate": "Adds about {size} to the driver's shader cache.",
-      "background": "Compiles in the background run at low priority."
-    },
     "time": {
-      "s": "{n} s",
       "min": "{n} min",
       "h": "{h} h",
       "hm": "{h} h {m} min"
@@ -2455,13 +2324,11 @@
       "offlineEmpty": "peebify.net is offline right now. Checking again in about {time}.",
       "unavailable": "peebify.net isn't sharing shaders yet.",
       "off": "Shader sharing is off.",
-      "paused": "peebify.net has paused shader sharing.",
       "uploading": "Sending your recorded shaders to peebify.net…",
       "waiting": "peebify.net asked Peebify to wait. Checking again in about {time}.",
       "error": "Couldn't check peebify.net: {error}. Trying again soon.",
       "errorUnknown": "Couldn't check peebify.net. Trying again soon.",
-      "checkNow": "Check now",
-      "openSettings": "Sharing settings"
+      "checkNow": "Check now"
     },
     "views": {
       "overview": "Overview",
@@ -2478,48 +2345,19 @@
     "overview": {
       "used": "used",
       "idleTitle": "Nothing is compiling",
-      "idleReady_one": "{count} game is ready to compile.",
-      "idleReady_other": "{count} games are ready to compile.",
+      "idleReady_one": "{count} game ready",
+      "idleReady_other": "{count} games ready",
       "idleDone": "Nothing needs compiling right now.",
       "now": "Compiling now",
-      "rateChartFor": "{game}'s compile speed over the last minute",
-      "rateWaiting": "Measuring the speed…",
       "upNext": "Up next",
       "byGameEmpty": "Nothing is in the cache yet.",
       "otherApps": "Other games and apps",
-      "ofTotal": "{n} of {total}",
-      "ofLimit": "of the {size} limit",
-      "windowsPart": "{size} more in the Windows shader cache",
-      "toGo": "{n} to go",
-      "allCompiled": "all compiled",
-      "limitTick": "{size} limit",
-      "pipelinesCompiled_one": "{n} pipeline compiled",
-      "pipelinesCompiled_other": "{n} pipelines compiled",
-      "upToDateLower": "up to date",
-      "freePart": "{size} free on this drive",
-      "allFolders": "{size} across all of the driver's cache folders"
+      "ofLimit": "of the {size} limit"
     },
     "games": {
-      "nothingToCompile": "Nothing to compile",
       "modsNote": "Mods are on: shaders a mod replaces aren't pre-compiled.",
-      "filter": "Show",
-      "noneInFilter": "No games in this group.",
       "sourcesLine": "{files} from files · {recorded} recorded · {shared} shared",
-      "onDisk": "{size} on disk",
-      "crashedNote_one": "{n} pipeline is skipped because it crashes the graphics driver. It is tried again after a driver update.",
-      "crashedNote_other": "{n} pipelines are skipped because they crash the graphics driver. They are tried again after a driver update.",
-      "cleanedNote": "Windows' automatic disk cleanup removed some of its compiled shaders, so the game compiles them again while you play.",
-      "overLimitNote": "Its compiled shaders are bigger than the driver's shader cache, so the driver keeps only part of them.",
-      "keptNote": "{size} of its compiled shaders is kept aside, {outside} of it outside the driver's cache. Clear removes what is kept.",
-      "taskManagerNote": "While it compiles, Task Manager shows {exe}. That is Peebify's compiler running from its own folder, not the game.",
-      "sharedPipelines_one": "{n} shared pipeline ready. {game} compiles from recordings shared on peebify.net.",
-      "sharedPipelines_other": "{n} shared pipelines ready. {game} compiles from recordings shared on peebify.net.",
-      "sharedShaders_one": "{n} shared shader ready. {game} compiles from recordings shared on peebify.net.",
-      "sharedShaders_other": "{n} shared shaders ready. {game} compiles from recordings shared on peebify.net.",
-      "sharedWaiting": "Waiting for shared recordings. {game} compiles from recordings shared on peebify.net, and none are there for this version yet.",
-      "sharedOff": "Sharing is off. {game} compiles from recordings shared on peebify.net, which aren't used while it's off.",
-      "none": "No installed games yet. Install one and it shows up here.",
-      "showAll": "Show all"
+      "onDisk": "{size} on disk"
     },
     "options": {
       "precompile": {
@@ -2534,34 +2372,11 @@
         "title": "After an update",
         "description": "Of a game or your graphics driver."
       },
-      "rayTracing": {
-        "title": "Compile ray tracing shaders",
-        "description": "Turn off if you don't play with ray tracing."
-      },
-      "threads": {
-        "title": "Compile threads",
-        "description": "Before a game starts, and when you press Compile."
-      },
-      "backgroundThreads": {
-        "title": "Background threads",
-        "description": "For compiles after an update."
-      },
-      "memory": {
-        "title": "Memory limit",
-        "description": "Lower leaves more memory for other apps.",
-        "value": "{gb} GB"
-      },
-      "automatic": "Automatic",
-      "of": "{count} of {max}",
       "cacheSize": {
         "title": "Shader cache size",
-        "description": "The NVIDIA driver's limit. Windows asks for permission to change it.",
+        "description": "The NVIDIA driver's limit.",
         "fixed": "The AMD driver fixes its size.",
         "perGame": "The Intel driver fixes it for each game."
-      },
-      "cleanup": {
-        "title": "Keep shaders through Windows cleanup",
-        "description": "Stops Storage Sense clearing compiled shaders."
       },
       "shareDownload": {
         "title": "Use shaders other players found",
@@ -2572,17 +2387,18 @@
         "description": "Sent without your name.",
         "descriptionIntel": "Recordings made on Intel graphics aren't shared."
       },
-      "recordLimit": {
-        "title": "Recording size limit",
-        "description": "For each game.",
-        "unlimited": "No limit"
-      },
       "groups": {
         "compiling": "When to compile",
-        "speed": "Compile speed",
-        "cache": "Shader cache",
-        "sharing": "Recording and sharing"
-      }
+        "sharing": "Sharing"
+      },
+      "title": "Shader options"
+    },
+    "library": {
+      "inQueue": "In the compile queue"
+    },
+    "group": {
+      "offEverywhere": "Pre-compile shaders is off for every game",
+      "compile": "Compile"
     }
   },
   "launcherUpdate": {

@@ -1,29 +1,38 @@
 // ------------ Steam And Shortcuts ------------
-// For games that also exist on Steam: finding and launching the Steam copy, and starting a game from outside the
-// launcher through a non-Steam shortcut in each Steam user's library or a desktop shortcut.
+// For games that also exist on Steam: finding and launching the Steam copy, taking one over from Steam, and starting a
+// game from outside the launcher through a non-Steam shortcut in each Steam user's library.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use regex_lite::Regex;
 use serde_json::{json, Value};
-use tokio::process::{Child, Command};
 
-use crate::backend::library::game_profiles;
+use crate::backend::downloads::commands::queue_move;
+use crate::backend::err_response;
+use crate::backend::library::game_profiles::{self, GameProfile};
+use crate::backend::library::{file_ops, updates};
+use crate::backend::mods::upscalers::signed_by;
+use crate::backend::system::fs_util::{drive_root, fmt_io, write_atomic};
 use crate::backend::system::host::{self, App};
-use crate::backend::system::platform::LAUNCH_FLAG;
-use crate::backend::system::process;
-use crate::backend::system::process::CREATE_NO_WINDOW;
-use crate::backend::{arg_str, err_response, known_profile_or_error, ok_with};
+use crate::backend::system::platform::{self, LAUNCH_FLAG};
+use crate::backend::system::process::{self, ProcessHandle, SpawnError};
+use crate::backend::{known_profile_or_error, refusal_text};
+use crate::views::text::{tv, Arg};
+
+const STEAM_PROCESS: &str = "steam.exe";
+const STEAM_SILENT: &str = "-silent";
+const STEAM_POLL: Duration = Duration::from_millis(500);
 
 // ------------ Steam Integration ------------
 // For games that also exist on Steam. Detects whether an install came from Steam, finds steam.exe, and launches or
 // uninstalls the game through it. Peebify installs, updates and repairs the Steam copy's files like any other install.
 
 // Returns the game's Steam app id, or nothing when it is not on Steam.
-pub fn app_id(profile: &Value) -> Option<&str> {
-    profile.get("steamAppId")?.as_str()
+pub fn app_id(profile: &GameProfile) -> Option<&'static str> {
+    profile.steam_app_id
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteamSignal {
@@ -42,12 +51,12 @@ impl std::fmt::Display for SteamSignal {
 }
 
 // Returns the Steam app id when the install came from Steam, else nothing.
-pub fn detect(install_root: &Path, profile: &Value) -> Option<String> {
+pub fn detect(install_root: &Path, profile: &GameProfile) -> Option<String> {
     detect_signal(install_root, profile).map(|(app_id, _)| app_id)
 }
 
 // Returns the Steam app id and the evidence that the install came from Steam, else nothing.
-pub fn detect_signal(install_root: &Path, profile: &Value) -> Option<(String, SteamSignal)> {
+pub fn detect_signal(install_root: &Path, profile: &GameProfile) -> Option<(String, SteamSignal)> {
     let expected = app_id(profile)?;
     let signal = matching_marker(install_root, profile, expected)
         .map(SteamSignal::Marker)
@@ -56,37 +65,25 @@ pub fn detect_signal(install_root: &Path, profile: &Value) -> Option<(String, St
 }
 
 // Returns the first app id file in the install that holds the expected Steam app id.
-fn matching_marker(install_root: &Path, profile: &Value, expected: &str) -> Option<PathBuf> {
-    marker_paths(profile).into_iter().find_map(|rel| {
-        let path = rel
-            .iter()
-            .fold(install_root.to_path_buf(), |p, part| p.join(part));
-        std::fs::read_to_string(&path)
-            .is_ok_and(|body| body.trim() == expected)
-            .then_some(path)
+fn matching_marker(install_root: &Path, profile: &GameProfile, expected: &str) -> Option<PathBuf> {
+    profile.steam_app_id_files.iter().find_map(|rel| {
+        let path = rel.iter().fold(install_root.to_path_buf(), |p, part| p.join(part));
+        std::fs::read_to_string(&path).is_ok_and(|body| body.trim() == expected).then_some(path)
     })
 }
 
-// Returns the path parts of every app id file the profile lists.
-fn marker_paths(profile: &Value) -> Vec<Vec<String>> {
-    profile
-        .get("steamAppIdFiles")
-        .and_then(Value::as_array)
-        .map(|files| {
-            files
-                .iter()
-                .filter_map(|parts| {
-                    Some(
-                        parts
-                            .as_array()?
-                            .iter()
-                            .filter_map(|p| p.as_str().map(str::to_string))
-                            .collect(),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+// Returns the Steam app id when the install sits in a Steam library that lists the game, so Steam updates it.
+pub fn in_library(install_root: &Path, profile: &GameProfile) -> Option<String> {
+    let expected = app_id(profile)?;
+    steam_library_manifest(install_root, expected).map(|_| expected.to_string())
+}
+
+// Tells whether the install sits in a Steam library that no longer lists the game, as after an uninstall in Steam.
+pub fn left_behind(install_root: &Path, profile: &GameProfile) -> bool {
+    let in_steam = install_root
+        .ancestors()
+        .any(|dir| is_named(dir, "common") && dir.parent().is_some_and(|above| is_named(above, "steamapps")));
+    in_steam && app_id(profile).is_some() && in_library(install_root, profile).is_none()
 }
 
 // Finds the Steam library manifest for the app above the install, when it owns that folder.
@@ -98,10 +95,7 @@ fn steam_library_manifest(install_root: &Path, expected: &str) -> Option<PathBuf
         if is_named(current, "common") {
             if let Some(steamapps) = current.parent() {
                 let path = steamapps.join(&manifest);
-                if is_named(steamapps, "steamapps")
-                    && path.is_file()
-                    && manifest_owns_folder(&path, below)
-                {
+                if is_named(steamapps, "steamapps") && path.is_file() && manifest_owns_folder(&path, below) {
                     return Some(path);
                 }
             }
@@ -129,25 +123,22 @@ fn manifest_owns_folder(manifest: &Path, folder: Option<&Path>) -> bool {
 // Reads the install folder name from a Steam app manifest.
 fn manifest_install_dir(body: &str) -> Option<&str> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re =
-        RE.get_or_init(|| Regex::new(r#"(?i)"installdir"\s*"([^"]*)""#).expect("static regex"));
+    let re = RE.get_or_init(|| Regex::new(r#"(?i)"installdir"\s*"([^"]*)""#).expect("static regex"));
     re.captures(body)?.get(1).map(|m| m.as_str())
 }
 
 // Tells whether the path's last part has the given name, ignoring case.
 fn is_named(path: &Path, name: &str) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name))
 }
 
-// Finds steam.exe from the user's Steam registry keys, then the machine-wide one.
+// Finds steam.exe from the desktop user's Steam registry keys, then the machine-wide one.
 pub fn steam_exe() -> Option<PathBuf> {
-    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY};
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY};
     use winreg::RegKey;
 
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(r"Software\Valve\Steam")
+    let hkcu = crate::backend::system::platform::user_registry()
+        .and_then(|user| user.open_subkey(r"Software\Valve\Steam"))
         .ok();
     if let Some(key) = hkcu {
         for value in ["SteamExe", "SteamPath"] {
@@ -173,42 +164,387 @@ fn steam_exe_from(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let path = PathBuf::from(&raw);
-    let exe = if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-    {
-        path
-    } else {
-        path.join("steam.exe")
-    };
+    let exe =
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { path } else { path.join("steam.exe") };
     exe.is_file().then_some(exe)
 }
 
-// Starts the game through Steam with the given launch arguments.
-pub async fn launch(steam_exe: &Path, app_id: &str, args: &[String]) -> Result<Child, String> {
+// Starts the game through Steam with the given launch arguments, giving the steam.exe that hands it over when seen.
+pub async fn launch(steam_exe: &Path, app_id: &str, args: &[String]) -> Result<Option<ProcessHandle>, String> {
     let mut argv = vec!["-applaunch".to_string(), app_id.to_string()];
     argv.extend_from_slice(args);
-    spawn(steam_exe, &argv)
+    spawn(steam_exe, argv).await
 }
 
 // Asks Steam to uninstall the game, which shows Steam's own prompt.
-pub async fn request_uninstall(steam_exe: &Path, app_id: &str) -> Result<Child, String> {
-    spawn(steam_exe, &[format!("steam://uninstall/{app_id}")])
+pub async fn request_uninstall(steam_exe: &Path, app_id: &str) -> Result<Option<ProcessHandle>, String> {
+    spawn(steam_exe, vec![format!("steam://uninstall/{app_id}")]).await
 }
 
-// Runs steam.exe with the arguments, hidden and from its own folder.
-fn spawn(steam_exe: &Path, args: &[String]) -> Result<Child, String> {
-    let mut cmd = Command::new(steam_exe);
-    cmd.args(args);
-    if let Some(dir) = steam_exe.parent() {
-        cmd.current_dir(dir);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.creation_flags(CREATE_NO_WINDOW);
+// Runs steam.exe with the arguments from its own folder, always as the desktop's user, whatever the launcher runs as.
+async fn spawn(steam_exe: &Path, args: Vec<String>) -> Result<Option<ProcessHandle>, String> {
+    let exe = steam_exe.to_path_buf();
+    let dir = exe.parent().unwrap_or(&exe).to_path_buf();
+    host::spawn_blocking(move || process::start_as_user(&exe, &args, &dir).map_err(|e| e.message))
+        .await
+        .map_err(|e| e.to_string())?
+}
 
-    cmd.spawn().map_err(|e| e.to_string())
+// Opens one of the desktop user's Steam registry keys, the main one for an empty name.
+fn steam_key(name: &str) -> Option<winreg::RegKey> {
+    let path = format!(r"Software\Valve\Steam\{name}");
+    platform::user_registry().and_then(|user| user.open_subkey(path.trim_end_matches('\\'))).ok()
+}
+
+// Reads a number from one of Steam's registry keys, zero when it is not there.
+fn steam_number(key: &str, name: &str) -> u32 {
+    steam_key(key).and_then(|key| key.get_value(name).ok()).unwrap_or(0)
+}
+
+// Tells whether Steam runs with an account signed in.
+fn signed_in() -> bool {
+    let running = (STEAM_PROCESS.to_string(), steam_number("ActiveProcess", "pid"));
+    steam_number("ActiveProcess", "ActiveUser") != 0
+        && process::snapshot_processes().is_some_and(|processes| processes.contains(&running))
+}
+
+// Waits until a check passes, telling whether it did within the time.
+async fn until(limit: Duration, passed: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while !passed() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(STEAM_POLL).await;
+    }
+    true
+}
+
+// ------------ Overlay Start ------------
+// A Steam edition Peebify manages itself starts without Steam's update check or the publisher's launcher: a short-lived
+// copy of Peebify loads Steam's overlay, which follows the programs that copy starts, and starts the game.
+
+const OVERLAY_START_FLAG: &str = "--start-with-steam-overlay";
+const OVERLAY_DLL: &str = "GameOverlayRenderer64.dll";
+const OVERLAY_SIGNER: &str = "Valve Corp.";
+const OVERLAY_START_WAIT: Duration = Duration::from_secs(30);
+const OVERLAY_HAND_OVER: Duration = Duration::from_secs(2);
+const STARTED_WITHOUT_OVERLAY: u32 = 0x2000_0001;
+const STEAM_READY_WAIT: Duration = Duration::from_secs(60);
+
+// Starts Steam out of sight when it is closed and waits a while for an account to be signed in.
+pub async fn wake(steam_exe: &Path) {
+    if signed_in() {
+        return;
+    }
+    if !process::is_process_running(STEAM_PROCESS).await {
+        log::info!("[steam] starting Steam, which the game's overlay needs");
+        if let Err(e) = spawn(steam_exe, vec![STEAM_SILENT.to_string()]).await {
+            log::warn!("[steam] Steam could not be started: {e}");
+            return;
+        }
+    }
+    if !until(STEAM_READY_WAIT, signed_in).await {
+        log::warn!("[steam] no account signed in to Steam in time, so the game may start without its overlay");
+    }
+}
+
+// Starts the game with Steam's overlay through a short-lived copy of Peebify, or says why it did not start.
+pub fn start_with_overlay(steam_exe: &Path, app_id: &str, game: &Path, args: &[String]) -> Result<(), SpawnError> {
+    let failed = |message: String| SpawnError { declined: false, message };
+    let own = std::env::current_exe().map_err(|e| failed(format!("Could not find the launcher's own file ({e}).")))?;
+    let cwd = game.parent().unwrap_or(game);
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let overlay = text(&steam_exe.with_file_name(OVERLAY_DLL));
+    let mut passed = vec![OVERLAY_START_FLAG.to_string(), app_id.to_string(), overlay, text(game)];
+    passed.extend_from_slice(args);
+    let ended = |starter: ProcessHandle| starter.wait(OVERLAY_START_WAIT);
+    let mut code = process::start_program(&own, &passed, cwd, &[], false).map(ended)?;
+    if code == Some(process::ERROR_ELEVATION_REQUIRED) {
+        code = process::elevation_required(&own, &passed, cwd, &[]).map(ended)?;
+    }
+    match code {
+        Some(0) => log::info!("[steam] {} started with Steam's overlay", game.display()),
+        Some(STARTED_WITHOUT_OVERLAY) => {
+            log::warn!("[steam] {} started without Steam's overlay, which could not be loaded", game.display());
+        }
+        Some(code) => return Err(process::start_failed(game, code)),
+        None => return Err(failed("Steam's overlay held up the start.".to_string())),
+    }
+    Ok(())
+}
+
+// Does the short-lived copy's work when this process was started as one, giving its exit code, or nothing otherwise.
+pub(crate) fn overlay_start() -> Option<u32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [flag, app_id, overlay, game, passed @ ..] = args.as_slice() else {
+        return None;
+    };
+    if flag != OVERLAY_START_FLAG {
+        return None;
+    }
+    for name in ["SteamAppId", "SteamGameId", "SteamOverlayGameId"] {
+        std::env::set_var(name, app_id);
+    }
+    let hooked = load_overlay(Path::new(overlay));
+    let game = Path::new(game);
+    let started = process::start_child(game, passed, game.parent().unwrap_or(game), &[], 0);
+    Some(match started {
+        Ok(child) => {
+            child.wait(OVERLAY_HAND_OVER);
+            if hooked { 0 } else { STARTED_WITHOUT_OVERLAY }
+        }
+        Err(code) => code,
+    })
+}
+
+// Loads Steam's overlay into this process, held open from the check of Valve's signature so it can't be swapped.
+fn load_overlay(overlay: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+
+    let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(overlay);
+    if held.is_err() || !signed_by(overlay, OVERLAY_SIGNER) {
+        return false;
+    }
+    let path = process::wide_path(overlay);
+    !unsafe { LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_null()
+}
+
+// ------------ Takeover ------------
+// A linked Steam copy Peebify manages leaves Steam's library, so Steam stops updating it: with Steam closed (never in
+// a game or a download) its record goes first, so a stop half-way is safe, then the folder moves out on its drive.
+
+const TAKEOVER_RETRY: Duration = Duration::from_secs(60);
+const STEAM_CLOSE_WAIT: Duration = Duration::from_secs(60);
+const UPDATE_PAUSED: u32 = 0x200;
+const UPDATE_STARTED: u32 = 0x400;
+const APP_AT_WORK: u32 = 0x00FF_1940;
+const STEAM_BUSY: &str = "steamBusy";
+const STEAM_UNCHECKED: &str = "Steam could not be checked";
+
+static TAKEOVERS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+struct TakeoverMark(&'static str);
+
+impl TakeoverMark {
+    // Marks the game as being taken over, or gives nothing when it already is.
+    fn set(id: &'static str) -> Option<Self> {
+        let mut marked = TAKEOVERS.lock();
+        if marked.contains(&id) {
+            return None;
+        }
+        marked.push(id);
+        Some(Self(id))
+    }
+}
+
+impl Drop for TakeoverMark {
+    // Lets the game be taken over again.
+    fn drop(&mut self) {
+        TAKEOVERS.lock().retain(|id| *id != self.0);
+    }
+}
+
+// Takes over every linked Steam copy that is still in Steam's library, once the window is up.
+pub(crate) async fn take_over_linked(app: &App) {
+    crate::backend::system::window::wait_for_renderer(app).await;
+    for id in game_profiles::GAME_IDS {
+        take_over(app, game_profiles::profile(id)).await;
+    }
+}
+
+// Takes a linked Steam copy out of Steam's library now, or keeps trying in the background until it can.
+pub(crate) async fn take_over(app: &App, profile: &'static GameProfile) {
+    let id = game_profiles::profile_id(profile);
+    let Some(mark) = Some(id).filter(|_| profile.steam_takeover).and_then(TakeoverMark::set) else {
+        return;
+    };
+    let Some(mut in_the_way) = try_takeover(app, profile).await else {
+        return;
+    };
+    log::info!("[steam] {id} stays in Steam's library for now: {in_the_way}");
+    let app = app.clone();
+    host::spawn(async move {
+        let _mark = mark;
+        loop {
+            tokio::time::sleep(TAKEOVER_RETRY).await;
+            match try_takeover(&app, profile).await {
+                None => return,
+                Some(reason) if reason != in_the_way => {
+                    log::info!("[steam] {id} still stays in Steam's library: {reason}");
+                    in_the_way = reason;
+                }
+                Some(_) => {}
+            }
+        }
+    });
+}
+
+// Takes the game out of Steam's library and gives what is in the way, or nothing once there is no more to try.
+async fn try_takeover(app: &App, profile: &'static GameProfile) -> Option<&'static str> {
+    let id = game_profiles::profile_id(profile);
+    let app_id = app_id(profile)?;
+    let linked = app.backend().config.get(&format!("games.{id}.gamePath"));
+    let root = PathBuf::from(linked.as_str().filter(|path| !path.is_empty())?);
+    let looked_in = root.clone();
+    let manifest = host::spawn_blocking(move || steam_library_manifest(&looked_in, app_id)).await.ok()??;
+
+    let queue = &app.backend().engine.queue;
+    if queue.is_busy() || queue.has_job_for(id) || file_ops::is_uninstalling(id) {
+        return Some("a job is running");
+    }
+    if updates::busy_reason(app, id).await.is_some() || file_ops::running_refusal(app, profile).await.is_some() {
+        return Some("a game or its launcher is running");
+    }
+    if process::is_process_running(STEAM_PROCESS).await {
+        if let Some(reason) = host::spawn_blocking(steam_busy).await.unwrap_or(Some(STEAM_UNCHECKED)) {
+            return Some(reason);
+        }
+    }
+    let Some(new_root) = takeover_folder(profile, &root) else {
+        log::warn!("[steam] {id} stays in Steam's library, since its drive has no free folder to move it to");
+        return None;
+    };
+    let reply = queue_move(app, id, Box::pin(leave_library(app.clone(), profile, root, new_root, manifest))).await;
+    if reply["code"] == STEAM_BUSY {
+        return Some("Steam got busy");
+    }
+    if reply["success"] != Value::Bool(true) {
+        log::warn!("[steam] {id} could not be taken out of Steam's library: {}", refusal_text(&reply));
+    }
+    None
+}
+
+// Closes Steam, drops its record of the game, moves the folder out and opens Steam again when it was open.
+async fn leave_library(
+    app: App,
+    profile: &'static GameProfile,
+    root: PathBuf,
+    new_root: PathBuf,
+    manifest: PathBuf,
+) -> Value {
+    let open = steam_exe().filter(|_| !steam_closed());
+    if let Some(steam) = &open {
+        if let Some(reason) = host::spawn_blocking(steam_busy).await.unwrap_or(Some(STEAM_UNCHECKED)) {
+            return json!({ "success": false, "error": reason, "code": STEAM_BUSY });
+        }
+        log::info!("[steam] closing Steam to take {} out of its library", game_profiles::profile_id(profile));
+        if let Err(e) = spawn(steam, vec!["-shutdown".to_string()]).await {
+            return err_response(format!("Steam could not be asked to close: {e}"));
+        }
+        until(STEAM_CLOSE_WAIT, steam_closed).await;
+    }
+    let reply = match steam_closed() {
+        true => move_out(&app, profile, root, new_root, &manifest).await,
+        false => err_response("Steam did not close."),
+    };
+    if let Some(steam) = open {
+        if let Err(e) = spawn(&steam, vec![STEAM_SILENT.to_string()]).await {
+            log::warn!("[steam] Steam could not be opened again: {e}");
+        }
+    }
+    reply
+}
+
+// Drops Steam's record of the game and moves its folder, putting the record back when the folder stayed.
+async fn move_out(
+    app: &App,
+    profile: &'static GameProfile,
+    root: PathBuf,
+    new_root: PathBuf,
+    manifest: &Path,
+) -> Value {
+    let record = match drop_record(&root, profile, manifest) {
+        Ok(record) => record,
+        Err(e) => return err_response(e),
+    };
+    let named = |path: &Path| Arg::Text(path.to_string_lossy().into_owned());
+    let game = Arg::Text(game_profiles::display_name(profile).to_string());
+    let said = tv("app.steamTakeover", &[("game", game), ("folder", named(&new_root))]);
+    let reply = file_ops::run_move(app, profile, root.clone(), new_root, Some(said)).await;
+    if reply["success"] != Value::Bool(true) && root.is_dir() {
+        if let Err(e) = write_atomic(manifest, &record) {
+            log::warn!("[steam] Steam's record {} could not be put back: {e}", manifest.display());
+        }
+    }
+    reply
+}
+
+// Marks the install as the Steam edition, then removes Steam's record of it and gives what the record held.
+fn drop_record(root: &Path, profile: &GameProfile, manifest: &Path) -> Result<Vec<u8>, String> {
+    let app_id = app_id(profile).ok_or("The game is not on Steam.")?;
+    if matching_marker(root, profile, app_id).is_none() {
+        let parts = profile.steam_app_id_files.first().ok_or("The game has no Steam edition file.")?;
+        write_atomic(&parts.iter().fold(root.to_path_buf(), |path, part| path.join(part)), app_id.as_bytes())?;
+    }
+    let failed = |e: std::io::Error| fmt_io(&format!("Could not remove Steam's record {}", manifest.display()), &e);
+    let record = std::fs::read(manifest).map_err(failed)?;
+    std::fs::remove_file(manifest).map_err(failed)?;
+    Ok(record)
+}
+
+// Picks a folder that does not exist yet on the game's own drive, one Peebify installs to where there is one.
+fn takeover_folder(profile: &GameProfile, root: &Path) -> Option<PathBuf> {
+    let drive = drive_root(&root.to_string_lossy())?;
+    let name = game_profiles::install_folder_name(profile);
+    let own = game_profiles::default_install_dirs(profile).into_iter().map(|(_, dir)| dir);
+    let parents: Vec<PathBuf> = own
+        .filter_map(|dir| dir.parent().map(Path::to_path_buf))
+        .chain([Path::new(&drive).join(game_profiles::DRIVE_GAMES_DIR)])
+        .filter(|dir| drive_root(&dir.to_string_lossy()).is_some_and(|other| other.eq_ignore_ascii_case(&drive)))
+        .collect();
+    let fits = |dir: &PathBuf| !dir.exists() && game_profiles::path_budget_error(dir, profile).is_none();
+    let named = |name: &str| parents.iter().map(|parent| parent.join(name)).find(fits);
+    named(&name).or_else(|| named(&format!("{name} (Steam)")))
+}
+
+// Tells whether no Steam process is left.
+fn steam_closed() -> bool {
+    process::snapshot_processes().is_some_and(|processes| processes.iter().all(|(name, _)| name != STEAM_PROCESS))
+}
+
+// Tells why Steam can't be closed right now, or nothing when it can.
+fn steam_busy() -> Option<&'static str> {
+    if !signed_in() {
+        return Some("Steam is still starting");
+    }
+    if steam_number("", "RunningAppID") != 0 {
+        return Some("Steam has a game running");
+    }
+    let steam = steam_exe()?;
+    let at_work = |library: &PathBuf| {
+        let entries = std::fs::read_dir(library).into_iter().flatten().flatten();
+        let manifests = entries.map(|entry| entry.path()).filter(|p| p.extension().is_some_and(|ext| ext == "acf"));
+        manifests.filter_map(|path| std::fs::read_to_string(path).ok()).any(|body| app_at_work(&body))
+    };
+    let libraries = library_folders(steam.parent().unwrap_or(&steam));
+    libraries.iter().any(at_work).then_some("Steam is downloading")
+}
+
+// Lists the steamapps folder of every Steam library on this PC, Steam's own first.
+fn library_folders(steam_root: &Path) -> Vec<PathBuf> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"(?i)"path"\s*"([^"]*)""#).expect("static regex"));
+    let own = steam_root.join("steamapps");
+    let listed = std::fs::read_to_string(own.join("libraryfolders.vdf")).unwrap_or_default();
+    let others = re.captures_iter(&listed).map(|found| Path::new(&found[1].replace(r"\\", r"\")).join("steamapps"));
+    let mut folders = vec![own];
+    for other in others {
+        if !folders.iter().any(|known| known.as_os_str().eq_ignore_ascii_case(other.as_os_str())) {
+            folders.push(other);
+        }
+    }
+    folders
+}
+
+// Tells whether a Steam app manifest says Steam runs the app or works on its files, a paused update not counting.
+fn app_at_work(manifest: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"(?i)"StateFlags"\s*"(\d+)""#).expect("static regex"));
+    let flags: u32 = re.captures(manifest).and_then(|found| found[1].parse().ok()).unwrap_or(0);
+    flags & APP_AT_WORK != 0 || flags & (UPDATE_STARTED | UPDATE_PAUSED) == UPDATE_STARTED
 }
 
 // ------------ Game Shortcuts ------------
@@ -225,7 +561,7 @@ struct Target {
 }
 
 // Works out what a shortcut to the game runs and which icon it shows.
-async fn target(app: &App, profile: &'static Value) -> Result<Target, String> {
+async fn target(app: &App, profile: &'static GameProfile) -> Result<Target, String> {
     let launcher = std::env::current_exe().map_err(|e| format!("Could not find the launcher's own file ({e})."))?;
     let launcher = PathBuf::from(crate::backend::system::fs_util::plain_path(&launcher));
     let id = game_profiles::profile_id(profile).to_string();
@@ -301,9 +637,8 @@ fn with_entry(contents: Option<&[u8]>, entry: Vec<(String, Node)>) -> Result<Opt
     else {
         return Err("Steam's shortcuts file has no shortcut list.".to_string());
     };
-    let same = |other: &[(String, Node)]| {
-        ["exe", "LaunchOptions"].iter().all(|key| text(other, key) == text(&entry, key))
-    };
+    let same =
+        |other: &[(String, Node)]| ["exe", "LaunchOptions"].iter().all(|key| text(other, key) == text(&entry, key));
     if list.iter().any(|(_, node)| matches!(node, Node::Map(other) if same(other))) {
         return Ok(None);
     }
@@ -331,33 +666,137 @@ fn add_to_libraries(steam_root: &Path, target: &Target) -> Result<usize, String>
 }
 
 // Handles the Add to Steam command, refusing while Steam runs since it would overwrite the change.
-pub(in crate::backend) async fn add_to_steam(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match known_profile_or_error(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn add_to_steam(app: &App, game_id: &str) -> Result<usize, String> {
+    let profile = known_profile_or_error(app, Some(game_id)).map_err(|refusal| refusal_text(&refusal))?;
     let Some(steam_root) = steam_exe().and_then(|exe| exe.parent().map(Path::to_path_buf)) else {
-        return Ok(err_response("Steam isn't installed on this PC."));
+        return Err("Steam isn't installed on this PC.".to_string());
     };
     if process::is_process_running("steam.exe").await {
-        return Ok(err_response("Close Steam first, then add the game again. Steam rewrites its library when it closes."));
+        return Err(
+            "Close Steam first, then add the game again. Steam rewrites its library when it closes.".to_string(),
+        );
     }
-    let target = match target(app, profile).await {
-        Ok(target) => target,
-        Err(e) => return Ok(err_response(e)),
-    };
+    let target = target(app, profile).await?;
     let name = target.name.clone();
-    let added = host::spawn_blocking(move || add_to_libraries(&steam_root, &target)).await.map_err(|e| e.to_string())?;
-    Ok(match added {
+    let added =
+        host::spawn_blocking(move || add_to_libraries(&steam_root, &target)).await.map_err(|e| e.to_string())?;
+    match added {
         Ok(count) => {
             log::info!("[shortcuts] added {name} to {count} Steam librar{}", if count == 1 { "y" } else { "ies" });
-            ok_with(json!({ "added": count }))
+            Ok(count)
         }
         Err(e) => {
             log::warn!("[shortcuts] could not add {name} to Steam: {e}");
-            err_response(e)
+            Err(e)
         }
-    })
+    }
+}
+
+// ------------ Moved Launcher ------------
+// Once the launcher runs from the folder setup gave it, Peebify's Steam shortcuts to an earlier copy point here, once
+// per exe, at a start with Steam closed. Each keeps its app id, so Steam keeps its art and play time.
+
+const REPOINTED_FILE: &str = "steam-shortcuts-exe.txt";
+
+// Points Peebify's Steam shortcuts that start another copy of the launcher at this exe, once for each exe.
+pub(crate) async fn repoint_shortcuts(app: &App) {
+    use crate::backend::system::platform;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe = PathBuf::from(crate::backend::system::fs_util::plain_path(&exe));
+    if cfg!(debug_assertions) || !platform::is_elevated() || !platform::exe_protected(&exe) {
+        return;
+    }
+    let record = app.backend().user_data.join(REPOINTED_FILE);
+    let exe_text = exe.to_string_lossy().into_owned();
+    if std::fs::read_to_string(&record).is_ok_and(|was| was.trim().eq_ignore_ascii_case(&exe_text)) {
+        return;
+    }
+    if let Some(steam_root) = steam_exe().and_then(|steam| steam.parent().map(Path::to_path_buf)) {
+        if process::is_process_running("steam.exe").await {
+            log::info!("[shortcuts] Steam is running, so its Peebify shortcuts are checked at a later start.");
+            return;
+        }
+        let target = exe.clone();
+        match host::spawn_blocking(move || repoint_in_libraries(&steam_root, &target)).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(count)) => log::info!("[shortcuts] {count} Steam shortcut(s) now start {}", exe.display()),
+            Ok(Err(e)) => {
+                log::warn!("[shortcuts] Steam's shortcuts could not be pointed at this launcher: {e}");
+                return;
+            }
+            Err(e) => {
+                log::warn!("[shortcuts] Steam's shortcuts could not be checked: {e}");
+                return;
+            }
+        }
+    }
+    if let Err(e) = crate::backend::system::fs_util::write_atomic(&record, exe_text.as_bytes()) {
+        log::warn!("[shortcuts] The Steam shortcut check could not be recorded: {e}");
+    }
+}
+
+// Points every Steam user's Peebify shortcuts at the exe, giving how many entries changed.
+fn repoint_in_libraries(steam_root: &Path, exe: &Path) -> Result<usize, String> {
+    let mut changed = 0;
+    for file in shortcut_files(steam_root) {
+        let Ok(contents) = std::fs::read(&file) else {
+            continue;
+        };
+        let Some((updated, count)) = repointed(&contents, exe)? else {
+            continue;
+        };
+        crate::backend::system::fs_util::write_atomic(&file, &updated)?;
+        changed += count;
+    }
+    Ok(changed)
+}
+
+// Gives a shortcuts file with Peebify's entries for another launcher copy pointed at the exe, and how many, or nothing.
+fn repointed(contents: &[u8], exe: &Path) -> Result<Option<(Vec<u8>, usize)>, String> {
+    if contents.is_empty() {
+        return Ok(None);
+    }
+    let mut top = parse(contents)?;
+    let Some(Node::Map(list)) = top.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case("shortcuts")).map(|(_, n)| n)
+    else {
+        return Ok(None);
+    };
+    let quoted = |path: &Path| format!("\"{}\"", path.display());
+    let folder = exe.parent().unwrap_or(Path::new(""));
+    let mut changed = 0;
+    for (_, node) in list.iter_mut() {
+        let Node::Map(entry) = node else {
+            continue;
+        };
+        let Some(old) = text(entry, "exe").map(|old| PathBuf::from(old.trim().trim_matches('"'))) else {
+            continue;
+        };
+        let launch = format!("{LAUNCH_FLAG} ");
+        let ours = text(entry, "LaunchOptions").is_some_and(|options| options.starts_with(&launch));
+        let same_name = old.file_name().zip(exe.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !ours || !same_name || old.to_string_lossy().eq_ignore_ascii_case(&exe.to_string_lossy()) {
+            continue;
+        }
+        let icon_was_exe = text(entry, "icon").is_some_and(|icon| Path::new(icon.trim_matches('"')) == old);
+        set_text(entry, "exe", quoted(exe));
+        set_text(entry, "StartDir", quoted(folder));
+        if icon_was_exe {
+            set_text(entry, "icon", exe.to_string_lossy().into_owned());
+        }
+        changed += 1;
+    }
+    Ok((changed > 0).then(|| (write(&top), changed)))
+}
+
+// Sets a text value in a shortcut by name, ignoring case as Steam does, adding it when missing.
+fn set_text(entry: &mut Vec<(String, Node)>, name: &str, value: String) {
+    match entry.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(name)) {
+        Some((_, node)) => *node = Node::Text(value),
+        None => entry.push((name.to_string(), Node::Text(value))),
+    }
 }
 
 // ------------ Steam Shortcuts File ------------
@@ -493,20 +932,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "peebify-steam-{name}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn profile() -> Value {
-        serde_json::json!({
-            "steamAppId": "3513350",
-            "steamAppIdFiles": [["Client", "steam_appid.txt"]],
-        })
+    fn profile() -> GameProfile {
+        GameProfile {
+            steam_app_id: Some("3513350"),
+            steam_app_id_files: &[&["Client", "steam_appid.txt"]],
+            ..GameProfile::BLANK
+        }
     }
 
     #[test]
@@ -517,10 +954,7 @@ mod tests {
         let found = detect_signal(&root, &profile());
         assert_eq!(
             found,
-            Some((
-                "3513350".to_string(),
-                SteamSignal::Marker(root.join("Client").join("steam_appid.txt"))
-            ))
+            Some(("3513350".to_string(), SteamSignal::Marker(root.join("Client").join("steam_appid.txt"))))
         );
         assert_eq!(detect(&root, &profile()), Some("3513350".to_string()));
         let _ = std::fs::remove_dir_all(&root);
@@ -535,10 +969,7 @@ mod tests {
         std::fs::write(steamapps.join("appmanifest_3513350.acf"), "").unwrap();
         assert_eq!(
             detect_signal(&root, &profile()),
-            Some((
-                "3513350".to_string(),
-                SteamSignal::Library(steamapps.join("appmanifest_3513350.acf"))
-            ))
+            Some(("3513350".to_string(), SteamSignal::Library(steamapps.join("appmanifest_3513350.acf"))))
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -572,10 +1003,7 @@ mod tests {
 
     #[test]
     fn manifest_install_dir_is_case_insensitive_key() {
-        assert_eq!(
-            manifest_install_dir("\"AppState\" { \"InstallDir\" \"Game\" }"),
-            Some("Game")
-        );
+        assert_eq!(manifest_install_dir("\"AppState\" { \"InstallDir\" \"Game\" }"), Some("Game"));
         assert_eq!(manifest_install_dir("\"AppState\" { }"), None);
     }
 
@@ -586,6 +1014,80 @@ mod tests {
         std::fs::write(root.join("Client").join("steam_appid.txt"), "4162040").unwrap();
         assert_eq!(detect_signal(&root, &profile()), None);
         assert_eq!(detect(&root, &profile()), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_copy_steam_lists_is_in_its_library_and_a_marker_alone_is_not() {
+        let base = scratch("in-library");
+        let steamapps = base.join("steamapps");
+        let root = steamapps.join("common").join("Wuthering Waves").join("Wuthering Waves Game");
+        std::fs::create_dir_all(root.join("Client")).unwrap();
+        std::fs::write(root.join("Client").join("steam_appid.txt"), "3513350").unwrap();
+        assert_eq!(in_library(&root, &profile()), None);
+        assert!(left_behind(&root, &profile()) && !left_behind(&base, &profile()));
+        assert!(!left_behind(&root, &GameProfile::BLANK), "the game is not on Steam");
+        assert!(detect(&root, &profile()).is_some());
+        std::fs::write(steamapps.join("appmanifest_3513350.acf"), r#""installdir" "Wuthering Waves""#).unwrap();
+        assert_eq!(in_library(&root, &profile()), Some("3513350".to_string()));
+        assert!(!left_behind(&root, &profile()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ------------ Takeover Tests ------------
+    // The record dropped only once the install is marked, a free folder on the same drive, and when Steam is at work.
+
+    #[test]
+    fn a_dropped_record_leaves_a_marked_install_steam_no_longer_lists() {
+        let base = scratch("record");
+        let steamapps = base.join("steamapps");
+        let root = steamapps.join("common").join("Wuthering Waves");
+        std::fs::create_dir_all(root.join("Client")).unwrap();
+        let manifest = steamapps.join("appmanifest_3513350.acf");
+        std::fs::write(&manifest, r#""installdir" "Wuthering Waves""#).unwrap();
+        let record = drop_record(&root, &profile(), &manifest).unwrap();
+        assert_eq!(record, br#""installdir" "Wuthering Waves""#);
+        assert!(!manifest.exists() && in_library(&root, &profile()).is_none());
+        assert_eq!(detect(&root, &profile()), Some("3513350".to_string()));
+        assert!(drop_record(&root, &profile(), &manifest).is_err(), "a record that is gone can't be dropped");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_takeover_stays_on_the_drive_in_a_folder_that_is_not_there_yet() {
+        let wuwa = game_profiles::profile("wuwa");
+        let root = scratch("folder");
+        let folder = takeover_folder(wuwa, &root).unwrap();
+        let drive = |path: &Path| drive_root(&path.to_string_lossy()).map(|drive| drive.to_uppercase());
+        assert_eq!(drive(&folder), drive(&root));
+        assert!(!folder.exists());
+        assert!(folder.file_name().unwrap().to_string_lossy().starts_with("Wuthering Waves"));
+        let elsewhere = takeover_folder(wuwa, Path::new(r"Q:\SteamLibrary\steamapps\common\Wuthering Waves"));
+        assert_eq!(elsewhere, Some(PathBuf::from(r"Q:\Peebify Games\Wuthering Waves")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn steam_is_at_work_while_it_runs_or_updates_an_app_but_not_when_that_is_paused() {
+        let flags = |flags: u32| app_at_work(&format!("\"AppState\"\n{{\n\t\"StateFlags\"\t\t\"{flags}\"\n}}"));
+        for idle in [4, 6, 2 | 0x200 | 0x400] {
+            assert!(!flags(idle), "{idle}");
+        }
+        for at_work in [4 | 0x40, 2 | 0x400, 2 | 0x100 | 0x400, 2 | 0x10_0000, 2 | 0x40_0000] {
+            assert!(flags(at_work), "{at_work}");
+        }
+        assert!(!app_at_work(""));
+    }
+
+    #[test]
+    fn every_steam_library_is_listed_once() {
+        let root = scratch("libraries");
+        std::fs::create_dir_all(root.join("steamapps")).unwrap();
+        assert_eq!(library_folders(&root), [root.join("steamapps")]);
+        let own = root.to_string_lossy().replace('\\', r"\\");
+        let listed = format!(r#""0" {{ "path" "{own}" }} "1" {{ "path" "D:\\SteamLibrary" }}"#);
+        std::fs::write(root.join("steamapps").join("libraryfolders.vdf"), listed).unwrap();
+        assert_eq!(library_folders(&root), [root.join("steamapps"), PathBuf::from(r"D:\SteamLibrary\steamapps")]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -617,6 +1119,45 @@ mod tests {
         let second = with_entry(Some(&first), steam_entry(&other)).unwrap().unwrap();
         let Node::Map(list) = &super::parse(&second).unwrap()[0].1 else { panic!("no list") };
         assert_eq!(list.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["0", "1"]);
+    }
+
+    #[test]
+    fn shortcuts_to_another_copy_of_the_launcher_move_to_this_one_and_keep_their_app_id() {
+        let old = target_with(&old_path());
+        let mut entry = steam_entry(&old);
+        set_text(&mut entry, "icon", old.launcher.to_string_lossy().into_owned());
+        let game = Target { id: "zzz".to_string(), ..old };
+        let first = with_entry(None, entry).unwrap().unwrap();
+        let file = with_entry(Some(&first), steam_entry(&game)).unwrap().unwrap();
+        let stranger = vec![
+            ("Exe".to_string(), Node::Text(r#""D:\Tools\Peebify Launcher.exe""#.to_string())),
+            ("LaunchOptions".to_string(), Node::Text("-something".to_string())),
+        ];
+        let other = with_entry(Some(&file), stranger).unwrap().unwrap();
+        let exe = Path::new(r"C:\Program Files\Peebify Launcher\Peebify Launcher.exe");
+        let (moved, count) = repointed(&other, exe).unwrap().unwrap();
+        assert_eq!(count, 2, "only Peebify's own entries move");
+        let Node::Map(list) = &parse(&moved).unwrap()[0].1 else { panic!("no list") };
+        let entry = |at: usize| match &list[at].1 {
+            Node::Map(entry) => entry.clone(),
+            _ => panic!("no entry"),
+        };
+        let first = entry(0);
+        assert_eq!(text(&first, "exe"), Some(r#""C:\Program Files\Peebify Launcher\Peebify Launcher.exe""#));
+        assert_eq!(text(&first, "StartDir"), Some(r#""C:\Program Files\Peebify Launcher""#));
+        assert_eq!(text(&first, "icon"), Some(r"C:\Program Files\Peebify Launcher\Peebify Launcher.exe"));
+        assert_eq!(text(&entry(1), "icon"), Some(r"C:\Games\StarRail.exe"), "a game's own icon stays");
+        assert_eq!(first[0], steam_entry(&target_with(&old_path()))[0], "the app id is kept");
+        assert_eq!(text(&entry(2), "exe"), Some(r#""D:\Tools\Peebify Launcher.exe""#));
+        assert_eq!(repointed(&moved, exe).unwrap(), None, "a second pass changes nothing");
+    }
+
+    fn old_path() -> PathBuf {
+        PathBuf::from(r"C:\Users\a\AppData\Local\Programs\Peebify Launcher\Peebify Launcher.exe")
+    }
+
+    fn target_with(launcher: &Path) -> Target {
+        Target { launcher: launcher.to_path_buf(), ..target() }
     }
 
     // ------------ Steam Shortcuts File Tests ------------

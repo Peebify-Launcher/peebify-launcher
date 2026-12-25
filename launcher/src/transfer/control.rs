@@ -2,8 +2,8 @@
 // The controls a running download obeys: the user's pause and cancel, and the hold that stops game downloads while a game runs.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -47,12 +47,6 @@ pub enum FileEvent<'a> {
 pub trait FileHooks: Control {
     // Receives a progress event for a file being written, which every file hook must provide.
     fn event(&self, event: FileEvent);
-    // Receives a status line for the user, ignored unless the hooks show it.
-    fn status(&self, _message: &str) {}
-    // Gives another address to fetch a file from, or nothing to keep the original.
-    fn rebase_url(&self, _url: &str) -> Option<String> {
-        None
-    }
 }
 
 // Returns the given error when the job is cancelled, waiting through any pause first.
@@ -159,12 +153,9 @@ impl RunGate {
         Self::build(true)
     }
 
-    // Creates a run gate that shares an existing cancel flag, choosing whether the gaming hold applies.
-    pub fn sharing(cancelled: Arc<AtomicBool>, holdable: bool) -> Self {
-        Self {
-            cancelled,
-            ..Self::build(holdable)
-        }
+    // Creates a run gate that shares an existing cancel flag and ignores the gaming hold.
+    pub fn sharing(cancelled: Arc<AtomicBool>) -> Self {
+        Self { cancelled, ..Self::build(false) }
     }
 
     // Builds an unpaused, uncancelled gate with its own cancel flag.
@@ -328,10 +319,13 @@ mod tests {
 
     // ------------ Pause, Cancel and the Gaming Hold Tests ------------
 
-    #[tokio::test]
-    async fn an_overridden_gate_ignores_the_hold_and_an_unheld_gate_never_sees_it() {
+    #[test]
+    fn an_overridden_gate_ignores_the_hold_and_an_unheld_gate_never_sees_it() {
+        use futures_util::FutureExt;
+
+        let _hold = crate::testing::hold_lock();
         let gate = RunGate::new();
-        let mods = RunGate::sharing(Arc::default(), false);
+        let mods = RunGate::sharing(Arc::default());
         let epoch = gate.transfer_epoch();
         GAMING_HOLD.set(true);
         assert!(gate.is_held() && gate.is_stopped());
@@ -341,7 +335,7 @@ mod tests {
 
         gate.set_hold_override(true);
         assert!(!gate.is_stopped());
-        gate.wait_while_stopped().await;
+        assert!(gate.wait_while_stopped().now_or_never().is_some());
 
         GAMING_HOLD.set(false);
         GAMING_HOLD.set(true);
@@ -354,20 +348,20 @@ mod tests {
 
     #[test]
     fn the_hold_starts_after_its_grace_and_never_for_a_game_that_closes_within_it() {
-        let _hold = crate::testing::hold_lock();
+        static HOLD: Hold = Hold::new();
         let grace = Duration::from_millis(150);
-        GAMING_HOLD.begin_after(grace);
-        assert!(!GAMING_HOLD.is_held(), "downloads keep going through the grace");
-        GAMING_HOLD.end();
+        HOLD.begin_after(grace);
+        assert!(!HOLD.is_held(), "downloads keep going through the grace");
+        HOLD.end();
         std::thread::sleep(grace * 2);
-        assert!(!GAMING_HOLD.is_held(), "the game closed within the grace");
+        assert!(!HOLD.is_held(), "the game closed within the grace");
 
-        GAMING_HOLD.begin_after(grace);
-        GAMING_HOLD.end();
-        GAMING_HOLD.begin_after(grace);
+        HOLD.begin_after(grace);
+        HOLD.end();
+        HOLD.begin_after(grace);
         std::thread::sleep(grace * 2);
-        assert!(GAMING_HOLD.is_held(), "a game that kept running holds downloads");
-        GAMING_HOLD.end();
-        assert!(!GAMING_HOLD.is_held());
+        assert!(HOLD.is_held(), "a game that kept running holds downloads");
+        HOLD.end();
+        assert!(!HOLD.is_held());
     }
 }

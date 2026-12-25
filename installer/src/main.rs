@@ -1,23 +1,26 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 // ------------ Installer Entry Point ------------
-// One exe does all the setup jobs. No arguments opens the install window, /S installs silently, /uninstall removes
-// the launcher from a temp copy of itself, /UPDATE and /STAGE install and prepare launcher updates, inspect checks a build.
+// One exe does every setup job as administrator: the install window, /S, /uninstall, /UPDATE, /STAGE and --recover.
+// A copy started without administrator rights asks UAC once, or exits with NEEDS_ADMIN when it has no window.
 
 mod consts;
 
 // ------------ Setup Log ------------
-// Setup's own installer.log in the launcher's logs folder, written by install and uninstall alike.
-// Each start trims it to the last few runs so it never grows without bound, and every line also goes to stderr.
+// Setup's installer.log in the launcher's logs folder, or in an older version's data folder until the launcher moves
+// that in. Each start trims it to the last few runs, and every line also goes to stderr.
 mod ilog {
     use std::io::Write;
-    use std::sync::Mutex;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
 
     static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 
     const RUN_MARKER: &str = "---- peebify-installer start";
     const KEEP_PREVIOUS_RUNS: usize = 9;
     const MAX_KEPT_BYTES: usize = 256 * 1024;
+    const LOGS_NAME: &str = "logs";
 
     // Returns the byte offset of every line that marks the start of a setup run.
     fn run_starts(text: &str) -> Vec<usize> {
@@ -35,23 +38,16 @@ mod ilog {
     // Returns the tail of the log holding the last few runs, cut back to whole runs under the size cap.
     fn recent_runs(text: &str) -> &str {
         let starts = run_starts(text);
-        let mut from = starts
-            .len()
-            .checked_sub(KEEP_PREVIOUS_RUNS)
-            .map_or(0, |first| starts[first]);
+        let mut from = starts.len().checked_sub(KEEP_PREVIOUS_RUNS).map_or(0, |first| starts[first]);
         if text.len() - from > MAX_KEPT_BYTES {
             let limit = text.len() - MAX_KEPT_BYTES;
-            from = starts
-                .iter()
-                .copied()
-                .find(|start| *start >= limit)
-                .unwrap_or(text.len());
+            from = starts.iter().copied().find(|start| *start >= limit).unwrap_or(text.len());
         }
         &text[from..]
     }
 
     // Rewrites the log file with only its recent runs, leaving it alone when nothing needs cutting.
-    fn trim(path: &std::path::Path) {
+    fn trim(path: &Path) {
         let Ok(bytes) = std::fs::read(path) else {
             return;
         };
@@ -62,31 +58,74 @@ mod ilog {
         }
     }
 
-    // Opens the setup log for appending after trimming it, doing nothing when there is no data folder.
-    pub fn init() {
-        let Some(dir) = crate::consts::user_data_dir().map(|d| d.join("logs")) else {
-            return;
-        };
-        let _ = std::fs::create_dir_all(&dir);
+    // Picks the logs folder, the old one while its data waits to move in, telling whether it is the user's own.
+    fn pick_dir() -> Option<(PathBuf, bool)> {
+        let old = crate::consts::old_data_dir().filter(|dir| dir.is_dir() && !crate::win::is_link(dir));
+        if !crate::win::is_elevated() {
+            return crate::consts::old_data_dir().map(|dir| (dir.join(LOGS_NAME), true));
+        }
+        let new = crate::consts::user_data_dir()?;
+        let moving = crate::install::per_user_install(None).is_some();
+        match old {
+            Some(old) if moving || !new.is_dir() => Some((old.join(LOGS_NAME), true)),
+            _ => locked_logs(&new).map(|dir| (dir, false)),
+        }
+    }
+
+    // Makes the locked data folder and its logs folder, readable by the desktop user as the launcher keeps it.
+    fn locked_logs(data: &Path) -> Option<PathBuf> {
+        let sid = crate::win::session_sid()?;
+        let logs = data.join(LOGS_NAME);
+        let made = crate::win::secure_user_root()
+            .and_then(|_| crate::win::make_locked_dir(data, crate::win::ADMINS_LOCK))
+            .and_then(|()| crate::win::make_locked_dir(&logs, &crate::win::readable_lock(sid)));
+        match made {
+            Ok(()) => Some(logs),
+            Err(e) => {
+                eprintln!("setup: the logs folder could not be made ({e})");
+                None
+            }
+        }
+    }
+
+    // Trims and opens the log in a folder, making the folder when it is the user's own.
+    fn open_in(dir: &Path, own_folder: bool) -> Option<std::fs::File> {
+        if own_folder {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let path = dir.join("installer.log");
         let _ = std::fs::remove_file(dir.join("installer.log.1"));
         trim(&path);
+        std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()
+    }
 
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
+    // Opens the setup log for appending after trimming it, as the desktop user in their own folder.
+    pub fn init() {
+        let Some((dir, own_folder)) = pick_dir() else {
+            return;
+        };
+        let file = if own_folder {
+            crate::win::as_desktop_user(|| open_in(&dir, true)).flatten()
+        } else {
+            open_in(&dir, false)
+        };
+        if let Some(file) = file {
             *LOG_FILE.lock().unwrap() = Some(file);
+            let _ = LOG_DIR.set(dir);
         }
+    }
+
+    // Returns the folder this run's log went to, once it was opened.
+    pub fn log_dir() -> Option<PathBuf> {
+        LOG_DIR.get().cloned()
     }
 
     // Writes one timestamped line to stderr and to the setup log when it is open.
     pub fn log(msg: &str) {
+        let t = crate::win::local_time();
         let line = format!(
-            "[{}] {}\n",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
-            msg
+            "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] {msg}\n",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
         );
         eprint!("{line}");
         if let Ok(mut guard) = LOG_FILE.lock() {
@@ -131,9 +170,7 @@ mod ilog {
         #[test]
         fn huge_runs_are_cut_back_to_whole_runs_under_the_cap() {
             let filler = "x".repeat(200 * 1024);
-            let text: String = (0..3)
-                .map(|i| format!("{RUN_MARKER}: run {i}\n{filler}\n"))
-                .collect();
+            let text: String = (0..3).map(|i| format!("{RUN_MARKER}: run {i}\n{filler}\n")).collect();
             let kept = recent_runs(&text);
             assert!(kept.len() <= MAX_KEPT_BYTES);
             assert!(kept.starts_with(&format!("{RUN_MARKER}: run 2\n")));
@@ -161,7 +198,7 @@ mod msg {
         Failed(String),
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub enum EngineError {
         Failed(String),
         Cancelled,
@@ -240,10 +277,7 @@ mod msg {
 
     // Sends a progress report to the window and logs it when it moved on enough to matter.
     pub fn status(sink: &EventSink, phase: &str, percent: f32) {
-        let log_it = LAST_LOGGED
-            .lock()
-            .map(|mut last| should_log(&mut last, phase, percent))
-            .unwrap_or(true);
+        let log_it = LAST_LOGGED.lock().map(|mut last| should_log(&mut last, phase, percent)).unwrap_or(true);
         if log_it {
             if percent < 0.0 {
                 crate::ilog::ilog!("[  ..  ] {phase}");
@@ -251,10 +285,7 @@ mod msg {
                 crate::ilog::ilog!("[{percent:>5.1}%] {phase}");
             }
         }
-        let _ = sink.send(EngineEvent::Status {
-            phase: phase.to_string(),
-            percent,
-        });
+        let _ = sink.send(EngineEvent::Status { phase: phase.to_string(), percent });
     }
 
     // Logs and reports that the new files are in place and the install can no longer roll back.
@@ -298,13 +329,13 @@ mod msg {
 }
 mod paths;
 mod payload;
-mod prereqs;
 mod swap;
 mod ui;
 mod update;
 mod win;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ilog::ilog;
 use install::{InstallOptions, UninstallOptions};
@@ -317,6 +348,7 @@ mod exit {
     pub const PAYLOAD_CORRUPT: i32 = 2;
     pub const ALREADY_RUNNING: i32 = 3;
     pub const CANCELLED: i32 = 6;
+    pub const NEEDS_ADMIN: i32 = 7;
     pub const BAD_USAGE: i32 = 64;
 }
 
@@ -330,35 +362,29 @@ const KNOWN_FLAGS: &[&str] = &[
     "remove-games",
     "no-desktop-shortcut",
     "launch",
-    "vcredist",
     "update",
     "stage",
     "recover",
     "failed-update",
     "no-relaunch",
+    "elevated",
     "help",
     "?",
 ];
 
-const KNOWN_OPTIONS: &[&str] = &[
-    "install-dir",
-    "dir",
-    "file",
-    "pid",
-];
+const KNOWN_OPTIONS: &[&str] = &["install-dir", "dir", "file", "pid"];
 
 const USAGE_MODES: &[(&str, &str)] = &[
     ("(no arguments)", "Install with the setup window."),
-    ("/S", "Install silently to the default location."),
+    ("/S", "Install silently."),
     ("/uninstall", "Remove Peebify Launcher."),
     ("/UPDATE", "Update an existing install in place."),
 ];
 
 const USAGE_OPTIONS: &[(&str, &str)] = &[
-    ("--install-dir <path>", "Where to install (default: per-user Programs folder)."),
+    ("--install-dir <folder>", "Install into this folder (silent install)."),
     ("--no-desktop-shortcut", "Do not create a desktop shortcut (silent install)."),
     ("--launch", "Start the launcher when a silent install finishes."),
-    ("--vcredist", "Also install the Visual C++ runtime if it is missing."),
     ("--remove-data", "Also remove settings and launcher data (uninstall)."),
     ("--remove-games", "Also remove installed game files (uninstall)."),
     ("--pid <id>", "Wait for this process to exit before updating."),
@@ -371,6 +397,7 @@ const USAGE_EXIT_CODES: &[(&str, &str)] = &[
     ("2", "damaged download"),
     ("3", "already running"),
     ("6", "cancelled"),
+    ("7", "needs administrator"),
     ("64", "bad usage"),
 ];
 
@@ -393,10 +420,7 @@ fn usage(console: bool) -> String {
     };
     section(None, USAGE_MODES);
     section(Some("Options"), USAGE_OPTIONS);
-    let codes: Vec<String> = USAGE_EXIT_CODES
-        .iter()
-        .map(|(code, what)| format!("{code} {what}"))
-        .collect();
+    let codes: Vec<String> = USAGE_EXIT_CODES.iter().map(|(code, what)| format!("{code} {what}")).collect();
     text.push_str("\nExit codes\n");
     if console {
         text.push_str("  ");
@@ -414,11 +438,13 @@ fn main() {
     let subcommand = args.first().map(String::as_str);
     let is_tool = subcommand == Some("inspect");
     if !is_tool {
+        win::hold_own_exe();
         ilog::init();
     }
     ilog!(
-        "---- peebify-installer start: setup v{} args={args:?}",
-        option_env!("PEEBIFY_VERSION").unwrap_or("0.0.0")
+        "---- peebify-installer start: setup v{} args={args:?} elevated={}",
+        option_env!("PEEBIFY_VERSION").unwrap_or("0.0.0"),
+        win::is_elevated()
     );
     if !dll_search_restricted {
         ilog!("could not limit the DLL search path to System32");
@@ -443,6 +469,8 @@ fn main() {
         exit::OK
     } else if subcommand == Some("inspect") {
         inspect_main(&args)
+    } else if !win::is_elevated() {
+        elevate_main(&args, silent)
     } else if flag(&args, "second-stage") {
         uninstall_main(&args, silent)
     } else {
@@ -476,6 +504,50 @@ fn main() {
     exit_with(code);
 }
 
+// Tells whether a run of these arguments may show no window, so it must never wait on a UAC prompt.
+fn headless(args: &[String], silent: bool) -> bool {
+    silent || flag(args, "stage") || flag(args, "recover")
+}
+
+// Hands an unelevated run to an elevated copy through one UAC prompt, or refuses with NEEDS_ADMIN when it may not ask.
+fn elevate_main(args: &[String], silent: bool) -> i32 {
+    let handed_over = flag(args, "elevated");
+    if headless(args, silent) || handed_over {
+        let why = if handed_over { "Windows did not give them" } else { "a run without a window never asks" };
+        ilog!("setup needs administrator rights and {why}, so nothing was changed");
+        if handed_over && !silent {
+            win::message_box_error(SETUP_TITLE, NEEDS_ADMIN_TEXT);
+        }
+        if flag(args, "update") {
+            update::reopen_untouched_launcher(args);
+        } else if flag(args, "recover") {
+            update::reopen_after_refused_recovery(args);
+        }
+        update::clean_up_recover_run_dir();
+        return exit::NEEDS_ADMIN;
+    }
+    if flag(args, "update") {
+        return update::elevate_with_splash(args);
+    }
+    match win::start_elevated(args) {
+        win::Asked::Started(copy) => {
+            ilog!("setup: handed over to an elevated copy (pid {})", copy.pid());
+            let code = copy.wait(Duration::MAX).map_or(exit::FAILED, |code| code as i32);
+            ilog!("setup: the elevated copy exited with {code}");
+            code
+        }
+        win::Asked::Declined => {
+            ilog!("setup: the administrator prompt was declined, nothing was changed");
+            exit::NEEDS_ADMIN
+        }
+        win::Asked::Failed(e) => {
+            ilog!("setup: {e}");
+            win::message_box_error(SETUP_TITLE, NEEDS_ADMIN_TEXT);
+            exit::NEEDS_ADMIN
+        }
+    }
+}
+
 // Logs the exit code and ends the process with it.
 fn exit_with(code: i32) -> ! {
     ilog!("---- peebify-installer exit: {code}");
@@ -491,9 +563,9 @@ fn validate_args(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         let token = norm(&args[i]);
         if KNOWN_OPTIONS.contains(&token.as_str()) {
-            let missing = args.get(i + 1).is_none_or(|value| {
-                value.trim().is_empty() || value.starts_with('-') || value.starts_with('/')
-            });
+            let missing = args
+                .get(i + 1)
+                .is_none_or(|value| value.trim().is_empty() || value.starts_with('-') || value.starts_with('/'));
             if missing {
                 return Err(format!("{} needs a value", args[i]));
             }
@@ -525,11 +597,7 @@ fn engine_exit_code(result: Result<(), EngineError>, context: &str) -> i32 {
 
 // Strips the slash or dash prefix from an argument and lowercases it for matching.
 fn norm(token: &str) -> String {
-    token
-        .trim_start_matches('/')
-        .trim_start_matches("--")
-        .trim_start_matches('-')
-        .to_ascii_lowercase()
+    token.trim_start_matches('/').trim_start_matches("--").trim_start_matches('-').to_ascii_lowercase()
 }
 
 // Tells whether the named flag was passed, in any prefix or case.
@@ -568,13 +636,9 @@ fn gui_main() -> i32 {
             }
         }
         Ok(None) => {
-            let dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
             match dir {
-                Some(dir) if dir.join(consts::INSTALL_MANIFEST_NAME).exists() => {
-                    open_uninstaller(dir)
-                }
+                Some(dir) if dir.join(consts::INSTALL_MANIFEST_NAME).exists() => open_uninstaller(dir),
                 _ => {
                     win::message_box_error(
                         "Peebify Launcher Setup",
@@ -600,46 +664,41 @@ fn silent_install_main(args: &[String]) -> i32 {
             return exit::PAYLOAD_CORRUPT;
         }
     };
+    let move_from = install::per_user_install(None);
+    let named = value_of(args, "install-dir").map(PathBuf::from);
     let opts = InstallOptions {
-        install_dir: value_of(args, "install-dir")
-            .map(PathBuf::from)
-            .unwrap_or_else(consts::default_install_dir),
+        install_dir: named.unwrap_or_else(|| paths::home_for(move_from.as_deref())),
         desktop_shortcut: !flag(args, "no-desktop-shortcut"),
-        install_vc_redist: flag(args, "vcredist"),
+        move_from,
     };
     let sink = msg::log_sink();
-    let code = engine_exit_code(
-        install::perform_install(&payload, &opts, &Cancel::default(), &sink),
-        "silent install",
-    );
+    let code = engine_exit_code(install::perform_install(&payload, &opts, &Cancel::default(), &sink), "silent install");
     if code != exit::OK {
         return code;
     }
 
     if flag(args, "launch") {
-        let _ = install::launch_app(&opts.install_dir, &payload.manifest.main_binary);
+        let _ = install::launch_app(&opts.install_dir, &payload.manifest.main_binary, &[]);
     }
     exit::OK
 }
 
 const SETUP_TITLE: &str = "Peebify Launcher Setup";
+const NEEDS_ADMIN_TEXT: &str = "Setup needs administrator rights to install Peebify Launcher. Nothing was changed.";
 const REMOVE_WITHOUT_WINDOW: &str = "Setup's window couldn't open on this PC. Remove Peebify Launcher anyway? Your settings and installed games are kept.";
 
-// Asks by message box, installs to the default folder, then reports the result and warnings.
+// Asks by message box, installs where Peebify is or goes by default, then reports the result and warnings.
 fn install_without_window(payload: &Payload) -> i32 {
     if !win::message_box_yes_no(
         SETUP_TITLE,
-        "Setup's window couldn't open on this PC. Install Peebify Launcher to the default \
-         folder anyway?\n\nSetup tells you when it's done. To install without a window \
-         later, run setup with /S.",
+        "Setup's window couldn't open on this PC. Install Peebify Launcher anyway?\n\n\
+         Setup tells you when it's done. To install without a window later, run setup with /S.",
     ) {
         return exit::CANCELLED;
     }
-    let opts = InstallOptions {
-        install_dir: consts::default_install_dir(),
-        desktop_shortcut: true,
-        install_vc_redist: false,
-    };
+    let move_from = install::per_user_install(None);
+    let install_dir = paths::home_for(move_from.as_deref());
+    let opts = InstallOptions { install_dir, desktop_shortcut: true, move_from };
     let (sink, events) = std::sync::mpsc::channel();
     let result = install::perform_install(payload, &opts, &Cancel::default(), &sink);
     drop(sink);
@@ -652,23 +711,16 @@ fn install_without_window(payload: &Payload) -> i32 {
         .collect();
     match &result {
         Ok(()) => {
-            let mut text = format!(
-                "{} is installed in {}.",
-                consts::PRODUCT_NAME,
-                opts.install_dir.display()
-            );
+            let mut text = format!("{} is installed in {}.", consts::PRODUCT_NAME, opts.install_dir.display());
             for warning in &warnings {
                 text.push_str("\n\n");
                 text.push_str(warning);
             }
             win::message_box_info(SETUP_TITLE, &text);
-            let _ = install::launch_app(&opts.install_dir, &payload.manifest.main_binary);
+            let _ = install::launch_app(&opts.install_dir, &payload.manifest.main_binary, &[]);
         }
         Err(EngineError::Failed(e)) => {
-            win::message_box_error(
-                SETUP_TITLE,
-                &format!("Setup could not install {}.\n\n{e}", consts::PRODUCT_NAME),
-            );
+            win::message_box_error(SETUP_TITLE, &format!("Setup could not install {}.\n\n{e}", consts::PRODUCT_NAME));
         }
         Err(EngineError::Cancelled) => {}
     }
@@ -680,11 +732,7 @@ fn uninstall_without_window(install_dir: PathBuf) -> i32 {
     if !win::message_box_yes_no(consts::PRODUCT_NAME, REMOVE_WITHOUT_WINDOW) {
         return exit::CANCELLED;
     }
-    let opts = UninstallOptions {
-        install_dir,
-        remove_data: false,
-        remove_games: false,
-    };
+    let opts = UninstallOptions { install_dir, remove_data: false, remove_games: false };
     match install::respawn_for_uninstall(&opts, install::SecondStage::Run) {
         Ok(()) => exit::OK,
         Err(e) => {
@@ -697,9 +745,7 @@ fn uninstall_without_window(install_dir: PathBuf) -> i32 {
 
 // Finds the install folder to remove and runs or stages the uninstall the arguments ask for.
 fn uninstall_main(args: &[String], silent: bool) -> i32 {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let install_dir = match resolve_uninstall_dir(
         value_of(args, "dir").map(PathBuf::from),
         exe_dir,
@@ -718,6 +764,21 @@ fn uninstall_main(args: &[String], silent: bool) -> i32 {
             return exit::FAILED;
         }
     };
+    if !paths::is_install_home(&install_dir) {
+        let message = format!(
+            "{} is not where {} is installed, so nothing was removed.",
+            install_dir.display(),
+            consts::PRODUCT_NAME
+        );
+        ilog!("uninstall refused: {message}");
+        if !silent {
+            win::message_box_error("Peebify Launcher", &message);
+        }
+        if flag(args, "second-stage") {
+            install::schedule_self_delete();
+        }
+        return exit::FAILED;
+    }
     let opts = UninstallOptions {
         install_dir,
         remove_data: flag(args, "remove-data"),
@@ -726,10 +787,7 @@ fn uninstall_main(args: &[String], silent: bool) -> i32 {
 
     if flag(args, "second-stage") {
         let code = if silent {
-            engine_exit_code(
-                install::perform_uninstall(&opts, true, &msg::log_sink()),
-                "uninstall",
-            )
+            engine_exit_code(install::perform_uninstall(&opts, &msg::log_sink()), "uninstall")
         } else {
             staged_uninstall(opts, flag(args, "choose"))
         };
@@ -750,20 +808,13 @@ fn uninstall_main(args: &[String], silent: bool) -> i32 {
 
 // Starts the uninstall chooser from a temp copy, falling back to running it in place.
 fn open_uninstaller(install_dir: PathBuf) -> i32 {
-    let opts = UninstallOptions {
-        install_dir: install_dir.clone(),
-        remove_data: false,
-        remove_games: false,
-    };
+    let opts = UninstallOptions { install_dir: install_dir.clone(), remove_data: false, remove_games: false };
     match install::respawn_for_uninstall(&opts, install::SecondStage::Choose) {
         Ok(()) => return exit::OK,
         Err(e) => ilog!("uninstall: could not stage the uninstaller ({e}), choosing in place"),
     }
-    let launch = ui::uninstall::Launch {
-        install_dir: install_dir.clone(),
-        staged: false,
-        start: ui::uninstall::Start::Choose,
-    };
+    let launch =
+        ui::uninstall::Launch { install_dir: install_dir.clone(), staged: false, start: ui::uninstall::Start::Choose };
     match ui::uninstall::run(launch) {
         Ok(code) => code,
         Err(e) => {
@@ -778,25 +829,17 @@ fn staged_uninstall(opts: UninstallOptions, choose: bool) -> i32 {
     let launch = ui::uninstall::Launch {
         install_dir: opts.install_dir.clone(),
         staged: true,
-        start: if choose {
-            ui::uninstall::Start::Choose
-        } else {
-            ui::uninstall::Start::Remove(opts.clone())
-        },
+        start: if choose { ui::uninstall::Start::Choose } else { ui::uninstall::Start::Remove(opts.clone()) },
     };
     match ui::uninstall::run(launch) {
         Ok(code) => code,
         Err(e) => {
             ilog!("uninstall: the window could not open ({e}), running without it");
-            let confirmed = !choose
-                || win::message_box_yes_no(consts::PRODUCT_NAME, REMOVE_WITHOUT_WINDOW);
+            let confirmed = !choose || win::message_box_yes_no(consts::PRODUCT_NAME, REMOVE_WITHOUT_WINDOW);
             if !confirmed {
                 return exit::CANCELLED;
             }
-            engine_exit_code(
-                install::perform_uninstall(&opts, false, &msg::log_sink()),
-                "uninstall",
-            )
+            engine_exit_code(install::perform_uninstall(&opts, &msg::log_sink()), "uninstall")
         }
     }
 }
@@ -808,19 +851,14 @@ fn resolve_uninstall_dir(
     registered: Option<PathBuf>,
     has_manifest: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, String> {
-    let is_registered = |dir: &Path| {
-        registered
-            .as_deref()
-            .is_some_and(|r| paths::same_path(dir, r))
-    };
+    let is_registered = |dir: &Path| registered.as_deref().is_some_and(|r| paths::same_path(dir, r));
     let dir = match explicit {
         Some(dir) => dir,
         None => match exe_dir {
             Some(dir) if has_manifest(&dir) || is_registered(&dir) => dir,
-            other => registered
-                .clone()
-                .or(other)
-                .ok_or_else(|| "Could not resolve the install directory.".to_string())?,
+            other => {
+                registered.clone().or(other).ok_or_else(|| "Could not resolve the install directory.".to_string())?
+            }
         },
     };
     let recognised = has_manifest(&dir) || is_registered(&dir) || paths::is_default_install_dir(&dir);
@@ -848,11 +886,8 @@ fn tool_exit(result: Result<(), String>) -> i32 {
 // Checks a built setup's payload and prints its manifest and file list as JSON.
 fn inspect_main(args: &[String]) -> i32 {
     tool_exit((|| -> Result<(), String> {
-        let file = PathBuf::from(
-            value_of(args, "file").ok_or_else(|| "inspect: missing --file".to_string())?,
-        );
-        let payload = Payload::open(&file)?
-            .ok_or_else(|| "no payload footer found (plain stub?)".to_string())?;
+        let file = PathBuf::from(value_of(args, "file").ok_or_else(|| "inspect: missing --file".to_string())?);
+        let payload = Payload::open(&file)?.ok_or_else(|| "no payload footer found (plain stub?)".to_string())?;
         payload.verify()?;
         let files = payload.list()?;
         if files.len() as u64 != payload.manifest.file_count {
@@ -900,9 +935,7 @@ mod tests {
         assert!(validate_args(&args(&["--install-dir", "--launch"])).is_err());
         assert!(validate_args(&args(&["--install-dir", "/S"])).is_err());
         assert!(validate_args(&args(&["--install-dir", ""])).is_err());
-        assert!(validate_args(&args(&["--bogus"]))
-            .unwrap_err()
-            .starts_with("Unknown option: --bogus"));
+        assert!(validate_args(&args(&["--bogus"])).unwrap_err().starts_with("Unknown option: --bogus"));
         assert!(validate_args(&args(&["/passive"])).is_err());
     }
 
@@ -915,19 +948,25 @@ mod tests {
             }
             assert!(text.contains("64 bad usage"));
         }
-        assert!(usage(true).contains(&format!("  {:<24}Where to install", "--install-dir <path>")));
+        assert!(usage(true).contains(&format!("  {:<24}Start the launcher", "--launch")));
+        assert!(usage(true).contains("7 needs administrator"));
+    }
+
+    #[test]
+    fn only_runs_that_may_show_a_window_ask_for_administrator_rights() {
+        assert!(headless(&args(&["/UPDATE", "/S"]), true));
+        assert!(headless(&args(&["/STAGE", "--install-dir", r"C:\P"]), false));
+        assert!(headless(&args(&["--recover", "--pid", "1"]), false));
+        assert!(!headless(&args(&["/UPDATE", "--pid", "1"]), false));
+        assert!(!headless(&args(&[]), false));
+        assert!(validate_args(&args(&["/UPDATE", "--elevated"])).is_ok());
+        assert_eq!(exit::NEEDS_ADMIN, 7);
     }
 
     #[test]
     fn stray_setup_folder_falls_back_to_registered_install() {
         let real = p(r"D:\Games\Peebify Launcher");
-        let dir = resolve_uninstall_dir(
-            None,
-            Some(p(r"D:\Stuff\Setups")),
-            Some(real.clone()),
-            |_| false,
-        )
-        .unwrap();
+        let dir = resolve_uninstall_dir(None, Some(p(r"D:\Stuff\Setups")), Some(real.clone()), |_| false).unwrap();
         assert_eq!(dir, real);
     }
 
@@ -940,12 +979,9 @@ mod tests {
     #[test]
     fn exe_folder_with_manifest_is_used() {
         let own = p(r"D:\Apps\Peebify");
-        let dir = resolve_uninstall_dir(
-            None,
-            Some(own.clone()),
-            Some(p(r"D:\Games\Peebify Launcher")),
-            |d| paths::same_path(d, &own),
-        )
+        let dir = resolve_uninstall_dir(None, Some(own.clone()), Some(p(r"D:\Games\Peebify Launcher")), |d| {
+            paths::same_path(d, &own)
+        })
         .unwrap();
         assert_eq!(dir, own);
     }
@@ -953,24 +989,14 @@ mod tests {
     #[test]
     fn registered_folder_without_manifest_is_allowed() {
         let real = p(r"D:\Games\Peebify Launcher");
-        let dir = resolve_uninstall_dir(
-            None,
-            Some(p(r"d:\games\peebify launcher\")),
-            Some(real),
-            |_| false,
-        )
-        .unwrap();
+        let dir = resolve_uninstall_dir(None, Some(p(r"d:\games\peebify launcher\")), Some(real), |_| false).unwrap();
         assert_eq!(dir, p(r"d:\games\peebify launcher\"));
     }
 
     #[test]
     fn explicit_unrecognised_dir_is_refused() {
-        let result = resolve_uninstall_dir(
-            Some(p(r"D:\Stuff\Setups")),
-            None,
-            Some(p(r"D:\Games\Peebify Launcher")),
-            |_| false,
-        );
+        let result =
+            resolve_uninstall_dir(Some(p(r"D:\Stuff\Setups")), None, Some(p(r"D:\Games\Peebify Launcher")), |_| false);
         assert!(result.is_err());
     }
 

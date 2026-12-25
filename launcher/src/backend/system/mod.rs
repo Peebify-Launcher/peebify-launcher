@@ -10,6 +10,7 @@ pub mod logger;
 pub(crate) mod platform;
 pub(crate) mod process;
 pub(crate) mod remote_config;
+pub(crate) mod sqlite;
 pub(crate) mod tray;
 pub(crate) mod updater;
 pub(crate) mod wallpaper_cache;

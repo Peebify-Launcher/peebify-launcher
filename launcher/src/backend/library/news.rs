@@ -5,13 +5,13 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub(in crate::backend) use channels::get_news_data;
 use regex_lite::Regex;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
 use crate::backend::games::{bluepoch, sophon};
-use crate::backend::library::game_profiles;
-use crate::backend::library::game_profiles::profile_str;
+use crate::backend::library::game_profiles::{self, Endpoint, GameProfile, Install, NewsSource};
+use crate::backend::system::host::App;
 use crate::backend::system::http;
 
 pub(crate) const MAX_ITEMS: usize = 12;
@@ -39,10 +39,7 @@ pub fn as_str(v: Option<&Value>) -> &str {
 // Turns a publisher's date into month-day form, leaving text it cannot read as it is.
 pub(crate) fn short_date(date: &str) -> String {
     let trimmed = date.trim();
-    let first = trimmed
-        .split(|c: char| c.is_whitespace() || c == 'T')
-        .next()
-        .unwrap_or("");
+    let first = trimmed.split(|c: char| c.is_whitespace() || c == 'T').next().unwrap_or("");
     let parts: Vec<&str> = first.split(['-', '/', '.']).collect();
     let (month, day) = match parts.as_slice() {
         [year, month, day] if year.len() == 4 => (*month, *day),
@@ -59,29 +56,83 @@ pub(crate) fn short_date(date: &str) -> String {
 
 const UTC_PLUS_8: i32 = 8 * 3600;
 
+// ------------ Typed News ------------
+// The common shape as the home screen reads it. A copy of the wrong shape is an error, never an empty panel.
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct NewsEntry {
+    #[serde(deserialize_with = "text")]
+    pub content: String,
+    #[serde(deserialize_with = "text")]
+    pub time: String,
+    #[serde(deserialize_with = "text")]
+    pub jump_url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct NewsSlide {
+    pub url: Option<String>,
+    #[serde(deserialize_with = "text")]
+    pub jump_url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub(crate) struct NewsList {
+    pub contents: Vec<NewsEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub(crate) struct NewsGuidance {
+    pub notice: Option<NewsList>,
+    pub news: Option<NewsList>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub(crate) struct NewsData {
+    pub guidance: Option<NewsGuidance>,
+    pub slideshow: Vec<NewsSlide>,
+}
+
+// Reads a text field, taking null as empty text.
+fn text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+// Reads served news into its typed lists, failing on a copy of the wrong shape.
+fn news_of(data: &Value) -> Result<NewsData, String> {
+    NewsData::deserialize(data).map_err(|e| format!("The news is malformed: {e}"))
+}
+
+// Reads the game's news from the cache, its adapter or the Peebify feed, failing when none could be read.
+pub(crate) async fn news_data(app: &App, game_id: &str) -> Result<NewsData, String> {
+    let reply = crate::backend::reply_result(channels::get_news_data(app, game_id, false).await)?;
+    news_of(&reply["data"])
+}
+
+// Reads the game's last saved news, or none when nothing is saved.
+pub(crate) async fn saved_news_data(app: &App, game_id: &str) -> Result<Option<NewsData>, String> {
+    let reply = crate::backend::reply_result(channels::get_news_data(app, game_id, true).await)?;
+    reply.get("data").filter(|data| !data.is_null()).map(news_of).transpose()
+}
+
 // Turns a publisher's date into the local month-day, reading zoneless times in the publisher's zone.
 pub(crate) fn local_short_date(date: &str, source_offset_secs: i32) -> String {
-    use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, TimeZone};
     let trimmed = date.trim();
-    if let Ok(at) = DateTime::parse_from_rfc3339(trimmed) {
-        return at.with_timezone(&Local).format("%m-%d").to_string();
-    }
-    let naive = [
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M",
-        "%Y/%m/%d %H:%M:%S",
-    ]
-    .iter()
-    .find_map(|format| NaiveDateTime::parse_from_str(trimmed, format).ok());
-    let source = FixedOffset::east_opt(source_offset_secs);
-    match (naive, source) {
-        (Some(naive), Some(source)) => match source.from_local_datetime(&naive).single() {
-            Some(at) => at.with_timezone(&Local).format("%m-%d").to_string(),
-            None => short_date(trimmed),
-        },
-        _ => short_date(trimmed),
-    }
+    let zoned = trimmed.parse::<jiff::Timestamp>().ok().or_else(|| {
+        let naive = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S"]
+            .iter()
+            .find_map(|format| jiff::civil::DateTime::strptime(format, trimmed).ok())?;
+        jiff::tz::Offset::from_seconds(source_offset_secs).ok()?.to_timestamp(naive).ok()
+    });
+    zoned.map_or_else(
+        || short_date(trimmed),
+        |at| jiff::tz::TimeZone::system().to_datetime(at).strftime("%m-%d").to_string(),
+    )
 }
 
 // Builds one news list item from its title, link and date.
@@ -128,18 +179,8 @@ pub fn envelope(notice: Vec<Value>, news: Vec<Value>, slideshow: Vec<Value>) -> 
 
 // Formats a Unix timestamp in seconds or milliseconds as the local month-day.
 pub(crate) fn local_month_day(timestamp: i64) -> String {
-    use chrono::TimeZone;
-    let millis = if timestamp < 10_000_000_000 {
-        timestamp.saturating_mul(1000)
-    } else {
-        timestamp
-    };
-    match chrono::Local.timestamp_millis_opt(millis) {
-        chrono::LocalResult::Single(dt) | chrono::LocalResult::Ambiguous(dt, _) => {
-            dt.format("%m-%d").to_string()
-        }
-        chrono::LocalResult::None => String::new(),
-    }
+    let millis = if timestamp < 10_000_000_000 { timestamp.saturating_mul(1000) } else { timestamp };
+    crate::backend::local_time(millis).map(|dt| dt.strftime("%m-%d").to_string()).unwrap_or_default()
 }
 
 // ------------ News Command and Cache ------------
@@ -152,15 +193,19 @@ mod channels {
     use parking_lot::Mutex;
     use serde_json::{json, Map, Value};
 
+    use super::super::game_profiles::{self, GameProfile, InstallMode, NewsSource};
     use crate::backend::system::host::{self, App};
-    use crate::backend::{arg_str, err_response, games::{hypergryph, silverpalace, yostar}, ok_with, resolve_profile, system::http};
-    use super::super::game_profiles;
+    use crate::backend::{
+        err_response,
+        games::{hypergryph, silverpalace, yostar},
+        ok_with, resolve_profile,
+        system::http,
+    };
 
     const NEWS_CACHE_TTL: Duration = Duration::from_secs(60 * 10);
     const CONFIG_WAIT: Duration = Duration::from_secs(6);
 
-    static NEWS_CACHE: http::TtlCache<Arc<Value>> =
-        http::TtlCache::new(NEWS_CACHE_TTL, game_profiles::GAME_IDS.len());
+    static NEWS_CACHE: http::TtlCache<Arc<Value>> = http::TtlCache::new(NEWS_CACHE_TTL, game_profiles::GAME_IDS.len());
 
     const SAVED_NEWS_NAME: &str = "news-cache.json";
 
@@ -211,11 +256,7 @@ mod channels {
 
     // Describes how many notices, news items and slides the news holds, for the log.
     fn news_counts(news: &Value) -> String {
-        let count = |pointer: &str| {
-            news.pointer(pointer)
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len)
-        };
+        let count = |pointer: &str| news.pointer(pointer).and_then(Value::as_array).map_or(0, Vec::len);
         format!(
             "notices={} news={} slides={}",
             count("/guidance/notice/contents"),
@@ -261,32 +302,30 @@ mod channels {
     }
 
     // Fetches a HoYoverse game's news through its region's HoYoPlay, failing when the profile has no HoYoPlay id.
-    async fn fetch_hoyoplay_news(profile: &Value) -> Result<Value, String> {
+    async fn fetch_hoyoplay_news(profile: &GameProfile) -> Result<Value, String> {
         let content = super::get_game_content(profile).await?;
         Ok(super::to_peebify_news(&content))
     }
 
     // Fetches news from the game's own adapter, or its base game's when it says so, or nothing for the Peebify feed.
-    async fn fetch_adapter_news(profile: &Value) -> Option<(&'static str, Result<Value, String>)> {
-        let profile = match profile.get("newsFromBase") == Some(&Value::Bool(true)) {
+    async fn fetch_adapter_news(profile: &GameProfile) -> Option<(&'static str, Result<Value, String>)> {
+        let profile = match profile.news_from_base {
             true => game_profiles::profile(game_profiles::base_id(profile)),
             false => profile,
         };
-        let install_mode = game_profiles::install_mode(profile);
-        let news_source = profile.get("newsSource").and_then(|v| v.as_str());
-        let pair = match (install_mode, news_source) {
-            (Some("sophon"), _) => ("HoYoPlay", fetch_hoyoplay_news(profile).await),
-            (Some("hypergryph"), _) => ("Hypergryph", hypergryph::get_news(profile).await),
-            (Some("gf2"), _) => ("GF2", super::get_gf2_news().await),
-            (Some("bluepoch"), _) => ("Bluepoch", super::get_bluepoch_news(profile).await),
-            (Some("bd2"), _) => ("Brown Dust II", super::get_bd2_news(profile).await),
-            (Some("dna"), _) => ("Duet Night Abyss", crate::backend::games::dna::get_news(profile).await),
-            (Some("yostar"), _) => ("Yostar", yostar::get_news(profile).await),
-            (Some("silverpalace"), _) => ("Silver Palace", silverpalace::get_news(profile).await),
-            (_, Some("nexon")) => ("Nexon forum", super::get_news(profile).await),
-            (_, Some("pgr")) => ("PGR", super::get_pgr_news().await),
-            (_, Some("steam")) => ("Steam", super::get_steam_news(profile).await),
-            (Some("netease"), _) => ("NTE", super::get_nte_news().await),
+        let pair = match (InstallMode::of(profile), profile.news_source) {
+            (InstallMode::Sophon, _) => ("HoYoPlay", fetch_hoyoplay_news(profile).await),
+            (InstallMode::Hypergryph, _) => ("Hypergryph", hypergryph::get_news(profile).await),
+            (InstallMode::Gf2, _) => ("GF2", super::get_gf2_news().await),
+            (InstallMode::Bluepoch, _) => ("Bluepoch", super::get_bluepoch_news(profile).await),
+            (InstallMode::Bd2, _) => ("Brown Dust II", super::get_bd2_news(profile).await),
+            (InstallMode::Dna, _) => ("Duet Night Abyss", crate::backend::games::dna::get_news(profile).await),
+            (InstallMode::Yostar, _) => ("Yostar", yostar::get_news(profile).await),
+            (InstallMode::SilverPalace, _) => ("Silver Palace", silverpalace::get_news(profile).await),
+            (_, Some(NewsSource::Nexon(_))) => ("Nexon forum", super::get_news(profile).await),
+            (_, Some(NewsSource::Pgr)) => ("PGR", super::get_pgr_news().await),
+            (_, Some(NewsSource::Steam)) => ("Steam", super::get_steam_news(profile).await),
+            (InstallMode::Netease, _) => ("NTE", super::get_nte_news().await),
             _ => return None,
         };
         Some(pair)
@@ -308,37 +347,33 @@ mod channels {
     }
 
     // Answers get-news-data from the cache, the game's adapter or the Peebify feed, with a saved-only mode.
-    pub(crate) async fn get_news_data(app: &App, args: &[Value]) -> Result<Value, String> {
-        let profile = match resolve_profile(app, arg_str(args, 0)) {
+    pub(super) async fn get_news_data(app: &App, game_id: &str, saved_only: bool) -> Value {
+        let profile = match resolve_profile(app, Some(game_id)) {
             Ok(profile) => profile,
-            Err(refusal) => return Ok(refusal),
+            Err(refusal) => return refusal,
         };
         let game_id = game_profiles::profile_id(profile);
 
         let cached = NEWS_CACHE.get_aged(game_id);
         if let Some((data, true)) = &cached {
-            return Ok(news_response(game_id, Value::clone(data)));
+            return news_response(game_id, Value::clone(data));
         }
         let stale = match cached.map(|(data, _)| Value::clone(&data)) {
             Some(data) => Some(data),
             None => saved_news(app, game_id).await,
         };
 
-        let saved_only = args.get(1).and_then(|o| o.get("saved")).and_then(Value::as_bool) == Some(true);
         if saved_only {
-            return Ok(ok_with(json!({ "gameId": game_id, "data": stale })));
+            return ok_with(json!({ "gameId": game_id, "data": stale }));
         }
         let started = Instant::now();
 
         if let Some((source, fetched)) = fetch_adapter_news(profile).await {
-            return Ok(serve_and_save(app, game_id, source, started, fetched, stale));
+            return serve_and_save(app, game_id, source, started, fetched, stale);
         }
 
         if !crate::backend::system::remote_config::peebify_content_on(app) {
-            return Ok(news_response(
-                game_id,
-                stale.unwrap_or_else(|| super::envelope(Vec::new(), Vec::new(), Vec::new())),
-            ));
+            return news_response(game_id, stale.unwrap_or_else(|| super::envelope(Vec::new(), Vec::new(), Vec::new())));
         }
 
         let api_config = app.backend().api_config.clone();
@@ -354,7 +389,7 @@ mod channels {
             Some(url) => http::get_json(&url).await,
             None => Err("the API config is not loaded".to_string()),
         };
-        Ok(serve_and_save(app, game_id, "api.json", started, fetched, stale))
+        serve_and_save(app, game_id, "api.json", started, fetched, stale)
     }
 
     #[cfg(test)]
@@ -363,11 +398,7 @@ mod channels {
 
         #[test]
         fn news_counts_reads_the_envelope() {
-            let payload = super::super::envelope(
-                vec![json!({}), json!({})],
-                vec![json!({})],
-                Vec::new(),
-            );
+            let payload = super::super::envelope(vec![json!({}), json!({})], vec![json!({})], Vec::new());
             assert_eq!(news_counts(&payload), "notices=2 news=1 slides=0");
             assert_eq!(news_counts(&json!({})), "notices=0 news=0 slides=0");
         }
@@ -376,13 +407,7 @@ mod channels {
         fn failure_serves_stale_without_touching_the_cache() {
             let key = "news-test-stale";
             let stale = json!({ "slideshow": [1] });
-            let served = serve_fetched(
-                key,
-                "test",
-                Instant::now(),
-                Err("offline".to_string()),
-                Some(stale.clone()),
-            );
+            let served = serve_fetched(key, "test", Instant::now(), Err("offline".to_string()), Some(stale.clone()));
             assert_eq!(served["success"], json!(true));
             assert_eq!(served["gameId"], json!(key));
             assert_eq!(served["data"], stale);
@@ -421,16 +446,8 @@ fn bd2_article(item: &Value, site: &str, locale: &str) -> Option<Value> {
     if subject.is_empty() {
         return None;
     }
-    let jump = format!(
-        "{}/{locale}/news/view?id={}",
-        site.trim_end_matches('/'),
-        as_str(item.get("id"))
-    );
-    Some(article(
-        subject,
-        jump,
-        local_short_date(as_str(item.get("publishedAt")), 0),
-    ))
+    let jump = format!("{}/{locale}/news/view?id={}", site.trim_end_matches('/'), as_str(item.get("id")));
+    Some(article(subject, jump, local_short_date(as_str(item.get("publishedAt")), 0)))
 }
 
 // Collects either the notice and maintenance posts or all the others, without repeats.
@@ -438,9 +455,7 @@ fn bd2_collect(items: &[Value], notice: bool, site: &str, locale: &str) -> Vec<V
     let mut seen: Vec<String> = Vec::with_capacity(MAX_ITEMS);
     items
         .iter()
-        .filter(|item| {
-            BD2_NOTICE_CATEGORIES.contains(&as_str(item.get("category"))) == notice
-        })
+        .filter(|item| BD2_NOTICE_CATEGORIES.contains(&as_str(item.get("category"))) == notice)
         .filter(|item| {
             let id = as_str(item.get("id")).to_string();
             if id.is_empty() || seen.contains(&id) {
@@ -467,11 +482,8 @@ fn bd2_collect_slideshow(media: &Value) -> Vec<Value> {
                 return None;
             }
             let video = as_str(entry.get("videoId"));
-            let jump = if video.is_empty() {
-                String::new()
-            } else {
-                format!("https://www.youtube.com/watch?v={video}")
-            };
+            let jump =
+                if video.is_empty() { String::new() } else { format!("https://www.youtube.com/watch?v={video}") };
             Some(slide(url, &jump))
         })
         .take(MAX_SLIDES)
@@ -479,29 +491,21 @@ fn bd2_collect_slideshow(media: &Value) -> Vec<Value> {
 }
 
 // Fetches the Brown Dust II notices, events and media and shapes them for the home screen.
-pub async fn get_bd2_news(profile: &Value) -> Result<Value, String> {
-    let api = profile_str(profile, "bdNewsApiUrl").trim_end_matches('/').to_string();
-    let site = profile_str(profile, "bdNewsUrl").to_string();
-    let locale = profile_str(profile, "bdNewsLocale").to_string();
+pub async fn get_bd2_news(profile: &GameProfile) -> Result<Value, String> {
+    let feed = crate::backend::games::bd2::feed(profile)?;
+    let api = feed.news_api_url.trim_end_matches('/').to_string();
+    let site = feed.news_url.to_string();
+    let locale = feed.news_locale.to_string();
 
     let page_url = format!("{api}/notices?locale={locale}&page=0&limit={BD2_PAGE_SIZE}");
-    let events_url = format!(
-        "{api}/notices?locale={locale}&page=0&limit={BD2_EVENT_PAGE_SIZE}&category=event"
-    );
+    let events_url = format!("{api}/notices?locale={locale}&page=0&limit={BD2_EVENT_PAGE_SIZE}&category=event");
     let media_url = format!("{api}/media?locale={locale}");
-    let (page, events, media) = tokio::join!(
-        http::get_json(&page_url),
-        http::get_json(&events_url),
-        http::get_json(&media_url)
-    );
+    let (page, events, media) =
+        tokio::join!(http::get_json(&page_url), http::get_json(&events_url), http::get_json(&media_url));
     let page = page?;
 
     let empty = Vec::new();
-    let mut items: Vec<Value> = page
-        .get("items")
-        .and_then(Value::as_array)
-        .unwrap_or(&empty)
-        .clone();
+    let mut items: Vec<Value> = page.get("items").and_then(Value::as_array).unwrap_or(&empty).clone();
 
     match events {
         Ok(events) => {
@@ -509,9 +513,7 @@ pub async fn get_bd2_news(profile: &Value) -> Result<Value, String> {
                 items.extend(list.iter().cloned());
             }
         }
-        Err(e) => log::warn!(
-            "Brown Dust II events feed failed ({e}), the news bucket falls back to the general list."
-        ),
+        Err(e) => log::warn!("Brown Dust II events feed failed ({e}), the news bucket falls back to the general list."),
     }
 
     items.sort_by(|a, b| as_str(b.get("publishedAt")).cmp(as_str(a.get("publishedAt"))));
@@ -539,12 +541,7 @@ fn gf2_collect_articles(top: &Value, buckets: &[&str]) -> Vec<Value> {
     let empty = Vec::new();
     let mut items: Vec<&Value> = buckets
         .iter()
-        .flat_map(|bucket| {
-            top.get(bucket)
-                .and_then(|v| v.as_array())
-                .unwrap_or(&empty)
-                .iter()
-        })
+        .flat_map(|bucket| top.get(bucket).and_then(|v| v.as_array()).unwrap_or(&empty).iter())
         .filter(|a| !as_str(a.get("Title")).is_empty())
         .collect();
 
@@ -587,11 +584,7 @@ fn gf2_collect_slideshow(rotation: &Value) -> Vec<Value> {
 
     slides.sort_by_key(|s| std::cmp::Reverse(as_i64(s.get("Sort"))));
 
-    slides
-        .into_iter()
-        .take(MAX_SLIDES)
-        .map(|s| slide(gf2_banner_url(s), as_str(s.get("JumpUrl"))))
-        .collect()
+    slides.into_iter().take(MAX_SLIDES).map(|s| slide(gf2_banner_url(s), as_str(s.get("JumpUrl")))).collect()
 }
 
 // Shapes the GF2 article lists and banner rotation for the home screen.
@@ -613,18 +606,15 @@ pub async fn get_gf2_news() -> Result<Value, String> {
         log::warn!("GF2 banner rotation failed ({e}), news will render without slides.");
         json!({})
     });
-    Ok(gf2_to_peebify_news(
-        top.get("data").unwrap_or(&Value::Null),
-        rotation.get("data").unwrap_or(&Value::Null),
-    ))
+    Ok(gf2_to_peebify_news(top.get("data").unwrap_or(&Value::Null), rotation.get("data").unwrap_or(&Value::Null)))
 }
 
 // ------------ HoYoPlay News ------------
 // The Hoyoverse launcher's web API of each game's region gives each Hoyoverse game's news and banners.
 
 // Fetches a HoYoverse game's posts and banners from its region's HoYoPlay content API.
-pub async fn get_game_content(profile: &Value) -> Result<Value, String> {
-    let game_id = game_profiles::endpoint(profile, "hoyoGameId").ok_or("profile has no hoyoGameId")?;
+pub async fn get_game_content(profile: &GameProfile) -> Result<Value, String> {
+    let game_id = game_profiles::endpoint(profile, Endpoint::HoyoGameId).ok_or("profile has no hoyoGameId")?;
     http::get_json(&sophon::build_url(profile, "getGameContent", &[("game_id", &game_id)])?).await
 }
 
@@ -662,8 +652,7 @@ pub fn to_peebify_news(content_response: &Value) -> Value {
         .iter()
         .filter_map(|b| {
             let url = b["image"]["url"].as_str().unwrap_or("");
-            (!url.is_empty())
-                .then(|| slide(url, b["image"]["link"].as_str().unwrap_or("")))
+            (!url.is_empty()).then(|| slide(url, b["image"]["link"].as_str().unwrap_or("")))
         })
         .take(MAX_SLIDES)
         .collect();
@@ -675,15 +664,11 @@ pub fn to_peebify_news(content_response: &Value) -> Value {
 // Reads a game's Nexon community forum (Blue Archive) through the small JSON API behind its web page.
 // One call lists a board's threads, another describes the community and carries its banner carousel.
 
-// Reads the profile's list of forum board ids, keeping only numeric ids without repeats.
-fn profile_boards(profile: &Value, key: &str) -> Vec<String> {
+// Reads a list of forum board ids, keeping only numeric ids without repeats.
+fn profile_boards(listed: &[&str]) -> Vec<String> {
     let mut boards: Vec<String> = Vec::new();
-    for entry in profile.get(key).and_then(Value::as_array).into_iter().flatten() {
-        let id = match entry {
-            Value::String(text) => text.trim().to_string(),
-            Value::Number(number) => number.to_string(),
-            _ => continue,
-        };
+    for entry in listed {
+        let id = entry.trim().to_string();
         if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) && !boards.contains(&id) {
             boards.push(id);
         }
@@ -730,7 +715,7 @@ fn visible_threads(body: &Value) -> Vec<&Value> {
         .filter(|thread| {
             let hidden = thread.get("isDelete").and_then(Value::as_bool).unwrap_or(false)
                 || thread.get("isWebHide").and_then(Value::as_bool).unwrap_or(false);
-            let live = thread.get("release").and_then(Value::as_str).map_or(true, |r| r == "ON");
+            let live = thread.get("release").and_then(Value::as_str).is_none_or(|r| r == "ON");
             !hidden && live && !as_str(thread.get("title")).trim().is_empty()
         })
         .collect()
@@ -746,11 +731,7 @@ fn rows_from(body: &Value, base: &str, alias: &str, board: &str) -> Vec<(i64, i6
             (
                 at,
                 as_i64(thread.get("threadId")),
-                article(
-                    as_str(thread.get("title")).trim(),
-                    thread_url(base, alias, board, id),
-                    local_month_day(at),
-                ),
+                article(as_str(thread.get("title")).trim(), thread_url(base, alias, board, id), local_month_day(at)),
             )
         })
         .collect()
@@ -758,7 +739,7 @@ fn rows_from(body: &Value, base: &str, alias: &str, board: &str) -> Vec<(i64, i6
 
 // Merges rows from several boards newest first, dropping repeated threads and capping the list.
 fn merge_rows(mut rows: Vec<(i64, i64, Value)>) -> Vec<Value> {
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut seen: Vec<i64> = Vec::new();
     let mut merged = Vec::new();
     for (_, id, row) in rows {
@@ -776,11 +757,8 @@ fn merge_rows(mut rows: Vec<(i64, i64, Value)>) -> Vec<Value> {
 
 // Builds slides from the community's banners, linking each to its target or the forum home.
 fn slides_from(community: &Value, base: &str, alias: &str) -> Vec<Value> {
-    let banners = community
-        .pointer("/communityHome/webPlace/pcBanners")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
+    let banners =
+        community.pointer("/communityHome/webPlace/pcBanners").and_then(Value::as_array).into_iter().flatten();
     let home = format!("{base}/{alias}");
     let mut seen: Vec<&str> = Vec::new();
     let mut slides = Vec::new();
@@ -827,7 +805,7 @@ async fn boards_rows(base: &str, alias: &str, boards: &[String]) -> (Vec<Value>,
     let mut rows = Vec::new();
     let mut loaded = false;
     let mut last_error = None;
-    for result in futures::future::join_all(requests).await {
+    for result in futures_util::future::join_all(requests).await {
         match result {
             Ok(found) => {
                 loaded = true;
@@ -841,21 +819,24 @@ async fn boards_rows(base: &str, alias: &str, boards: &[String]) -> (Vec<Value>,
 }
 
 // Fetches the forum's notices, news and banners, failing only when all of them came back empty.
-pub async fn get_news(profile: &Value) -> Result<Value, String> {
-    let base = profile_str(profile, "nexonForumUrl").trim_end_matches('/');
-    let alias = profile_str(profile, "nexonForumAlias");
-    let country = match profile_str(profile, "nexonCountryCode") {
+pub async fn get_news(profile: &GameProfile) -> Result<Value, String> {
+    let Some(NewsSource::Nexon(forum)) = profile.news_source else {
+        return Err("profile is missing a valid Nexon forum address".to_string());
+    };
+    let base = forum.forum_url.trim_end_matches('/');
+    let alias = forum.forum_alias;
+    let country = match forum.country_code {
         "" => "US",
         country => country,
     };
     if !base.starts_with("https://") || !is_plain_token(alias) || !is_plain_token(country) {
         return Err("profile is missing a valid Nexon forum address".to_string());
     }
-    let notice_boards = profile_boards(profile, "nexonNoticeBoards");
-    let news_boards = profile_boards(profile, "nexonNewsBoards");
+    let notice_boards = profile_boards(forum.notice_boards);
+    let news_boards = profile_boards(forum.news_boards);
 
     let community_address = community_url(base, alias, country);
-    let ((notices, notice_error), (news, news_error), community) = futures::join!(
+    let ((notices, notice_error), (news, news_error), community) = futures_util::join!(
         boards_rows(base, alias, &notice_boards),
         boards_rows(base, alias, &news_boards),
         get_body(&community_address),
@@ -893,20 +874,14 @@ const NOTICES_SECTION: &str = "gamebroad";
 
 // Returns the address of one list page of a news section, page zero being its index.
 fn list_page_url(section: &str, page: usize) -> String {
-    let file = if page == 0 {
-        "index.html".to_string()
-    } else {
-        format!("index{page}.html")
-    };
+    let file = if page == 0 { "index.html".to_string() } else { format!("index{page}.html") };
     format!("{NTE_ORIGIN}/en/article/news/{section}/{file}")
 }
 
 // Returns the pattern that finds named and numeric HTML entities.
 fn entity_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]*);").expect("static regex")
-    })
+    RE.get_or_init(|| Regex::new(r"&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]*);").expect("static regex"))
 }
 
 // Returns the pattern that finds HTML tags.
@@ -930,10 +905,8 @@ fn list_item_re() -> &'static Regex {
 fn article_content_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r#"<div class="articleContent">([\s\S]*?)</div>\s*<div class="rel articleBottom""#,
-        )
-        .expect("static regex")
+        Regex::new(r#"<div class="articleContent">([\s\S]*?)</div>\s*<div class="rel articleBottom""#)
+            .expect("static regex")
     })
 }
 
@@ -949,10 +922,7 @@ fn decode_html_entities(text: &str) -> String {
         .replace_all(text, |caps: &regex_lite::Captures<'_>| {
             let body = &caps[1];
             if let Some(numeric) = body.strip_prefix('#') {
-                let code = if let Some(hex) = numeric
-                    .strip_prefix('x')
-                    .or_else(|| numeric.strip_prefix('X'))
-                {
+                let code = if let Some(hex) = numeric.strip_prefix('x').or_else(|| numeric.strip_prefix('X')) {
                     u32::from_str_radix(hex, 16).ok()
                 } else {
                     numeric.parse::<u32>().ok()
@@ -1006,11 +976,7 @@ fn parse_news_list_page(html: &str, page_url: &str) -> Vec<ListItem> {
         .filter_map(|caps| {
             let href = &caps[1];
             let url = base.as_ref()?.join(href).ok()?.to_string();
-            Some(ListItem {
-                url,
-                title: clean_text(&caps[2]),
-                date: clean_text(&caps[3]),
-            })
+            Some(ListItem { url, title: clean_text(&caps[2]), date: clean_text(&caps[3]) })
         })
         .collect()
 }
@@ -1019,18 +985,12 @@ fn parse_news_list_page(html: &str, page_url: &str) -> Vec<ListItem> {
 fn parse_article_banner_image(html: &str, article_url: &str) -> Option<String> {
     let content = article_content_re().captures(html)?;
     let img = img_src_re().captures(content.get(1)?.as_str())?;
-    url::Url::parse(article_url)
-        .ok()?
-        .join(&img[1])
-        .ok()
-        .map(|u| u.to_string())
+    url::Url::parse(article_url).ok()?.join(&img[1]).ok().map(|u| u.to_string())
 }
 
 // Fetches one list page and reads its articles, naming the page in any error.
 async fn fetch_news_list(url: String) -> Result<Vec<ListItem>, String> {
-    let html = http::get_text(&url)
-        .await
-        .map_err(|e| format!("{url}: {e}"))?;
+    let html = http::get_text(&url).await.map_err(|e| format!("{url}: {e}"))?;
     Ok(parse_news_list_page(&html, &url))
 }
 
@@ -1060,14 +1020,9 @@ fn check_list_failures(failures: &[String], requests: usize) -> Result<(), Strin
         return Ok(());
     };
     if failures.len() >= requests {
-        return Err(format!(
-            "all {requests} NTE list pages failed, first error: {first}"
-        ));
+        return Err(format!("all {requests} NTE list pages failed, first error: {first}"));
     }
-    log::warn!(
-        "NTE news: {} of {requests} list pages failed, first error: {first}",
-        failures.len()
-    );
+    log::warn!("NTE news: {} of {requests} list pages failed, first error: {first}", failures.len());
     Ok(())
 }
 
@@ -1090,44 +1045,24 @@ async fn fetch_article_banner(item_url: String) -> Option<Value> {
 
 // Scrapes the NTE notices and news and builds slides from the newest articles' banners.
 pub async fn get_nte_news() -> Result<Value, String> {
-    let (
-        (news_items, news_failures, news_requests),
-        (notice_items, notice_failures, notice_requests),
-    ) = tokio::join!(
-        fetch_news_section(NEWS_SECTION),
-        fetch_news_section(NOTICES_SECTION),
-    );
+    let ((news_items, news_failures, news_requests), (notice_items, notice_failures, notice_requests)) =
+        tokio::join!(fetch_news_section(NEWS_SECTION), fetch_news_section(NOTICES_SECTION),);
     let failures: Vec<String> = news_failures.into_iter().chain(notice_failures).collect();
     check_list_failures(&failures, news_requests + notice_requests)?;
     if news_items.is_empty() && notice_items.is_empty() {
         return Err("NTE news: no articles parsed from any list page".to_string());
     }
 
-    let banner_futures = news_items
-        .iter()
-        .take(SLIDESHOW_ARTICLE_COUNT)
-        .map(|item| fetch_article_banner(item.url.clone()));
-    let banner_slides: Vec<Value> = futures::future::join_all(banner_futures)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+    let banner_futures =
+        news_items.iter().take(SLIDESHOW_ARTICLE_COUNT).map(|item| fetch_article_banner(item.url.clone()));
+    let banner_slides: Vec<Value> =
+        futures_util::future::join_all(banner_futures).await.into_iter().flatten().collect();
 
-    let as_guidance_item = |item: &ListItem| {
-        article(&item.title, &item.url, short_date(&item.date))
-    };
+    let as_guidance_item = |item: &ListItem| article(&item.title, &item.url, short_date(&item.date));
 
     Ok(envelope(
-        notice_items
-            .iter()
-            .take(MAX_ITEMS)
-            .map(as_guidance_item)
-            .collect(),
-        news_items
-            .iter()
-            .take(MAX_ITEMS)
-            .map(as_guidance_item)
-            .collect(),
+        notice_items.iter().take(MAX_ITEMS).map(as_guidance_item).collect(),
+        news_items.iter().take(MAX_ITEMS).map(as_guidance_item).collect(),
         banner_slides,
     ))
 }
@@ -1184,11 +1119,7 @@ fn pgr_collect_slideshow(main: &Value) -> Vec<Value> {
 
     pictures.sort_by_key(|p| std::cmp::Reverse(as_i64(p.get("sortingMark"))));
 
-    pictures
-        .into_iter()
-        .take(MAX_SLIDES)
-        .map(|p| slide(as_str(p.get("imgUrl")), as_str(p.get("clickUrl"))))
-        .collect()
+    pictures.into_iter().take(MAX_SLIDES).map(|p| slide(as_str(p.get("imgUrl")), as_str(p.get("clickUrl")))).collect()
 }
 
 // Splits PGR's menu feed into notices, news and events, and banner slides.
@@ -1217,12 +1148,11 @@ const PAGE_SIZE: i64 = 20;
 const DEFAULT_SITE: &str = "https://re1999.bluepoch.com/";
 
 // Returns the game's news site address, falling back to the Reverse: 1999 site.
-fn bp_site_url(profile: &Value) -> &str {
-    profile
-        .get("bpNewsUrl")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_SITE)
+fn bp_site_url(profile: &GameProfile) -> &'static str {
+    match profile.install {
+        Install::Bluepoch(api) if !api.news_url.is_empty() => api.news_url,
+        _ => DEFAULT_SITE,
+    }
 }
 
 // Collects the titled posts of the wanted collections, pinned first and then newest first.
@@ -1235,9 +1165,7 @@ fn bp_collect(page: &[Value], site: &str, wanted: &[i64]) -> Vec<Value> {
 
     items.sort_by(|a, b| {
         let pinned = |v: &Value| v.get("isTop").and_then(Value::as_bool).unwrap_or(false);
-        pinned(b)
-            .cmp(&pinned(a))
-            .then_with(|| as_str(b.get("onlineTime")).cmp(as_str(a.get("onlineTime"))))
+        pinned(b).cmp(&pinned(a)).then_with(|| as_str(b.get("onlineTime")).cmp(as_str(a.get("onlineTime"))))
     });
 
     dedupe_take(items, |a| as_i64(a.get("id")))
@@ -1277,7 +1205,7 @@ fn bp_collect_slideshow(banner: &Value) -> Vec<Value> {
 }
 
 // Fetches the Bluepoch posts and banners, showing news without slides when the banners fail.
-pub async fn get_bluepoch_news(profile: &Value) -> Result<Value, String> {
+pub async fn get_bluepoch_news(profile: &GameProfile) -> Result<Value, String> {
     let game_id = bluepoch::api_config(profile)?.game_id;
     let site = bp_site_url(profile);
 
@@ -1287,11 +1215,7 @@ pub async fn get_bluepoch_news(profile: &Value) -> Result<Value, String> {
             "/activity/official/websites/information/query",
             json!({ "current": 1, "pageSize": PAGE_SIZE, "gameId": game_id }),
         ),
-        bluepoch::activity_post(
-            profile,
-            "/activity/pc/launcher/banner",
-            json!({ "gameId": game_id }),
-        )
+        bluepoch::activity_post(profile, "/activity/pc/launcher/banner", json!({ "gameId": game_id }),)
     );
     let query = query?;
     let banner = banner.unwrap_or_else(|e| {
@@ -1300,10 +1224,7 @@ pub async fn get_bluepoch_news(profile: &Value) -> Result<Value, String> {
     });
 
     let empty = Vec::new();
-    let page = query
-        .get("pageData")
-        .and_then(Value::as_array)
-        .unwrap_or(&empty);
+    let page = query.get("pageData").and_then(Value::as_array).unwrap_or(&empty);
 
     Ok(envelope(
         bp_collect(page, site, &[COLLECTION_NOTICE]),
@@ -1322,14 +1243,7 @@ const STEAM_CLAN_IMAGES: &str = "https://clan.akamai.steamstatic.com/images";
 
 const FETCH_COUNT: usize = 40;
 
-const NOTICE_KEYWORDS: [&str; 6] = [
-    "maintenance",
-    "notice",
-    "compensation",
-    "downtime",
-    "hotfix",
-    "server",
-];
+const NOTICE_KEYWORDS: [&str; 6] = ["maintenance", "notice", "compensation", "downtime", "hotfix", "server"];
 
 // Tells whether a post title reads like a maintenance or server notice.
 fn is_notice(title: &str) -> bool {
@@ -1344,11 +1258,8 @@ fn steam_event_url(event: &Value, app_id: &str) -> String {
 
 // Collects either the notice posts or the news posts, without repeats.
 fn steam_collect_articles(events: &[&Value], app_id: &str, notice: bool) -> Vec<Value> {
-    let matching: Vec<&Value> = events
-        .iter()
-        .copied()
-        .filter(|event| is_notice(as_str(event.get("event_name"))) == notice)
-        .collect();
+    let matching: Vec<&Value> =
+        events.iter().copied().filter(|event| is_notice(as_str(event.get("event_name"))) == notice).collect();
 
     dedupe_take(matching, |event| as_i64(event.get("gid")))
         .into_iter()
@@ -1372,9 +1283,7 @@ fn steam_capsule_url(event: &Value) -> Option<String> {
         .iter()
         .map(|image| as_str(Some(image)))
         .find(|image| !image.is_empty())?;
-    let plain = file
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let plain = file.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     plain.then(|| format!("{STEAM_CLAN_IMAGES}/{clan}/{file}"))
 }
 
@@ -1420,11 +1329,11 @@ fn steam_to_peebify_news(feed: &Value, app_id: &str) -> Value {
 }
 
 // Fetches the game's Steam events and shapes them for the home screen.
-pub async fn get_steam_news(profile: &Value) -> Result<Value, String> {
-    let app_id = super::game_profiles::required_str(profile, "steamAppId")?;
-    let url = format!(
-        "{STEAM_EVENTS_API}?clan_accountid=0&appid={app_id}&offset=0&count={FETCH_COUNT}&l=english"
-    );
+pub async fn get_steam_news(profile: &GameProfile) -> Result<Value, String> {
+    let app_id = profile.steam_app_id.map(str::trim).filter(|id| !id.is_empty()).ok_or_else(|| {
+        format!("{} is missing its steamAppId setting.", game_profiles::display_name(profile))
+    })?;
+    let url = format!("{STEAM_EVENTS_API}?clan_accountid=0&appid={app_id}&offset=0&count={FETCH_COUNT}&l=english");
     let feed = http::get_json(&url).await?;
     if as_i64(feed.get("success")) != 1 {
         return Err(format!("Steam events for app {app_id} answered without success"));
@@ -1443,23 +1352,18 @@ mod tests {
     // ------------ Launcher News Tests ------------
 
     pub(super) fn local(rfc3339: &str) -> String {
-        chrono::DateTime::parse_from_rfc3339(rfc3339)
+        rfc3339
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .with_timezone(&chrono::Local)
-            .format("%m-%d")
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%m-%d")
             .to_string()
     }
 
     #[test]
     fn publisher_times_are_read_in_their_own_zone() {
-        assert_eq!(
-            local_short_date("2026-09-26 10:00:00", UTC_PLUS_8),
-            local("2026-09-26T10:00:00+08:00")
-        );
-        assert_eq!(
-            local_short_date("2026-01-01T00:30:00", UTC_PLUS_8),
-            local("2026-01-01T00:30:00+08:00")
-        );
+        assert_eq!(local_short_date("2026-09-26 10:00:00", UTC_PLUS_8), local("2026-09-26T10:00:00+08:00"));
+        assert_eq!(local_short_date("2026-01-01T00:30:00", UTC_PLUS_8), local("2026-01-01T00:30:00+08:00"));
         assert_eq!(
             local_short_date("2026-09-18T05:00:19.129Z", UTC_PLUS_8),
             local("2026-09-18T05:00:19.129Z"),
@@ -1534,10 +1438,7 @@ mod tests {
         let news = bd2_collect(&items, false, "https://www.browndust2.com", "en-us");
 
         assert_eq!(notices.len(), 2, "notice + inspection, deduped");
-        assert_eq!(
-            notices[0]["content"],
-            "Notice of Live Update on September 16 (UTC)"
-        );
+        assert_eq!(notices[0]["content"], "Notice of Live Update on September 16 (UTC)");
         assert_eq!(notices[1]["content"], "Wallpaper | Chained Soldier 2");
 
         assert_eq!(news.len(), 1, "the blank-subject shop post is dropped");
@@ -1548,10 +1449,7 @@ mod tests {
     fn an_article_links_to_the_sites_own_viewer_and_shows_a_short_date() {
         let items = page();
         let news = bd2_collect(&items, false, "https://www.browndust2.com/", "en-us");
-        assert_eq!(
-            news[0]["jumpUrl"],
-            "https://www.browndust2.com/en-us/news/view?id=01M2SD0PKYQ3MMA8MQ5DNWSJYH"
-        );
+        assert_eq!(news[0]["jumpUrl"], "https://www.browndust2.com/en-us/news/view?id=01M2SD0PKYQ3MMA8MQ5DNWSJYH");
         assert_eq!(
             news[0]["time"],
             local("2026-09-18T05:00:19.129Z"),
@@ -1590,7 +1488,9 @@ mod tests {
             .map(|i| json!({ "type": "POST_TYPE_INFO", "title": format!("news {i}"), "link": "https://j", "date": "09/18" }))
             .collect();
         posts.push(json!({ "type": "POST_TYPE_ANNOUNCE", "title": "  ", "link": "https://j", "date": "09/18" }));
-        posts.push(json!({ "type": "POST_TYPE_ANNOUNCE", "title": "Maintenance", "link": "https://j", "date": "09/18" }));
+        posts.push(
+            json!({ "type": "POST_TYPE_ANNOUNCE", "title": "Maintenance", "link": "https://j", "date": "09/18" }),
+        );
         let banners: Vec<Value> = (0..8)
             .map(|i| {
                 let url = if i == 0 { String::new() } else { format!("https://img/{i}") };
@@ -1601,10 +1501,7 @@ mod tests {
         let notices = out["guidance"]["notice"]["contents"].as_array().unwrap();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0]["content"], "Maintenance");
-        assert_eq!(
-            out["guidance"]["news"]["contents"].as_array().unwrap().len(),
-            super::MAX_ITEMS
-        );
+        assert_eq!(out["guidance"]["news"]["contents"].as_array().unwrap().len(), super::MAX_ITEMS);
         let slides = out["slideshow"].as_array().unwrap();
         assert_eq!(slides.len(), super::MAX_SLIDES);
         assert_eq!(slides[0]["url"], "https://img/1");
@@ -1629,10 +1526,7 @@ mod tests {
         let rows = rows_from(&body, BASE, ALIAS, "3028");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].2["content"], "Toy Pre-Orders");
-        assert_eq!(
-            rows[0].2["jumpUrl"],
-            "https://forum.nexon.com/bluearchive-en/board_view?board=3028&thread=3554410"
-        );
+        assert_eq!(rows[0].2["jumpUrl"], "https://forum.nexon.com/bluearchive-en/board_view?board=3028&thread=3554410");
     }
 
     #[test]
@@ -1671,9 +1565,9 @@ mod tests {
 
     #[test]
     fn board_ids_must_be_plain_numbers() {
-        let profile = json!({ "nexonNoticeBoards": ["3028", 3219, "3028", "../x", "", true] });
-        assert_eq!(profile_boards(&profile, "nexonNoticeBoards"), vec!["3028".to_string(), "3219".to_string()]);
-        assert!(profile_boards(&json!({}), "nexonNoticeBoards").is_empty());
+        let listed = ["3028", " 3219 ", "3028", "../x", ""];
+        assert_eq!(profile_boards(&listed), vec!["3028".to_string(), "3219".to_string()]);
+        assert!(profile_boards(&[]).is_empty());
     }
 
     #[test]
@@ -1753,16 +1647,10 @@ mod tests {
         let posts = news["guidance"]["news"]["contents"].as_array().unwrap();
 
         assert_eq!(notices.len(), 1);
-        assert_eq!(
-            notices[0]["jumpUrl"],
-            "https://store.steampowered.com/news/app/1335200/view/760703279879422723"
-        );
+        assert_eq!(notices[0]["jumpUrl"], "https://store.steampowered.com/news/app/1335200/view/760703279879422723");
         assert_eq!(posts.len(), 2);
         assert_eq!(posts[0]["content"], "[EVENT] Website Event Live!");
-        assert_eq!(
-            posts[1]["jumpUrl"],
-            "https://store.steampowered.com/news/app/1335200/view/704408827984878090"
-        );
+        assert_eq!(posts[1]["jumpUrl"], "https://store.steampowered.com/news/app/1335200/view/704408827984878090");
     }
 
     #[test]
@@ -1781,5 +1669,13 @@ mod tests {
         assert_eq!(slides[0]["url"], "https://clan.akamai.steamstatic.com/images/38695850/logo.png");
         assert_eq!(slides[0]["jumpUrl"], "https://store.steampowered.com/news/app/1335200/view/2");
         assert_eq!(slides[1]["url"], "https://clan.akamai.steamstatic.com/images/38695850/aaa.jpg");
+    }
+
+    #[test]
+    fn malformed_news_is_an_error_and_null_text_reads_as_empty() {
+        assert!(news_of(&json!({ "slideshow": "nope" })).is_err());
+        let news = news_of(&json!({ "guidance": { "news": { "contents": [{ "content": "Hi", "time": null }] } } }));
+        let entry = &news.unwrap().guidance.unwrap().news.unwrap().contents[0];
+        assert_eq!((entry.content.as_str(), entry.time.as_str()), ("Hi", ""));
     }
 }

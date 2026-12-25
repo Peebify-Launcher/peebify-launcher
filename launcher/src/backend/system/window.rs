@@ -14,6 +14,7 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
 use serde_json::{json, Value};
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -29,12 +30,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_WINDOW_HANDLE, GWL_EXSTYLE, GW_HWNDPREV, HWND_MESSAGE, MSG, PBT_POWERSETTINGCHANGE, SWP_NOACTIVATE,
     SWP_NOZORDER, WM_POWERBROADCAST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
-use windows_sys::core::GUID;
 
+use crate::backend::downloads::queue::QueueJob;
 use crate::backend::library::game_profiles;
 use crate::backend::system::host::{self, App};
 use crate::backend::system::tray;
-use crate::backend::{ok_response, ok_with, BackendState};
+use crate::backend::BackendState;
 use crate::views::assets::Phase;
 use crate::views::text::t;
 
@@ -198,11 +199,12 @@ impl WindowManager {
         self.show_window();
     }
 
-    // Shows the main window and cancels any pending exit, unless a start-up install holds it back.
+    // Shows the main window and cancels any pending exit, or saves the wish while a start-up install holds it back.
     fn show_main_window(self: &Arc<Self>, announce_restore: bool) {
         self.exit_after_game.store(false, Ordering::SeqCst);
         self.quit_when_idle.store(false, Ordering::SeqCst);
         if super::updater::startup_update_active() {
+            self.show_wanted.store(true, Ordering::SeqCst);
             return;
         }
         show_main(self, announce_restore);
@@ -259,7 +261,7 @@ impl WindowManager {
     fn save_open_sessions(&self) {
         let game = self.state().game.clone();
         if game.is_game_running() {
-            game.playtime.checkpoint();
+            game.playtime.retry_finished(&self.app);
         } else {
             game.playtime.flush_all(&self.app);
         }
@@ -357,13 +359,15 @@ impl WindowManager {
         });
     }
 
-    // Tells whether a download job or an uninstall still runs.
+    // Tells whether downloads or an uninstall still run, leaving out a paused download.
     fn has_unfinished_work(&self) -> bool {
         let state = self.state();
-        state.engine.queue.is_busy()
-            || game_profiles::GAME_IDS
-                .iter()
-                .any(|id| crate::backend::library::file_ops::is_uninstalling(id))
+        let board = crate::backend::downloads::queue::state(&self.app);
+        let downloading = state.engine.queue.current_meta().is_some_and(|meta| {
+            holds_quit(&meta.op_type, &meta.kind, board.iter().find(|job| job.game_id == meta.game_id))
+        });
+        downloading
+            || game_profiles::GAME_IDS.iter().any(|id| crate::backend::library::file_ops::is_uninstalling(id))
     }
 
     // Keeps the launcher in the tray and quits once the remaining work and the game are done.
@@ -381,7 +385,7 @@ impl WindowManager {
                 if !me.quit_when_idle.load(Ordering::SeqCst) {
                     return;
                 }
-                if !me.has_unfinished_work() && !me.state().game.is_game_running() {
+                if !me.has_unfinished_work() && !me.state().game.is_any_game_active() {
                     break;
                 }
             }
@@ -402,8 +406,11 @@ impl WindowManager {
         let _ = self.app.emit("renderer-power-save", suspended);
     }
 
-    // Does the after-launch action the user chose: tray, close or minimize.
+    // Does the after-launch action the user chose, tray, close or minimize, unless already closed for the game.
     pub fn perform_launch_action(self: &Arc<Self>) {
+        if self.exit_after_game.load(Ordering::SeqCst) {
+            return;
+        }
         let action = self.behavior("launchAction");
         let action = action.as_str().unwrap_or("minimize");
         if self.tray_active() && action != "close" {
@@ -419,9 +426,9 @@ impl WindowManager {
         }
     }
 
-    // Closes the launcher for the running game, leaving it tracking playtime until the game exits.
+    // Closes the launcher for the starting or running game, leaving it tracking playtime until the game exits.
     fn close_until_game_exits(self: &Arc<Self>) {
-        if !self.state().game.is_game_running() {
+        if !self.state().game.is_any_game_active() {
             if self.has_unfinished_work() {
                 self.hide_window();
                 self.quit_when_work_finishes();
@@ -436,6 +443,9 @@ impl WindowManager {
         resting(self, true);
         self.notify_power_save(true);
         log::info!("Launcher closed for the game. It keeps tracking playtime and exits when the game does.");
+        if !self.state().game.is_any_game_active() {
+            self.show_window();
+        }
     }
 
     // Quits after the game when the launcher was closed for it, waiting for unfinished work first.
@@ -451,9 +461,9 @@ impl WindowManager {
         }
     }
 
-    // Shows the launcher again after the game closes, unless the user turned that off.
+    // Shows the launcher again after the game closes, unless it is about to quit or the user turned that off.
     pub fn reopen_after_game(self: &Arc<Self>) {
-        if self.exit_after_game.load(Ordering::SeqCst) {
+        if self.exit_after_game.load(Ordering::SeqCst) || self.quit_pending() {
             return;
         }
         if self.behavior("reopenAfterGameClose") == Value::Bool(false) {
@@ -471,9 +481,31 @@ impl WindowManager {
         match self.behavior("closeAction").as_str().unwrap_or("close") {
             "minimize" => minimized_quietly(self),
             "tray" => self.hide_window(),
-            _ => self.request_quit(),
+            _ => self.close_or_wait(),
         }
         true
+    }
+
+    // Hides the launcher until the game ends and then quits, or quits now when no game is starting or running.
+    fn close_or_wait(self: &Arc<Self>) {
+        if self.waits_for_game() {
+            self.close_until_game_exits();
+        } else {
+            self.request_quit();
+        }
+    }
+
+    // Tells whether closing waits for a game that is starting or running.
+    fn waits_for_game(&self) -> bool {
+        close_waits(self.state().game.is_any_game_active(), session_ending())
+    }
+
+    // Shows a launcher closed for a game again when that game could not start, so the reason is seen.
+    pub fn reopen_after_failed_launch(self: &Arc<Self>) {
+        if self.exit_after_game.load(Ordering::SeqCst) {
+            log::info!("The game the launcher was closed for didn't start, so the window is shown again.");
+            self.show_window();
+        }
     }
 
     // Saves the window size and position half a second after the last change, when remembered.
@@ -481,7 +513,7 @@ impl WindowManager {
         if self.behavior("rememberWindowState") == Value::Bool(false) {
             return;
         }
-        self.rearm(|me| &me.save_due, Duration::from_millis(500), |me| save_state(me));
+        self.rearm(|me| &me.save_due, Duration::from_millis(500), save_state);
     }
 
     // Pushes a timer's deadline back and runs the action once it passes without another push.
@@ -537,7 +569,7 @@ impl WindowManager {
         if self.zoom_animations.load(Ordering::SeqCst) > 0 {
             return;
         }
-        self.rearm(|me| &me.zoom_due, Duration::from_millis(400), |me| rezoom_for_monitor(me));
+        self.rearm(|me| &me.zoom_due, Duration::from_millis(400), rezoom_for_monitor);
     }
 
     // Logs each monitor and the main window's place and zoom.
@@ -575,6 +607,11 @@ impl WindowManager {
         }
     }
 
+    // Tells whether the window is hidden on purpose, in the tray or closed for a game.
+    fn kept_hidden(&self) -> bool {
+        self.tray_active() || self.exit_after_game.load(Ordering::SeqCst)
+    }
+
     // Reveals the main window in the background.
     fn reveal_main_window(self: &Arc<Self>, full: bool) {
         let me = Arc::clone(self);
@@ -586,7 +623,7 @@ impl WindowManager {
         self.renderer_signaled.swap(true, Ordering::SeqCst)
     }
 
-    // Shows the window the first time it is ready, as the boot action, a relaunch or a second start asks.
+    // Shows the window when it is first ready, as the boot action, a second start or a game's launch asks.
     pub fn ready_to_show(self: &Arc<Self>, source: ReadySource) {
         if super::updater::startup_update_active() {
             log::info!("ready-to-show from {}: deferred while the pre-window update runs.", source.label());
@@ -594,12 +631,13 @@ impl WindowManager {
         }
         if !self.ready_shown.swap(true, Ordering::SeqCst) {
             log::info!("ready-to-show from {}.", source.label());
-            let is_boot_launch = super::platform::is_boot_launch();
-            let start_on_boot = self.behavior("startOnBoot") == Value::Bool(true);
             if self.show_wanted.swap(false, Ordering::SeqCst) {
-                log::info!("ready-to-show: a second start asked for the window, so it opens");
+                log::info!("ready-to-show: the window was asked for meanwhile, so it opens");
                 self.reveal_main_window(true);
-            } else if is_boot_launch && start_on_boot {
+            } else if self.kept_hidden() || RESTING.load(Ordering::SeqCst) {
+                log::info!("ready-to-show: the window was already put away, so it stays that way");
+                show_first(self);
+            } else if super::platform::is_boot_launch() && self.behavior("startOnBoot") == Value::Bool(true) {
                 let action = self.behavior("startOnBootAction");
                 let action = action.as_str().unwrap_or("open");
                 log::info!("ready-to-show: boot launch, action={action}");
@@ -627,11 +665,6 @@ pub(crate) struct MainView {
     pub(crate) minimized: Option<bool>,
 }
 
-// Gives whether the main window is visible and minimized.
-pub(crate) fn main_view() -> Option<MainView> {
-    native_main_view()
-}
-
 struct Owner(NonZeroIsize);
 
 impl HasWindowHandle for Owner {
@@ -651,7 +684,7 @@ impl HasDisplayHandle for Owner {
 
 // Gives the main window handle while it is shown and not minimized.
 pub(crate) fn shown_main() -> Option<NonZeroIsize> {
-    let view = native_main_view()?;
+    let view = main_view()?;
     let shown = view.visible == Some(true) && view.minimized != Some(true);
     hwnd().filter(|_| shown).and_then(NonZeroIsize::new)
 }
@@ -672,11 +705,6 @@ pub(crate) fn exit(code: i32) {
 // Asks the main thread to restart the launcher.
 pub(crate) fn restart() {
     host::request_restart();
-}
-
-// Hides the main window.
-pub(crate) fn hide_main() {
-    hide();
 }
 
 // ------------ Quit Confirmation ------------
@@ -721,17 +749,6 @@ pub enum QuitAnswer {
     Cancel,
 }
 
-impl QuitAnswer {
-    // Reads the views' answer, taking anything unknown as Cancel.
-    pub fn from_word(word: &str) -> QuitAnswer {
-        match word {
-            "quit" => QuitAnswer::Quit,
-            "tray" => QuitAnswer::Tray,
-            _ => QuitAnswer::Cancel,
-        }
-    }
-}
-
 #[derive(Debug)]
 struct RiskyWork {
     game_id: Option<String>,
@@ -739,17 +756,17 @@ struct RiskyWork {
 }
 
 // Tells which risky job the current download job is, or nothing when paused or safe to stop.
-fn risky_job(op_type: &str, kind: &str, job: Option<&Value>) -> Option<RiskyOp> {
+fn risky_job(op_type: &str, kind: &str, job: Option<&QueueJob>) -> Option<RiskyOp> {
     match op_type {
         "move" => return Some(RiskyOp::Move),
         "repair" => return Some(RiskyOp::Repair),
         _ => {}
     }
     let job = job?;
-    if job["paused"] == Value::Bool(true) {
+    if job.paused {
         return None;
     }
-    match job["phase"].as_str().unwrap_or_default() {
+    match job.phase.as_str() {
         "extracting" => Some(RiskyOp::Unpack),
         "moving" => Some(RiskyOp::Move),
         "repairing" => Some(RiskyOp::Repair),
@@ -758,26 +775,25 @@ fn risky_job(op_type: &str, kind: &str, job: Option<&Value>) -> Option<RiskyOp> 
     }
 }
 
+// Tells whether the current job keeps a closed launcher going, which a paused one that is safe to leave doesn't.
+fn holds_quit(op_type: &str, kind: &str, job: Option<&QueueJob>) -> bool {
+    !job.is_some_and(|job| job.paused) || risky_job(op_type, kind, job).is_some()
+}
+
 // Finds risky work still running: an uninstall or a risky queue job.
 async fn unfinished_risky_work(app: &App) -> Option<RiskyWork> {
-    if let Some(id) = game_profiles::GAME_IDS
-        .iter()
-        .find(|id| crate::backend::library::file_ops::is_uninstalling(id))
-    {
-        return Some(RiskyWork {
-            game_id: Some((*id).to_string()),
-            op: RiskyOp::Uninstall,
-        });
+    if let Some(id) = game_profiles::GAME_IDS.iter().find(|id| crate::backend::library::file_ops::is_uninstalling(id)) {
+        return Some(RiskyWork { game_id: Some((*id).to_string()), op: RiskyOp::Uninstall });
     }
     let meta = app.backend().engine.queue.current_meta()?;
-    let board = crate::backend::downloads::queue::get_state().await.unwrap_or(Value::Null);
-    let job = board["jobs"]
-        .as_array()
-        .and_then(|jobs| jobs.iter().find(|j| j["gameId"] == meta.game_id.as_str()));
-    risky_job(&meta.op_type, &meta.kind, job).map(|op| RiskyWork {
-        game_id: Some(meta.game_id),
-        op,
-    })
+    let board = crate::backend::downloads::queue::state(app);
+    let job = board.iter().find(|j| j.game_id == meta.game_id);
+    risky_job(&meta.op_type, &meta.kind, job).map(|op| RiskyWork { game_id: Some(meta.game_id), op })
+}
+
+// Tells whether closing waits for a game being played, which it never does while Windows shuts down.
+fn close_waits(playing: bool, ending: bool) -> bool {
+    playing && !ending
 }
 
 // Tells whether Windows is shutting down.
@@ -794,10 +810,7 @@ pub(crate) async fn wait_for_renderer(app: &App) {
 
     let started = std::time::Instant::now();
     loop {
-        let signaled = app
-            .try_backend()
-            .map(|s| s.window.renderer_signaled())
-            .unwrap_or(false);
+        let signaled = app.try_backend().map(|s| s.window.renderer_signaled()).unwrap_or(false);
         if signaled || started.elapsed() >= RENDERER_WAIT_LIMIT {
             break;
         }
@@ -815,31 +828,31 @@ fn manager(app: &App) -> Arc<WindowManager> {
 }
 
 // Minimizes the main window for the title bar button.
-pub(in crate::backend) async fn minimize_window(app: &App) -> Result<Value, String> {
+pub(crate) async fn minimize_window(app: &App) -> Result<(), String> {
     manager(app).minimize_window();
-    Ok(ok_response())
+    Ok(())
 }
 
 // Carries out the answer the views' quit prompt gave.
-pub(in crate::backend) async fn quit_prompt_answer(app: &App, args: &[Value]) -> Result<Value, String> {
-    manager(app).answer_quit(QuitAnswer::from_word(args.first().and_then(Value::as_str).unwrap_or_default()));
-    Ok(ok_response())
+pub(crate) async fn quit_prompt_answer(app: &App, answer: QuitAnswer) -> Result<(), String> {
+    manager(app).answer_quit(answer);
+    Ok(())
 }
 
 // Does the close action for the title bar button.
-pub(in crate::backend) async fn close_window(app: &App) -> Result<Value, String> {
+pub(crate) async fn close_window(app: &App) -> Result<(), String> {
     manager(app).handle_close_requested();
-    Ok(ok_response())
+    Ok(())
 }
 
-// Maximizes or restores the main window and tells which it now is.
-pub(in crate::backend) async fn toggle_maximize_window(_app: &App) -> Result<Value, String> {
-    Ok(ok_with(json!({ "maximized": toggle_maximize() })))
+// Maximizes or restores the main window and tells whether it is now maximized.
+pub(crate) async fn toggle_maximize_window(_app: &App) -> Result<bool, String> {
+    Ok(toggle_maximize())
 }
 
-// Gives the main window's state for the views.
-pub(in crate::backend) async fn get_window_state(_app: &App) -> Result<Value, String> {
-    Ok(ok_with(window_state()))
+// Tells the views whether the main window is maximized.
+pub(crate) async fn get_window_state(_app: &App) -> Result<bool, String> {
+    Ok(maximized())
 }
 
 // ------------ Handoff ------------
@@ -849,8 +862,8 @@ pub const LAUNCHER_SHOWN_EVENT: &str = r"Local\PeebifyLauncherShown";
 
 // Sets the named event that tells the update splash the launcher window is up.
 fn signal_launcher_shown() {
-    if let Some(event) = super::process::NamedEvent::create(LAUNCHER_SHOWN_EVENT) {
-        event.set();
+    if let Ok(event) = peebify_helpers::common::section::Signal::manual(LAUNCHER_SHOWN_EVENT) {
+        event.raise();
     }
 }
 
@@ -860,17 +873,38 @@ fn signal_launcher_shown() {
 
 // ------------ Resting While Playing ------------
 // While a game runs and the launcher is put away, the views park the wallpaper and give back their GPU and image
-// memory a few seconds later. Showing the window again plays the wallpaper on its own.
+// memory a few seconds later. A tray flyout or overlay window ends that rest, so another follows once it has closed.
 
 const REST_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+const REST_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+static REST_TURN: AtomicU64 = AtomicU64::new(0);
+
+// Waits out a delay and tells whether no later rest was asked for in the meantime.
+fn latest_rest(turn: &'static AtomicU64, delay: Duration) -> impl std::future::Future<Output = bool> {
+    let mine = turn.fetch_add(1, Ordering::SeqCst) + 1;
+    async move {
+        tokio::time::sleep(delay).await;
+        turn.load(Ordering::SeqCst) == mine
+    }
+}
 
 // Rests the views five seconds later if a game still runs and the window is still put away.
 pub fn rest_while_playing(app: &App) {
-    let app = app.clone();
+    rest_after(app, REST_AFTER);
+}
+
+// Rests the views again half a minute after a flyout or an overlay window closed.
+pub fn rest_again(app: &App) {
+    rest_after(app, REST_AGAIN_AFTER);
+}
+
+// Rests the views after a delay if a game runs and the window is put away by then, unless a later rest takes over.
+fn rest_after(app: &App, delay: Duration) {
+    let (app, latest) = (app.clone(), latest_rest(&REST_TURN, delay));
     host::spawn(async move {
-        tokio::time::sleep(REST_AFTER).await;
+        let latest = latest.await;
         let playing = app.try_backend().is_some_and(|state| state.game.is_any_game_active());
-        if !playing || !RESTING.load(Ordering::SeqCst) {
+        if !latest || !playing || !RESTING.load(Ordering::SeqCst) {
             return;
         }
         log::info!("The launcher's views are resting while the game runs.");
@@ -878,16 +912,14 @@ pub fn rest_while_playing(app: &App) {
     });
 }
 
-// ------------ Display Off ------------
-// A message-only window on its own thread hears Windows turn the display off and on again.
-// An off display pauses what moves, a dimmed one counts as on, and Windows tells the state once at start.
+// ------------ Display Off And Power Source ------------
+// A message-only window on its own thread hears the display and the power source change, each told once at start.
+// An off display pauses what moves, a dimmed one counts as on, and the power source sets how fast jobs may run.
 
-const CONSOLE_DISPLAY_STATE: GUID = GUID {
-    data1: 0x6fe6_9556,
-    data2: 0x704a,
-    data3: 0x47a0,
-    data4: [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47],
-};
+const CONSOLE_DISPLAY_STATE: GUID =
+    GUID { data1: 0x6fe6_9556, data2: 0x704a, data3: 0x47a0, data4: [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47] };
+const POWER_SOURCE: GUID =
+    GUID { data1: 0x5d3e_9a59, data2: 0xe9d5, data3: 0x4b00, data4: [0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48] };
 const DISPLAY_OFF: u8 = 0;
 static DISPLAY_APP: OnceLock<App> = OnceLock::new();
 
@@ -901,7 +933,7 @@ pub fn start_display_watch(app: &App) {
     }
 }
 
-// Makes the message-only window, registers for display state changes and pumps its messages.
+// Makes the message-only window, registers for display and power source changes and pumps its messages.
 fn display_loop() {
     let class: Vec<u16> = "PeebifyDisplayWatch".encode_utf16().chain([0]).collect();
     unsafe {
@@ -915,12 +947,26 @@ fn display_loop() {
             return;
         }
         let none = std::ptr::null_mut();
-        let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, none, instance, std::ptr::null());
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            class.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            none,
+            instance,
+            std::ptr::null(),
+        );
         if hwnd.is_null() {
             log::warn!("The display watch has no window, so a display that is off pauses nothing.");
             return;
         }
         RegisterPowerSettingNotification(hwnd, &CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+        RegisterPowerSettingNotification(hwnd, &POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, none, 0, 0) > 0 {
             DispatchMessageW(&message);
@@ -933,7 +979,7 @@ fn same(a: &GUID, b: &GUID) -> bool {
     (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
 }
 
-// Sends display-off to the views when Windows reports the display turning off or on.
+// Sends display-off to the views as the display turns off or on, and fits the processor mode to the power source.
 unsafe extern "system" fn display_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if message != WM_POWERBROADCAST || wparam as u32 != PBT_POWERSETTINGCHANGE || lparam == 0 {
         return DefWindowProcW(hwnd, message, wparam, lparam);
@@ -944,6 +990,9 @@ unsafe extern "system" fn display_proc(hwnd: HWND, message: u32, wparam: WPARAM,
         if let Some(app) = DISPLAY_APP.get() {
             let _ = app.emit("display-off", off);
         }
+    }
+    if same(&setting.PowerSetting, &POWER_SOURCE) {
+        super::platform::refresh_throttle();
     }
     1
 }
@@ -957,7 +1006,7 @@ static COVERED: AtomicBool = AtomicBool::new(false);
 static COVER_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 // Wakes the cover watch to check again at once.
-fn wake_cover_watch() {
+pub(crate) fn wake_cover_watch() {
     COVER_WAKE.notify_one();
 }
 
@@ -1021,9 +1070,8 @@ fn covers(hwnd: HWND, mine: &RECT, own_pid: u32) -> bool {
     if pid == own_pid {
         return false;
     }
-    frame_rect(hwnd).is_some_and(|r| {
-        r.left <= mine.left && r.top <= mine.top && r.right >= mine.right && r.bottom >= mine.bottom
-    })
+    frame_rect(hwnd)
+        .is_some_and(|r| r.left <= mine.left && r.top <= mine.top && r.right >= mine.right && r.bottom >= mine.bottom)
 }
 
 // Tells whether Windows hides the window, as on another virtual desktop.
@@ -1102,11 +1150,8 @@ fn rect() -> Option<Bounds> {
     window_rect(raw()?)
 }
 
-// Moves and resizes the main window, doing nothing during a quiet debug run.
+// Moves and resizes the main window.
 fn place(bounds: Bounds) {
-    if crate::backend::debug_quiet_run() {
-        return;
-    }
     if let Some(hwnd) = raw() {
         set_bounds(hwnd, bounds);
     }
@@ -1128,7 +1173,7 @@ fn on_main(job: impl FnOnce(&mut Ui, WindowId) + Send + 'static) {
 
 // ------------ Opening ------------
 // Opens at the saved size and place, or the design size centred on the main monitor, at that monitor's zoom.
-// A window saved maximised opens maximised on first show. A quiet debug run keeps it off screen and inactive.
+// A window saved maximised opens maximised on first show.
 
 // Works out the window's first size, place and zoom from the saved state and asks the views to open it.
 fn open(manager: &WindowManager) {
@@ -1175,30 +1220,7 @@ fn open(manager: &WindowManager) {
         h: bounds.h.round() as i32,
     };
     let zoom = zoom as f32;
-    let rect = if crate::backend::debug_quiet_run() { off_screen(rect) } else { rect };
     host::post(move |ui| crate::views::open_main(ui, rect, zoom));
-}
-
-// Moves a rectangle just past the right edge of the whole desktop so it cannot be seen.
-fn off_screen(rect: Px) -> Px {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN};
-    let right = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-    Px { x: right + 64, ..rect }
-}
-
-// Shows the window as a tool window that never activates or joins the taskbar, for quiet debug runs.
-fn show_quietly(ui: &mut Ui, main: WindowId) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    };
-    if let Some(hwnd) = peebify_ui::window::hwnd(ui, main) {
-        unsafe {
-            let style = GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE) as u32;
-            let quiet = (style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, quiet as isize);
-        }
-    }
-    frame::show(ui, main, false);
 }
 
 // ------------ Showing And Hiding ------------
@@ -1207,10 +1229,6 @@ fn show_quietly(ui: &mut Ui, main: WindowId) {
 fn show(activate: bool) {
     let maximize = MAXIMIZE_ON_SHOW.swap(false, Ordering::SeqCst);
     on_main(move |ui, main| {
-        if crate::backend::debug_quiet_run() {
-            show_quietly(ui, main);
-            return;
-        }
         if maximize && !frame::maximized(ui, main) {
             frame::toggle_maximize(ui, main);
         } else if frame::maximized(ui, main) || !minimized() {
@@ -1235,7 +1253,7 @@ fn show_main(manager: &Arc<WindowManager>, announce_restore: bool) {
         manager.was_minimized.store(false, Ordering::SeqCst);
     }
     host::post(|_| {
-        if let Some(hwnd) = raw().filter(|_| !crate::backend::debug_quiet_run()) {
+        if let Some(hwnd) = raw() {
             bring_on_screen(hwnd);
         }
     });
@@ -1248,16 +1266,25 @@ fn show_main(manager: &Arc<WindowManager>, announce_restore: bool) {
     }
 }
 
-// Shows the window at boot, either fully restored or just drawn, and signals that the launcher is shown.
+// Shows the window for the first time, leaving one put away meanwhile hidden or minimized.
+fn show_first(manager: &WindowManager) {
+    if manager.kept_hidden() {
+        return;
+    }
+    if RESTING.load(Ordering::SeqCst) {
+        show_minimized(manager);
+    } else {
+        show(true);
+    }
+}
+
+// Shows the window at boot, fully restored or just drawn unless put away meanwhile, and signals the launcher is up.
 fn reveal(manager: &Arc<WindowManager>, full: bool) {
     if full {
         manager.show_main_window(false);
     } else {
-        show_drawn(false);
-        if RESTING.load(Ordering::SeqCst) {
-            resting(manager, false);
-            manager.notify_power_save(false);
-        }
+        let me = Arc::clone(manager);
+        host::post(move |ui| crate::views::returning(ui, false, Box::new(move || show_first(&me))));
     }
     log::info!("ready-to-show: the native window was shown at {} ms.", crate::backend::system::logger::since_boot_ms());
     signal_launcher_shown();
@@ -1265,7 +1292,7 @@ fn reveal(manager: &Arc<WindowManager>, full: bool) {
 
 // Hides the main window.
 pub(crate) fn hide() {
-    on_main(|ui, main| frame::hide(ui, main));
+    on_main(frame::hide);
 }
 
 // Hides the window to the tray, or minimises it when the tray icon is unavailable, and enters power save.
@@ -1286,7 +1313,7 @@ fn hide_window(manager: &Arc<WindowManager>) {
 
 // Minimises the window to the taskbar and enters power save.
 fn minimized_quietly(manager: &WindowManager) {
-    on_main(|ui, main| frame::minimize(ui, main));
+    on_main(frame::minimize);
     resting(manager, true);
     manager.notify_power_save(true);
 }
@@ -1305,16 +1332,13 @@ fn show_minimized(manager: &WindowManager) {
 fn minimize_native(manager: &Arc<WindowManager>) {
     match manager.behavior("minimizeAction").as_str().unwrap_or("minimize") {
         "tray" => manager.hide_window(),
-        "close" => manager.request_quit(),
+        "close" => manager.close_or_wait(),
         _ => minimized_quietly(manager),
     }
 }
 
-// Brings the main window to the foreground, except during a quiet debug run.
+// Brings the main window to the foreground.
 pub(crate) fn focus() {
-    if crate::backend::debug_quiet_run() {
-        return;
-    }
     on_main(|ui, main| {
         frame::foreground(ui, main);
     });
@@ -1329,11 +1353,6 @@ fn resting(manager: &WindowManager, low: bool) {
     }
 }
 
-// Wakes the cover watch when the window is activated.
-pub(crate) fn activated() {
-    wake_cover_watch();
-}
-
 // Toggles the window between maximised and restored and returns whether it will be maximised.
 fn toggle_maximize() -> bool {
     let now = !maximized();
@@ -1344,14 +1363,9 @@ fn toggle_maximize() -> bool {
 }
 
 // Returns whether the main window is visible and minimised, or nothing without a window.
-fn native_main_view() -> Option<MainView> {
+pub(crate) fn main_view() -> Option<MainView> {
     hwnd()?;
     Some(MainView { visible: Some(visible()), minimized: Some(minimized()) })
-}
-
-// Returns whether the window is maximised and whether the launcher is in power save.
-fn window_state() -> Value {
-    json!({ "maximized": maximized(), "powerSave": is_backgrounded() })
 }
 
 // ------------ What The Window Tells ------------
@@ -1374,12 +1388,12 @@ pub(crate) fn views_ready(app: &App) {
     manager.ready_to_show(ReadySource::Renderer);
 }
 
-// Shows the window if still hidden after the boot failsafe delay, unless the tray or an update holds it.
+// Shows the window if still hidden after the boot failsafe delay, unless the tray, a game or an update holds it.
 pub(crate) fn failsafe(app: &App) {
     let Some(manager) = try_manager(app) else {
         return;
     };
-    if visible() || manager.tray_active() || crate::backend::system::updater::startup_update_active() {
+    if visible() || manager.kept_hidden() || crate::backend::system::updater::startup_update_active() {
         return;
     }
     manager.show_window();
@@ -1393,6 +1407,9 @@ pub(crate) fn resized(app: &App, rescaled: bool) {
     };
     wake_cover_watch();
     let now = minimized();
+    if !now && visible() {
+        MAXIMIZE_ON_SHOW.store(false, Ordering::SeqCst);
+    }
     let was = manager.was_minimized.swap(now, Ordering::SeqCst);
     if now && !was {
         resting(&manager, true);
@@ -1407,6 +1424,13 @@ pub(crate) fn resized(app: &App, rescaled: bool) {
     manager.schedule_window_state_save();
     if rescaled {
         manager.schedule_zoom_check();
+    }
+}
+
+// Shows the window for a restore it held back, once its wallpaper is ready.
+pub(crate) fn restore_asked(app: &App) {
+    if let Some(manager) = try_manager(app) {
+        manager.show_window();
     }
 }
 
@@ -1567,12 +1591,7 @@ struct Bounds {
 impl Bounds {
     // Returns the bounds multiplied by a display scale, turning logical pixels into physical ones.
     fn scaled(self, scale: f64) -> Bounds {
-        Bounds {
-            x: self.x * scale,
-            y: self.y * scale,
-            w: self.w * scale,
-            h: self.h * scale,
-        }
+        Bounds { x: self.x * scale, y: self.y * scale, w: self.w * scale, h: self.h * scale }
     }
 
     // Returns the area two rectangles share, or zero when they do not touch.
@@ -1590,24 +1609,14 @@ impl Bounds {
     fn clamped_into(self, area: Bounds) -> Bounds {
         let w = self.w.min(area.w);
         let h = self.h.min(area.h);
-        Bounds {
-            x: self.x.clamp(area.x, area.x + area.w - w),
-            y: self.y.clamp(area.y, area.y + area.h - h),
-            w,
-            h,
-        }
+        Bounds { x: self.x.clamp(area.x, area.x + area.w - w), y: self.y.clamp(area.y, area.y + area.h - h), w, h }
     }
 
     // Shrinks the bounds to fit the area if needed and centres them in it.
     fn centered_in(self, area: Bounds) -> Bounds {
         let w = self.w.min(area.w);
         let h = self.h.min(area.h);
-        Bounds {
-            x: area.x + (area.w - w) / 2.0,
-            y: area.y + (area.h - h) / 2.0,
-            w,
-            h,
-        }
+        Bounds { x: area.x + (area.w - w) / 2.0, y: area.y + (area.h - h) / 2.0, w, h }
     }
 
     // Returns the centre point of the bounds.
@@ -1693,7 +1702,12 @@ unsafe extern "system" fn gather(monitor: HMONITOR, _: HDC, _: *mut RECT, found:
 fn screens() -> Vec<Screen> {
     let mut found: Vec<HMONITOR> = Vec::new();
     let listed = unsafe {
-        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(gather), &mut found as *mut Vec<HMONITOR> as LPARAM)
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(gather),
+            &mut found as *mut Vec<HMONITOR> as LPARAM,
+        )
     };
     if listed == 0 {
         log::warn!("display: could not list the monitors");
@@ -1745,10 +1759,7 @@ fn set_bounds(hwnd: HWND, bounds: Bounds) {
 
 // Tells whether the window's top drag strip overlaps any monitor's work area.
 fn drag_strip_visible(window: Bounds, areas: &[Bounds], strip: f64) -> bool {
-    let top = Bounds {
-        h: window.h.min(strip),
-        ..window
-    };
+    let top = Bounds { h: window.h.min(strip), ..window };
     areas.iter().any(|area| top.overlap(*area) > 0.0)
 }
 
@@ -1770,11 +1781,7 @@ fn bring_on_screen(hwnd: HWND) {
     let Some((placed, _)) = place_saved_bounds(window, &[], fallback) else {
         return;
     };
-    log::info!(
-        "display: the window title strip is off every monitor, moving the window to {},{}",
-        placed.x,
-        placed.y
-    );
+    log::info!("display: the window title strip is off every monitor, moving the window to {},{}", placed.x, placed.y);
     set_bounds(hwnd, placed);
 }
 
@@ -1807,9 +1814,7 @@ fn parse_ui_scale(value: &Value) -> f64 {
         Value::Number(n) => n.as_f64(),
         _ => None,
     };
-    percent
-        .filter(|p| p.is_finite() && *p > 0.0)
-        .map_or(1.0, |p| (p / 100.0).clamp(UI_SCALE_RANGE.0, UI_SCALE_RANGE.1))
+    percent.filter(|p| p.is_finite() && *p > 0.0).map_or(1.0, |p| (p / 100.0).clamp(UI_SCALE_RANGE.0, UI_SCALE_RANGE.1))
 }
 
 // Multiplies the automatic zoom by the user's Interface size, rounded to hundredths.
@@ -1848,14 +1853,8 @@ fn fitted_into(window: Bounds, area: Bounds, scale: f64, zoom: f64) -> Option<Bo
         return None;
     }
     let (min_w, min_h) = (MIN_WINDOW_LOGICAL.0 * zoom, MIN_WINDOW_LOGICAL.1 * zoom);
-    let w = window
-        .w
-        .min((area.w * WORK_AREA_FILL).floor())
-        .max((min_w * scale).min(area.w));
-    let h = window
-        .h
-        .min((area.h * WORK_AREA_FILL).floor())
-        .max((min_h * scale).min(area.h));
+    let w = window.w.min((area.w * WORK_AREA_FILL).floor()).max((min_w * scale).min(area.w));
+    let h = window.h.min((area.h * WORK_AREA_FILL).floor()).max((min_h * scale).min(area.h));
     Some(Bounds { w, h, ..window }.centered_in(area))
 }
 
@@ -1879,13 +1878,142 @@ fn fit_to_work_area(window: Bounds, zoom: f64) -> Option<Bounds> {
 
 #[cfg(test)]
 mod tests {
+    use parking_lot::Mutex;
+
     use super::*;
 
     // ------------ Window Manager Tests ------------
-    // Covers which jobs ask before quitting, and a show asked before the first reveal waiting for it.
+    // Covers which jobs ask before quitting, closing during a game, and a show asked before the first reveal waiting.
+
+    #[test]
+    fn closing_waits_for_a_running_game_unless_windows_shuts_down() {
+        assert!(close_waits(true, false));
+        assert!(!close_waits(true, true), "a shutdown is never held up");
+        assert!(!close_waits(false, false));
+    }
+
+    static ONE_WINDOW: Mutex<()> = Mutex::new(());
+
+    fn resting_app(dir: &std::path::Path) -> (App, Arc<Mutex<Vec<Value>>>) {
+        let app = App::new();
+        let config = super::super::config::LauncherConfig::load(dir);
+        app.set_backend(BackendState::assemble(&app, dir.to_path_buf(), config));
+        let turns = Arc::new(Mutex::new(Vec::new()));
+        let counted = Arc::clone(&turns);
+        app.subscribe(move |event| {
+            if event.name == "renderer-power-save" {
+                counted.lock().push(event.payload.clone());
+            }
+        });
+        (app, turns)
+    }
+
+    #[test]
+    fn closing_waits_for_a_starting_game_and_the_window_is_back_when_the_start_fails() {
+        let _alone = ONE_WINDOW.lock();
+        let dir = super::super::fs_util::TempDir::new("close-while-starting");
+        let (app, _) = resting_app(dir.path());
+        let state = app.backend();
+        assert!(!state.window.waits_for_game());
+        let starting = state.game.mark_launching("wuwa").unwrap();
+        assert!(state.game.mark_launching("wuwa").is_none(), "a game starts once");
+        assert!(state.window.waits_for_game());
+        state.window.exit_after_game.store(true, Ordering::SeqCst);
+        let other = state.game.mark_launching("zzz").unwrap();
+        drop(other);
+        assert!(state.window.exit_after_game.load(Ordering::SeqCst), "the first game is still starting");
+        drop(starting);
+        assert!(!state.window.exit_after_game.load(Ordering::SeqCst), "the window is shown again");
+    }
+
+    #[test]
+    fn a_launcher_closed_for_a_game_stays_hidden_when_the_game_starts_and_at_the_boot_failsafe() {
+        let dir = super::super::fs_util::TempDir::new("closed-stays-hidden");
+        let (app, turns) = resting_app(dir.path());
+        let window = &app.backend().window;
+        window.exit_after_game.store(true, Ordering::SeqCst);
+        window.perform_launch_action();
+        failsafe(&app);
+        assert!(window.exit_after_game.load(Ordering::SeqCst));
+        assert!(turns.lock().is_empty(), "the window is left alone");
+    }
+
+    #[test]
+    fn the_first_reveal_leaves_a_window_the_games_launch_already_put_away() {
+        let _alone = ONE_WINDOW.lock();
+        for (closed, rests) in [(false, 2), (true, 1)] {
+            let dir = super::super::fs_util::TempDir::new("put-away-first");
+            let (app, turns) = resting_app(dir.path());
+            let window = &app.backend().window;
+            window.perform_launch_action();
+            window.exit_after_game.store(closed, Ordering::SeqCst);
+            window.ready_to_show(ReadySource::Renderer);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(*turns.lock(), vec![json!(true); rests], "closed: {closed}");
+            assert!(RESTING.load(Ordering::SeqCst), "closed: {closed}");
+            window.show_window();
+        }
+    }
+
+    #[test]
+    fn a_reveal_the_games_launch_overtakes_keeps_the_window_put_away() {
+        let _alone = ONE_WINDOW.lock();
+        for (closed, rests) in [(false, 2), (true, 1)] {
+            let dir = super::super::fs_util::TempDir::new("overtaken-reveal");
+            let (app, turns) = resting_app(dir.path());
+            let window = &app.backend().window;
+            window.perform_launch_action();
+            window.exit_after_game.store(closed, Ordering::SeqCst);
+            reveal(window, false);
+            show_first(window);
+            assert_eq!(*turns.lock(), vec![json!(true); rests], "closed: {closed}");
+            assert!(RESTING.load(Ordering::SeqCst), "closed: {closed}");
+            window.show_window();
+        }
+    }
+
+    #[test]
+    fn a_second_start_opens_a_window_the_games_launch_put_away_before_its_first_reveal() {
+        let _alone = ONE_WINDOW.lock();
+        let dir = super::super::fs_util::TempDir::new("second-start-first");
+        let (app, turns) = resting_app(dir.path());
+        let window = &app.backend().window;
+        window.perform_launch_action();
+        window.exit_after_game.store(true, Ordering::SeqCst);
+        window.show_asked();
+        window.ready_to_show(ReadySource::Renderer);
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while turns.lock().len() < 2 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*turns.lock(), [json!(true), json!(false)]);
+        assert!(!window.exit_after_game.load(Ordering::SeqCst), "it no longer quits with the game");
+    }
+
+    #[test]
+    fn a_game_ending_does_not_reopen_a_launcher_waiting_to_quit() {
+        let dir = super::super::fs_util::TempDir::new("waiting-to-quit");
+        let (app, turns) = resting_app(dir.path());
+        let window = &app.backend().window;
+        window.quit_when_idle.store(true, Ordering::SeqCst);
+        window.reopen_after_game();
+        assert!(window.quit_pending());
+        assert!(turns.lock().is_empty());
+    }
+
+    #[test]
+    fn a_paused_download_does_not_keep_a_closed_launcher_going() {
+        let (paused, going) = (board_job("downloading", true), board_job("downloading", false));
+        assert!(!holds_quit("download", "update", Some(&paused)));
+        assert!(holds_quit("download", "update", Some(&going)));
+        assert!(holds_quit("download", "install", Some(&going)));
+        assert!(holds_quit("repair", "repair", Some(&paused)), "a half-done repair is not left");
+        assert!(holds_quit("download", "install", None));
+    }
 
     #[test]
     fn a_show_asked_before_the_first_reveal_waits_for_it_and_one_after_shows_at_once() {
+        let _alone = ONE_WINDOW.lock();
         let manager = WindowManager::new(App::new());
         manager.show_asked();
         assert!(manager.show_wanted.load(Ordering::SeqCst));
@@ -1895,8 +2023,18 @@ mod tests {
         assert!(!manager.show_wanted.load(Ordering::SeqCst));
     }
 
-    fn board_job(phase: &str, paused: bool) -> Value {
-        json!({ "gameId": "wuwa", "phase": phase, "paused": paused })
+    #[tokio::test]
+    async fn only_the_latest_rest_asked_for_goes_ahead() {
+        static TURN: AtomicU64 = AtomicU64::new(0);
+        let first = latest_rest(&TURN, Duration::from_millis(1));
+        let last = latest_rest(&TURN, Duration::from_millis(1));
+        assert!(!first.await, "one asked for later takes its place");
+        assert!(last.await);
+        assert!(latest_rest(&TURN, Duration::ZERO).await);
+    }
+
+    fn board_job(phase: &str, paused: bool) -> QueueJob {
+        QueueJob { game_id: "wuwa".to_string(), phase: phase.to_string(), paused, ..QueueJob::default() }
     }
 
     #[test]
@@ -1907,20 +2045,12 @@ mod tests {
         for op in ops {
             assert!(crate::views::events::quit_warning_key(op.kind()).is_some(), "{op:?}");
         }
-        assert_eq!(QuitAnswer::from_word("quit"), QuitAnswer::Quit);
-        assert_eq!(QuitAnswer::from_word("tray"), QuitAnswer::Tray);
-        for other in ["cancel", "", "Quit anyway"] {
-            assert_eq!(QuitAnswer::from_word(other), QuitAnswer::Cancel, "{other}");
-        }
     }
 
     #[test]
     fn moves_and_repairs_always_ask_before_quitting() {
         assert_eq!(risky_job("move", "move", None), Some(RiskyOp::Move));
-        assert_eq!(
-            risky_job("repair", "repair", Some(&board_job("downloading", true))),
-            Some(RiskyOp::Repair)
-        );
+        assert_eq!(risky_job("repair", "repair", Some(&board_job("downloading", true))), Some(RiskyOp::Repair));
     }
 
     #[test]
@@ -1953,8 +2083,7 @@ mod tests {
     fn with_no_window_the_questions_answer_no() {
         assert!(hwnd().is_none() && raw().is_none());
         assert!(!visible() && !minimized() && !maximized());
-        assert!(rect().is_none() && native_main_view().is_none());
-        assert_eq!(window_state()["maximized"], json!(false));
+        assert!(rect().is_none() && main_view().is_none());
         hide();
         focus();
     }
@@ -2004,10 +2133,7 @@ mod placement_tests {
 
     #[test]
     fn saved_bounds_use_the_scale_of_the_monitor_they_land_on() {
-        let areas = [
-            (rect(0.0, 0.0, 1920.0, 1040.0), 1.0),
-            (rect(1920.0, 0.0, 3840.0, 2080.0), 2.0),
-        ];
+        let areas = [(rect(0.0, 0.0, 1920.0, 1040.0), 1.0), (rect(1920.0, 0.0, 3840.0, 2080.0), 2.0)];
         let placed = place_saved_bounds(rect(1200.0, 100.0, 1280.0, 720.0), &areas, Some(areas[0]));
         assert_eq!(placed, Some((rect(2400.0, 200.0, 2560.0, 1440.0), false)));
     }
@@ -2114,10 +2240,7 @@ mod placement_tests {
 
     #[test]
     fn the_zoom_follows_the_monitor_the_saved_window_lands_on() {
-        let areas = [
-            (rect(0.0, 0.0, 1920.0, 1040.0), 1.0),
-            (rect(1920.0, 0.0, 3840.0, 2088.0), 1.5),
-        ];
+        let areas = [(rect(0.0, 0.0, 1920.0, 1040.0), 1.0), (rect(1920.0, 0.0, 3840.0, 2088.0), 1.5)];
         let on_4k = landing_area(rect(1400.0, 100.0, 1280.0, 720.0), &areas).unwrap();
         assert_eq!(ui_zoom(on_4k.0, on_4k.1), 1.0);
         let on_1080p = landing_area(rect(100.0, 100.0, 1280.0, 720.0), &areas).unwrap();

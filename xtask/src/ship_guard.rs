@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 use crate::release_signing::TOOLING_MARKERS;
 
 const FORBIDDEN_EXTENSIONS: &[&str] = &[
-    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rs", ".toml", ".lock", ".ps1", ".bat", ".cmd", ".sh", ".py", ".key",
-    ".pem", ".p12", ".pfx", ".crt", ".cer", ".sig", ".map", ".env", ".bak", ".log", ".md", ".sample",
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rs", ".toml", ".lock", ".ps1", ".bat", ".cmd", ".sh", ".py",
+    ".key", ".pem", ".p12", ".pfx", ".crt", ".cer", ".sig", ".map", ".env", ".bak", ".log", ".md", ".sample",
 ];
 
 const PUBLIC_EXTENSIONS: &[&str] = &[".png", ".webp", ".jpg", ".jpeg", ".svg", ".ico"];
@@ -86,7 +86,9 @@ fn utf16le(text: &str) -> Vec<u8> {
 pub fn markers_in(bytes: &[u8], markers: &[String]) -> Vec<String> {
     markers
         .iter()
-        .filter(|m| memchr::memmem::find(bytes, m.as_bytes()).is_some() || memchr::memmem::find(bytes, &utf16le(m)).is_some())
+        .filter(|m| {
+            memchr::memmem::find(bytes, m.as_bytes()).is_some() || memchr::memmem::find(bytes, &utf16le(m)).is_some()
+        })
         .cloned()
         .collect()
 }
@@ -164,7 +166,12 @@ pub fn public_problems(public_dir: &Path) -> Vec<String> {
 }
 
 // Lists each elevated helper whose SHA-256 the launcher does not carry, and any count mismatch.
-pub fn digest_problems(launcher: &str, launcher_bytes: &[u8], helpers: &[(String, Vec<u8>)], listed: usize) -> Vec<String> {
+pub fn digest_problems(
+    launcher: &str,
+    launcher_bytes: &[u8],
+    helpers: &[(String, Vec<u8>)],
+    listed: usize,
+) -> Vec<String> {
     if listed == 0 {
         return vec![format!("no elevated helper is listed, so {launcher}'s helper table cannot be checked")];
     }
@@ -224,7 +231,9 @@ mod tests {
     #[test]
     fn markers_hold_the_signing_names_and_the_distinctive_tooling_file_names() {
         let markers = markers_from(&names(&["ship_guard.rs", "main.rs", "pe.rs", "Cargo.toml"]));
-        for wanted in ["PEEBIFY_LITE_SIGNING_KEY", "peebify-lite-release.key", "ship_guard.rs", "ship_guard", "ship-guard"] {
+        for wanted in
+            ["PEEBIFY_LITE_SIGNING_KEY", "peebify-lite-release.key", "ship_guard.rs", "ship_guard", "ship-guard"]
+        {
             assert!(markers.iter().any(|m| m == wanted), "{wanted}");
         }
         assert!(!markers.iter().any(|m| m == "main.rs" || m == "pe.rs" || m == "Cargo.toml"));
@@ -233,7 +242,7 @@ mod tests {
     #[test]
     fn this_crates_own_files_feed_the_markers() {
         let markers = tooling_markers();
-        for wanted in ["build_installer.rs", "release-signing", "rust_flags", "dna-wallpaper"] {
+        for wanted in ["build_installer.rs", "release-signing", "rust_flags", "signing-key"] {
             assert!(markers.iter().any(|m| m == wanted), "{wanted} in {markers:?}");
         }
     }
@@ -274,15 +283,17 @@ mod tests {
 
     #[test]
     fn every_elevated_helper_must_be_hashed_into_the_launcher() {
-        let fps = ("peebify-elevated.exe".to_string(), b"fps".to_vec());
-        let shim = ("peebify-shader-rec.exe".to_string(), b"shim".to_vec());
+        let mods = ("peebify-mods.exe".to_string(), b"mods".to_vec());
+        let rec = ("peebify-shader-rec.exe".to_string(), b"rec".to_vec());
         let mut launcher = b"MZ...".to_vec();
-        launcher.extend_from_slice(Sha256::digest(b"fps").as_slice());
-        assert!(digest_problems("launcher.exe", &launcher, std::slice::from_ref(&fps), 1).is_empty());
-        let problems = digest_problems("launcher.exe", &launcher, &[fps.clone(), shim], 2);
+        launcher.extend_from_slice(Sha256::digest(b"mods").as_slice());
+        assert!(digest_problems("launcher.exe", &launcher, std::slice::from_ref(&mods), 1).is_empty());
+        let problems = digest_problems("launcher.exe", &launcher, &[mods.clone(), rec], 2);
         assert_eq!(problems.len(), 1);
         assert!(problems[0].starts_with("peebify-shader-rec.exe: its SHA-256 is not in launcher.exe"));
-        assert!(digest_problems("launcher.exe", &launcher, &[fps], 2)[0].contains("2 elevated helpers are listed but 1"));
+        assert!(
+            digest_problems("launcher.exe", &launcher, &[mods], 2)[0].contains("2 elevated helpers are listed but 1")
+        );
         assert!(digest_problems("launcher.exe", &launcher, &[], 0)[0].contains("no elevated helper is listed"));
     }
 }

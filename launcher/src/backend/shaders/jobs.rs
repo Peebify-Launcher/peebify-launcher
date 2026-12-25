@@ -4,20 +4,19 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 use crate::backend::library::game_profiles;
 use crate::backend::shaders::cache::{profile_api, CacheSize};
 use crate::backend::shaders::d3dscache::{LaunchLimit, When};
 use crate::backend::shaders::library::write_atomic;
 use crate::backend::shaders::status::{
-    background_mode, before_launch_mode, game_dir, game_enabled, precompile_on, shader_game_arg, Background,
+    background_mode, before_launch_mode, game_dir, game_enabled, precompile_on, shader_game, Background,
     BeforeLaunch, Unsupported,
 };
 use crate::backend::shaders::warm::Overall;
@@ -27,7 +26,6 @@ use crate::backend::shaders::{
 };
 use crate::backend::system::host::{self, App};
 use crate::backend::system::{fs_util, process};
-use crate::backend::{err_response, ok_response, ok_with};
 
 // ------------ Shader Queue ------------
 // The compile queue: games waiting to be scanned or compiled, their sources, the run state and recent results, as plain
@@ -39,28 +37,19 @@ const PROMOTED_RESTART_SECS: f64 = 30.0;
 const TURNED_OFF: &str = "Pre-compiling is turned off.";
 const GAME_TURNED_OFF: &str = "Pre-compiling is turned off for this game.";
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(in crate::backend) enum Source {
+pub(crate) enum Source {
     Background,
+    #[default]
     Manual,
     Now,
 }
 
-impl Source {
-    // Gives the name the page and saved queue use for where an item came from.
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Source::Background => "background",
-            Source::Manual => "manual",
-            Source::Now => "now",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(in crate::backend) enum Kind {
+pub(crate) enum Kind {
+    #[default]
     Compile,
     Scan,
 }
@@ -75,8 +64,8 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::backend) enum Wait {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Wait {
     Start,
     Idle,
     Battery,
@@ -87,24 +76,6 @@ pub(in crate::backend) enum Wait {
     NoCard,
     Disk,
     Turn,
-}
-
-impl Wait {
-    // Gives the name the page shows for what an item is waiting for.
-    fn as_str(self) -> &'static str {
-        match self {
-            Wait::Start => "start",
-            Wait::Idle => "idle",
-            Wait::Battery => "battery",
-            Wait::Paused => "paused",
-            Wait::Game => "game",
-            Wait::Disabled => "disabled",
-            Wait::Busy => "busy",
-            Wait::NoCard => "noCard",
-            Wait::Disk => "disk",
-            Wait::Turn => "turn",
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -420,10 +391,10 @@ impl Queue {
         let background = item.source == Source::Background && !self.started;
         let held_off = item.kind == Kind::Compile && c.idle_off.contains(&item.game_id);
         match item.source {
-            Source::Manual if !self.started => return Some(Wait::Start),
-            _ if background && c.on_battery => return Some(Wait::Battery),
-            _ if background && (!c.idle_long || held_off) => return Some(Wait::Idle),
-            _ if c.game_running => return Some(Wait::Game),
+            Source::Manual if !self.started => Some(Wait::Start),
+            _ if background && c.on_battery => Some(Wait::Battery),
+            _ if background && (!c.idle_long || held_off) => Some(Wait::Idle),
+            _ if c.game_running => Some(Wait::Game),
             _ => None,
         }
     }
@@ -448,51 +419,72 @@ impl Queue {
     }
 
     // Builds the queue state the Shaders page shows, with each item's wait, estimate and cache size.
-    pub(super) fn state_json(
+    pub(super) fn state_view(
         &self,
         c: &Conditions,
         suspended: Option<(&str, Wait)>,
         blocked: impl Fn(&str) -> Option<Wait>,
         detail: impl Fn(&Item) -> (Option<f64>, CacheSize),
-    ) -> Value {
-        let mut total = 0.0;
-        let items: Vec<Value> = self
+    ) -> QueueView {
+        let items = self
             .items
             .iter()
             .map(|item| {
                 let (estimate, cache) = detail(item);
-                let estimate = estimate.filter(|secs| secs.is_finite() && *secs >= 0.0);
-                total += estimate.unwrap_or(0.0);
                 let waiting = match suspended.filter(|(id, _)| item.running && *id == item.game_id) {
                     Some((_, wait)) => Some(wait),
                     None => self.waiting_for(item, c, &blocked),
                 };
-                json!({
-                    "gameId": item.game_id,
-                    "source": item.source.as_str(),
-                    "kind": item.kind.as_str(),
-                    "thenCompile": item.then_compile,
-                    "running": item.running,
-                    "estimateSecs": estimate,
-                    "cacheBytes": cache.bytes,
-                    "cacheEstimate": cache.estimate,
-                    "cacheGrowth": cache.growth,
-                    "cacheCapped": cache.capped,
-                    "waitingFor": waiting.map(Wait::as_str),
-                })
+                ItemView {
+                    game_id: item.game_id.clone(),
+                    source: item.source,
+                    kind: item.kind,
+                    then_compile: item.then_compile,
+                    running: item.running,
+                    estimate_secs: estimate.filter(|secs| secs.is_finite() && *secs >= 0.0),
+                    cache_bytes: cache.bytes,
+                    cache_estimate: cache.estimate,
+                    cache_growth: cache.growth,
+                    cache_capped: cache.capped,
+                    waiting_for: waiting,
+                }
             })
             .collect();
-        let finished: Vec<Value> = self.finished.iter().map(Finished::json).collect();
-        let head = self.items.first().filter(|i| self.is_head(i)).map(|i| i.game_id.as_str());
-        json!({
-            "started": self.started,
-            "paused": self.paused,
-            "head": head,
-            "totalEstimateSecs": total,
-            "items": items,
-            "finished": finished,
-        })
+        QueueView {
+            started: self.started,
+            paused: self.paused,
+            head: self.items.first().filter(|i| self.is_head(i)).map(|i| i.game_id.clone()),
+            items,
+            finished: self.finished.clone(),
+        }
     }
+}
+
+// ------------ Queue View ------------
+// The queue as the Shaders page reads it, sent as it is in the queue event and in the overview.
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct QueueView {
+    pub(crate) started: bool,
+    pub(crate) paused: bool,
+    pub(crate) head: Option<String>,
+    pub(crate) items: Vec<ItemView>,
+    pub(crate) finished: Vec<Finished>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ItemView {
+    pub(crate) game_id: String,
+    pub(crate) source: Source,
+    pub(crate) kind: Kind,
+    pub(crate) then_compile: bool,
+    pub(crate) running: bool,
+    pub(crate) estimate_secs: Option<f64>,
+    pub(crate) cache_bytes: Option<u64>,
+    pub(crate) cache_estimate: Option<u64>,
+    pub(crate) cache_growth: Option<u64>,
+    pub(crate) cache_capped: bool,
+    pub(crate) waiting_for: Option<Wait>,
 }
 
 // ------------ The Saved Queue ------------
@@ -789,80 +781,51 @@ impl ShaderService {
     }
 }
 
-// ------------ IPC ------------
-// The queue channels the Shaders page calls: add, add all ready, remove, order, start, pause and clear.
+// ------------ Page Calls ------------
+// The queue calls the Shaders page makes: add, add all ready, remove, order, start, pause and clear.
 
-// Reads a single game id or a list of ids from the first argument.
-pub(super) fn ids_arg(args: &[Value]) -> Vec<String> {
-    match args.first() {
-        Some(Value::String(id)) => vec![id.clone()],
-        Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).map(str::to_string).collect(),
-        _ => Vec::new(),
-    }
-}
-
-// Handles the page's add call, queueing known games for a manual compile.
-pub async fn add(app: &App, args: &[Value]) -> Result<Value, String> {
-    let ids: Vec<String> = ids_arg(args).into_iter().filter(|id| game_profiles::is_known_game_id(id)).collect();
-    let added = host::spawn_blocking({
-        let app = app.clone();
-        move || service(&app).add_games(&ids)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(added_response(added))
-}
-
-// Handles the page's add all ready call.
-pub async fn add_ready(app: &App) -> Result<Value, String> {
+// Queues known games for a manual compile and returns how many were added.
+pub(crate) async fn add(app: &App, game_ids: Vec<String>) -> Result<usize, String> {
+    let ids: Vec<String> = game_ids.into_iter().filter(|id| game_profiles::is_known_game_id(id)).collect();
     let app = app.clone();
-    let added = host::spawn_blocking(move || service(&app).add_ready())
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(added_response(added))
+    host::spawn_blocking(move || service(&app).add_games(&ids)).await.map_err(|e| e.to_string())?
 }
 
-// Turns an add result into the reply with the count added, or the error.
-fn added_response(added: Result<usize, String>) -> Value {
-    match added {
-        Ok(added) => ok_with(json!({ "added": added })),
-        Err(message) => err_response(message),
-    }
+// Queues every game ready to compile and returns how many were added.
+pub(crate) async fn add_ready(app: &App) -> Result<usize, String> {
+    let app = app.clone();
+    host::spawn_blocking(move || service(&app).add_ready()).await.map_err(|e| e.to_string())?
 }
 
-// Handles the page's remove call, taking one game out of the queue.
-pub async fn remove(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(game_id) = shader_game_arg(args, 0) else {
-        return Ok(err_response("Unknown game"));
-    };
-    service(app).forget(game_id);
-    Ok(ok_response())
+// Takes one game out of the queue.
+pub(crate) async fn remove(app: &App, game_id: String) -> Result<(), String> {
+    shader_game(&game_id)?;
+    service(app).forget(&game_id);
+    Ok(())
 }
 
-// Handles the page's order call, putting waiting games in the given order.
-pub async fn order(app: &App, args: &[Value]) -> Result<Value, String> {
-    service(app).reorder(&ids_arg(args));
-    Ok(ok_response())
+// Puts the waiting games in the given order.
+pub(crate) async fn order(app: &App, game_ids: Vec<String>) -> Result<(), String> {
+    service(app).reorder(&game_ids);
+    Ok(())
 }
 
-// Handles the page's start call.
-pub async fn start(app: &App) -> Result<Value, String> {
+// Starts the queue.
+pub(crate) async fn start(app: &App) -> Result<(), String> {
     service(app).start_queue();
-    Ok(ok_response())
+    Ok(())
 }
 
-// Handles the page's pause call, pausing unless told to resume.
-pub async fn pause(app: &App, args: &[Value]) -> Result<Value, String> {
-    let paused = args.first().and_then(Value::as_bool).unwrap_or(true);
+// Pauses or resumes the queue.
+pub(crate) async fn pause(app: &App, paused: bool) -> Result<(), String> {
     service(app).pause_queue(paused);
-    Ok(ok_response())
+    Ok(())
 }
 
-// Handles the page's clear call, for the given games or the whole queue.
-pub async fn clear(app: &App, args: &[Value]) -> Result<Value, String> {
-    let only = args.first().is_some().then(|| ids_arg(args));
-    service(app).clear_queue(only.as_deref());
-    Ok(ok_response())
+// Clears the given games from the queue, or the whole queue when none are given.
+pub(crate) async fn clear(app: &App, game_ids: Option<Vec<String>>) -> Result<(), String> {
+    service(app).clear_queue(game_ids.as_deref());
+    Ok(())
 }
 
 // ------------ Shader Launch ------------
@@ -1037,7 +1000,11 @@ impl ShaderService {
         let held = {
             let mut inner = self.inner.lock();
             let waiting = inner.queue.get(game_id).is_some_and(|item| !item.running && !item.careful);
-            if waiting { inner.queue.remove(game_id) } else { None }
+            if waiting {
+                inner.queue.remove(game_id)
+            } else {
+                None
+            }
         };
         if held.is_some() {
             self.emit_idle(game_id);
@@ -1105,10 +1072,14 @@ impl ShaderService {
         };
         match choice {
             Some(PlayNow::Release) => {
-                log::info!("shaders: Play now was pressed, so {game_id} starts while its compiler still saves the cache")
+                log::info!(
+                    "shaders: Play now was pressed, so {game_id} starts while its compiler still saves the cache"
+                )
             }
             Some(PlayNow::Skip) => {
-                log::info!("shaders: Play now was pressed, so {game_id} skips its compile and starts once it has closed")
+                log::info!(
+                    "shaders: Play now was pressed, so {game_id} skips its compile and starts once it has closed"
+                )
             }
             None => {}
         }
@@ -1210,7 +1181,7 @@ impl ShaderService {
 
     // Tells whether any shader game's exe runs outside Peebify.
     pub(super) fn any_exe_running(&self) -> bool {
-        game_profiles::shader_game_ids().filter(|id| self.exe_running(id)).count() > 0
+        game_profiles::shader_game_ids().any(|id| self.exe_running(id))
     }
 
     // Resumes compilers an earlier run left in stage folders and marks them as Peebify's own, not the game.
@@ -1243,7 +1214,9 @@ impl ShaderService {
         if !self.gpu_missing() {
             return false;
         }
-        log::info!("shaders: the graphics card Peebify compiles for isn't there, so {game_id}'s compile waits for its driver");
+        log::info!(
+            "shaders: the graphics card Peebify compiles for isn't there, so {game_id}'s compile waits for its driver"
+        );
         self.stop_active(Some(game_id), true);
         true
     }
@@ -1445,8 +1418,8 @@ impl ShaderService {
 
 // ------------ Failures ------------
 // The codes a failed job ends with, which the Shaders page words; the English detail beside each goes to the log.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Code {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Code {
     DataFolderMissing,
     CompilerMissing,
     CompilerStart,
@@ -1471,8 +1444,32 @@ pub(super) enum Code {
 }
 
 impl Code {
-    // Returns the failure code the Shaders page words for the person.
-    pub(super) fn as_str(self) -> &'static str {
+    pub(crate) const ALL: [Code; 21] = [
+        Code::DataFolderMissing,
+        Code::CompilerMissing,
+        Code::CompilerStart,
+        Code::CompilerSilent,
+        Code::CompilerCrashed,
+        Code::StoppedAtStart,
+        Code::LargePages,
+        Code::DriverCrashed,
+        Code::DriverHung,
+        Code::Prepare,
+        Code::PackWrite,
+        Code::StateWrite,
+        Code::ReadFailed,
+        Code::Device,
+        Code::DriverRejectedAll,
+        Code::CantBuildAll,
+        Code::PlanTime,
+        Code::PlanMemory,
+        Code::NothingToCompile,
+        Code::NoCacheFile,
+        Code::Other,
+    ];
+
+    // Returns the failure code the Shaders page words for the person, as the saved finished list keeps it.
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Code::DataFolderMissing => "dataFolderMissing",
             Code::CompilerMissing => "compilerMissing",
@@ -1496,6 +1493,15 @@ impl Code {
             Code::NoCacheFile => "noCacheFile",
             Code::Other => "other",
         }
+    }
+}
+
+impl std::str::FromStr for Code {
+    type Err = ();
+
+    // Reads a failure code from the saved finished list, refusing a word it does not know.
+    fn from_str(value: &str) -> Result<Code, ()> {
+        Code::ALL.into_iter().find(|code| code.as_str() == value).ok_or(())
     }
 }
 
@@ -1524,11 +1530,11 @@ impl std::fmt::Display for Failure {
 // pause. A scan ends with the unique shaders read, in how many files, and the unreadable.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub(in crate::backend) struct ScanCounts {
-    pub(super) files: usize,
-    pub(super) with_shaders: usize,
-    pub(super) blobs: usize,
-    pub(super) unreadable: usize,
+pub(crate) struct ScanCounts {
+    pub(crate) files: usize,
+    pub(crate) with_shaders: usize,
+    pub(crate) blobs: usize,
+    pub(crate) unreadable: usize,
 }
 
 pub(in crate::backend) enum Outcome {
@@ -1556,56 +1562,43 @@ pub(super) fn keeps_item(requeue: bool, outcome: &Outcome) -> bool {
 // ------------ Finished Entries ------------
 // One per game, saved with the queue: how it ended and its code, scan or compile, its source and whether a launch ran
 // it, what it found, how far it got and what was refused or skipped. An older entry loads with its reason as the code.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Ended {
+pub(crate) enum Ended {
     Done,
     Nothing,
     Stopped,
+    #[default]
     Failed,
     Unsupported,
     Scanned,
 }
 
-impl Ended {
-    // Returns the name the queue list uses for how a job ended.
-    fn as_str(self) -> &'static str {
-        match self {
-            Ended::Done => "done",
-            Ended::Nothing => "nothing",
-            Ended::Stopped => "stopped",
-            Ended::Failed => "failed",
-            Ended::Unsupported => "unsupported",
-            Ended::Scanned => "scanned",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Finished {
-    pub(super) game_id: String,
-    pub(super) ended: Ended,
+pub(crate) struct Finished {
+    pub(crate) game_id: String,
+    pub(crate) ended: Ended,
     #[serde(default, alias = "reason")]
-    pub(super) code: Option<String>,
+    pub(crate) code: Option<String>,
     #[serde(default)]
-    pub(super) kind: Option<Kind>,
+    pub(crate) kind: Option<Kind>,
     #[serde(default)]
-    pub(super) source: Option<Source>,
+    pub(crate) source: Option<Source>,
     #[serde(default)]
-    pub(super) prelaunch: bool,
+    pub(crate) prelaunch: bool,
     #[serde(default)]
-    pub(super) scan: Option<ScanCounts>,
+    pub(crate) scan: Option<ScanCounts>,
     #[serde(default)]
-    pub(super) done: usize,
+    pub(crate) done: usize,
     #[serde(default)]
-    pub(super) total: usize,
+    pub(crate) total: usize,
     #[serde(default)]
-    pub(super) refused: usize,
+    pub(crate) refused: usize,
     #[serde(default)]
-    pub(super) skipped: usize,
-    pub(super) secs: Option<f64>,
-    pub(super) at_ms: i64,
+    pub(crate) skipped: usize,
+    pub(crate) secs: Option<f64>,
+    pub(crate) at_ms: i64,
 }
 
 pub(super) struct Ran {
@@ -1648,25 +1641,6 @@ impl Finished {
             ..Finished::now(game_id, Ended::Unsupported)
         }
     }
-
-    // Returns the finished entry as the Shaders page reads it.
-    pub(super) fn json(&self) -> Value {
-        json!({
-            "gameId": self.game_id,
-            "outcome": self.ended.as_str(),
-            "code": self.code,
-            "kind": self.kind.map(Kind::as_str),
-            "source": self.source.map(Source::as_str),
-            "prelaunch": self.prelaunch,
-            "scan": self.scan,
-            "done": self.done,
-            "total": self.total,
-            "refused": self.refused,
-            "skipped": self.skipped,
-            "secs": self.secs,
-            "atMs": self.at_ms,
-        })
-    }
 }
 
 // Returns the finished entry for a job, or nothing for a deferral or an unlisted launch that did nothing.
@@ -1693,7 +1667,7 @@ pub(super) fn finished_entry(game_id: &str, outcome: &Outcome, ran: &Ran, listed
         total: ran.total,
         refused: ran.refused,
         skipped: ran.skipped,
-        secs: Some(ran.secs).filter(|_| ended != Ended::Unsupported),
+        secs: (ended != Ended::Unsupported).then_some(ran.secs),
         ..Finished::now(game_id, ended)
     })
 }
@@ -1703,6 +1677,8 @@ pub(super) fn finished_entry(game_id: &str, outcome: &Outcome, ran: &Ran, listed
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use serde_json::json;
 
     use super::{Ended, *};
 
@@ -1788,6 +1764,19 @@ mod tests {
         (None, CacheSize::default())
     }
 
+
+    #[test]
+    fn the_queue_view_carries_the_items_and_finished_list_as_they_are() {
+        let mut q = queue(&[("a", Source::Manual), ("b", Source::Background)]);
+        q.record(Finished::now("c", Ended::Done));
+        let view = q.state_view(&QUIET, Some(("a", Wait::Paused)), free, plain);
+        assert_eq!(view.items.iter().map(|i| i.game_id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!((view.items[1].source, view.items[1].waiting_for), (Source::Background, Some(Wait::Idle)));
+        assert_eq!(view.finished.len(), 1);
+        assert_eq!(view.finished[0].ended, Ended::Done);
+        assert_eq!(view, q.state_view(&QUIET, Some(("a", Wait::Paused)), free, plain));
+    }
+
     fn finish(queue: &mut Queue, id: &str, keep: bool, entry: Option<Finished>) {
         let job = queue.get(id).map_or(0, |i| i.job);
         queue.finish(id, job, keep, false, entry);
@@ -1868,9 +1857,8 @@ mod tests {
         let z = q.get("z").unwrap().clone();
         assert_eq!(q.blocker(&z, &QUIET), Some(Wait::Idle));
         assert_eq!(q.blocker(&z, &IDLE), None);
-        let json = q.state_json(&QUIET, None, free, plain);
-        let waiting = &json["items"][0];
-        assert_eq!((waiting["kind"].as_str(), waiting["waitingFor"].as_str()), (Some("scan"), Some("idle")));
+        let waiting = &q.state_view(&QUIET, None, free, plain).items[0];
+        assert_eq!((waiting.kind, waiting.waiting_for), (Kind::Scan, Some(Wait::Idle)));
     }
 
     #[test]
@@ -1993,7 +1981,7 @@ mod tests {
         let mut q = queue(&[("a", Source::Background), ("b", Source::Manual)]);
         q.begin("a");
         finish(&mut q, "a", true, None);
-        assert_eq!(q.state_json(&QUIET, None, free, plain)["head"], Value::Null);
+        assert_eq!(q.state_view(&QUIET, None, free, plain).head, None);
         let list = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(q.reorder(&list(&["b", "a"])));
         assert_eq!(ids(&q), ["b", "a"]);
@@ -2006,7 +1994,7 @@ mod tests {
         q.begin("a");
         q.set_paused(true);
         finish(&mut q, "a", true, None);
-        assert_eq!(q.state_json(&QUIET, None, free, plain)["head"], "a");
+        assert_eq!(q.state_view(&QUIET, None, free, plain).head.as_deref(), Some("a"));
         let list = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         q.reorder(&list(&["c", "b"]));
         assert_eq!(ids(&q), ["a", "c", "b"], "the page sends the waiting items without the head");
@@ -2089,9 +2077,9 @@ mod tests {
         assert_eq!(q.waiting_for(&get(&q, "busy"), &QUIET, held), Some(Wait::Busy));
         assert_eq!(q.waiting_for(&get(&q, "card"), &QUIET, held), Some(Wait::NoCard));
         assert_eq!(q.next(&QUIET, held), Some("d".into()), "only the item nothing holds back runs");
-        let json = q.state_json(&QUIET, None, held, plain);
-        let waits: Vec<_> = (0..4).map(|at| json["items"][at]["waitingFor"].as_str().map(str::to_string)).collect();
-        assert_eq!(waits, [Some("disabled".into()), Some("busy".into()), Some("noCard".into()), Some("turn".into())]);
+        let view = q.state_view(&QUIET, None, held, plain);
+        let waits: Vec<_> = view.items.iter().map(|item| item.waiting_for).collect();
+        assert_eq!(waits, [Some(Wait::Disabled), Some(Wait::Busy), Some(Wait::NoCard), Some(Wait::Turn)]);
         let playing = Conditions { game_running: true, ..QUIET };
         assert_eq!(q.waiting_for(&get(&q, "card"), &playing, held), Some(Wait::Game), "a running game is said first");
     }
@@ -2100,18 +2088,18 @@ mod tests {
     fn the_page_is_told_whether_the_persons_run_is_started_not_whether_something_runs() {
         let mut now = queue(&[("n", Source::Now)]);
         now.begin("n");
-        assert_eq!(now.state_json(&QUIET, None, free, plain)["started"], false, "only a now item runs");
+        assert!(!now.state_view(&QUIET, None, free, plain).started, "only a now item runs");
         let mut q = queue(&[("a", Source::Manual), ("b", Source::Manual)]);
         q.start();
         q.begin("a");
         finish(&mut q, "a", true, None);
         let playing = Conditions { game_running: true, ..QUIET };
-        let waits = |json: &Value| [0, 1].map(|at| json["items"][at]["waitingFor"].as_str().map(str::to_string));
-        let json = q.state_json(&playing, None, |id| (id == "b").then_some(Wait::Busy), plain);
-        assert_eq!(json["started"], true, "a started run that waits for a game");
-        assert_eq!(waits(&json), [Some("game".into()), Some("game".into())]);
-        let json = q.state_json(&QUIET, None, |id| (id == "b").then_some(Wait::Busy), plain);
-        assert_eq!(waits(&json), [Some("turn".into()), Some("busy".into())]);
+        let waits = |view: &QueueView| [0, 1].map(|at| view.items[at].waiting_for);
+        let view = q.state_view(&playing, None, |id| (id == "b").then_some(Wait::Busy), plain);
+        assert!(view.started, "a started run that waits for a game");
+        assert_eq!(waits(&view), [Some(Wait::Game), Some(Wait::Game)]);
+        let view = q.state_view(&QUIET, None, |id| (id == "b").then_some(Wait::Busy), plain);
+        assert_eq!(waits(&view), [Some(Wait::Turn), Some(Wait::Busy)]);
     }
 
     #[test]
@@ -2255,28 +2243,30 @@ mod tests {
         q.begin("a");
         q.record(entry("z", Ended::Scanned));
         let sized = CacheSize { bytes: Some(1), estimate: Some(30), growth: Some(20), capped: true };
-        let json = q.state_json(&QUIET, None, free, |item| match item.game_id.as_str() {
+        let view = q.state_view(&QUIET, None, free, |item| match item.game_id.as_str() {
             "a" => (Some(10.0), sized),
             _ => plain(item),
         });
-        assert_eq!((&json["items"][0]["cacheBytes"], &json["items"][0]["cacheEstimate"]), (&json!(1), &json!(30)));
-        assert_eq!((&json["items"][0]["cacheGrowth"], &json["items"][1]["cacheGrowth"]), (&json!(20), &Value::Null));
-        assert_eq!((&json["items"][0]["cacheCapped"], &json["items"][1]["cacheCapped"]), (&json!(true), &json!(false)));
-        assert_eq!(json["started"], false);
-        assert_eq!(json["paused"], false);
-        assert_eq!(json["totalEstimateSecs"], 10.0);
-        assert_eq!(json["items"][0]["running"], true);
-        assert_eq!(json["items"][0]["waitingFor"], Value::Null);
-        assert_eq!(json["items"][1]["source"], "background");
-        assert_eq!(json["items"][1]["waitingFor"], "idle");
-        assert_eq!(json["items"][1]["estimateSecs"], Value::Null);
-        assert_eq!(json["finished"][0]["outcome"], "scanned");
-        let held = q.state_json(&QUIET, Some(("a", Wait::Paused)), free, plain);
-        assert_eq!((&held["items"][0]["running"], &held["items"][0]["waitingFor"]), (&json!(true), &json!("paused")));
-        assert_eq!(held["items"][1]["waitingFor"], "idle", "only the suspended item reads as paused");
-        assert_eq!(q.state_json(&QUIET, Some(("b", Wait::Paused)), free, plain)["items"][1]["waitingFor"], "idle");
-        let short = q.state_json(&QUIET, Some(("a", Wait::Disk)), free, plain);
-        assert_eq!(short["items"][0]["waitingFor"], "disk", "a compile held for disk space says so");
+        let (a, b) = (&view.items[0], &view.items[1]);
+        assert_eq!((a.cache_bytes, a.cache_estimate), (Some(1), Some(30)));
+        assert_eq!((a.cache_growth, b.cache_growth), (Some(20), None));
+        assert_eq!((a.cache_capped, b.cache_capped), (true, false));
+        assert!(!view.started);
+        assert!(!view.paused);
+        assert_eq!(a.estimate_secs, Some(10.0));
+        assert!(a.running);
+        assert_eq!(a.waiting_for, None);
+        assert_eq!(b.source, Source::Background);
+        assert_eq!(b.waiting_for, Some(Wait::Idle));
+        assert_eq!(b.estimate_secs, None);
+        assert_eq!(view.finished[0].ended, Ended::Scanned);
+        let held = q.state_view(&QUIET, Some(("a", Wait::Paused)), free, plain);
+        assert_eq!((held.items[0].running, held.items[0].waiting_for), (true, Some(Wait::Paused)));
+        assert_eq!(held.items[1].waiting_for, Some(Wait::Idle), "only the suspended item reads as paused");
+        let other = q.state_view(&QUIET, Some(("b", Wait::Paused)), free, plain);
+        assert_eq!(other.items[1].waiting_for, Some(Wait::Idle));
+        let short = q.state_view(&QUIET, Some(("a", Wait::Disk)), free, plain);
+        assert_eq!(short.items[0].waiting_for, Some(Wait::Disk), "a compile held for disk space says so");
     }
 
     #[test]
@@ -2329,7 +2319,7 @@ mod tests {
         q.started = false;
         assert_eq!(q.waiting_for(&get(&q, "bg"), &battery, free), Some(Wait::Battery));
         assert_eq!(q.waiting_for(&get(&q, "bg"), &Conditions { on_battery: true, ..QUIET }, free), Some(Wait::Battery));
-        assert_eq!(q.state_json(&battery, None, free, plain)["items"][2]["waitingFor"], "battery");
+        assert_eq!(q.state_view(&battery, None, free, plain).items[2].waiting_for, Some(Wait::Battery));
     }
 
     #[test]
@@ -2376,8 +2366,8 @@ mod tests {
         assert!(matches!(q.add("s", Source::Now, Kind::Compile), Added::Promoted));
         assert!(matches!(q.add("s", Source::Now, Kind::Compile), Added::Same));
         assert!(matches!(q.add("s", Source::Now, Kind::Scan), Added::Same), "it compiles now");
-        let json = &q.state_json(&QUIET, None, free, plain)["items"][0];
-        assert_eq!((json["kind"].as_str(), json["thenCompile"].as_bool()), (Some("scan"), Some(true)));
+        let item = &q.state_view(&QUIET, None, free, plain).items[0];
+        assert_eq!((item.kind, item.then_compile), (Kind::Scan, true));
         q.finish("s", job, false, false, Some(entry("s", Ended::Scanned)));
         let s = q.get("s").unwrap().clone();
         assert_eq!((s.kind, s.source, s.running, s.then_compile), (Kind::Compile, Source::Now, false, false));
@@ -2522,7 +2512,7 @@ mod tests {
     #[test]
     fn a_running_job_stops_for_its_own_games_file_operation_and_exe_but_not_while_saving_the_cache() {
         let ops = HashMap::from([("hsr", "download"), ("bd2", "repair")]);
-        let file_op = |id: &str| ops.get(id).is_some();
+        let file_op = |id: &str| ops.contains_key(id);
         assert_eq!(guard(Phase::Compiling, file_op("bd2"), false, || false), Some(Guard::FileOp));
         assert_eq!(guard(Phase::Scanning, file_op("bd2"), false, || false), Some(Guard::FileOp));
         assert_eq!(guard(Phase::Compiling, file_op("arknights"), false, || true), None, "another game's download");
@@ -2618,7 +2608,8 @@ mod tests {
     #[test]
     fn every_queued_attempt_leaves_a_finished_entry_with_its_code_kind_and_source() {
         let manual = ran(Kind::Compile, Source::Manual);
-        let entry = |outcome: Outcome| finished_entry("zzz", &outcome, &manual, true).map(|f| (f.ended, f.code, f.secs));
+        let entry =
+            |outcome: Outcome| finished_entry("zzz", &outcome, &manual, true).map(|f| (f.ended, f.code, f.secs));
         assert_eq!(entry(Outcome::Done), Some((Ended::Done, None, Some(3.0))));
         assert_eq!(entry(Outcome::Nothing), Some((Ended::Nothing, None, Some(3.0))));
         assert_eq!(entry(Outcome::Stopped), Some((Ended::Stopped, None, Some(3.0))));
@@ -2631,15 +2622,22 @@ mod tests {
         assert_eq!(Code::LargePages.as_str(), "largePages");
         assert!(entry(Outcome::Deferred).is_none());
         let stopped = finished_entry("zzz", &Outcome::Stopped, &manual, true).unwrap();
-        assert_eq!((stopped.kind, stopped.source, stopped.done, stopped.total), (Some(Kind::Compile), Some(Source::Manual), 40, 100));
+        assert_eq!(
+            (stopped.kind, stopped.source, stopped.done, stopped.total),
+            (Some(Kind::Compile), Some(Source::Manual), 40, 100)
+        );
         assert_eq!((stopped.refused, stopped.skipped, stopped.prelaunch), (3, 2, false));
         let counts = ScanCounts { files: 10, with_shaders: 2, blobs: 759, unreadable: 3 };
-        let scan = finished_entry("zzz", &Outcome::Scanned(counts), &ran(Kind::Scan, Source::Background), true).unwrap();
-        assert_eq!((scan.ended, scan.scan, scan.kind, scan.source), (Ended::Scanned, Some(counts), Some(Kind::Scan), Some(Source::Background)));
-        let json = scan.json();
-        assert_eq!((json["kind"].as_str(), json["source"].as_str()), (Some("scan"), Some("background")));
-        assert_eq!(json["scan"], json!({ "files": 10, "withShaders": 2, "blobs": 759, "unreadable": 3 }));
-        assert!(json.get("reason").is_none());
+        let scan =
+            finished_entry("zzz", &Outcome::Scanned(counts), &ran(Kind::Scan, Source::Background), true).unwrap();
+        assert_eq!(
+            (scan.ended, scan.scan, scan.kind, scan.source),
+            (Ended::Scanned, Some(counts), Some(Kind::Scan), Some(Source::Background))
+        );
+        let saved = serde_json::to_value(&scan).unwrap();
+        assert_eq!((saved["kind"].as_str(), saved["source"].as_str()), (Some("scan"), Some("background")));
+        assert_eq!(saved["scan"], json!({ "files": 10, "withShaders": 2, "blobs": 759, "unreadable": 3 }));
+        assert!(saved.get("reason").is_none());
     }
 
     #[test]
@@ -2661,18 +2659,22 @@ mod tests {
         assert_ne!(Code::StateWrite.as_str(), Code::PackWrite.as_str());
         let back: Finished = serde_json::from_str(&serde_json::to_string(&failed).unwrap()).unwrap();
         assert_eq!((back.ended, back.code.as_deref()), (Ended::Failed, Some("stateWrite")));
-        assert_eq!(back.json()["code"], "stateWrite");
+        assert_eq!(back.code.and_then(|code| code.parse().ok()), Some(Code::StateWrite));
     }
 
     #[test]
     fn an_entry_saved_before_codes_loads_its_reason_as_the_code() {
-        let old: Finished =
-            serde_json::from_str(r#"{"gameId":"bd2","ended":"unsupported","reason":"needsRecording","secs":null,"atMs":5}"#)
-                .unwrap();
+        let old: Finished = serde_json::from_str(
+            r#"{"gameId":"bd2","ended":"unsupported","reason":"needsRecording","secs":null,"atMs":5}"#,
+        )
+        .unwrap();
         assert_eq!((old.code.as_deref(), old.kind, old.source, old.scan), (Some("needsRecording"), None, None, None));
         let back: Finished = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
         assert_eq!(back.code.as_deref(), Some("needsRecording"));
         let entry = Finished::unsupported("bd2", Unsupported::NotDirectX, Kind::Scan);
-        assert_eq!((entry.code.as_deref(), entry.kind, entry.source), (Some("notDirectX"), Some(Kind::Scan), Some(Source::Now)));
+        assert_eq!(
+            (entry.code.as_deref(), entry.kind, entry.source),
+            (Some("notDirectX"), Some(Kind::Scan), Some(Source::Now))
+        );
     }
 }

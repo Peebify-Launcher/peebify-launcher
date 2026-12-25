@@ -8,19 +8,19 @@ use std::ops::Range;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Datelike, FixedOffset, Local, TimeZone, Timelike, Utc};
+use jiff::civil::DateTime;
 use parking_lot::RwLock;
 use peebify_ui::clipboard::MenuWords;
 use peebify_ui::thread::{Delay, Ui};
 use serde_json::Value;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Globalization::{
     GetDateFormatEx, GetLocaleInfoEx, GetNumberFormatEx, GetTimeFormatEx, GetUserPreferredUILanguages,
-    ResolveLocaleName, DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, LOCALE_ILZERO, LOCALE_INEGNUMBER, LOCALE_NOUSEROVERRIDE,
-    LOCALE_RETURN_NUMBER, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLONGDATE, LOCALE_SNAME, LOCALE_STHOUSAND,
-    LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME, NUMBERFMTW, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
+    ResolveLocaleName, DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, LOCALE_ILZERO, LOCALE_INEGNUMBER,
+    LOCALE_NOUSEROVERRIDE, LOCALE_RETURN_NUMBER, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLONGDATE, LOCALE_SNAME,
+    LOCALE_STHOUSAND, LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME, NUMBERFMTW, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
 };
-use windows::core::{PCWSTR, PWSTR};
 
 use crate::views::app::{self, Windows};
 use crate::views::store::Changed;
@@ -165,7 +165,6 @@ pub enum Arg {
 pub struct Language {
     pub code: String,
     pub name: String,
-    pub english_name: String,
     pub locale: String,
     pub authors: Vec<String>,
 }
@@ -210,14 +209,13 @@ impl Translator {
         translator
     }
 
-    // Reads a language's name, English name, locale and authors from its meta keys, with fallbacks.
+    // Reads a language's name, locale and authors from its meta keys, with fallbacks.
     fn meta(&self, code: &str) -> Language {
         let table = self.tables.get(code);
         let get = |key: &str| table.and_then(|t| t.get(key)).filter(|value| !value.is_empty()).cloned();
         let name = get("_meta.name").unwrap_or_else(|| code.to_string());
         Language {
             code: code.to_string(),
-            english_name: get("_meta.englishName").unwrap_or_else(|| name.clone()),
             name,
             locale: get("_meta.locale").unwrap_or_else(|| code.to_string()),
             authors: table
@@ -751,7 +749,7 @@ pub fn fmt_eta(secs: f64) -> String {
 // Formats play time in whole minutes, as hours and minutes from an hour up.
 pub fn fmt_hm(min: f64) -> String {
     let m = js_round(min);
-    if !(m > 0.0) {
+    if m.is_nan() || m <= 0.0 {
         return tv("format.m", &[("m", num(0.0))]);
     }
     if m < 60.0 {
@@ -815,7 +813,7 @@ pub fn fmt_relative_days(epoch_seconds: Option<f64>, now_ms: f64) -> String {
     let (Some(today), Some(then)) = (local(now_ms), local(epoch_seconds * 1000.0)) else {
         return String::new();
     };
-    let days = (today.date_naive() - then.date_naive()).num_days();
+    let days = today.date().duration_since(then.date()).as_hours() / 24;
     match days {
         ..=0 => t("format.today"),
         1 => t("format.yesterday"),
@@ -823,15 +821,12 @@ pub fn fmt_relative_days(epoch_seconds: Option<f64>, now_ms: f64) -> String {
     }
 }
 
-// Returns a moment in local time, or in UTC while a snapshot run pins the clock.
-fn local(ms: f64) -> Option<DateTime<FixedOffset>> {
+// Returns a moment in local time.
+fn local(ms: f64) -> Option<DateTime> {
     if !ms.is_finite() {
         return None;
     }
-    if pinned() {
-        return Utc.timestamp_millis_opt(ms as i64).single().map(|at| at.fixed_offset());
-    }
-    Local.timestamp_millis_opt(ms as i64).single().map(|at| at.fixed_offset())
+    crate::backend::local_time(ms as i64)
 }
 
 // ------------ Clock And Calendar ------------
@@ -954,25 +949,25 @@ fn hour12_in(locale: &Locale, fmt: TimeFormat) -> bool {
     match fmt {
         TimeFormat::Twelve => true,
         TimeFormat::TwentyFour => false,
-        TimeFormat::System => locale.text(LOCALE_STIMEFORMAT).is_some_and(|pattern| {
-            pattern.split('\'').step_by(2).any(|unquoted| unquoted.contains('h'))
-        }),
+        TimeFormat::System => locale
+            .text(LOCALE_STIMEFORMAT)
+            .is_some_and(|pattern| pattern.split('\'').step_by(2).any(|unquoted| unquoted.contains('h'))),
     }
 }
 
 // Turns a moment into the local Windows system time, or nothing when it is out of range.
 fn system_time(ts: f64) -> Option<SYSTEMTIME> {
     let at = local(ts)?;
-    let part = |value: u32| u16::try_from(value).ok();
+    let part = |value: i8| u16::try_from(value).ok();
     Some(SYSTEMTIME {
         wYear: u16::try_from(at.year()).ok()?,
         wMonth: part(at.month())?,
-        wDayOfWeek: part(at.weekday().num_days_from_sunday())?,
+        wDayOfWeek: part(at.weekday().to_sunday_zero_offset())?,
         wDay: part(at.day())?,
         wHour: part(at.hour())?,
         wMinute: part(at.minute())?,
         wSecond: part(at.second())?,
-        wMilliseconds: part(at.timestamp_subsec_millis())?,
+        wMilliseconds: u16::try_from(at.millisecond()).ok()?,
     })
 }
 
@@ -1148,11 +1143,8 @@ struct Locale {
 }
 
 impl Locale {
-    // Returns the locale formats use now, pinned to en-US during a snapshot run.
+    // Returns the locale formats use now.
     fn current() -> Self {
-        if pinned() {
-            return Locale::of(Some("en-US"));
-        }
         Locale::of(format_locale().as_deref())
     }
 
@@ -1448,29 +1440,12 @@ fn put(text: &str, mut span: Span, out: &mut Formatted) {
 
 // ------------ Shared Clock ------------
 // One shared 30 second clock so every "5m ago" label on screen moves together, paused while the window is hidden.
-// A snapshot run pins now, the time zone (UTC) and the locale (en-US) to its fixture.
 
 const TICK: Duration = Duration::from_secs(30);
 
-// Returns the current time in milliseconds, or the snapshot's pinned time during a snapshot run.
+// Returns the current time in milliseconds.
 pub fn now_ms() -> f64 {
-    #[cfg(debug_assertions)]
-    if let Some(ms) = super::snapshot::now_ms() {
-        return ms;
-    }
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_millis() as f64)
-}
-
-// Tells whether a snapshot run has pinned the clock, time zone and locale.
-#[cfg(debug_assertions)]
-pub fn pinned() -> bool {
-    super::snapshot::active()
-}
-
-// Tells whether a snapshot run pinned the clock, which never happens in a release build.
-#[cfg(not(debug_assertions))]
-pub fn pinned() -> bool {
-    false
 }
 
 // ------------ Clock Rules ------------
@@ -1763,7 +1738,6 @@ mod tests {
             &Language {
                 code: "fr".into(),
                 name: "Francais".into(),
-                english_name: "French".into(),
                 locale: "fr-FR".into(),
                 authors: vec!["Ana".into(), "Bo".into()],
             }
@@ -1827,11 +1801,10 @@ mod tests {
             tagged("Press <key>F8</key> now <b>x</i>"),
             [Tagged::Text("Press "), Tagged::Tag { name: "key", chunk: "F8" }, Tagged::Text(" now <b>x</i>")]
         );
-        assert_eq!(tagged("a <b>1</b><b>2</b>"), [
-            Tagged::Text("a "),
-            Tagged::Tag { name: "b", chunk: "1" },
-            Tagged::Tag { name: "b", chunk: "2" }
-        ]);
+        assert_eq!(
+            tagged("a <b>1</b><b>2</b>"),
+            [Tagged::Text("a "), Tagged::Tag { name: "b", chunk: "1" }, Tagged::Tag { name: "b", chunk: "2" }]
+        );
     }
 
     #[test]
@@ -1871,9 +1844,9 @@ mod tests {
     fn the_shipped_strings_pick_the_plural_form_from_count() {
         let mut strings = shipped();
         pick(&mut strings, "en");
-        assert_eq!(strings.t("setup.status.picked", &count(1.0)), "1 game selected");
-        assert_eq!(strings.t("setup.status.picked", &count(3.0)), "3 games selected");
-        assert!(strings.has("setup.status.picked"));
+        assert_eq!(strings.t("setup.games.picked", &count(1.0)), "1 game selected");
+        assert_eq!(strings.t("setup.games.picked", &count(3.0)), "3 games selected");
+        assert!(strings.has("setup.games.picked"));
     }
 
     #[test]
@@ -1888,7 +1861,8 @@ mod tests {
     // matter.
 
     fn at(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> f64 {
-        Local.with_ymd_and_hms(year, month, day, hour, minute, 0).single().unwrap().timestamp_millis() as f64
+        let wall = jiff::civil::datetime(year as i16, month as i8, day as i8, hour as i8, minute as i8, 0, 0);
+        crate::backend::local_timestamp(wall).unwrap().as_millisecond() as f64
     }
 
     fn us() -> Locale {
@@ -2610,10 +2584,10 @@ mod i18n_tests {
     #[test]
     fn looks_strings_up_in_the_shipped_table() {
         assert_eq!(t("common.cancel"), "Cancel");
-        assert_eq!(tv("setup.status.picked", &[("count", Arg::Number(3.0))]), "3 games selected");
+        assert_eq!(tv("setup.games.picked", &[("count", Arg::Number(3.0))]), "3 games selected");
         assert_eq!(tv("format.hm", &[("h", Arg::Number(2.0)), ("m", Arg::Number(5.0))]), "2h 5m");
         assert_eq!(t("format.nope"), "format.nope");
-        assert!(has("setup.status.picked") && has("common.cancel") && !has("format.nope"));
+        assert!(has("setup.games.picked") && has("common.cancel") && !has("format.nope"));
         assert_eq!(languages().first().map(|language| language.code.clone()).as_deref(), Some("en"));
     }
 
@@ -2624,9 +2598,9 @@ mod i18n_tests {
             [Piece::Text("Stop recording · ".into()), Piece::Timer]
         );
         let pending = rich("overlay.mods.pending", &[("count", Arg::Number(2.0)), ("key", Arg::Text("F8".into()))]);
-        assert_eq!(pending.first(), Some(&Piece::Text("2 changes saved. Press ".into())));
+        assert_eq!(pending.first(), Some(&Piece::Text("Press ".into())));
         assert_eq!(pending.get(1), Some(&Piece::Chip("F8".into())));
-        assert!(matches!(pending.get(2), Some(Piece::Text(rest)) if rest.starts_with(" in the game")));
+        assert_eq!(pending.get(2), Some(&Piece::Text(" in the game to load 2 changes".into())));
         assert_eq!(rich("common.cancel", &[]), [Piece::Text("Cancel".into())]);
     }
 

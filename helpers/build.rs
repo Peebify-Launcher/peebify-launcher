@@ -1,152 +1,62 @@
 // ------------ Helpers Build Script ------------
-// Stamps each helper with the Peebify icon (up to 48 px where no consent prompt shows it), version info and manifest.
+// Stamps each helper with the Peebify icon (up to 48 px, since no consent prompt shows one), version info and manifest.
 // The shader warm gets the segment heap for NVIDIA, its NT-heap build for AMD does not; both export Agility SDK data.
 
-const ADMIN_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
-    <application>
-      <!-- Windows 10 / 11 -->
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
-    </application>
-  </compatibility>
-</assembly>
-"#;
+mod version_info;
 
-const OVERLAY_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
-    <application>
-      <!-- Windows 10 / 11 -->
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
-    </application>
-  </compatibility>
-  <application xmlns="urn:schemas-microsoft-com:asm.v3">
-    <windowsSettings>
-      <!-- Window rects must come back in true physical pixels, or every overlay
+use version_info::resource_script;
+
+const INVOKER: &str = "asInvoker";
+
+const DPI_SETTING: &str = r#"      <!-- Window rects must come back in true physical pixels, or every overlay
            position calculation is wrong on a scaled display. -->
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
-    </windowsSettings>
-  </application>
-</assembly>
 "#;
 
-const WARM_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
-    <application>
-      <!-- Windows 10 / 11 -->
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
-    </application>
-  </compatibility>
-  <application xmlns="urn:schemas-microsoft-com:asm.v3">
-    <windowsSettings>
-      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
-    </windowsSettings>
-  </application>
-</assembly>
+const SEGMENT_HEAP_SETTING: &str = r#"      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
 "#;
 
-const WARM_NT_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
-    <application>
-      <!-- Windows 10 / 11 -->
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
-    </application>
-  </compatibility>
-</assembly>
-"#;
-
-// Runs as administrator for elevated games though its manifest doesn't ask for it, so it gets the same DLL search.
-const ELEVATED_ON_DEMAND: &str = "peebify-shader-rec";
-
-const BINARIES: &[(&str, &str, &str)] = &[
-    ("peebify-elevated", "Peebify Helper", ADMIN_MANIFEST),
-    ("peebify-overlay-helper", "Peebify Overlay", OVERLAY_MANIFEST),
-    ("peebify-shader-rec", "Peebify Shader Recorder", OVERLAY_MANIFEST),
-    ("peebify-shader-warm", "Peebify Shader Warm", WARM_MANIFEST),
-    ("peebify-shader-warm-nt", "Peebify Shader Warm", WARM_NT_MANIFEST),
-];
-
-// Writes a path with its backslashes doubled for a resource script.
-fn rc_path(path: &std::path::Path) -> String {
-    path.display().to_string().replace('\\', "\\\\")
-}
-
-// Turns a version into the four comma-separated numbers a version resource takes.
-fn version_numbers(version: &str) -> String {
-    let core = version.split(['-', '+']).next().unwrap_or("");
-    let mut parts = core.split('.').map(|part| part.trim().parse::<u16>().unwrap_or(0));
-    let mut next = || parts.next().unwrap_or(0);
-    format!("{}, {}, {}, 0", next(), next(), next())
-}
-
-// Builds the resource script that embeds the icon, the manifest and the version info block.
-fn resource_script(icon: &std::path::Path, manifest: &std::path::Path, description: &str, version: &str) -> String {
-    let numbers = version_numbers(version);
+// Builds a helper's manifest: its execution level, Windows 10 and 11 support, and any window settings it needs.
+fn manifest(level: &str, settings: &str) -> String {
+    let application = if settings.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n    <windowsSettings>\n{settings}    \
+             </windowsSettings>\n  </application>\n"
+        )
+    };
     format!(
-        r#"1 ICON "{icon}"
-1 24 "{manifest}"
-1 VERSIONINFO
-FILEVERSION {numbers}
-PRODUCTVERSION {numbers}
-FILEFLAGSMASK 0x3F
-FILEFLAGS 0x0
-FILEOS 0x40004
-FILETYPE 0x1
-FILESUBTYPE 0x0
-BEGIN
-    BLOCK "StringFileInfo"
-    BEGIN
-        BLOCK "040904b0"
-        BEGIN
-            VALUE "CompanyName", "Peebify"
-            VALUE "FileDescription", "{description}"
-            VALUE "FileVersion", "{version}"
-            VALUE "LegalCopyright", "Copyright (c) Peebify"
-            VALUE "ProductName", "Peebify Launcher"
-            VALUE "ProductVersion", "{version}"
-        END
-    END
-    BLOCK "VarFileInfo"
-    BEGIN
-        VALUE "Translation", 0x409, 1200
-    END
-END
-"#,
-        icon = rc_path(icon),
-        manifest = rc_path(manifest),
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="{level}" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+    </application>
+  </compatibility>
+{application}</assembly>
+"#
     )
 }
+
+// Run as administrator by the elevated launcher though their manifests don't ask for it, so they get its DLL search.
+const ELEVATED_ON_DEMAND: &[&str] = &["peebify-mods", "peebify-shader-rec"];
+
+const BINARIES: &[(&str, &str, &str, &str)] = &[
+    ("peebify-mods", "Peebify Mod Loader", INVOKER, ""),
+    ("peebify-overlay-helper", "Peebify Overlay", INVOKER, DPI_SETTING),
+    ("peebify-shader-rec", "Peebify Shader Recorder", INVOKER, DPI_SETTING),
+    ("peebify-shader-warm", "Peebify Shader Warm", INVOKER, SEGMENT_HEAP_SETTING),
+    ("peebify-shader-warm-nt", "Peebify Shader Warm", INVOKER, ""),
+];
 
 // Returns the icon file with only its pictures up to 48 pixels, for helpers no consent prompt ever shows.
 fn small_icon(full: &[u8]) -> Option<Vec<u8>> {
@@ -175,6 +85,7 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=version_info.rs");
     println!("cargo:rerun-if-changed=../launcher/icons/icon.ico");
     println!("cargo:rerun-if-env-changed=PEEBIFY_VERSION");
     let version = std::env::var("PEEBIFY_VERSION").unwrap_or_else(|_| "0.0.0".into());
@@ -191,13 +102,12 @@ fn main() {
         panic!("failed to write the small helper icon: {error}");
     }
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
-    for &(binary, description, manifest) in BINARIES {
+    for &(binary, description, level, settings) in BINARIES {
         let warm_binary = binary.starts_with("peebify-shader-warm");
         if (binary == "peebify-overlay-helper" && !overlay) || (warm_binary && !warm) {
             continue;
         }
-        let prompts = manifest == ADMIN_MANIFEST || binary == ELEVATED_ON_DEMAND;
-        if msvc && prompts {
+        if msvc && ELEVATED_ON_DEMAND.contains(&binary) {
             println!("cargo:rustc-link-arg-bin={binary}=/DEPENDENTLOADFLAG:0x800");
         }
         if msvc && warm_binary {
@@ -205,16 +115,14 @@ fn main() {
             println!("cargo:rustc-link-arg-bin={binary}=/EXPORT:D3D12SDKPath,DATA");
         }
         let manifest_file = out_dir.join(format!("{binary}.manifest"));
-        if let Err(error) = std::fs::write(&manifest_file, manifest) {
+        if let Err(error) = std::fs::write(&manifest_file, manifest(level, settings)) {
             panic!("failed to write {binary}'s manifest: {error}");
         }
         let rc = out_dir.join(format!("{binary}.rc"));
-        let icon = if prompts { &icon } else { &small };
-        if let Err(error) = std::fs::write(&rc, resource_script(icon, &manifest_file, description, &version)) {
+        let script = resource_script(1, &small, &manifest_file, ["Peebify Launcher", description], &version);
+        if let Err(error) = std::fs::write(&rc, script) {
             panic!("failed to write {binary}'s resources: {error}");
         }
-        embed_resource::compile_for(&rc, [binary], embed_resource::NONE)
-            .manifest_required()
-            .unwrap();
+        embed_resource::compile_for(&rc, [binary], embed_resource::NONE).manifest_required().unwrap();
     }
 }

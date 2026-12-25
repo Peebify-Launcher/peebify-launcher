@@ -1,6 +1,6 @@
 // ------------ Remote Config ------------
 // Everything the launcher asks of Peebify's server, only while Peebify online content is on: the remote config, the
-// shader switches of its policy, the signed game endpoint list, and the anonymous usage check-in with crash reports.
+// signed game endpoint list, and the anonymous usage check-in with crash reports.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 use crate::backend::system::config::LauncherConfig;
 use crate::backend::system::host::{self, App};
-use crate::backend::system::{fs_util, http, logger};
+use crate::backend::system::{fs_util, http, logger, updater};
 
 // ------------ API Config ------------
 // Fetches the launcher's remote config from peebify.net, which names the news and slogan endpoints per game.
@@ -21,27 +21,23 @@ use crate::backend::system::{fs_util, http, logger};
 const CACHE_FILE_NAME: &str = "api-config-cache.json";
 const CACHE_DURATION_MS: i64 = 1000 * 60 * 60;
 const REFRESH_POLL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+static CONTENT_ON: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub const DEFAULT_API_CONFIG_URL: &str = "https://peebify.net/launcher/api.json";
 
-// Returns the remote config address, honoring a safe override only in debug builds.
+// Returns the remote config address.
 pub fn api_config_url() -> String {
-    #[cfg(debug_assertions)]
-    if let Ok(url) = std::env::var("PEEBIFY_API_CONFIG_URL") {
-        if http::is_safe_override_url(&url) {
-            return url;
-        }
-        log::warn!(
-            "Ignoring PEEBIFY_API_CONFIG_URL: only https (or localhost) origins are accepted."
-        );
-    }
     DEFAULT_API_CONFIG_URL.to_string()
 }
 
 // Tells whether Peebify online content is on, counting it as on before the backend is ready.
 pub fn peebify_content_on(app: &App) -> bool {
-    app.try_backend()
-        .is_none_or(|s| s.config.get("behavior.peebifyContent") != Value::Bool(false))
+    app.try_backend().is_none_or(|s| s.config.get("behavior.peebifyContent") != Value::Bool(false))
+}
+
+// Wakes the config refresh loop after Peebify online content was turned back on.
+pub(crate) fn content_turned_on() {
+    CONTENT_ON.notify_one();
 }
 
 // Returns the origin of the remote config address, falling back to peebify.net when it can't be parsed.
@@ -91,16 +87,10 @@ impl ApiConfig {
         match self.fetch_and_cache().await {
             Ok(()) => Ok(()),
             Err(e) if self.is_loaded() => {
-                log::warn!(
-                    "API config refresh failed, serving the cache ({}): {e}",
-                    self.cache_age_label()
-                );
+                log::warn!("API config refresh failed, serving the cache ({}): {e}", self.cache_age_label());
                 Ok(())
             }
-            Err(e) => Err(format!(
-                "no API config from {} and nothing cached: {e}",
-                api_config_url()
-            )),
+            Err(e) => Err(format!("no API config from {} and nothing cached: {e}", api_config_url())),
         }
     }
 
@@ -109,7 +99,11 @@ impl ApiConfig {
         let me = Arc::clone(self);
         host::spawn(async move {
             loop {
-                tokio::time::sleep(me.next_refresh_in()).await;
+                if peebify_content_on(&app) {
+                    tokio::time::sleep(me.next_refresh_in()).await;
+                } else {
+                    CONTENT_ON.notified().await;
+                }
                 if !http::is_online_cached() || !peebify_content_on(&app) || !me.should_refresh() {
                     continue;
                 }
@@ -123,7 +117,7 @@ impl ApiConfig {
     // Returns how old the held config is, for the log.
     fn cache_age_label(&self) -> String {
         match self.inner.read().last_fetched {
-            Some(last) => format_age(chrono::Utc::now().timestamp_millis() - last),
+            Some(last) => format_age(crate::backend::now_ms() - last),
             None => "age unknown".to_string(),
         }
     }
@@ -135,14 +129,8 @@ impl ApiConfig {
                 Ok(cached) => {
                     let config = cached.get("config").cloned();
                     let timestamp = cached.get("timestamp").and_then(|v| v.as_i64());
-                    let etag = cached
-                        .get("etag")
-                        .and_then(Value::as_str)
-                        .filter(|e| !e.is_empty())
-                        .map(str::to_string);
-                    if let (Some(config), Some(timestamp)) =
-                        (config.filter(|c| !c.is_null()), timestamp)
-                    {
+                    let etag = cached.get("etag").and_then(Value::as_str).filter(|e| !e.is_empty()).map(str::to_string);
+                    if let (Some(config), Some(timestamp)) = (config.filter(|c| !c.is_null()), timestamp) {
                         if !validate_config(&config) {
                             log::warn!("Ignoring an API config cache with an invalid structure");
                             return;
@@ -182,7 +170,7 @@ impl ApiConfig {
     fn next_refresh_in(&self) -> std::time::Duration {
         let inner = self.inner.read();
         let last = inner.last_fetched.filter(|_| inner.config.is_some());
-        refresh_wait(last, chrono::Utc::now().timestamp_millis())
+        refresh_wait(last, crate::backend::now_ms())
     }
 
     // Tells whether the config should be fetched again: none is held or the copy is over an hour old.
@@ -191,7 +179,7 @@ impl ApiConfig {
         let (Some(_), Some(last)) = (&inner.config, inner.last_fetched) else {
             return true;
         };
-        cache_expired(last, chrono::Utc::now().timestamp_millis())
+        cache_expired(last, crate::backend::now_ms())
     }
 
     // Fetches the config with its ETag, keeping the held one when unchanged and saving a new valid one.
@@ -200,17 +188,13 @@ impl ApiConfig {
         let known = self.inner.read().etag.clone();
         log::debug!("Fetching API config from {url}");
 
-        let fetched = http::with_retry(
-            || http::get_text_conditional(&url, known.as_deref()),
-            3,
-            1000,
-            "API config fetch",
-        )
-        .await?;
+        let fetched =
+            http::with_retry(|| http::get_text_conditional(&url, known.as_deref()), 3, 1000, "API config fetch")
+                .await?;
 
         let (text, etag) = match fetched {
             http::Conditional::Unchanged => {
-                self.inner.write().last_fetched = Some(chrono::Utc::now().timestamp_millis());
+                self.inner.write().last_fetched = Some(crate::backend::now_ms());
                 self.save_to_cache();
                 log::info!("API config unchanged (304), keeping the cached copy");
                 return Ok(());
@@ -218,8 +202,7 @@ impl ApiConfig {
             http::Conditional::Fresh { text, etag } => (text, etag),
         };
 
-        let config: Value =
-            serde_json::from_str(&text).map_err(|e| format!("Invalid API config JSON: {e}"))?;
+        let config: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid API config JSON: {e}"))?;
         if !validate_config(&config) {
             return Err("Invalid API config structure from server".to_string());
         }
@@ -227,7 +210,7 @@ impl ApiConfig {
         {
             let mut inner = self.inner.write();
             inner.config = Some(config);
-            inner.last_fetched = Some(chrono::Utc::now().timestamp_millis());
+            inner.last_fetched = Some(crate::backend::now_ms());
             inner.etag = etag;
         }
         self.save_to_cache();
@@ -239,9 +222,8 @@ impl ApiConfig {
     fn client_section(&self, client_key: Option<&str>) -> Option<Value> {
         let inner = self.inner.read();
         let clients = inner.config.as_ref()?.get("clients")?;
-        let key = client_key
-            .filter(|k| !k.is_empty())
-            .unwrap_or(crate::backend::library::game_profiles::DEFAULT_GAME_ID);
+        let key =
+            client_key.filter(|k| !k.is_empty()).unwrap_or(crate::backend::library::game_profiles::DEFAULT_GAME_ID);
         clients.get(key).cloned()
     }
 
@@ -276,11 +258,8 @@ fn validate_config(config: &Value) -> bool {
         log::error!("Missing clients.wuwa in API config");
         return false;
     };
-    let has_news_url = wuwa
-        .get("news-notices")
-        .and_then(|s| s.get("url"))
-        .and_then(|u| u.as_str())
-        .is_some_and(|u| !u.is_empty());
+    let has_news_url =
+        wuwa.get("news-notices").and_then(|s| s.get("url")).and_then(|u| u.as_str()).is_some_and(|u| !u.is_empty());
     if !has_news_url {
         log::error!("Missing news-notices.url for WUWA in API config");
         return false;
@@ -329,16 +308,15 @@ const ENDPOINTS_EVERY_MS: i64 = 24 * 60 * 60 * 1000;
 const ENDPOINTS_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 const ENDPOINTS_ASK_GAP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
-const ENDPOINT_PUBLIC_KEYS: [&str; 2] = [
-    "1zIoCPKHlg6jPH/kik83wuLea6QMToLygc+UykV72mc=",
-    "xi3XQ+ZUhc5O4xN1GyEzjvCUMpbpA6G7naRm5SCR+VY=",
-];
+const ENDPOINT_PUBLIC_KEYS: [&str; 2] =
+    ["1zIoCPKHlg6jPH/kik83wuLea6QMToLygc+UykV72mc=", "xi3XQ+ZUhc5O4xN1GyEzjvCUMpbpA6G7naRm5SCR+VY="];
 
-const ENDPOINT_HOSTS: [(&str, &[&str]); 15] = [
+const ENDPOINT_HOSTS: [(&str, &[&str]); 16] = [
     ("hypApiUrl", &["hoyoverse.com", "mihoyo.com"]),
     ("buildUrl", &["hoyoverse.com", "mihoyo.com"]),
     ("patchBuildUrl", &["hoyoverse.com", "mihoyo.com"]),
     ("gameConfigUrl", &["kurogame.com", "aki-game.com"]),
+    ("steamGameConfigUrl", &["kurogame.com", "aki-game.com"]),
     ("hgApiUrl", &["gryphline.com", "hypergryph.com"]),
     ("hgWebApiUrl", &["gryphline.com", "hypergryph.com"]),
     ("ysApiUrl", &["yo-star.com"]),
@@ -381,36 +359,28 @@ static ENDPOINTS: RwLock<EndpointStore> = RwLock::new(EndpointStore {
     file: None,
 });
 static ENDPOINTS_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static ENDPOINTS_ONLINE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static ENDPOINTS_ASKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 static ENDPOINTS_REFUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static ENDPOINTS_ON: AtomicBool = AtomicBool::new(false);
 
 // Decodes the endpoint list's public keys built in, skipping broken ones.
-fn endpoint_keys() -> Vec<ed25519_dalek::VerifyingKey> {
+fn endpoint_keys() -> Vec<[u8; 32]> {
     use base64::Engine;
     ENDPOINT_PUBLIC_KEYS
         .iter()
-        .filter_map(|key| {
-            let bytes: [u8; 32] = base64::engine::general_purpose::STANDARD.decode(key).ok()?.try_into().ok()?;
-            ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()
-        })
+        .filter_map(|key| base64::engine::general_purpose::STANDARD.decode(key).ok()?.try_into().ok())
         .collect()
 }
 
 // Builds the exact bytes a list signature covers: the format, serial, expiry and the SHA-512 of the list text.
 fn endpoints_payload(serial: u64, expires_at: i64, body: &[u8]) -> Vec<u8> {
-    use sha2::Digest;
-    let digest = hex::encode(sha2::Sha512::digest(body));
+    let digest = hex::encode(ring::digest::digest(&ring::digest::SHA512, body));
     format!("{ENDPOINTS_PAYLOAD}\n{serial}\n{expires_at}\n{digest}").into_bytes()
 }
 
 // Reads and checks a signed list: its signature under a built-in key, its schema, serial and expiry, and its keys.
-fn read_endpoints(
-    body: &str,
-    sig: &str,
-    keys: &[ed25519_dalek::VerifyingKey],
-    now_secs: i64,
-) -> Result<Endpoints, String> {
+fn read_endpoints(body: &str, sig: &str, keys: &[[u8; 32]], now_secs: i64) -> Result<Endpoints, String> {
     use base64::Engine;
     let list: Value = serde_json::from_str(body).map_err(|e| format!("the endpoint list is not JSON: {e}"))?;
     if list["schema"].as_u64() != Some(ENDPOINTS_SCHEMA) {
@@ -423,9 +393,8 @@ fn read_endpoints(
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or("the endpoint list's signature is malformed")?;
-    let signature = ed25519_dalek::Signature::from_bytes(&signature);
     let payload = endpoints_payload(serial, expires_at, body.as_bytes());
-    if !keys.iter().any(|key| key.verify_strict(&payload, &signature).is_ok()) {
+    if !keys.iter().any(|key| updater::ed25519_verifies(key, &payload, &signature)) {
         return Err("the endpoint list's signature does not verify".into());
     }
     if expires_at <= now_secs {
@@ -497,7 +466,7 @@ pub fn signed_endpoint(game_id: &str, key: &str) -> Option<Value> {
         return None;
     }
     let store = ENDPOINTS.read();
-    let list = store.held.as_ref().filter(|list| list.expires_at > chrono::Utc::now().timestamp())?;
+    let list = store.held.as_ref().filter(|list| list.expires_at > jiff::Timestamp::now().as_second())?;
     list.games.get(game_id)?.get(key).cloned()
 }
 
@@ -535,7 +504,7 @@ pub(crate) fn load_endpoints(user_data: &Path, content_on: bool) {
     if body.is_empty() {
         return;
     }
-    match read_endpoints(body, sig, &endpoint_keys(), chrono::Utc::now().timestamp()) {
+    match read_endpoints(body, sig, &endpoint_keys(), jiff::Timestamp::now().as_second()) {
         Ok(list) => {
             log::info!("Using the saved endpoint list {} for {} game(s).", list.serial, list.games.len());
             store.highest = store.highest.max(list.serial);
@@ -572,7 +541,7 @@ async fn fetch_endpoints() -> Result<(), String> {
         store.etag.clone().filter(|_| store.held.is_some())
     };
     let fetched = http::get_text_conditional(&url, known.as_deref()).await;
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = crate::backend::now_ms();
     let (body, etag) = match fetched {
         Ok(http::Conditional::Unchanged) => {
             let mut store = ENDPOINTS.write();
@@ -632,6 +601,11 @@ fn endpoints_wait(checked_at: i64, now_ms: i64) -> std::time::Duration {
     std::time::Duration::from_millis(left as u64).max(ENDPOINTS_FIRST_WAIT)
 }
 
+// Wakes an endpoint check that came due while the launcher was offline, once the network is back.
+pub(crate) fn online_again() {
+    ENDPOINTS_ONLINE.notify_one();
+}
+
 // Uses or sets aside the endpoint list as online content is turned on or off, and fetches it once it is on.
 pub(crate) fn follow_content(app: &App) {
     let on = peebify_content_on(app);
@@ -645,12 +619,19 @@ pub(crate) fn start_endpoints(app: &App) {
     let app = app.clone();
     host::spawn(async move {
         loop {
-            let wait = endpoints_wait(ENDPOINTS.read().checked_at, chrono::Utc::now().timestamp_millis());
-            let _ = tokio::time::timeout(wait, ENDPOINTS_WAKE.notified()).await;
-            let on = peebify_content_on(&app);
-            ENDPOINTS_ON.store(on, Ordering::SeqCst);
-            if !on || !http::is_online_cached() {
+            let wait = endpoints_wait(ENDPOINTS.read().checked_at, crate::backend::now_ms());
+            let mut asked = tokio::time::timeout(wait, ENDPOINTS_WAKE.notified()).await.is_ok();
+            while !peebify_content_on(&app) {
+                ENDPOINTS_ON.store(false, Ordering::SeqCst);
+                ENDPOINTS_WAKE.notified().await;
+                asked = true;
+            }
+            ENDPOINTS_ON.store(true, Ordering::SeqCst);
+            if !http::is_online_cached() && asked {
                 continue;
+            }
+            while !http::is_online_cached() {
+                ENDPOINTS_ONLINE.notified().await;
             }
             match fetch_endpoints().await {
                 Ok(()) => {}
@@ -674,134 +655,6 @@ pub(crate) fn drop_old_overrides(user_data: &Path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => log::warn!("Could not delete the old game overrides file: {e}"),
     }
-}
-
-// ------------ Launcher Policy ------------
-// The shader switches of peebify.net's launcher policy (may the recorder and the traversal fix run, are shaders shared)
-// Read at start, on reconnect and every hour, only while Peebify online content is on.
-
-const SHADER_KEYS: [(&str, &str); 5] = [
-    ("features", "shaderRecorder"),
-    ("shaders", "recorderBlocked"),
-    ("shaders", "sharing"),
-    ("features", "traversalFix"),
-    ("shaders", "traversalBlocked"),
-];
-const REFRESH_EVERY: Duration = Duration::from_secs(60 * 60);
-
-pub struct Policy {
-    inner: RwLock<Option<Value>>,
-    failure_logged: AtomicBool,
-}
-
-impl Policy {
-    // Creates an empty policy, so every switch reads its fallback until the server answers.
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self { inner: RwLock::new(None), failure_logged: AtomicBool::new(false) })
-    }
-
-    // Takes the shader switches of a new policy and tells whether they differ from the ones held.
-    pub fn adopt(&self, value: Value) -> bool {
-        if !value.is_object() {
-            return false;
-        }
-        let part = shader_part(&value);
-        let mut guard = self.inner.write();
-        if guard.as_ref() == Some(&part) {
-            return false;
-        }
-        *guard = Some(part);
-        true
-    }
-
-    // Reads one value from a section of the held policy, or nothing when it is missing.
-    fn at<T>(&self, section: &str, key: &str, pick: impl Fn(&Value) -> Option<T>) -> Option<T> {
-        self.inner.read().as_ref()?.get(section)?.get(key).and_then(pick)
-    }
-
-    // Tells whether the shader recorder may run for a game, unless turned off everywhere or for that game.
-    pub fn shader_recorder(&self, game_id: &str) -> bool {
-        let blocked = self
-            .at("shaders", "recorderBlocked", |v| v.as_array().cloned())
-            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(game_id)));
-        self.at("features", "shaderRecorder", Value::as_bool).unwrap_or(true) && !blocked
-    }
-
-    // Tells whether the traversal fix may run for a game, unless turned off everywhere or for that game.
-    pub fn traversal_fix(&self, game_id: &str) -> bool {
-        let blocked = self
-            .at("shaders", "traversalBlocked", |v| v.as_array().cloned())
-            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(game_id)));
-        self.at("features", "traversalFix", Value::as_bool).unwrap_or(true) && !blocked
-    }
-
-    // Tells whether the server allows shader sharing, which it does unless turned off.
-    pub fn shader_sharing(&self) -> bool {
-        self.at("shaders", "sharing", Value::as_bool).unwrap_or(true)
-    }
-}
-
-// Copies only the shader switches out of a full launcher policy.
-fn shader_part(policy: &Value) -> Value {
-    let mut part = json!({ "features": {}, "shaders": {} });
-    for (section, key) in SHADER_KEYS {
-        if let Some(value) = policy.get(section).and_then(|s| s.get(key)) {
-            part[section][key] = value.clone();
-        }
-    }
-    part
-}
-
-// ------------ Refresh ------------
-// Fetches {api origin}/launcher/policy.json and keeps its shader part; a failed fetch keeps the one before.
-
-// Loads the launcher policy while online content is on and acts when its shader switches change.
-pub(crate) async fn refresh(app: &App) {
-    let Some(state) = app.try_backend() else {
-        return;
-    };
-    if !http::is_online_cached() || !peebify_content_on(app) {
-        return;
-    }
-    let url = format!("{}/launcher/policy.json", api_origin());
-    match http::get_json(&url).await {
-        Ok(value) if value.is_object() => {
-            state.policy.failure_logged.store(false, Ordering::SeqCst);
-            crate::backend::shaders::recorder::save_verdict(&state.user_data, &value);
-            if state.policy.adopt(value) {
-                log::info!("Adopted new shader switches from {url}.");
-                crate::backend::shaders::recorder::policy_changed(app);
-                crate::backend::shaders::cloud::settings_changed(app);
-            }
-        }
-        Ok(_) => {
-            state.policy.failure_logged.store(false, Ordering::SeqCst);
-            log::warn!("The launcher policy from {url} is not a JSON object, so the previous one stays.");
-        }
-        Err(e) if !state.policy.failure_logged.swap(true, Ordering::SeqCst) => {
-            log::warn!("Could not load the launcher policy: {e}")
-        }
-        Err(e) => log::info!("Could not load the launcher policy: {e}"),
-    }
-}
-
-// Loads the launcher policy in the background.
-pub(crate) fn spawn_refresh(app: &App) {
-    let app = app.clone();
-    host::spawn(async move {
-        refresh(&app).await;
-    });
-}
-
-// Starts the background loop that loads the policy now and again every hour.
-pub(crate) fn start(app: &App) {
-    let app = app.clone();
-    host::spawn(async move {
-        loop {
-            refresh(&app).await;
-            tokio::time::sleep(REFRESH_EVERY).await;
-        }
-    });
 }
 
 // ------------ Usage Check-In ------------
@@ -952,7 +805,7 @@ async fn check_in(config: &Arc<LauncherConfig>) {
     if !CHECK_IN_SUPPORTED.load(Ordering::SeqCst) {
         return;
     }
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::backend::now_ms();
     let record = config.get(RECORD_KEY);
     if !check_in_due(&record, host::VERSION, now) {
         return;
@@ -1068,9 +921,7 @@ fn clip(text: &str, max: usize) -> String {
 
 // Returns where the path segment starting at a byte position ends: at a separator, quote, space, colon or bracket.
 fn segment_end(text: &str, from: usize) -> usize {
-    text[from..]
-        .find(|c: char| matches!(c, '\\' | '/' | '"' | '\'' | ' ' | '\n' | '\r' | '\t' | ':' | ')' | ']'))
-        .map_or(text.len(), |len| from + len)
+    text[from..].find(['\\', '/', '"', '\'', ' ', '\n', '\r', '\t', ':', ')', ']']).map_or(text.len(), |len| from + len)
 }
 
 // Counts the path separators starting at a byte position.
@@ -1166,11 +1017,8 @@ fn hide_shares(text: &str) -> String {
 
 // Replaces each name of three characters or more anywhere in a text, ignoring ASCII case, never inside a placeholder.
 fn hide_names(text: &str, names: &[(&str, &str)]) -> String {
-    let mut names: Vec<(&str, &str)> = names
-        .iter()
-        .map(|(name, token)| (name.trim(), *token))
-        .filter(|(name, _)| name.chars().count() >= 3)
-        .collect();
+    let mut names: Vec<(&str, &str)> =
+        names.iter().map(|(name, token)| (name.trim(), *token)).filter(|(name, _)| name.chars().count() >= 3).collect();
     names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     let bytes = text.as_bytes();
     let found_at = |at: usize, word: &str| {
@@ -1185,7 +1033,7 @@ fn hide_names(text: &str, names: &[(&str, &str)]) -> String {
             at += token.len();
             continue;
         }
-        match names.iter().find(|(name, _)| found_at(at, *name)) {
+        match names.iter().find(|(name, _)| found_at(at, name)) {
             Some((name, token)) => {
                 out.push_str(&text[copied..at]);
                 out.push_str(token);
@@ -1285,7 +1133,7 @@ pub(crate) fn record_crash(thread: &str, location: &str, message: &str, backtrac
     let Some(dir) = CRASH_DIR.get().filter(|_| USAGE_ON.load(Ordering::SeqCst)) else {
         return;
     };
-    let at_ms = chrono::Utc::now().timestamp_millis();
+    let at_ms = crate::backend::now_ms();
     let report = crash_report(thread, location, message, backtrace, at_ms);
     if fs_util::write_atomic(&dir.join(format!("crash-{at_ms}.json")), report.to_string().as_bytes()).is_err() {
         return;
@@ -1360,7 +1208,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("peebify-api-config-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = json!({ "clients": { client: { "news-notices": { "url": "https://example.com/news.json" } } } });
-        let stamp = chrono::Utc::now().timestamp_millis() - age_ms;
+        let stamp = crate::backend::now_ms() - age_ms;
         std::fs::write(
             dir.join(CACHE_FILE_NAME),
             json!({ "config": config, "timestamp": stamp, "etag": "abc" }).to_string(),
@@ -1391,22 +1239,45 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000;
 
-    fn signing_key(seed: u8) -> ed25519_dalek::SigningKey {
-        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+    fn signing_key(seed: u8) -> ring::signature::Ed25519KeyPair {
+        ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
     }
 
-    fn signed_list(key: &ed25519_dalek::SigningKey, serial: u64, expires_at: i64, games: Value) -> (String, String) {
+    fn public(key: &ring::signature::Ed25519KeyPair) -> [u8; 32] {
+        use ring::signature::KeyPair;
+        key.public_key().as_ref().try_into().unwrap()
+    }
+
+    fn signed_list(
+        key: &ring::signature::Ed25519KeyPair,
+        serial: u64,
+        expires_at: i64,
+        games: Value,
+    ) -> (String, String) {
         use base64::Engine;
-        use ed25519_dalek::Signer;
         let body = json!({ "schema": 1, "serial": serial, "expiresAt": expires_at, "games": games }).to_string();
         let signature = key.sign(&endpoints_payload(serial, expires_at, body.as_bytes()));
-        (body, base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()))
+        (body, base64::engine::general_purpose::STANDARD.encode(signature.as_ref()))
+    }
+
+    #[test]
+    fn the_list_signer_s_answer_still_verifies() {
+        use base64::Engine;
+        let key = public(&signing_key(7));
+        let signature: [u8; 64] = base64::engine::general_purpose::STANDARD
+            .decode("dr9DorO5JOoHdohH8rdlCI1a8kqqJEKuYcCHODg6L64aqeofOi6/U6Wf+wXX2bQXvYBf9bcjt5UQ7HApnk3zDw==")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(updater::ed25519_verifies(&key, &endpoints_payload(1, NOW, b"{}"), &signature));
+        assert!(!updater::ed25519_verifies(&key, &endpoints_payload(1, NOW, b"{ }"), &signature));
+        assert!(!updater::ed25519_verifies(&key, &endpoints_payload(2, NOW, b"{}"), &signature));
     }
 
     #[test]
     fn a_signed_list_is_read_and_a_changed_or_foreign_one_is_refused() {
         let key = signing_key(3);
-        let keys = [key.verifying_key()];
+        let keys = [public(&key)];
         let games = json!({ "wuwa": { "gameConfigUrl": "https://cn.kurogame.com/index.json" } });
         let (body, sig) = signed_list(&key, 4, NOW + 3600, games.clone());
         let list = read_endpoints(&body, &sig, &keys, NOW).unwrap();
@@ -1421,7 +1292,7 @@ mod tests {
     #[test]
     fn an_expired_or_far_off_list_is_refused() {
         let key = signing_key(5);
-        let keys = [key.verifying_key()];
+        let keys = [public(&key)];
         let (body, sig) = signed_list(&key, 2, NOW - 1, json!({}));
         assert!(read_endpoints(&body, &sig, &keys, NOW).unwrap_err().contains("expired"));
         let (body, sig) = signed_list(&key, 2, NOW + ENDPOINTS_MAX_AHEAD_SECS + 60, json!({}));
@@ -1447,7 +1318,7 @@ mod tests {
             "dna": { "dnaCdns": [] }
         });
         let (body, sig) = signed_list(&key, 1, NOW + 60, games);
-        let list = read_endpoints(&body, &sig, &[key.verifying_key()], NOW).unwrap();
+        let list = read_endpoints(&body, &sig, &[public(&key)], NOW).unwrap();
         assert_eq!(list.games["wuwa"], json!({ "gameConfigUrl": "https://x.kurogame.com/i.json" }));
         assert_eq!(list.games["nte"], json!({ "nteBranch": "PC_150" }));
         assert!(!list.games.contains_key("dna"));
@@ -1492,43 +1363,6 @@ mod tests {
         assert!(!dir.join(OLD_OVERRIDES_FILE).exists());
         drop_old_overrides(&dir);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // ------------ Launcher Policy Tests ------------
-
-    #[test]
-    fn only_the_shader_switches_are_kept_and_they_default_to_on() {
-        let policy = Policy::new();
-        assert!(policy.shader_recorder("zzz"), "the recorder is on until the policy turns it off");
-        assert!(policy.shader_sharing(), "sharing is on until the policy turns it off");
-        assert!(policy.adopt(json!({
-            "features": { "shaderRecorder": true, "clipRecording": false },
-            "shaders": { "recorderBlocked": ["hsr", 7], "sharing": false },
-            "minimumVersion": "9.9.9"
-        })));
-        assert_eq!(
-            *policy.inner.read(),
-            Some(json!({ "features": { "shaderRecorder": true }, "shaders": { "recorderBlocked": ["hsr", 7], "sharing": false } }))
-        );
-        assert!(!policy.shader_recorder("hsr") && policy.shader_recorder("zzz"));
-        assert!(!policy.shader_sharing());
-        assert!(policy.adopt(json!({ "features": { "shaderRecorder": false } })));
-        assert!(!policy.shader_recorder("zzz") && policy.shader_sharing());
-        assert!(policy.traversal_fix("zzz"), "the traversal fix has its own switches");
-        assert!(policy.adopt(json!({ "shaders": { "traversalBlocked": ["wuwa"] }, "clipRecording": false })));
-        assert!(!policy.traversal_fix("wuwa") && policy.traversal_fix("nte") && policy.shader_recorder("wuwa"));
-        assert!(policy.adopt(json!({ "features": { "traversalFix": false } })));
-        assert!(!policy.traversal_fix("nte"));
-    }
-
-    #[test]
-    fn adopt_reports_only_a_change_to_the_shader_switches() {
-        let policy = Policy::new();
-        assert!(!policy.adopt(json!([1, 2])));
-        assert!(policy.inner.read().is_none());
-        assert!(policy.adopt(json!({ "shaders": { "sharing": true } })));
-        assert!(!policy.adopt(json!({ "shaders": { "sharing": true }, "minimumVersion": "4.9.1" })));
-        assert!(policy.adopt(json!({ "shaders": { "sharing": false } })));
     }
 
     // ------------ Usage Check-In Tests ------------
@@ -1646,7 +1480,15 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "appVersion", "backtrace", "buildType", "channel", "edition", "location", "message", "occurredAt", "os",
+                "appVersion",
+                "backtrace",
+                "buildType",
+                "channel",
+                "edition",
+                "location",
+                "message",
+                "occurredAt",
+                "os",
                 "thread"
             ]
         );

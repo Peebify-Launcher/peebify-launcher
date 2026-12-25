@@ -17,7 +17,7 @@ use peebify_helpers::shaders::d3d12::{
     self, state, sub, ComputePso, Export, GraphicsPso, HitGroup, InputElement, StateObject, StreamError, Subobject,
     MAX_ELEMENTS, MAX_EXPORT_NAME, MAX_NAME, MAX_NESTING, MAX_SUBOBJECTS, NONE, SLOT_ADD_TO_STATE_OBJECT,
     SLOT_CREATE_COMPUTE, SLOT_CREATE_GRAPHICS, SLOT_CREATE_PIPELINE_STATE, SLOT_CREATE_ROOT_SIGNATURE,
-    SLOT_CREATE_STATE_OBJECT, SLOT_LOAD_COMPUTE, SLOT_LOAD_GRAPHICS, SLOT_LOAD_PIPELINE,
+    SLOT_CREATE_STATE_OBJECT, SLOT_LOAD_COMPUTE, SLOT_LOAD_GRAPHICS,
 };
 use peebify_helpers::shaders::helper_log::{NO_PIPELINES_LINE, PIPELINES_AFTER_ALL_LINE};
 use peebify_helpers::shaders::pack::{self, Key, Record, MAX_ITEM_BYTES};
@@ -47,14 +47,14 @@ mod tables {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress};
 
+    use super::{
+        add_to_state_object, create_compute, create_graphics, create_root_signature, create_state_object,
+        create_stream, guid, load_state, watch_pipelines, CreateDevice, CreateLibrary, QueryInterface, CORE_SEEN,
+        DEVICE_FAILURES, FEATURE_LEVEL_11_0, INSTALLED, LIBRARY, LIBRARY1, ORIGINALS, SLOT_QUERY_INTERFACE,
+    };
     use crate::hooks::{device_refused, patch_slot, release, system_module, Install};
     use crate::reuse12;
     use crate::writer::{self};
-    use super::{
-        add_to_state_object, create_compute, create_graphics, create_root_signature, create_state_object, create_stream,
-        guid, load_compute, load_graphics, load_pipeline, watch_pipelines, CreateDevice, CreateLibrary, QueryInterface,
-        CORE_SEEN, DEVICE_FAILURES, FEATURE_LEVEL_11_0, INSTALLED, LIBRARY, LIBRARY1, ORIGINALS, SLOT_QUERY_INTERFACE,
-    };
 
     // Swaps one method in a table for a detour, saving the original under that table's index.
     unsafe fn replace(table: *mut usize, index: usize, slot: usize, detour: usize) -> bool {
@@ -93,11 +93,9 @@ mod tables {
             ),
         };
         let mut hooked = 0;
-        for (slot, detour) in [
-            (SLOT_CREATE_GRAPHICS, graphics),
-            (SLOT_CREATE_COMPUTE, compute),
-            (SLOT_CREATE_ROOT_SIGNATURE, root),
-        ] {
+        for (slot, detour) in
+            [(SLOT_CREATE_GRAPHICS, graphics), (SLOT_CREATE_COMPUTE, compute), (SLOT_CREATE_ROOT_SIGNATURE, root)]
+        {
             hooked += usize::from(replace(table, index, slot, detour));
         }
         if with_stream {
@@ -142,14 +140,14 @@ mod tables {
     unsafe fn patch_library(table: *mut usize, index: usize, with_stream: bool) -> usize {
         let (graphics, compute, stream) = match index {
             LIBRARY => (
-                load_graphics::<LIBRARY> as *const () as usize,
-                load_compute::<LIBRARY> as *const () as usize,
-                load_pipeline::<LIBRARY> as *const () as usize,
+                load_state::<LIBRARY, SLOT_LOAD_GRAPHICS> as *const () as usize,
+                load_state::<LIBRARY, SLOT_LOAD_COMPUTE> as *const () as usize,
+                load_state::<LIBRARY, SLOT_LOAD_PIPELINE> as *const () as usize,
             ),
             _ => (
-                load_graphics::<LIBRARY1> as *const () as usize,
-                load_compute::<LIBRARY1> as *const () as usize,
-                load_pipeline::<LIBRARY1> as *const () as usize,
+                load_state::<LIBRARY1, SLOT_LOAD_GRAPHICS> as *const () as usize,
+                load_state::<LIBRARY1, SLOT_LOAD_COMPUTE> as *const () as usize,
+                load_state::<LIBRARY1, SLOT_LOAD_PIPELINE> as *const () as usize,
             ),
         };
         let mut hooked = usize::from(replace(table, index, SLOT_LOAD_GRAPHICS, graphics));
@@ -287,13 +285,18 @@ const MAX_STREAM: usize = 4096;
 const LOGGED_REASONS: usize = 32;
 const STALL_AFTER: Duration = Duration::from_secs(120);
 const WATCH_EVERY: Duration = Duration::from_secs(5);
+const MAX_ROOTS_KEPT: usize = 1 << 16;
+const MAX_STATES_KEPT: usize = 1 << 10;
 
 type CreateDevice = unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> i32;
 type QueryInterface = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
-type CreateRootSignature = unsafe extern "system" fn(*mut c_void, u32, *const c_void, usize, *const GUID, *mut *mut c_void) -> i32;
+type CreateRootSignature =
+    unsafe extern "system" fn(*mut c_void, u32, *const c_void, usize, *const GUID, *mut *mut c_void) -> i32;
 type CreateState = unsafe extern "system" fn(*mut c_void, *const c_void, *const GUID, *mut *mut c_void) -> i32;
-type LoadState = unsafe extern "system" fn(*mut c_void, *const u16, *const c_void, *const GUID, *mut *mut c_void) -> i32;
-type GrowState = unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void, *const GUID, *mut *mut c_void) -> i32;
+type LoadState =
+    unsafe extern "system" fn(*mut c_void, *const u16, *const c_void, *const GUID, *mut *mut c_void) -> i32;
+type GrowState =
+    unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void, *const GUID, *mut *mut c_void) -> i32;
 type CreateLibrary = unsafe extern "system" fn(*mut c_void, *const c_void, usize, *const GUID, *mut *mut c_void) -> i32;
 type Reader = unsafe fn(*const c_void) -> Result<Record<'static>, Skip>;
 type Extra = unsafe fn(*const c_void) -> Option<Vec<u8>>;
@@ -306,6 +309,9 @@ static ROOTS_SEEN: AtomicU32 = AtomicU32::new(0);
 static PIPELINES_SEEN: AtomicU32 = AtomicU32::new(0);
 static ROOT_SIGNATURES: OnceLock<Mutex<HashMap<usize, Result<Key, Refused>>>> = OnceLock::new();
 static STATE_OBJECTS: OnceLock<Mutex<HashMap<usize, Option<Arc<StateObject>>>>> = OnceLock::new();
+static ROOTS_FULL: AtomicBool = AtomicBool::new(false);
+static STATES_FULL: AtomicBool = AtomicBool::new(false);
+static FORGOTTEN: AtomicBool = AtomicBool::new(false);
 static SKIPS: OnceLock<&'static [AtomicU32; SKIP_REASONS]> = OnceLock::new();
 
 struct Skip(usize, Cow<'static, str>);
@@ -366,9 +372,20 @@ where
     map.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// Stores the value under an object's address unless the map is full, always replacing one under a reused address.
+fn keep_under<V>(map: &mut HashMap<usize, V>, pointer: usize, value: V, most: usize) -> bool {
+    let room = map.len() < most || map.contains_key(&pointer);
+    if room {
+        map.insert(pointer, value);
+    }
+    room
+}
+
 // Remembers the key a root signature object was saved under, or why it was not saved.
 fn remember_root(pointer: usize, made: Result<Key, Refused>) {
-    locked(&ROOT_SIGNATURES).insert(pointer, made);
+    if !keep_under(&mut locked(&ROOT_SIGNATURES), pointer, made, MAX_ROOTS_KEPT) {
+        ROOTS_FULL.store(true, Ordering::Release);
+    }
 }
 
 // Returns the saved key of a root signature object, or why its pipeline must be skipped.
@@ -379,6 +396,9 @@ fn root_key(pointer: *mut c_void) -> Result<Key, Skip> {
     match locked(&ROOT_SIGNATURES).get(&(pointer as usize)) {
         Some(Ok(key)) => Ok(*key),
         Some(Err(why)) => Err(refused(*why, "its root signature could not be saved")),
+        None if ROOTS_FULL.load(Ordering::Acquire) => {
+            Err(unsupported(format!("its root signature came after the first {MAX_ROOTS_KEPT} were kept")))
+        }
         None => Err(EARLY_ROOT),
     }
 }
@@ -481,7 +501,8 @@ fn word(data: &[u8], at: usize) -> u32 {
 
 // Reads a pointer at the offset, or null when the data is too short.
 fn pointer_at(data: &[u8], at: usize) -> *const c_void {
-    data.get(at..at + 8).map_or(core::ptr::null(), |b| usize::from_le_bytes(b.try_into().unwrap_or([0; 8])) as *const c_void)
+    data.get(at..at + 8)
+        .map_or(core::ptr::null(), |b| usize::from_le_bytes(b.try_into().unwrap_or([0; 8])) as *const c_void)
 }
 
 // Reads the byte length that follows the pointer in a bytecode subobject, or zero.
@@ -501,7 +522,8 @@ unsafe fn shader_in(data: &[u8]) -> Result<Key, Skip> {
 
 // Submits the serialized root signature a stream subobject holds and returns its key.
 unsafe fn serialized_root_in(data: &[u8]) -> Result<Key, Skip> {
-    let blob = bytes_of(pointer_at(data, 0), length_in(data)).ok_or_else(|| unreadable("its root signature is empty"))?;
+    let blob =
+        bytes_of(pointer_at(data, 0), length_in(data)).ok_or_else(|| unreadable("its root signature is empty"))?;
     writer::submit_blob(blob).map_err(|why| refused(why, "its root signature could not be saved"))
 }
 
@@ -516,7 +538,7 @@ fn classic<const N: usize>(form: Option<[u8; N]>) -> Result<[u8; N], Skip> {
 }
 
 enum Streamed {
-    Graphics(GraphicsPso),
+    Graphics(Box<GraphicsPso>),
     Compute(ComputePso),
 }
 
@@ -556,7 +578,9 @@ unsafe fn stream_of(desc: &StreamDesc) -> Result<Streamed, Skip> {
             sub::VS..=sub::GS => pso.shaders[(kind - sub::VS) as usize] = shader_in(data)?,
             sub::CS => compute = Some(shader_in(data)?),
             sub::AS | sub::MS if !empty_shader(data) => return Err(unsupported("it is a mesh shader pipeline")),
-            sub::STREAM_OUTPUT if word(data, 8) != 0 || word(data, 24) != 0 => return Err(unsupported("it uses stream output")),
+            sub::STREAM_OUTPUT if word(data, 8) != 0 || word(data, 24) != 0 => {
+                return Err(unsupported("it uses stream output"))
+            }
             sub::VIEW_INSTANCING if word(data, 0) != 0 => return Err(unsupported("it uses view instancing")),
             sub::BLEND => pso.blend = exact(data)?,
             sub::SAMPLE_MASK => pso.sample_mask = word(data, 0),
@@ -565,7 +589,9 @@ unsafe fn stream_of(desc: &StreamDesc) -> Result<Streamed, Skip> {
             sub::RASTERIZER2 => pso.rasterizer = classic(d3d12::rasterizer_from2(data))?,
             sub::DEPTH_STENCIL | sub::DEPTH_STENCIL1 => pso.depth_stencil = exact(data)?,
             sub::DEPTH_STENCIL2 => pso.depth_stencil = classic(d3d12::depth_stencil_from2(data))?,
-            sub::INPUT_LAYOUT => pso.input = input_layout(pointer_at(data, 0) as *const InputElementDesc, word(data, 8))?,
+            sub::INPUT_LAYOUT => {
+                pso.input = input_layout(pointer_at(data, 0) as *const InputElementDesc, word(data, 8))?
+            }
             sub::IB_STRIP_CUT => pso.ib_strip_cut = word(data, 0),
             sub::TOPOLOGY => pso.topology = word(data, 0),
             sub::RT_FORMATS => {
@@ -591,13 +617,13 @@ unsafe fn stream_of(desc: &StreamDesc) -> Result<Streamed, Skip> {
             node_mask: pso.node_mask,
             flags: pso.flags,
         }),
-        None => Streamed::Graphics(pso),
+        None => Streamed::Graphics(Box::new(pso)),
     })
 }
 
 // ------------ Ray Tracing State Objects ------------
 // A state object is read subobject by subobject. A collection it takes in, or the object AddToStateObject grows, is
-// kept whole inside it from what was saved when that one was made, so one made before recording leaves it out.
+// kept whole inside it from what was saved when that one was made, so one made before recording or too big skips it.
 
 // Locks the map of state objects saved so far by their pointer.
 fn state_objects() -> std::sync::MutexGuard<'static, HashMap<usize, Option<Arc<StateObject>>>> {
@@ -606,7 +632,19 @@ fn state_objects() -> std::sync::MutexGuard<'static, HashMap<usize, Option<Arc<S
 
 // Remembers what a state object was saved as, or that it could not be saved.
 fn remember_state(pointer: usize, made: Option<Arc<StateObject>>) {
-    state_objects().insert(pointer, made);
+    if !keep_under(&mut state_objects(), pointer, made, MAX_STATES_KEPT) {
+        STATES_FULL.store(true, Ordering::Release);
+    }
+}
+
+// Drops every remembered root signature and state object once, after the recording stopped for good.
+fn forget_after_stop() {
+    if FORGOTTEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let roots = std::mem::take(&mut *locked(&ROOT_SIGNATURES));
+    let states = std::mem::take(&mut *state_objects());
+    drop((roots, states));
 }
 
 // Returns a copy of a saved state object to build on, or why the one built on it must be skipped.
@@ -617,6 +655,9 @@ fn built_on(pointer: *mut c_void, what: &str) -> Result<Box<StateObject>, Skip> 
         }
         Some(Some(object)) => Ok(Box::new((**object).clone())),
         Some(None) => Err(unreadable(format!("{what} could not be saved"))),
+        None if STATES_FULL.load(Ordering::Acquire) => {
+            Err(unsupported(format!("{what} came after the first {MAX_STATES_KEPT} state objects were kept")))
+        }
         None => Err(Skip(SKIP_BEFORE_RECORDER, Cow::Owned(format!("{what} was made before recording")))),
     }
 }
@@ -640,7 +681,8 @@ unsafe fn text_at(text: *const u16) -> Result<Option<String>, Skip> {
     }
     let too_long = || unsupported(format!("an export name is longer than {MAX_EXPORT_NAME} bytes"));
     let length = (0..=MAX_EXPORT_NAME).find(|&at| *text.add(at) == 0).ok_or_else(too_long)?;
-    let name = String::from_utf16(core::slice::from_raw_parts(text, length)).map_err(|_| unreadable("an export name is not text"))?;
+    let name = String::from_utf16(core::slice::from_raw_parts(text, length))
+        .map_err(|_| unreadable("an export name is not text"))?;
     match name.len() <= MAX_EXPORT_NAME {
         true => Ok(Some(name)),
         false => Err(too_long()),
@@ -667,7 +709,7 @@ unsafe fn names_of(list: *const *const u16, count: u32) -> Result<Vec<String>, S
 unsafe fn place_of(target: *const StateSubobject, first: *const StateSubobject, count: usize) -> Result<u32, Skip> {
     let size = core::mem::size_of::<StateSubobject>();
     let offset = (target as usize).wrapping_sub(first as usize);
-    match !target.is_null() && offset % size == 0 && offset / size < count {
+    match !target.is_null() && offset.is_multiple_of(size) && offset / size < count {
         true => Ok((offset / size) as u32),
         false => Err(unsupported("an association points outside its description")),
     }
@@ -738,7 +780,7 @@ unsafe fn state_of(desc: &StateObjectDesc, grows: Option<Box<StateObject>>) -> R
     Ok(StateObject { kind: desc.kind, grows, subobjects })
 }
 
-// Saves a state object record when it fits and remembers it for objects built on it later.
+// Saves a state object record when it fits and remembers one that fits for objects built on it later.
 fn record_state(pointer: usize, made: Result<StateObject, Skip>, micros: u32) {
     let record = match made {
         Ok(object) => Record::State12(Box::new(object)),
@@ -747,12 +789,13 @@ fn record_state(pointer: usize, made: Result<StateObject, Skip>, micros: u32) {
             return skipped(skip);
         }
     };
-    let saved = match pack::encode(&record).len() <= MAX_ITEM_BYTES {
+    let fits = pack::encode(&record).len() <= MAX_ITEM_BYTES;
+    let saved = match fits {
         true => submit(&record, Some(micros)),
         false => Err(unsupported("its description is too large to keep")),
     };
     if let Record::State12(object) = record {
-        remember_state(pointer, Some(Arc::from(object)));
+        remember_state(pointer, fits.then(|| Arc::from(object)));
     }
     if let Err(skip) = saved {
         skipped(skip);
@@ -771,10 +814,15 @@ fn submit(record: &Record, micros: Option<u32>) -> Result<(), Skip> {
 // Counts a pipeline the call made and tells whether it should be recorded now.
 unsafe fn to_record(result: i32, desc: *const c_void, out: *mut *mut c_void) -> bool {
     let made = result >= 0 && !desc.is_null() && !out.is_null() && !(*out).is_null();
-    if made {
-        PIPELINES_SEEN.fetch_add(1, Ordering::Relaxed);
+    if !made {
+        return false;
     }
-    made && !writer::stopped()
+    PIPELINES_SEEN.fetch_add(1, Ordering::Relaxed);
+    if writer::stopped() {
+        forget_after_stop();
+        return false;
+    }
+    true
 }
 
 // Returns the microseconds since the start, capped to fit 32 bits.
@@ -807,7 +855,7 @@ unsafe fn compute_record(desc: *const c_void) -> Result<Record<'static>, Skip> {
 // Reads a pipeline stream description into a graphics or compute record.
 unsafe fn stream_record(desc: *const c_void) -> Result<Record<'static>, Skip> {
     stream_of(&*(desc as *const StreamDesc)).map(|streamed| match streamed {
-        Streamed::Graphics(pso) => Record::Graphics12(Box::new(pso)),
+        Streamed::Graphics(pso) => Record::Graphics12(pso),
         Streamed::Compute(pso) => Record::Compute12(pso),
     })
 }
@@ -892,7 +940,9 @@ unsafe extern "system" fn create_root_signature<const T: usize>(
     let result = call(this, node_mask, blob, length, riid, out);
     if result >= 0 && !out.is_null() && !(*out).is_null() {
         ROOTS_SEEN.fetch_add(1, Ordering::Relaxed);
-        if !writer::stopped() {
+        if writer::stopped() {
+            forget_after_stop();
+        } else {
             let made = bytes_of(blob, length).ok_or(Refused::Invalid).and_then(writer::submit_blob);
             remember_root(*out as usize, made);
         }
@@ -907,7 +957,12 @@ unsafe extern "system" fn create_graphics<const T: usize>(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
-    create_with((this, desc, riid, out), original::<T, _>(SLOT_CREATE_GRAPHICS), graphics_record, reuse12::graphics_extra)
+    create_with(
+        (this, desc, riid, out),
+        original::<T, _>(SLOT_CREATE_GRAPHICS),
+        graphics_record,
+        reuse12::graphics_extra,
+    )
 }
 
 // Creates a compute pipeline through the shared create path for the given table.
@@ -967,50 +1022,23 @@ unsafe extern "system" fn add_to_state_object<const T: usize>(
     result
 }
 
-// Loads a graphics pipeline from a library, then records it without a create time.
-unsafe extern "system" fn load_graphics<const T: usize>(
+// Loads a pipeline from a library through the hooked slot, then records it without a create time.
+unsafe extern "system" fn load_state<const T: usize, const SLOT: usize>(
     this: *mut c_void,
     name: *const u16,
     desc: *const c_void,
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
-    let call: LoadState = original::<T, _>(SLOT_LOAD_GRAPHICS);
+    let read: Reader = match SLOT {
+        SLOT_LOAD_GRAPHICS => graphics_record,
+        SLOT_LOAD_COMPUTE => compute_record,
+        _ => stream_record,
+    };
+    let call: LoadState = original::<T, _>(SLOT);
     let result = call(this, name, desc, riid, out);
     if to_record(result, desc, out) {
-        record_with(graphics_record, desc, None);
-    }
-    result
-}
-
-// Loads a compute pipeline from a library, then records it without a create time.
-unsafe extern "system" fn load_compute<const T: usize>(
-    this: *mut c_void,
-    name: *const u16,
-    desc: *const c_void,
-    riid: *const GUID,
-    out: *mut *mut c_void,
-) -> i32 {
-    let call: LoadState = original::<T, _>(SLOT_LOAD_COMPUTE);
-    let result = call(this, name, desc, riid, out);
-    if to_record(result, desc, out) {
-        record_with(compute_record, desc, None);
-    }
-    result
-}
-
-// Loads a stream-described pipeline from a library, then records it without a create time.
-unsafe extern "system" fn load_pipeline<const T: usize>(
-    this: *mut c_void,
-    name: *const u16,
-    desc: *const c_void,
-    riid: *const GUID,
-    out: *mut *mut c_void,
-) -> i32 {
-    let call: LoadState = original::<T, _>(SLOT_LOAD_PIPELINE);
-    let result = call(this, name, desc, riid, out);
-    if to_record(result, desc, out) {
-        record_with(stream_record, desc, None);
+        record_with(read, desc, None);
     }
     result
 }
@@ -1048,10 +1076,10 @@ fn watch_pipelines(hooked_at: Instant) {
 // never handed over twice, stalls and the runtime line.
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
-    use peebify_helpers::common::wide;
-    use super::*;
     use super::tables::runtime_line;
+    use super::*;
+    use peebify_helpers::common::wide;
+    use std::ffi::CString;
 
     fn element(name: &CString) -> InputElementDesc {
         InputElementDesc { name: name.as_ptr(), semantic_index: 0, format: 6, slot: 0, offset: 0, class: 0, step: 0 }
@@ -1168,6 +1196,16 @@ mod tests {
     }
 
     #[test]
+    fn a_full_map_takes_no_new_address_but_still_replaces_a_reused_one() {
+        let mut map = HashMap::new();
+        assert!(keep_under(&mut map, 1, 'a', 2));
+        assert!(keep_under(&mut map, 2, 'b', 2));
+        assert!(!keep_under(&mut map, 3, 'c', 2), "a new address once full");
+        assert!(keep_under(&mut map, 1, 'd', 2), "a reused address never keeps the old value");
+        assert_eq!((map.len(), map.get(&1), map.get(&3)), (2, Some(&'d'), None));
+    }
+
+    #[test]
     fn a_ray_tracing_state_object_is_read_subobject_by_subobject() {
         let (config, shader_config, depth) = (4u32, [32u32, 8], 2u32);
         let (group, hit, raygen) = (wide("HitGroup"), wide("Hit"), wide("RayGen"));
@@ -1179,7 +1217,7 @@ mod tests {
             closest_hit: hit.as_ptr(),
             intersection: core::ptr::null(),
         };
-        let mut parts = vec![
+        let mut parts = [
             StateSubobject { kind: state::CONFIG, desc: (&config as *const u32).cast() },
             StateSubobject { kind: state::SHADER_CONFIG, desc: shader_config.as_ptr().cast() },
             StateSubobject { kind: state::HIT_GROUP, desc: (&hit_group as *const HitGroupDesc).cast() },

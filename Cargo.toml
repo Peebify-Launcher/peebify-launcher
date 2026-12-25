@@ -9,14 +9,32 @@ lto = true
 opt-level = "z"
 strip = true
 
-[profile.installer]
-inherits = "release"
-opt-level = "s"
+# Debug builds keep file and line numbers for Peebify's own code and no debug info for dependencies, so target/
+# stays small (full debug info made each build copy several GB).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# The ASCII-only host adapter asserts in debug builds on a host mixing capitals and other letters; release refuses it.
+[profile.dev.package.idna_adapter]
+debug-assertions = false
+
+# The launcher crate is most of the release build. One unit makes it 5% smaller but keeps one core busy a minute more.
+[profile.release.package.peebify-launcher]
+codegen-units = 16
+
+[profile.release.package.lzma-rust2]
+opt-level = 3
 
 [profile.release.package.peebify-helpers]
 opt-level = "s"
 
 [profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.image-webp]
 opt-level = 3
 
 [profile.release.package.fdeflate]

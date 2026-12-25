@@ -4,14 +4,14 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::backend::downloads::queue::{Phase, Update};
-use crate::backend::library::game_profiles;
+use crate::backend::library::game_profiles::{self, GameProfile};
 use crate::backend::system::fs_util::dialog::Pick;
 use crate::backend::system::fs_util::{
     fmt_io, is_same_or_inside, list_files, nearest_existing_dir, normalize_path as normalized,
@@ -35,8 +35,7 @@ const MOVE_REPORT_INTERVAL: Duration = Duration::from_millis(120);
 const MOVE_RATE_WINDOW: Duration = Duration::from_millis(500);
 
 static UNINSTALLING: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
-static MOVE_CANCELS: parking_lot::Mutex<Vec<(String, Arc<AtomicBool>)>> =
-    parking_lot::Mutex::new(Vec::new());
+static MOVE_CANCELS: parking_lot::Mutex<Vec<(String, Arc<AtomicBool>)>> = parking_lot::Mutex::new(Vec::new());
 
 struct MoveCancel {
     profile_id: String,
@@ -50,19 +49,14 @@ impl MoveCancel {
         let mut cancels = MOVE_CANCELS.lock();
         cancels.retain(|(id, _)| id != profile_id);
         cancels.push((profile_id.to_string(), Arc::clone(&flag)));
-        Self {
-            profile_id: profile_id.to_string(),
-            flag,
-        }
+        Self { profile_id: profile_id.to_string(), flag }
     }
 }
 
 impl Drop for MoveCancel {
     // Removes this move's cancel flag, leaving a newer move's flag for the same game alone.
     fn drop(&mut self) {
-        MOVE_CANCELS
-            .lock()
-            .retain(|(id, flag)| !(id == &self.profile_id && Arc::ptr_eq(flag, &self.flag)));
+        MOVE_CANCELS.lock().retain(|(id, flag)| !(id == &self.profile_id && Arc::ptr_eq(flag, &self.flag)));
     }
 }
 
@@ -86,11 +80,7 @@ struct CopyRate {
 impl CopyRate {
     // Starts a copy speed meter at zero bytes.
     fn new(now: Instant) -> Self {
-        Self {
-            at: now,
-            bytes: 0,
-            speed: 0.0,
-        }
+        Self { at: now, bytes: 0, speed: 0.0 }
     }
 
     // Returns the smoothed copy speed in bytes per second, updating it every half second.
@@ -98,11 +88,7 @@ impl CopyRate {
         let elapsed = now.saturating_duration_since(self.at);
         if elapsed >= MOVE_RATE_WINDOW {
             let rate = bytes.saturating_sub(self.bytes) as f64 / elapsed.as_secs_f64();
-            self.speed = if self.speed > 0.0 {
-                0.6 * self.speed + 0.4 * rate
-            } else {
-                rate
-            };
+            self.speed = if self.speed > 0.0 { 0.6 * self.speed + 0.4 * rate } else { rate };
             self.at = now;
             self.bytes = bytes;
         }
@@ -118,8 +104,7 @@ fn eta_secs(speed: f64, done: u64, total: u64) -> f64 {
         0.0
     }
 }
-static LEFTOVER_FOLDERS: parking_lot::Mutex<Vec<(String, PathBuf)>> =
-    parking_lot::Mutex::new(Vec::new());
+static LEFTOVER_FOLDERS: parking_lot::Mutex<Vec<(String, PathBuf)>> = parking_lot::Mutex::new(Vec::new());
 
 // Remembers the folder where a game's leftover files sit so the user can open it later.
 fn remember_leftovers(profile_id: &str, dir: &Path) {
@@ -135,11 +120,7 @@ pub async fn open_leftover_folder(target_game_id: Option<&str>) -> Value {
         Err(refusal) => return refusal,
     };
     let profile_id = game_profiles::profile_id(profile);
-    let recorded = LEFTOVER_FOLDERS
-        .lock()
-        .iter()
-        .find(|(id, _)| id == profile_id)
-        .map(|(_, dir)| dir.clone());
+    let recorded = LEFTOVER_FOLDERS.lock().iter().find(|(id, _)| id == profile_id).map(|(_, dir)| dir.clone());
     let Some(dir) = recorded.as_deref().and_then(nearest_existing_dir) else {
         if let Some(root) = recorded
             .as_deref()
@@ -174,10 +155,7 @@ fn is_nested(a: &str, b: &str) -> bool {
 // Tells whether a path lies in Peebify's install folder but outside its games folder.
 fn in_launcher_payload(path: &str, launcher: &str) -> bool {
     is_same_or_inside(path, launcher)
-        && !is_same_or_inside(
-            path,
-            &format!("{launcher}\\{}", super::game_profiles::GAMES_DIR_NAME),
-        )
+        && !is_same_or_inside(path, &format!("{launcher}\\{}", super::game_profiles::GAMES_DIR_NAME))
 }
 
 // Tells whether a path, even one not created yet, lies in Peebify's own install files.
@@ -205,28 +183,17 @@ struct Protected {
 impl Protected {
     // Collects the Windows, user and Peebify folders that must never be moved or deleted.
     fn current() -> Self {
+        use crate::backend::system::host;
         let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let mut exact: Vec<String> = [
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "ProgramW6432",
-            "ProgramData",
-            "PUBLIC",
-        ]
-        .iter()
-        .filter_map(|name| env(name))
-        .collect();
-        if let Some(home) = env("USERPROFILE") {
-            for sub in [
-                "Desktop",
-                "Documents",
-                "Downloads",
-                "Pictures",
-                "Videos",
-                "Music",
-                "Saved Games",
-                "Peebify Games",
-            ] {
+        let mut exact: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "PUBLIC"]
+            .iter()
+            .filter_map(|name| env(name))
+            .collect();
+        let homes = [env("USERPROFILE").map(PathBuf::from), host::profile_dir()];
+        for home in homes.into_iter().flatten() {
+            for sub in
+                ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Saved Games", "Peebify Games"]
+            {
                 exact.push(Path::new(&home).join(sub).to_string_lossy().into_owned());
             }
         }
@@ -238,18 +205,18 @@ impl Protected {
         let system_drive = env("SystemDrive").unwrap_or_else(|| "C:".to_string());
         exact.push(format!("{system_drive}\\Peebify Games"));
 
-        let tree: Vec<String> = ["SystemRoot", "windir"]
-            .iter()
-            .filter_map(|name| env(name))
-            .collect();
-        let mut keep: Vec<String> = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "OneDrive"]
-            .iter()
-            .filter_map(|name| env(name))
-            .collect();
+        let mut tree: Vec<String> = ["SystemRoot", "windir"].iter().filter_map(|name| env(name)).collect();
+        tree.push(host::windows_dir().to_string_lossy().into_owned());
+        let mut keep: Vec<String> =
+            ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "OneDrive"].iter().filter_map(|name| env(name)).collect();
+        let desktop_user =
+            [host::profile_dir(), host::roaming_app_data(), host::local_app_data(), host::user_data_dir()];
+        keep.extend(desktop_user.into_iter().flatten().map(|dir| dir.to_string_lossy().into_owned()));
 
         let launcher = super::game_profiles::launcher_dir();
         if !launcher.as_os_str().is_empty() {
             exact.push(launcher.join("games").to_string_lossy().into_owned());
+            exact.push(launcher.with_file_name(game_profiles::DRIVE_GAMES_DIR).to_string_lossy().into_owned());
             keep.push(launcher.to_string_lossy().into_owned());
         }
         Self { exact, tree, keep }
@@ -279,7 +246,7 @@ fn is_shared_folder(app: &App, profile_id: &str, path: &str) -> bool {
 }
 
 // Returns a message when the game or its publisher's launcher is running, or nothing when its files are safe to touch.
-pub(in crate::backend) async fn running_refusal(app: &App, profile: &Value) -> Option<String> {
+pub(in crate::backend) async fn running_refusal(app: &App, profile: &GameProfile) -> Option<String> {
     let profile_id = game_profiles::profile_id(profile);
     let tracked = app.backend().game.is_game_running_id(profile_id);
     let live = tracked || app.backend().shaders.exe_running_now(profile_id);
@@ -293,7 +260,7 @@ pub(in crate::backend) async fn running_refusal(app: &App, profile: &Value) -> O
 }
 
 // Returns a message when the publisher's own launcher runs on the game's folder and may write the same files.
-async fn official_launcher_refusal(app: &App, profile: &Value) -> Option<String> {
+async fn official_launcher_refusal(app: &App, profile: &GameProfile) -> Option<String> {
     let official = crate::backend::downloads::manifest::publisher(profile).official_launcher()?;
     let game_path = app.backend().config.get(&format!("games.{}.gamePath", game_profiles::profile_id(profile)));
     let dir = PathBuf::from(game_path.as_str().filter(|path| !path.is_empty())?);
@@ -302,9 +269,8 @@ async fn official_launcher_refusal(app: &App, profile: &Value) -> Option<String>
         false => Vec::new(),
     };
     let process = official.process;
-    let running = host::spawn_blocking(move || crate::backend::system::process::runs_from(process, &near))
-        .await
-        .unwrap_or(false);
+    let running =
+        host::spawn_blocking(move || crate::backend::system::process::runs_from(process, &near)).await.unwrap_or(false);
     let profile_id = game_profiles::profile_id(profile);
     running.then(|| {
         log::warn!("{profile_id}: {} ({process}) is running, so Peebify leaves the files alone.", official.name);
@@ -317,7 +283,7 @@ async fn official_launcher_refusal(app: &App, profile: &Value) -> Option<String>
 }
 
 // Returns an error reply when the game is running, or nothing when it is closed.
-pub(in crate::backend) async fn refuse_if_running(app: &App, profile: &Value) -> Option<Value> {
+pub(in crate::backend) async fn refuse_if_running(app: &App, profile: &GameProfile) -> Option<Value> {
     running_refusal(app, profile).await.map(err_response)
 }
 
@@ -348,11 +314,7 @@ pub(in crate::backend) fn is_uninstalling(game_id: &str) -> bool {
 // Logs any job or uninstall still running when the launcher quits.
 pub(in crate::backend) fn log_unfinished_work(app: &App) {
     if let Some(meta) = app.backend().engine.queue.current_meta() {
-        log::warn!(
-            "Quitting while a {} for {} is still running.",
-            meta.op_type,
-            meta.game_id
-        );
+        log::warn!("Quitting while a {} for {} is still running.", meta.op_type, meta.game_id);
     }
     for id in UNINSTALLING.lock().iter() {
         log::warn!("Quitting while {id} is still being uninstalled.");
@@ -372,17 +334,34 @@ fn pending_move_key(profile_id: &str) -> String {
 }
 
 // Saves a move's source and target to the config before any file is touched.
-fn record_pending_move(app: &App, profile_id: &str, from: &Path, to: &Path) {
-    crate::backend::system::config::set_config_value(
-        app,
-        &pending_move_key(profile_id),
-        json!({
-            "from": from.to_string_lossy(),
-            "to": to.to_string_lossy(),
-            "startedAt": chrono::Utc::now().to_rfc3339(),
-        }),
-    );
-    app.backend().config.flush();
+fn record_pending_move(app: &App, id: &str, from: &Path, to: &Path) -> Result<(), String> {
+    app.backend().config.commit(|data| {
+        let game = &mut data["games"][id];
+        if normalized(game["gamePath"].as_str().unwrap_or("")) != normalized(&from.to_string_lossy())
+            || !game["pendingMove"].is_null()
+        {
+            return Err("The installation changed or a previous move is unfinished. Restart and try again.".into());
+        }
+        game["pendingMove"] = json!({
+            "from": from, "to": to, "stage": "copying", "startedAt": jiff::Timestamp::now().to_string(),
+        });
+        Ok(())
+    })
+}
+
+// Updates both installation paths in the same commit as the authorization to remove the old copy.
+fn commit_move(game: &mut Value, from: &Path, to: &Path) -> Result<(), String> {
+    let (old, new) = (from.to_string_lossy(), to.to_string_lossy());
+    if normalized(game["gamePath"].as_str().unwrap_or("")) != normalized(&old)
+        || game["pendingMove"]["from"].as_str() != Some(old.as_ref())
+        || game["pendingMove"]["to"].as_str() != Some(new.as_ref())
+    {
+        return Err("The installation changed during the move.".into());
+    }
+    crate::backend::downloads::commands::follow_moved_pending_install(game, &old, &new);
+    game["gamePath"] = json!(new);
+    game["pendingMove"]["stage"] = json!("committed");
+    Ok(())
 }
 
 // Forgets a game's move in progress and saves the config.
@@ -397,19 +376,12 @@ fn old_copy_key(profile_id: &str) -> String {
 }
 
 // Returns the saved install paths of every other game, skipping empty ones.
-fn other_game_paths(
-    config: &crate::backend::system::config::LauncherConfig,
-    profile_id: &str,
-) -> Vec<String> {
+fn other_game_paths(config: &crate::backend::system::config::LauncherConfig, profile_id: &str) -> Vec<String> {
     game_profiles::GAME_IDS
         .iter()
         .filter(|other| **other != profile_id)
         .filter_map(|other| {
-            config
-                .get(&format!("games.{other}.gamePath"))
-                .as_str()
-                .filter(|p| !p.is_empty())
-                .map(str::to_string)
+            config.get(&format!("games.{other}.gamePath")).as_str().filter(|p| !p.is_empty()).map(str::to_string)
         })
         .collect()
 }
@@ -417,49 +389,22 @@ fn other_game_paths(
 #[derive(Debug, PartialEq)]
 enum Recovery {
     Keep,
-    Adopt(String),
+    Adopt,
     OldCopy(PathBuf),
 }
 
-// Decides what an interrupted move left behind, removing a partial copy when that is safe.
-fn recover_move(profile_id: &str, game_path: &str, from: &Path, to: &Path, others: &[String]) -> Recovery {
-    let from_text = from.to_string_lossy().into_owned();
-    let to_text = to.to_string_lossy().into_owned();
-    if is_nested(&to_text, &from_text) {
+// Keeps ambiguous destinations because the original may itself be an incomplete copy after a crash.
+fn recover_move(game_path: &str, from: &Path, to: &Path, committed: bool) -> Recovery {
+    let from_text = from.to_string_lossy();
+    let to_text = to.to_string_lossy();
+    if is_nested(&to_text, &from_text) || !to.is_dir() {
         return Recovery::Keep;
     }
-    if normalized(game_path) == normalized(&to_text) {
-        if from.exists() {
-            log::warn!(
-                "Startup: an interrupted move of {profile_id} left the old copy at {from_text}."
-            );
-            return Recovery::OldCopy(from.to_path_buf());
-        }
-        return Recovery::Keep;
+    if committed && normalized(game_path) == normalized(&to_text) && from.is_dir() {
+        return Recovery::OldCopy(from.to_path_buf());
     }
-    if normalized(game_path) != normalized(&from_text) || !to.is_dir() {
-        return Recovery::Keep;
-    }
-    if !from.exists() {
-        log::info!(
-            "Startup: the interrupted move of {profile_id} had already finished, so the game now points at {to_text}."
-        );
-        return Recovery::Adopt(to_text);
-    }
-    if Protected::current().refuses(&resolved(to)) || others.iter().any(|o| is_nested(o, &to_text)) {
-        log::warn!(
-            "Startup: kept {to_text} from an interrupted move of {profile_id} because it is a shared folder."
-        );
-        return Recovery::Keep;
-    }
-    match std::fs::remove_dir_all(to) {
-        Ok(()) => log::info!(
-            "Startup: removed the partial copy at {to_text} left by an interrupted move of {profile_id}."
-        ),
-        Err(e) => log::warn!(
-            "Startup: {}",
-            fmt_io(&format!("Could not remove the partial copy {to_text}"), &e)
-        ),
+    if normalized(game_path) == normalized(&from_text) && matches!(from.try_exists(), Ok(false)) {
+        return Recovery::Adopt;
     }
     Recovery::Keep
 }
@@ -480,12 +425,10 @@ fn old_copy_deletable(game_path: &str, from: &Path, others: &[String]) -> bool {
     let protected = Protected::current();
     !protected.refuses(&from_text)
         && !protected.refuses(&from_real)
-        && !others
-            .iter()
-            .any(|o| is_nested(o, &from_text) || is_nested(o, &from_real))
+        && !others.iter().any(|o| is_nested(o, &from_text) || is_nested(o, &from_real))
 }
 
-// Finishes or undoes moves cut short by a closed launcher, then cleans old copies later.
+// Recovers the recorded path after a restart and defers removal of confirmed old copies.
 pub(in crate::backend) async fn recover_interrupted_moves(app: &App) {
     let config = app.backend().config.clone();
     for id in game_profiles::GAME_IDS {
@@ -499,31 +442,38 @@ pub(in crate::backend) async fn recover_interrupted_moves(app: &App) {
         };
         let from = PathBuf::from(from);
         let to = PathBuf::from(to);
-        let game_path = config
-            .get(&format!("games.{id}.gamePath"))
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        let others = other_game_paths(&config, id);
-        let recovery = host::spawn_blocking(move || {
-            recover_move(id, &game_path, &from, &to, &others)
-        })
-        .await
-        .unwrap_or(Recovery::Keep);
-        match recovery {
-            Recovery::Adopt(path) => {
-                crate::backend::system::config::set_config_value(app, &format!("games.{id}.gamePath"), json!(path));
-            }
-            Recovery::OldCopy(dir) => {
-                crate::backend::system::config::set_config_value(app, &old_copy_key(id), json!(dir.to_string_lossy()));
-            }
-            Recovery::Keep => {}
+        let game_path = config.get(&format!("games.{id}.gamePath")).as_str().unwrap_or("").to_string();
+        let committed = record["stage"] == "committed";
+        let recovery = recover_move(&game_path, &from, &to, committed);
+        if recovery == Recovery::Keep && !from.is_dir() && !to.is_dir() {
+            log::warn!("Startup: neither folder of the pending move for {id} is available.");
+            continue;
         }
-        clear_pending_move(app, id);
+        if recovery == Recovery::Keep && from.is_dir() && to.is_dir() {
+            log::warn!("Startup: kept both folders for {id}: {} and {}.", from.display(), to.display());
+            remember_leftovers(
+                id,
+                if normalized(&game_path) == normalized(&to.to_string_lossy()) { &from } else { &to },
+            );
+        }
+        if let Err(e) = config.commit(|data| {
+            let game = &mut data["games"][id];
+            if game["pendingMove"] != record || game["gamePath"].as_str().unwrap_or("") != game_path {
+                return Err("The pending move changed during recovery.".into());
+            }
+            match recovery {
+                Recovery::Adopt => commit_move(game, &from, &to)?,
+                Recovery::OldCopy(dir) => game["leftoverFolder"] = json!(dir),
+                Recovery::Keep => {}
+            }
+            game["pendingMove"] = Value::Null;
+            Ok(())
+        }) {
+            log::warn!("Startup: could not save move recovery for {id}: {e}");
+        }
     }
-    let unfinished = game_profiles::GAME_IDS
-        .iter()
-        .any(|id| config.get(&old_copy_key(id)).as_str().is_some_and(|p| !p.is_empty()));
+    let unfinished =
+        game_profiles::GAME_IDS.iter().any(|id| config.get(&old_copy_key(id)).as_str().is_some_and(|p| !p.is_empty()));
     if unfinished {
         let app = app.clone();
         host::spawn(async move { finish_old_copy_cleanup(&app).await });
@@ -536,12 +486,7 @@ async fn finish_old_copy_cleanup(app: &App) {
     let config = app.backend().config.clone();
     for id in game_profiles::GAME_IDS {
         let key = old_copy_key(id);
-        let Some(from) = config
-            .get(&key)
-            .as_str()
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-        else {
+        let Some(from) = config.get(&key).as_str().filter(|p| !p.is_empty()).map(PathBuf::from) else {
             continue;
         };
         let Some(_mark) = mark_uninstalling(id) else {
@@ -553,15 +498,13 @@ async fn finish_old_copy_cleanup(app: &App) {
         }
         let profile = game_profiles::profile(id);
         let name = game_profiles::display_name(profile);
-        let game_path = config
-            .get(&format!("games.{id}.gamePath"))
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        let game_path = config.get(&format!("games.{id}.gamePath")).as_str().unwrap_or("").to_string();
         let others = other_game_paths(&config, id);
         let check = from.clone();
-        let deletable = host::spawn_blocking(move || {
-            check.exists().then(|| old_copy_deletable(&game_path, &check, &others))
+        let deletable = host::spawn_blocking(move || match check.try_exists() {
+            Ok(false) => None,
+            Ok(true) => Some(old_copy_deletable(&game_path, &check, &others)),
+            Err(_) => Some(false),
         })
         .await
         .unwrap_or(Some(false));
@@ -590,9 +533,7 @@ async fn finish_old_copy_cleanup(app: &App) {
             Some(
                 host::spawn_blocking(move || remove_old_copy(&target))
                     .await
-                    .unwrap_or_else(|e| {
-                        vec![json!({ "file": from.to_string_lossy(), "error": e.to_string() })]
-                    }),
+                    .unwrap_or_else(|e| vec![json!({ "file": from.to_string_lossy(), "error": e.to_string() })]),
             )
         } else {
             log::warn!(
@@ -601,8 +542,10 @@ async fn finish_old_copy_cleanup(app: &App) {
             );
             None
         };
-        crate::backend::system::config::set_config_value(app, &key, Value::Null);
-        app.backend().config.flush();
+        if failures.as_ref().is_some_and(Vec::is_empty) {
+            crate::backend::system::config::set_config_value(app, &key, Value::Null);
+            app.backend().config.flush();
+        }
 
         let warning = match &failures {
             Some(failures) if failures.is_empty() => None,
@@ -621,9 +564,9 @@ async fn finish_old_copy_cleanup(app: &App) {
             log::warn!("Move ({id}): {warning}");
             remember_leftovers(id, &from);
         }
-        let message = warning.clone().unwrap_or_else(|| {
-            format!("Finished removing the old copy of {name} from {}.", from.display())
-        });
+        let message = warning
+            .clone()
+            .unwrap_or_else(|| format!("Finished removing the old copy of {name} from {}.", from.display()));
         crate::backend::downloads::queue::publish(
             app,
             "move-progress",
@@ -643,15 +586,13 @@ async fn finish_old_copy_cleanup(app: &App) {
 
 // Asks the user for a new game location, returning an error reply when it cannot be used.
 pub async fn pick_move_destination(
-    profile: &'static Value,
+    profile: &'static GameProfile,
     old_path: &str,
 ) -> Result<Result<PathBuf, Value>, String> {
-    let picked = crate::backend::system::fs_util::dialog::pick_folder(
-        Pick {
-            title: format!("Select New {} Location", game_profiles::display_name(profile)),
-            ..Pick::default()
-        },
-    )
+    let picked = crate::backend::system::fs_util::dialog::pick_folder(Pick {
+        title: format!("Select New {} Location", game_profiles::display_name(profile)),
+        ..Pick::default()
+    })
     .await?;
     let Some(picked) = picked else {
         return Ok(Err(json!({
@@ -665,9 +606,7 @@ pub async fn pick_move_destination(
     let new_path = Path::new(&picked).join(&folder_name);
 
     if normalized(&new_path.to_string_lossy()) == normalized(old_path) {
-        return Ok(Err(err_response(
-            "The new location is the same as the current one.",
-        )));
+        return Ok(Err(err_response("The new location is the same as the current one.")));
     }
     let old_real = resolved(Path::new(old_path));
     let new_real = format!("{}\\{}", resolved(Path::new(&picked)), folder_name);
@@ -677,10 +616,11 @@ pub async fn pick_move_destination(
     if inside_launcher_payload(&new_path) {
         return Ok(Err(err_response(LAUNCHER_PAYLOAD)));
     }
+    if game_profiles::is_windows_folder(&new_path) {
+        return Ok(Err(err_response(game_profiles::WINDOWS_FOLDER_REFUSAL)));
+    }
     if new_path.exists() {
-        return Ok(Err(err_response(format!(
-            "A \"{folder_name}\" folder already exists at that location."
-        ))));
+        return Ok(Err(err_response(format!("A \"{folder_name}\" folder already exists at that location."))));
     }
     if let Some(too_deep) = game_profiles::path_budget_error(&new_path, profile) {
         return Ok(Err(err_response(too_deep)));
@@ -744,11 +684,7 @@ fn link_target_in(new_root: &Path, old_root: &Path, target: &Path) -> PathBuf {
 fn recreate_link(source: &Path, dest: &Path, old_root: &Path, new_root: &Path) -> std::io::Result<()> {
     use std::os::windows::fs::FileTypeExt;
     let target = std::fs::read_link(source)?;
-    let target = if target.is_absolute() {
-        link_target_in(new_root, old_root, &target)
-    } else {
-        target
-    };
+    let target = if target.is_absolute() { link_target_in(new_root, old_root, &target) } else { target };
     if std::fs::symlink_metadata(source)?.file_type().is_symlink_dir() {
         std::os::windows::fs::symlink_dir(&target, dest)
     } else {
@@ -818,12 +754,7 @@ fn stream_copy(
 type MoveEmit<'a> = &'a dyn Fn(f64, u64, u64, f64, f64);
 
 // Moves a game folder by renaming on the same drive, else copies every file and link across.
-fn transfer(
-    emit: MoveEmit,
-    cancel: &AtomicBool,
-    old_path: &Path,
-    new_path: &Path,
-) -> Result<Transfer, String> {
+fn transfer(emit: MoveEmit, cancel: &AtomicBool, old_path: &Path, new_path: &Path) -> Result<Transfer, String> {
     let check_cancel = || {
         if cancel.load(Ordering::SeqCst) {
             Err(MOVE_CANCELLED.to_string())
@@ -842,18 +773,10 @@ fn transfer(
         match std::fs::rename(old_path, new_path) {
             Ok(()) => {
                 emit(100.0, 0, 0, 0.0, 0.0);
-                return Ok(Transfer {
-                    renamed: true,
-                    files: 0,
-                    bytes: 0,
-                    skipped_links: Vec::new(),
-                });
+                return Ok(Transfer { renamed: true, files: 0, bytes: 0, skipped_links: Vec::new() });
             }
             Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) => {
-                log::info!(
-                    "Move: {} is on another volume, copying the files instead.",
-                    new_path.display()
-                );
+                log::info!("Move: {} is on another volume, copying the files instead.", new_path.display());
             }
             Err(e) if matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) => {
                 return Err(format!(
@@ -862,17 +785,14 @@ fn transfer(
                 ));
             }
             Err(e) => {
-                return Err(fmt_io(
-                    &format!("Could not move {} to {}", old_path.display(), new_path.display()),
-                    &e,
-                ));
+                return Err(fmt_io(&format!("Could not move {} to {}", old_path.display(), new_path.display()), &e));
             }
         }
     }
 
     let mut scan = Scan::default();
     scan_tree(old_path, old_path, &mut scan)?;
-    let Scan { files, links, total: total_bytes } = scan;
+    let total_bytes = scan.total;
     check_cancel()?;
 
     crate::backend::downloads::engine::ensure_disk_space(
@@ -881,11 +801,33 @@ fn transfer(
         1.0,
         crate::backend::downloads::engine::HEADROOM_INSTALL,
     )?;
-    let largest = files.iter().map(|(_, size)| *size).max().unwrap_or(0);
+    let largest = scan.files.iter().map(|(_, size)| *size).max().unwrap_or(0);
     if let Some(hint) = crate::backend::system::fs_util::fat_limit_message(new_path, largest) {
         return Err(hint);
     }
 
+    if let Some(parent) = new_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| fmt_io(&format!("Could not create {}", parent.display()), &e))?;
+    }
+    std::fs::create_dir(new_path).map_err(|e| fmt_io(&format!("Could not reserve {}", new_path.display()), &e))?;
+    let result = copy_reserved(emit, check_cancel, old_path, new_path, scan);
+    if result.is_err() && old_path.is_dir() {
+        if let Err(e) = std::fs::remove_dir_all(new_path) {
+            log::warn!("Move rollback kept a partial copy at {}: {e}", new_path.display());
+        }
+    }
+    result
+}
+
+// Copies into a destination reserved exclusively by this move so rollback only removes its own files.
+fn copy_reserved(
+    emit: MoveEmit,
+    check_cancel: impl Fn() -> Result<(), String>,
+    old_path: &Path,
+    new_path: &Path,
+    scan: Scan,
+) -> Result<Transfer, String> {
+    let Scan { files, links, total: total_bytes } = scan;
     let mut bytes_copied: u64 = 0;
     let mut last_emit: Option<Instant> = None;
     let mut rate = CopyRate::new(Instant::now());
@@ -895,19 +837,9 @@ fn transfer(
             return;
         }
         last_emit = Some(now);
-        let pct = if total_bytes > 0 {
-            (bytes_copied as f64 / total_bytes as f64) * 100.0
-        } else {
-            0.0
-        };
+        let pct = if total_bytes > 0 { (bytes_copied as f64 / total_bytes as f64) * 100.0 } else { 0.0 };
         let speed = rate.sample(now, bytes_copied);
-        emit(
-            pct,
-            bytes_copied,
-            total_bytes,
-            speed,
-            eta_secs(speed, bytes_copied, total_bytes),
-        );
+        emit(pct, bytes_copied, total_bytes, speed, eta_secs(speed, bytes_copied, total_bytes));
     };
     for (rel, size) in &files {
         check_cancel()?;
@@ -924,14 +856,9 @@ fn transfer(
                 report(bytes_copied);
             })?;
         } else {
-            let copied = std::fs::copy(&source, &dest).map_err(|e| {
-                fmt_io(
-                    &format!("Could not copy {} to {}", source.display(), dest.display()),
-                    &e,
-                )
-            })?;
-            sync_copied(&dest)
-                .map_err(|e| fmt_io(&format!("Could not write {}", dest.display()), &e))?;
+            let copied = std::fs::copy(&source, &dest)
+                .map_err(|e| fmt_io(&format!("Could not copy {} to {}", source.display(), dest.display()), &e))?;
+            sync_copied(&dest).map_err(|e| fmt_io(&format!("Could not write {}", dest.display()), &e))?;
             bytes_copied += copied;
             report(bytes_copied);
         }
@@ -961,12 +888,7 @@ fn transfer(
     }
 
     emit(100.0, bytes_copied, total_bytes, 0.0, 0.0);
-    Ok(Transfer {
-        renamed: false,
-        files: files.len(),
-        bytes: bytes_copied,
-        skipped_links,
-    })
+    Ok(Transfer { renamed: false, files: files.len(), bytes: bytes_copied, skipped_links })
 }
 
 // Deletes a file or a folder link without following the link.
@@ -1057,12 +979,13 @@ fn holds_other_game(app: &App, profile_id: &str, path: &Path) -> bool {
     others.iter().any(|other| is_nested(other, &written) || is_nested(&resolved(Path::new(other)), &real))
 }
 
-// Moves a game to a new folder with progress, rolling back on failure or cancel.
+// Moves a game to a new folder with progress, rolling back on failure or cancel and telling any given text once done.
 pub async fn run_move(
     app: &App,
-    profile: &'static Value,
+    profile: &'static GameProfile,
     old_path: PathBuf,
     new_path: PathBuf,
+    said: Option<String>,
 ) -> Value {
     let profile_id = game_profiles::profile_id(profile).to_string();
     let fail = |message: String| -> Value {
@@ -1088,10 +1011,7 @@ pub async fn run_move(
     if let Some(message) = running_refusal(app, profile).await {
         return fail(message);
     }
-    let configured = app
-        .backend()
-        .config
-        .get(&format!("games.{profile_id}.gamePath"));
+    let configured = app.backend().config.get(&format!("games.{profile_id}.gamePath"));
     if normalized(configured.as_str().unwrap_or("")) != normalized(&old_path.to_string_lossy()) {
         return fail(format!(
             "{} is no longer at {}. Nothing was moved.",
@@ -1112,10 +1032,7 @@ pub async fn run_move(
         ));
     }
     if new_path.exists() {
-        return fail(format!(
-            "{} already exists. Pick another location.",
-            new_path.display()
-        ));
+        return fail(format!("{} already exists. Pick another location.", new_path.display()));
     }
     if holds_other_game(app, &profile_id, &new_path) {
         return fail(format!(
@@ -1124,14 +1041,12 @@ pub async fn run_move(
         ));
     }
 
-    log::info!(
-        "Moving {profile_id} from {} to {}...",
-        old_path.display(),
-        new_path.display()
-    );
+    log::info!("Moving {profile_id} from {} to {}...", old_path.display(), new_path.display());
     let _power = crate::backend::system::platform::TransferGuard::acquire();
     let started = Instant::now();
-    record_pending_move(app, &profile_id, &old_path, &new_path);
+    if let Err(e) = record_pending_move(app, &profile_id, &old_path, &new_path) {
+        return fail(format!("Could not save the move. Nothing was moved. {e}"));
+    }
 
     let app_for_task = app.clone();
     let profile_id_task = profile_id.clone();
@@ -1167,40 +1082,18 @@ pub async fn run_move(
             let cancelled = e == MOVE_CANCELLED;
             if cancelled {
                 log::info!(
-                    "Move of {profile_id} cancelled after {:.1} s; removing the partial copy at {}.",
+                    "Move of {profile_id} cancelled after {:.1} s at {}.",
                     started.elapsed().as_secs_f64(),
                     new_path.display()
                 );
             } else {
-                log::error!(
-                    "Failed to move {profile_id} after {:.1} s: {e}",
-                    started.elapsed().as_secs_f64()
-                );
+                log::error!("Failed to move {profile_id} after {:.1} s: {e}", started.elapsed().as_secs_f64());
             }
             if old_path.is_dir() {
-                let partial = new_path.clone();
-                let removed = host::spawn_blocking(move || std::fs::remove_dir_all(&partial))
-                    .await
-                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
-                if let Err(rm_err) = removed {
-                    if rm_err.kind() != std::io::ErrorKind::NotFound {
-                        log::warn!(
-                            "Move rollback: {}",
-                            fmt_io(
-                                &format!("could not remove partial copy at {}", new_path.display()),
-                                &rm_err
-                            )
-                        );
-                    }
-                }
+                clear_pending_move(app, &profile_id);
             } else {
-                log::warn!(
-                    "Move rollback skipped: {} is gone, so {} was kept.",
-                    old_path.display(),
-                    new_path.display()
-                );
+                log::warn!("Move recovery kept the pending path for {profile_id} because the source is unavailable.");
             }
-            clear_pending_move(app, &profile_id);
             if cancelled {
                 crate::backend::downloads::queue::publish(
                     app,
@@ -1220,18 +1113,18 @@ pub async fn run_move(
         }
     };
 
-    crate::backend::system::config::set_config_value(
-        app,
-        &format!("games.{profile_id}.gamePath"),
-        json!(new_path.to_string_lossy()),
-    );
-    crate::backend::downloads::commands::follow_moved_pending_install(
-        app,
-        &profile_id,
-        &old_path.to_string_lossy(),
-        &new_path.to_string_lossy(),
-    );
-    app.backend().config.flush();
+    let commit = app.backend().config.commit(|data| commit_move(&mut data["games"][&profile_id], &old_path, &new_path));
+    if let Err(e) = commit {
+        remember_leftovers(&profile_id, &new_path);
+        let kept = if moved.renamed {
+            new_path.display().to_string()
+        } else {
+            format!("{} and {}", old_path.display(), new_path.display())
+        };
+        return fail(format!(
+            "The new location could not be saved. Files at {kept} were kept. Restart Peebify before retrying. {e}"
+        ));
+    }
 
     let failures = if moved.renamed {
         Vec::new()
@@ -1253,11 +1146,11 @@ pub async fn run_move(
         let old_for_cleanup = old_path.clone();
         host::spawn_blocking(move || remove_old_copy(&old_for_cleanup))
             .await
-            .unwrap_or_else(|e| {
-                vec![json!({ "file": old_path.to_string_lossy(), "error": e.to_string() })]
-            })
+            .unwrap_or_else(|e| vec![json!({ "file": old_path.to_string_lossy(), "error": e.to_string() })])
     };
-    clear_pending_move(app, &profile_id);
+    if failures.is_empty() {
+        clear_pending_move(app, &profile_id);
+    }
     app.backend().shaders.on_game_updated(&profile_id);
 
     if moved.renamed {
@@ -1291,12 +1184,7 @@ pub async fn run_move(
         remember_leftovers(&profile_id, &new_path);
     }
     if !moved.skipped_links.is_empty() {
-        let names: Vec<String> = moved
-            .skipped_links
-            .iter()
-            .take(3)
-            .map(|rel| rel.display().to_string())
-            .collect();
+        let names: Vec<String> = moved.skipped_links.iter().take(3).map(|rel| rel.display().to_string()).collect();
         warnings.push(format!(
             "Peebify could not recreate {} linked item{} in the new folder ({}{}). Recreate {} if you still need {}.",
             moved.skipped_links.len(),
@@ -1318,18 +1206,18 @@ pub async fn run_move(
             "totalBytes": moved.bytes,
             "gameId": profile_id,
             "status": if warning.is_some() { "completed-with-warnings" } else { "completed" },
-            "message": warning,
+            "message": warning.clone().or(said),
         }),
     );
 
-    let Some(warning) = warning else {
-        return ok_with(json!({ "newPath": new_path.to_string_lossy() }));
-    };
-    log::warn!("Move ({profile_id}): {warning}");
-    ok_with(json!({
-        "newPath": new_path.to_string_lossy(),
-        "warning": warning,
-    }))
+    if let Some(message) = &warning {
+        log::warn!("Move ({profile_id}): {message}");
+    }
+    let mut reply = json!({ "success": true, "newPath": new_path.to_string_lossy() });
+    if let Some(message) = warning {
+        reply["warning"] = Value::String(message);
+    }
+    reply
 }
 
 // ------------ Uninstall Game ------------
@@ -1525,23 +1413,14 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
     let game_path = state.config.get(&format!("games.{profile_id}.gamePath"));
     let game_path = game_path.as_str().unwrap_or("").to_string();
 
-    let send_progress = |update: Update, payload: Value| {
-        publish_uninstall_progress(app, &profile_id, update, payload)
-    };
+    let send_progress = |update: Update, payload: Value| publish_uninstall_progress(app, &profile_id, update, payload);
 
     if game_path.is_empty() {
-        let pending_path = state
-            .config
-            .get(&format!("games.{profile_id}.pendingInstall.path"))
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        let pending_path =
+            state.config.get(&format!("games.{profile_id}.pendingInstall.path")).as_str().unwrap_or("").to_string();
         if !pending_path.is_empty() {
             let Some(_mark) = mark_uninstalling(&profile_id) else {
-                return err_response(format!(
-                    "{} is already being uninstalled.",
-                    game_profiles::display_name(profile)
-                ));
+                return err_response(format!("{} is already being uninstalled.", game_profiles::display_name(profile)));
             };
             if state.engine.queue.has_job_for(&profile_id) {
                 return err_response(format!(
@@ -1550,32 +1429,24 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
                 ));
             }
             log::info!("Uninstall ({profile_id}): discarding the unfinished install at {pending_path}.");
-            let (files, bytes) = crate::backend::downloads::commands::discard_partial_install(
-                Path::new(&pending_path),
-                &profile_id,
-            )
-            .await;
+            let (files, bytes) =
+                crate::backend::downloads::commands::discard_partial_install(Path::new(&pending_path), &profile_id)
+                    .await;
             log::info!(
                 "Uninstall ({profile_id}): discarded {files} unfinished download file(s), {:.2} GB.",
                 bytes as f64 / 1e9
             );
             crate::backend::downloads::commands::clear_pending_install(app, &profile_id);
         }
-        send_progress(
-            Phase::Done.into(),
-            json!({ "percentage": 100, "status": "completed" }),
-        );
+        send_progress(Phase::Done.into(), json!({ "percentage": 100, "status": "completed" }));
         return ok_response();
     }
     if !Path::new(&game_path).exists() {
         let name = game_profiles::display_name(profile);
-        let offline_root = crate::backend::system::fs_util::drive_root(&game_path)
-            .filter(|root| !Path::new(root).is_dir());
+        let offline_root =
+            crate::backend::system::fs_util::drive_root(&game_path).filter(|root| !Path::new(root).is_dir());
         clear_install_record(app, &profile_id);
-        send_progress(
-            Phase::Downloading.into(),
-            json!({ "percentage": 0 }),
-        );
+        send_progress(Phase::Downloading.into(), json!({ "percentage": 0 }));
         if let Some(root) = offline_root {
             let message = format!(
                 "The drive that holds {name} ({root}) isn't connected, so its files weren't deleted. {name} was removed from your library; delete {game_path} yourself after reconnecting the drive."
@@ -1592,9 +1463,7 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
             );
             return ok_with(json!({ "warning": message, "path": game_path }));
         }
-        log::warn!(
-            "Uninstall: {profile_id} path missing on disk; clearing launcher record ({game_path})."
-        );
+        log::warn!("Uninstall: {profile_id} path missing on disk; clearing launcher record ({game_path}).");
         crate::backend::mods::files::remove_game_mods(app, profile).await;
         send_progress(
             Phase::Done.into(),
@@ -1637,21 +1506,17 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
             );
             return err_response(message);
         }
-        log::info!("Uninstall ({profile_id}): handed the Steam copy (app {app_id}) to Steam and removed it from the library.");
+        log::info!(
+            "Uninstall ({profile_id}): handed the Steam copy (app {app_id}) to Steam and removed it from the library."
+        );
         clear_install_record(app, &profile_id);
         crate::backend::mods::files::remove_game_mods(app, profile).await;
-        send_progress(
-            Phase::Done.into(),
-            json!({ "percentage": 100, "status": "completed" }),
-        );
+        send_progress(Phase::Done.into(), json!({ "percentage": 100, "status": "completed" }));
         return ok_with(json!({ "steamManaged": true, "appId": app_id }));
     }
 
     let Some(_mark) = mark_uninstalling(&profile_id) else {
-        return err_response(format!(
-            "{} is already being uninstalled.",
-            game_profiles::display_name(profile)
-        ));
+        return err_response(format!("{} is already being uninstalled.", game_profiles::display_name(profile)));
     };
     if state.engine.queue.has_job_for(&profile_id) {
         return err_response(format!(
@@ -1674,10 +1539,7 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
         crate::backend::shaders::recorder::forget_opt_in(app, &profile_id);
         crate::backend::mods::files::remove_game_mods(app, profile).await;
         remember_leftovers(&profile_id, Path::new(&game_path));
-        send_progress(
-            Phase::Downloading.into(),
-            json!({ "percentage": 0 }),
-        );
+        send_progress(Phase::Downloading.into(), json!({ "percentage": 0 }));
         send_progress(
             Update::new(Phase::Done).warning(true),
             json!({
@@ -1691,9 +1553,7 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
 
     let probe = PathBuf::from(&game_path);
     let protected_by_windows =
-        host::spawn_blocking(move || crate::backend::system::fs_util::dir_denies_writes(&probe))
-            .await
-            .unwrap_or(false);
+        host::spawn_blocking(move || crate::backend::system::fs_util::dir_denies_writes(&probe)).await.unwrap_or(false);
     if protected_by_windows {
         let name = game_profiles::display_name(profile);
         log::warn!("Uninstall ({profile_id}): {game_path} refuses writes, so nothing was deleted.");
@@ -1715,9 +1575,7 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
     let outcome = host::spawn_blocking(move || {
         let app = app_for_task;
         let profile_id = profile_id_task;
-        let send = |payload: Value| {
-            publish_uninstall_progress(&app, &profile_id, Phase::Downloading, payload)
-        };
+        let send = |payload: Value| publish_uninstall_progress(&app, &profile_id, Phase::Downloading, payload);
 
         send(json!({ "percentage": 0 }));
         let kept = keep_player_folders(&game_path_buf, &kept_base_task, &captures);
@@ -1742,7 +1600,7 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
                     failures.push(json!({ "file": file.to_string_lossy(), "error": e }));
                 }
             }
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = crate::backend::now_ms();
             if now - last_emit >= 100 || deleted == total_files {
                 last_emit = now;
                 send(json!({
@@ -1754,10 +1612,7 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
         if !kept.left.is_empty() {
             remove_empty_folders(&game_path_buf, &kept.left);
         } else if let Err(e) = remove_root(&game_path_buf) {
-            log::warn!(
-                "Uninstall: root removal failed for {}: {e}",
-                game_path_buf.display()
-            );
+            log::warn!("Uninstall: root removal failed for {}: {e}", game_path_buf.display());
             failures.push(json!({ "file": game_path_buf.to_string_lossy(), "error": e }));
         }
 
@@ -1768,15 +1623,9 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
     let (deleted, total_files, removed_bytes, failures, kept) = match outcome {
         Ok(v) => v,
         Err(e) => {
-            log::error!(
-                "Uninstall ({profile_id}) failed after {:.1} s: {e}",
-                started.elapsed().as_secs_f64()
-            );
+            log::error!("Uninstall ({profile_id}) failed after {:.1} s: {e}", started.elapsed().as_secs_f64());
             crate::backend::system::config::set_config_value(app, &format!("games.{profile_id}.gamePath"), json!(""));
-            send_progress(
-                Phase::Error.into(),
-                json!({ "percentage": 100, "status": "error", "error": e.to_string() }),
-            );
+            send_progress(Phase::Error.into(), json!({ "percentage": 100, "status": "error", "error": e.to_string() }));
             return err_response(format!("Uninstall failed: {e}"));
         }
     };
@@ -1815,8 +1664,8 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
     if summary.is_some() {
         remember_leftovers(&profile_id, Path::new(&game_path));
     }
-    let moved_note = (kept.moved > 0)
-        .then(|| format!("Screenshots from {name}'s folder were moved to {}.", kept_base.display()));
+    let moved_note =
+        (kept.moved > 0).then(|| format!("Screenshots from {name}'s folder were moved to {}.", kept_base.display()));
     if let Some(note) = &moved_note {
         log::info!("Uninstall ({profile_id}): {note}");
     }
@@ -1862,10 +1711,7 @@ mod tests {
         let kept = root.join("Wuthering Waves");
         std::fs::create_dir_all(&kept).unwrap();
         assert_eq!(nearest_existing_dir(&kept), Some(kept.as_path()));
-        assert_eq!(
-            nearest_existing_dir(&kept.join("Client").join("Binaries")),
-            Some(kept.as_path())
-        );
+        assert_eq!(nearest_existing_dir(&kept.join("Client").join("Binaries")), Some(kept.as_path()));
         std::fs::remove_dir_all(&kept).unwrap();
         assert_eq!(nearest_existing_dir(&kept), Some(root.as_path()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1873,25 +1719,16 @@ mod tests {
 
     #[test]
     fn install_folder_name_keeps_the_existing_default_folders() {
-        assert_eq!(
-            game_profiles::install_folder_name(game_profiles::profile("hsr")),
-            "Honkai Star Rail"
-        );
-        assert_eq!(
-            game_profiles::install_folder_name(game_profiles::profile("gf2")),
-            "Girls' Frontline 2 Exilium"
-        );
-        assert_eq!(
-            game_profiles::install_folder_name(game_profiles::profile("wuwa")),
-            "Wuthering Waves"
-        );
+        assert_eq!(game_profiles::install_folder_name(game_profiles::profile("hsr")), "Honkai Star Rail");
+        assert_eq!(game_profiles::install_folder_name(game_profiles::profile("gf2")), "Girls' Frontline 2 Exilium");
+        assert_eq!(game_profiles::install_folder_name(game_profiles::profile("wuwa")), "Wuthering Waves");
     }
 
     #[test]
     fn install_folder_name_strips_trailing_dots_and_falls_back_to_the_id() {
-        let dotted = json!({ "id": "x", "displayName": "Game: Name. . " });
+        let dotted = GameProfile { id: "x", display_name: "Game: Name. . ", ..GameProfile::BLANK };
         assert_eq!(game_profiles::install_folder_name(&dotted), "Game Name");
-        let unnamed = json!({ "id": "nameless", "displayName": "" });
+        let unnamed = GameProfile { id: "nameless", display_name: "", ..GameProfile::BLANK };
         assert_eq!(game_profiles::install_folder_name(&unnamed), "nameless");
     }
 
@@ -1903,11 +1740,7 @@ mod tests {
                 r"D:\Peebify\games".to_string(),
             ],
             tree: vec![r"C:\Windows".to_string()],
-            keep: vec![
-                r"C:\Users\me".to_string(),
-                r"D:\Peebify".to_string(),
-                r"E:\Games\Other".to_string(),
-            ],
+            keep: vec![r"C:\Users\me".to_string(), r"D:\Peebify".to_string(), r"E:\Games\Other".to_string()],
         }
     }
 
@@ -1990,44 +1823,84 @@ mod tests {
     }
 
     #[test]
-    fn recover_move_deletes_only_a_partial_destination() {
-        let root = std::env::temp_dir().join(format!("peebify-move-test-{}", std::process::id()));
+    fn reopening_after_a_failed_move_commit_preserves_the_complete_install_and_pending_path() {
+        use crate::backend::system::config::{LauncherConfig, CONFIG_FILE};
+
+        for renamed in [true, false] {
+            let root = std::env::temp_dir().join(format!("move-reopen-{}", uuid::Uuid::new_v4()));
+            let from = root.join("old");
+            let to = root.join("new");
+            std::fs::create_dir_all(&from).unwrap();
+            std::fs::write(from.join("game.bin"), b"complete").unwrap();
+            let cfg = LauncherConfig::load(&root);
+            let tmp = root.join(format!("{CONFIG_FILE}.tmp"));
+            let intent = |data: &mut Value| {
+                data["games"]["wuwa"] = json!({
+                    "gamePath": from, "pendingInstall": {"path": from},
+                    "pendingMove": {"from": from, "to": to, "stage": "copying"}
+                });
+                Ok(())
+            };
+            std::fs::create_dir(&tmp).unwrap();
+            assert!(cfg.commit(intent).is_err());
+            assert!(from.is_dir() && !to.exists());
+            std::fs::remove_dir(&tmp).unwrap();
+            cfg.commit(intent).unwrap();
+            if renamed {
+                std::fs::rename(&from, &to).unwrap();
+            } else {
+                std::fs::create_dir(&to).unwrap();
+                std::fs::copy(from.join("game.bin"), to.join("game.bin")).unwrap();
+            }
+            std::fs::create_dir(&tmp).unwrap();
+            let commit = |data: &mut Value| commit_move(&mut data["games"]["wuwa"], &from, &to);
+            assert!(cfg.commit(commit).is_err());
+            std::fs::remove_dir(&tmp).unwrap();
+            cfg.flush();
+            drop(cfg);
+            let reopened = LauncherConfig::load(&root);
+            let old = reopened.get("games.wuwa.gamePath");
+            assert_eq!(old, json!(from));
+            assert_eq!(reopened.get("games.wuwa.pendingInstall.path"), old);
+            let decision = recover_move(old.as_str().unwrap(), &from, &to, false);
+            if renamed {
+                assert_eq!(decision, Recovery::Adopt);
+                reopened.commit(commit).unwrap();
+                assert_eq!(reopened.get("games.wuwa.pendingInstall.path"), json!(to));
+            } else {
+                assert_eq!(decision, Recovery::Keep);
+                assert_eq!(std::fs::read(from.join("game.bin")).unwrap(), b"complete");
+            }
+            assert_eq!(std::fs::read(to.join("game.bin")).unwrap(), b"complete");
+            reopened.wait_for_backup();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_moves_keep_both_folders_until_the_new_path_is_committed() {
+        let root = std::env::temp_dir().join(format!("peebify-move-test-{}", uuid::Uuid::new_v4()));
         let from = root.join("old");
         let to = root.join("new");
         std::fs::create_dir_all(&from).unwrap();
         std::fs::create_dir_all(&to).unwrap();
-        std::fs::write(to.join("partial.bin"), b"x").unwrap();
-        let from_text = from.to_string_lossy().into_owned();
-
-        assert_eq!(recover_move("wuwa", &from_text, &from, &to, &[]), Recovery::Keep);
-        assert!(!to.exists());
+        std::fs::write(to.join("game.bin"), b"complete").unwrap();
+        let old = from.to_string_lossy();
+        let new = to.to_string_lossy();
+        assert_eq!(recover_move(&old, &from, &to, false), Recovery::Keep);
+        assert_eq!(recover_move(&new, &from, &to, false), Recovery::Keep);
+        assert_eq!(std::fs::read(to.join("game.bin")).unwrap(), b"complete");
         assert!(from.exists());
-
-        std::fs::create_dir_all(&to).unwrap();
-        std::fs::remove_dir_all(&from).unwrap();
-        assert_eq!(
-            recover_move("wuwa", &from_text, &from, &to, &[]),
-            Recovery::Adopt(to.to_string_lossy().into_owned())
-        );
-        assert!(to.exists());
-
-        let to_text = to.to_string_lossy().into_owned();
-        assert_eq!(recover_move("wuwa", &to_text, &from, &to, &[]), Recovery::Keep);
-        assert!(to.exists());
-
-        std::fs::create_dir_all(&from).unwrap();
-        assert_eq!(
-            recover_move("wuwa", &from_text, &from, &to, std::slice::from_ref(&to_text)),
-            Recovery::Keep
-        );
-        assert!(to.exists());
-
-        assert_eq!(
-            recover_move("wuwa", &to_text, &from, &to, &[]),
-            Recovery::OldCopy(from.clone())
-        );
-        assert!(from.exists());
-
+        let mut game = serde_json::json!({
+            "gamePath": old, "pendingMove": {"from": old, "to": new}, "pendingInstall": {"path": old}
+        });
+        super::commit_move(&mut game, &from, &to).unwrap();
+        assert_eq!(game["pendingInstall"]["path"], game["gamePath"]);
+        assert_eq!(game["pendingMove"]["stage"], "committed");
+        assert_eq!(recover_move(&new, &from, &to, true), Recovery::OldCopy(from.clone()));
+        std::fs::remove_dir(&from).unwrap();
+        assert_eq!(recover_move(&old, &from, &to, false), Recovery::Adopt);
+        assert_eq!(recover_move(&new, &from, &to, true), Recovery::Keep);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2078,10 +1951,7 @@ mod tests {
             link_target_in(new_root, old_root, Path::new(r"\\?\d:\games\ww\Shots")),
             PathBuf::from(r"E:\WW\Shots")
         );
-        assert_eq!(
-            link_target_in(new_root, old_root, Path::new(r"F:\Mods")),
-            PathBuf::from(r"F:\Mods")
-        );
+        assert_eq!(link_target_in(new_root, old_root, Path::new(r"F:\Mods")), PathBuf::from(r"F:\Mods"));
         assert_eq!(
             link_target_in(new_root, old_root, Path::new(r"D:\Games\WW2\Mods")),
             PathBuf::from(r"D:\Games\WW2\Mods")
@@ -2174,12 +2044,7 @@ mod tests {
         let dest = root.join("copy.pak");
         std::fs::write(&source, vec![7u8; 5 * 1024 * 1024 + 3]).unwrap();
         let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
-        std::fs::File::options()
-            .write(true)
-            .open(&source)
-            .unwrap()
-            .set_modified(stamp)
-            .unwrap();
+        std::fs::File::options().write(true).open(&source).unwrap().set_modified(stamp).unwrap();
 
         let mut copied = 0u64;
         let result = stream_copy(&source, &dest, &|| Ok(()), &mut |n| copied += n);

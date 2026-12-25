@@ -20,12 +20,11 @@ pub(crate) mod warm;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use serde_json::{json, Value};
 
 use crate::backend::library::game_profiles;
 use crate::backend::shaders::amd::{crash_code, CAREFUL_FILE};
@@ -34,23 +33,21 @@ use crate::backend::shaders::compile::shown;
 use crate::backend::shaders::d3dscache::When;
 use crate::backend::shaders::gpu::Gpu;
 use crate::backend::shaders::jobs::{
-    finished_entry, ids_arg, keeps_item, leaves_queue, load_queue, takeover, Conditions, ExeWatch, Item, Kind, Launch,
-    Outcome, Queue, Ran, Source, Takeover, Trigger, Wait, QUEUE_FILE,
+    finished_entry, keeps_item, leaves_queue, load_queue, takeover, Conditions, ExeWatch, Item, Kind, Launch, Outcome,
+    Queue, Ran, Source, Takeover, Trigger, Wait, QUEUE_FILE,
 };
 use crate::backend::shaders::library::{Library, RECORDING_FILE};
 use crate::backend::shaders::share::Arrived;
 use crate::backend::shaders::status::{
     after_scan, background_mode, cleared_state, forget_failure, game_changed, game_dir, game_enabled, game_path,
-    load_state, precompile_on, shader_game_arg, update_state, Background, Unsupported, CRASHED_FILE, FAILED_FILE,
+    load_state, precompile_on, shader_game, update_state, Background, Unsupported, CRASHED_FILE, FAILED_FILE,
     PLAN_FILE, WARMED_FILE,
 };
 use crate::backend::shaders::verdict::put_off_note;
 use crate::backend::shaders::warm::{Overall, ADAPTER_CHANGED};
-use crate::backend::system::host::{self, App};
+use crate::backend::system::host::{self, App, TypedEvent};
 use crate::backend::system::window;
-use crate::backend::{err_response, ok_response, ok_with};
 
-const EVENT: &str = "shader-progress";
 pub(super) const IDLE_START: Duration = Duration::from_secs(180);
 pub(super) const QUICK_LIMIT_SECS: f64 = 60.0;
 const STALL_AFTER: Duration = Duration::from_secs(60);
@@ -74,18 +71,6 @@ pub(super) enum Phase {
     Handing,
 }
 
-impl Phase {
-    // Returns the phase name the Shaders page reads.
-    fn as_str(self) -> &'static str {
-        match self {
-            Phase::Scanning => "scanning",
-            Phase::Compiling => "compiling",
-            Phase::Finishing => "finishing",
-            Phase::Handing => "handing",
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 pub(super) struct Progress {
     pub(super) phase: Phase,
@@ -106,6 +91,72 @@ impl Progress {
         let fallback_rate = fallback_rate.filter(|_| self.phase == Phase::Compiling);
         let rate = Some(self.rate).filter(|rate| *rate > 0.0).or(fallback_rate);
         rate.map_or(0.0, |rate| (self.total - self.done) as f64 / rate)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ShownPhase {
+    #[default]
+    Idle,
+    Scanning,
+    Compiling,
+    Finishing,
+    Handing,
+    Done,
+    Stopped,
+    Error,
+}
+
+impl From<Phase> for ShownPhase {
+    // Shows a running job's phase as it is.
+    fn from(phase: Phase) -> Self {
+        match phase {
+            Phase::Scanning => ShownPhase::Scanning,
+            Phase::Compiling => ShownPhase::Compiling,
+            Phase::Finishing => ShownPhase::Finishing,
+            Phase::Handing => ShownPhase::Handing,
+        }
+    }
+}
+
+// A game's job as the Shaders page shows it, sent as it is in the progress event and in the overview.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ShaderProgress {
+    pub(crate) game_id: String,
+    pub(crate) kind: Kind,
+    pub(crate) phase: ShownPhase,
+    pub(crate) done: usize,
+    pub(crate) total: usize,
+    pub(crate) rate: f64,
+    pub(crate) eta: f64,
+    pub(crate) prelaunch: bool,
+    pub(crate) workers: Option<usize>,
+    pub(crate) threads: Option<usize>,
+    pub(crate) refused: Option<usize>,
+    pub(crate) stalled_secs: Option<u64>,
+    pub(crate) skipped: Option<usize>,
+    pub(crate) exe_name: Option<String>,
+}
+
+impl ShaderProgress {
+    // Makes a game's progress in this phase with no counts.
+    fn bare(game_id: &str, kind: Kind, phase: ShownPhase, prelaunch: bool) -> Self {
+        ShaderProgress {
+            game_id: game_id.to_string(),
+            kind,
+            phase,
+            done: 0,
+            total: 0,
+            rate: 0.0,
+            eta: 0.0,
+            prelaunch,
+            workers: None,
+            threads: None,
+            refused: None,
+            stalled_secs: None,
+            skipped: None,
+            exe_name: None,
+        }
     }
 }
 
@@ -158,7 +209,7 @@ pub(super) struct Active {
 
 // Returns how long a compile has not moved once past a minute, ignoring held jobs.
 fn stalled(phase: Phase, held: bool, still: Duration) -> Option<u64> {
-    (phase == Phase::Compiling && !held && still >= STALL_AFTER).then(|| still.as_secs())
+    (phase == Phase::Compiling && !held && still >= STALL_AFTER).then_some(still.as_secs())
 }
 
 impl Active {
@@ -228,7 +279,7 @@ pub(super) struct Inner {
     pub(super) exit_growth: HashMap<String, u64>,
     pub(super) launch_listing: HashMap<String, Arc<Listing>>,
     pub(super) recording: HashSet<String>,
-    pub(super) last_queue: String,
+    pub(super) last_queue: Option<Arc<jobs::QueueView>>,
     pub(super) last_saved: String,
     switches: Option<Switches>,
 }
@@ -374,9 +425,9 @@ impl ShaderService {
     fn trim_statics(&self) {
         share::trim_held();
         d3dscache::trim_folders();
-        library::trim_counts();
         verdict::trim_counts();
         cache::trim_listings();
+        cache::trim_used();
     }
 
     // Takes the next startable item from the queue and makes it the active job.
@@ -457,7 +508,7 @@ impl ShaderService {
     // Updates, repairs, moves, launches, stops, uninstalls, settings and closing: stale plans are made again, a
     // recorded game reports when it stops, and uninstalling removes the game's whole shader folder.
 
-    // Fingerprints an updated game again and queues its scan and compile in the background.
+    // Drops an updated game's older shaders, fingerprints it again and queues its scan and compile in the background.
     pub fn on_game_updated(&self, game_id: &str) {
         let (app, id) = (self.app.clone(), game_id.to_string());
         host::spawn(async move {
@@ -468,6 +519,7 @@ impl ShaderService {
                 changed = game_changed(&state.print, print.as_deref());
                 forget_failure(state, changed);
             });
+            service.drop_older(&id).await;
             service.fold(&id, When::Start).await;
             service.background_trigger(&id, Trigger::Updated(changed)).await;
             service.scan_trigger(&id).await;
@@ -697,10 +749,10 @@ impl ShaderService {
             .await;
         }
         let phase = match &outcome {
-            Outcome::Done | Outcome::Nothing | Outcome::Scanned(_) => "done",
-            Outcome::Deferred | Outcome::Stopped => "stopped",
-            Outcome::Unsupported(_) => "idle",
-            Outcome::Failed(_) => "error",
+            Outcome::Done | Outcome::Nothing | Outcome::Scanned(_) => ShownPhase::Done,
+            Outcome::Deferred | Outcome::Stopped => ShownPhase::Stopped,
+            Outcome::Unsupported(_) => ShownPhase::Idle,
+            Outcome::Failed(_) => ShownPhase::Error,
         };
         match &outcome {
             Outcome::Done => log::info!("shaders: compiled {game_id} in {secs:.1}s"),
@@ -719,15 +771,7 @@ impl ShaderService {
                 found.unreadable
             ),
         }
-        let _ = self.app.emit(
-            EVENT,
-            json!({
-                "gameId": game_id,
-                "kind": kind.as_str(),
-                "phase": phase,
-                "prelaunch": ran.prelaunch,
-            }),
-        );
+        self.send_progress(ShaderProgress::bare(game_id, kind, phase, ran.prelaunch));
         let keep = listed && keeps_item(requeue, &outcome);
         let entry = if keep { None } else { finished_entry(game_id, &outcome, &ran, listed) };
         if listed {
@@ -889,16 +933,21 @@ impl ShaderService {
             }
         };
         if waiting_alone {
-            let _ = self.app.emit(EVENT, finishing_json(game_id));
+            self.send_progress(ShaderProgress::bare(game_id, Kind::Compile, ShownPhase::Finishing, true));
         } else {
             self.emit_active(true);
         }
         true
     }
 
+    // Sends a game's progress to the page as it is.
+    fn send_progress(&self, progress: ShaderProgress) {
+        self.app.emit_typed(TypedEvent::ShaderProgress(Arc::new(progress)));
+    }
+
     // Sends the running job's progress to the page, throttled unless forced.
     pub(super) fn emit_active(&self, force: bool) {
-        let payload = {
+        let progress = {
             let mut inner = self.inner.lock();
             let Some(active) = inner.active.as_mut() else {
                 return;
@@ -914,14 +963,14 @@ impl ShaderService {
                 return;
             }
             active.last_emit = Some(Instant::now());
-            progress_json(active)
+            progress_of(active)
         };
-        let _ = self.app.emit(EVENT, payload);
+        self.send_progress(progress);
     }
 
     // Tells the page the game has no job.
     pub(super) fn emit_idle(&self, game_id: &str) {
-        let _ = self.app.emit(EVENT, json!({ "gameId": game_id, "phase": "idle" }));
+        self.send_progress(ShaderProgress::bare(game_id, Kind::Compile, ShownPhase::Idle, false));
     }
 
     // Tells the page about a hand-over for a game with no job, false when a job is running.
@@ -930,17 +979,14 @@ impl ShaderService {
             return false;
         }
         let progress = Progress { phase: Phase::Handing, done, total, rate, ..Progress::default() };
-        let _ = self.app.emit(EVENT, handing_json(game_id, &progress));
+        self.send_progress(handing(game_id, &progress));
         true
     }
 
-    // Returns the game's job progress for the page, or null when it has no job running.
-    pub(super) fn job_json(&self, game_id: &str) -> Value {
+    // Returns the game's job progress for the page, or none when it has no job running.
+    pub(super) fn job(&self, game_id: &str) -> Option<ShaderProgress> {
         let inner = self.inner.lock();
-        match inner.active.as_ref() {
-            Some(active) if active.game_id == game_id => progress_json(active),
-            _ => Value::Null,
-        }
+        inner.active.as_ref().filter(|active| active.game_id == game_id).map(progress_of)
     }
 
     // Waits up to five seconds for the game's job to end, telling whether it did.
@@ -1026,68 +1072,46 @@ fn switched_on(before: &Switches, now: &Switches) -> Vec<String> {
     now.games.iter().filter(on).map(|(id, _)| id.clone()).collect()
 }
 
-// Builds the finishing event for a launch waiting with no job of its own.
-fn finishing_json(game_id: &str) -> Value {
-    json!({
-        "gameId": game_id,
-        "kind": Kind::Compile.as_str(),
-        "phase": Phase::Finishing.as_str(),
-        "done": 0,
-        "total": 0,
-        "rate": 0.0,
-        "eta": 0.0,
-        "prelaunch": true,
-    })
-}
-
 // Returns the rate to show, none while handing.
 fn shown_rate(p: &Progress) -> f64 {
-    if p.phase == Phase::Handing { 0.0 } else { p.rate }
+    if p.phase == Phase::Handing {
+        0.0
+    } else {
+        p.rate
+    }
 }
 
-// Builds the hand-over event for a game with no job.
-fn handing_json(game_id: &str, p: &Progress) -> Value {
-    json!({
-        "gameId": game_id,
-        "kind": Kind::Compile.as_str(),
-        "phase": Phase::Handing.as_str(),
-        "done": p.done,
-        "total": p.total,
-        "rate": shown_rate(p),
-        "eta": p.left_secs(None),
-        "prelaunch": false,
-    })
+// Builds the hand-over progress for a game with no job.
+fn handing(game_id: &str, p: &Progress) -> ShaderProgress {
+    ShaderProgress {
+        done: p.done,
+        total: p.total,
+        rate: shown_rate(p),
+        eta: p.left_secs(None),
+        ..ShaderProgress::bare(game_id, Kind::Compile, ShownPhase::Handing, false)
+    }
 }
 
-// Builds the running job's progress event for the page.
-fn progress_json(active: &Active) -> Value {
+// Builds the running job's progress for the page.
+fn progress_of(active: &Active) -> ShaderProgress {
     let p = &active.progress;
     let phase = if p.phase == Phase::Finishing && !active.prelaunch { Phase::Compiling } else { p.phase };
-    let mut json = json!({
-        "gameId": active.game_id,
-        "kind": active.kind.as_str(),
-        "phase": phase.as_str(),
-        "done": p.done,
-        "total": p.total,
-        "rate": active.overall.recent.filter(|_| p.phase == Phase::Compiling).unwrap_or_else(|| shown_rate(p)),
-        "eta": p.left_secs(None),
-        "prelaunch": active.prelaunch,
-        "refused": p.refused,
-    });
-    if p.phase == Phase::Compiling && p.workers > 0 && p.threads > 0 {
-        json["workers"] = json!(p.workers);
-        json["threads"] = json!(p.threads);
+    let spread = p.phase == Phase::Compiling && p.workers > 0 && p.threads > 0;
+    let exe = (active.kind == Kind::Compile)
+        .then(|| game_profiles::client_process_name(game_profiles::profile(&active.game_id)).to_string());
+    ShaderProgress {
+        done: p.done,
+        total: p.total,
+        rate: active.overall.recent.filter(|_| p.phase == Phase::Compiling).unwrap_or_else(|| shown_rate(p)),
+        eta: p.left_secs(None),
+        workers: spread.then_some(p.workers),
+        threads: spread.then_some(p.threads),
+        refused: Some(p.refused),
+        stalled_secs: active.stalled_secs(),
+        skipped: (active.skipped > 0).then_some(active.skipped),
+        exe_name: exe,
+        ..ShaderProgress::bare(&active.game_id, active.kind, phase.into(), active.prelaunch)
     }
-    if let Some(secs) = active.stalled_secs() {
-        json["stalledSecs"] = json!(secs);
-    }
-    if active.skipped > 0 {
-        json["skipped"] = json!(active.skipped);
-    }
-    if active.kind == Kind::Compile {
-        json["exeName"] = json!(game_profiles::client_process_name(game_profiles::profile(&active.game_id)));
-    }
-    json
 }
 
 // ------------ Shaders Page Channels ------------
@@ -1098,59 +1122,52 @@ pub(in crate::backend) fn service(app: &App) -> Arc<ShaderService> {
     Arc::clone(&app.backend().shaders)
 }
 
-// Compiles the given known games now.
-pub async fn compile(app: &App, args: &[Value]) -> Result<Value, String> {
-    let ids: Vec<String> =
-        ids_arg(args).into_iter().filter(|id| game_profiles::shader_game_ids().any(|known| known == id)).collect();
+// Queues only supported games for an immediate compile.
+pub(crate) async fn compile_games(app: &App, games: Vec<String>) -> Result<(), String> {
+    let ids: Vec<String> = games.into_iter().filter(|id| shader_game(id).is_ok()).collect();
     if ids.is_empty() {
-        return Ok(err_response("Unknown game"));
+        return Err("Unknown game".to_string());
     }
-    Ok(match service(app).compile_now(&ids) {
-        Ok(()) => ok_response(),
-        Err(message) => err_response(message),
-    })
+    service(app).compile_now(&ids)
 }
 
 // Skips the game's waiting compile.
-pub async fn skip(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(game_id) = shader_game_arg(args, 0) else {
-        return Ok(err_response("Unknown game"));
-    };
-    Ok(ok_with(json!({ "skipped": service(app).skip(game_id) })))
+pub(crate) async fn skip(app: &App, game_id: String) -> Result<(), String> {
+    shader_game(&game_id)?;
+    service(app).skip(&game_id);
+    Ok(())
 }
 
 // Deletes the game's shader recording once the game is closed and its job has stopped.
-pub async fn delete_recording(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(game_id) = shader_game_arg(args, 0) else {
-        return Ok(err_response("Unknown game"));
-    };
+pub(crate) async fn delete_recording(app: &App, game_id: String) -> Result<(), String> {
+    shader_game(&game_id)?;
+    let game_id = game_id.as_str();
     if app.backend().game.is_game_active_id(game_id) {
-        return Ok(err_response("Close the game before deleting its recording."));
+        return Err("Close the game before deleting its recording.".to_string());
     }
     let service = service(app);
     service.forget(game_id);
     if !service.wait_until_idle(game_id).await {
-        return Ok(err_response("The compile is still stopping. Try again in a moment."));
+        return Err("The compile is still stopping. Try again in a moment.".to_string());
     }
     recorder::delete_recording(&game_dir(app, game_id));
     log::info!("shaders: deleted the recording of {game_id}");
     service.emit_idle(game_id);
     service.refresh_stale();
-    Ok(ok_response())
+    Ok(())
 }
 
 // Clears every compiled and kept file for the game once it is closed and idle.
-pub async fn clear(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(game_id) = shader_game_arg(args, 0) else {
-        return Ok(err_response("Unknown game"));
-    };
+pub(crate) async fn clear(app: &App, game_id: String) -> Result<(), String> {
+    shader_game(&game_id)?;
+    let game_id = game_id.as_str();
     let service = service(app);
     if service.game_running(game_id, When::Start) {
-        return Ok(err_response("Close the game before clearing its compiled shaders."));
+        return Err("Close the game before clearing its compiled shaders.".to_string());
     }
     service.forget(game_id);
     if !service.wait_until_idle(game_id).await || service.warm_busy(game_id, false) {
-        return Ok(err_response("The compile is still stopping. Try again in a moment."));
+        return Err("The compile is still stopping. Try again in a moment.".to_string());
     }
     let dir = game_dir(app, game_id);
     service.clear_d3dscache(game_id, &dir).await;
@@ -1165,7 +1182,7 @@ pub async fn clear(app: &App, args: &[Value]) -> Result<Value, String> {
     log::info!("shaders: cleared what Peebify kept for {game_id}");
     service.emit_idle(game_id);
     service.refresh_stale();
-    Ok(ok_response())
+    Ok(())
 }
 
 // ------------ Tests ------------
@@ -1354,22 +1371,22 @@ mod tests {
     #[test]
     fn progress_events_say_which_kind_of_job_they_belong_to() {
         let progress = Progress { phase: Phase::Scanning, done: 3, total: 9, ..Progress::default() };
-        let scan = progress_json(&Active { kind: Kind::Scan, progress, ..active() });
-        assert_eq!((scan["kind"].as_str(), scan["phase"].as_str()), (Some("scan"), Some("scanning")));
-        assert_eq!(scan["eta"], 0.0);
-        assert_eq!(progress_json(&active())["kind"], "compile");
+        let scan = progress_of(&Active { kind: Kind::Scan, progress, ..active() });
+        assert_eq!((scan.kind, scan.phase), (Kind::Scan, ShownPhase::Scanning));
+        assert_eq!(scan.eta, 0.0);
+        assert_eq!(progress_of(&active()).kind, Kind::Compile);
     }
 
     #[test]
     fn a_compile_says_how_many_of_its_threads_take_items_and_a_scan_does_not() {
         let compiling =
             Progress { phase: Phase::Compiling, done: 3, total: 9, workers: 4, threads: 32, ..Progress::default() };
-        let json = progress_json(&Active { progress: compiling.clone(), ..active() });
-        assert_eq!((json["workers"].as_u64(), json["threads"].as_u64()), (Some(4), Some(32)));
+        let shown = progress_of(&Active { progress: compiling.clone(), ..active() });
+        assert_eq!((shown.workers, shown.threads), (Some(4), Some(32)));
         let scanning = Progress { phase: Phase::Scanning, ..compiling.clone() };
-        assert!(progress_json(&Active { progress: scanning, ..active() }).get("workers").is_none());
+        assert!(progress_of(&Active { progress: scanning, ..active() }).workers.is_none());
         let unknown = Progress { workers: 0, threads: 0, ..compiling };
-        assert!(progress_json(&Active { progress: unknown, ..active() }).get("threads").is_none());
+        assert!(progress_of(&Active { progress: unknown, ..active() }).threads.is_none());
     }
 
     #[test]
@@ -1399,23 +1416,20 @@ mod tests {
         assert_eq!(stalled(Phase::Scanning, false, minute * 5), None);
         let compiling = Progress { phase: Phase::Compiling, done: 3, total: 9, refused: 2, ..Progress::default() };
         let still = Active { progress: compiling, moved_at: Instant::now() - minute * 2, ..active() };
-        let json = progress_json(&still);
-        assert_eq!((json["stalledSecs"].as_u64(), json["refused"].as_u64()), (Some(120), Some(2)));
-        assert!(progress_json(&Active { moved_at: Instant::now(), ..still }).get("stalledSecs").is_none());
+        let shown = progress_of(&still);
+        assert_eq!((shown.stalled_secs, shown.refused), (Some(120), Some(2)));
+        assert!(progress_of(&Active { moved_at: Instant::now(), ..still }).stalled_secs.is_none());
     }
 
     #[test]
     fn only_a_launch_shows_the_finishing_phase() {
         let finishing = Progress { phase: Phase::Finishing, done: 9, total: 9, ..Progress::default() };
-        let queued = progress_json(&Active { progress: finishing.clone(), ..active() });
-        assert_eq!(queued["phase"], "compiling");
-        let launch = progress_json(&Active { progress: finishing, prelaunch: true, ..active() });
-        assert_eq!((launch["phase"].as_str(), launch["eta"].as_f64()), (Some("finishing"), Some(0.0)));
-        assert_eq!(
-            finishing_json("bd2")["phase"],
-            launch["phase"],
-            "a launch waiting on a leftover compiler reads the same"
-        );
+        let queued = progress_of(&Active { progress: finishing.clone(), ..active() });
+        assert_eq!(queued.phase, ShownPhase::Compiling);
+        let launch = progress_of(&Active { progress: finishing, prelaunch: true, ..active() });
+        assert_eq!((launch.phase, launch.eta), (ShownPhase::Finishing, 0.0));
+        let alone = ShaderProgress::bare("bd2", Kind::Compile, ShownPhase::Finishing, true);
+        assert_eq!(alone.phase, launch.phase, "a launch waiting on a leftover compiler reads the same");
     }
 
     #[test]

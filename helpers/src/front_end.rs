@@ -1,30 +1,28 @@
 // ------------ Official Launcher Driver ------------
-// Runs a publisher's own launcher out of sight for the launch shim: hides its windows, presses its Play button once its
-// log says it is ready, keeps its main window hidden while the game runs, then closes it after the game.
+// Runs a publisher's own launcher out of sight for the launcher: hides its windows, presses its Play button once its
+// log says it is ready, waits on the game's process with its main window kept hidden, then closes it after the game.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Children, UIA_ButtonControlTypeId};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT, WAIT_OBJECT_0};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, STARTUPINFOW,
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, INFINITE, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows_sys::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetAncestor, IsWindow, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, ShowWindow,
     TranslateMessage, CHILDID_SELF, EVENT_OBJECT_SHOW, GA_ROOT, MSG, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT, SW_HIDE,
     SW_SHOW, WINEVENT_OUTOFCONTEXT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
-use crate::common::cmdline;
-use crate::common::process::{find_processes, list_processes, visible_windows_of};
-use crate::common::wide;
+use crate::common::process::{find_processes, list_processes, visible_windows_of, Owned};
 
 pub const EXIT_LAUNCHER: i32 = 5;
 pub const EXIT_NOT_STARTED: i32 = 6;
@@ -48,39 +46,21 @@ pub struct Plan {
     pub button: String,
 }
 
+pub type Start<'a> = dyn FnMut(&Plan) -> Result<(Owned, u32), String> + 'a;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Rule {
     Every,
-    Only(HWND),
+    Only(isize),
     Nothing,
 }
 
 struct Hiding {
     rule: Rule,
-    hidden: Vec<HWND>,
+    hidden: Vec<isize>,
 }
 
-thread_local! {
-    static HIDING: RefCell<Hiding> = const { RefCell::new(Hiding { rule: Rule::Nothing, hidden: Vec::new() }) };
-}
-
-struct Owned(HANDLE);
-
-impl Drop for Owned {
-    // Closes the wake event.
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-}
-
-impl Owned {
-    // Tells whether the process is still running.
-    fn alive(&self) -> bool {
-        unsafe { WaitForSingleObject(self.0, 0) != WAIT_OBJECT_0 }
-    }
-}
+static HIDING: Mutex<Hiding> = Mutex::new(Hiding { rule: Rule::Nothing, hidden: Vec::new() });
 
 // ------------ Ready Line ------------
 
@@ -100,40 +80,41 @@ pub fn says_ready(log: &str, pid: u32, line: &str) -> bool {
 
 // Reads the launcher's log as text, or an empty string when it cannot be read.
 fn read_log(path: &Path) -> String {
-    std::fs::read(path)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default()
+    std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
 }
 
 // ------------ Windows ------------
 
+// Gives the hiding state, shared by the driver's thread and a quitting launcher.
+fn hiding() -> std::sync::MutexGuard<'static, Hiding> {
+    HIDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 // Sets which of the launcher's windows the hiding rule should hide from now on.
 fn set_rule(rule: Rule) {
-    HIDING.with(|hiding| hiding.borrow_mut().rule = rule);
+    hiding().rule = rule;
 }
 
 // Hides a window when the current rule wants it and remembers it for later.
 fn hide(window: HWND) {
-    let wanted = HIDING.with(|hiding| match hiding.borrow().rule {
+    let wanted = match hiding().rule {
         Rule::Every => true,
-        Rule::Only(main) => main == window,
+        Rule::Only(main) => main == window as isize,
         Rule::Nothing => false,
-    });
+    };
     if !wanted {
         return;
     }
     unsafe { ShowWindow(window, SW_HIDE) };
-    HIDING.with(|hiding| {
-        let mut hiding = hiding.borrow_mut();
-        if !hiding.hidden.contains(&window) {
-            hiding.hidden.push(window);
-        }
-    });
+    let mut hiding = hiding();
+    if !hiding.hidden.contains(&(window as isize)) {
+        hiding.hidden.push(window as isize);
+    }
 }
 
 // Returns every window the driver has hidden so far.
 fn hidden_windows() -> Vec<HWND> {
-    HIDING.with(|hiding| hiding.borrow().hidden.clone())
+    hiding().hidden.iter().map(|&window| window as HWND).collect()
 }
 
 // Hides each top-level window of the launcher the moment it is shown.
@@ -159,25 +140,45 @@ fn sweep(pid: u32) {
 }
 
 // Stops hiding and shows the hidden windows again, returning how many came back.
-fn reveal() -> usize {
+pub fn reveal() -> usize {
     set_rule(Rule::Nothing);
-    hidden_windows()
-        .into_iter()
-        .filter(|&window| unsafe { IsWindow(window) != 0 && ShowWindow(window, SW_SHOW) == 0 })
-        .count()
+    show_again(hidden_windows())
+}
+
+// Shows the hidden windows again from a crashing launcher, skipping it when the driver holds the list right now.
+pub fn reveal_on_crash() -> usize {
+    let mut hiding = match HIDING.try_lock() {
+        Ok(hiding) => hiding,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return 0,
+    };
+    hiding.rule = Rule::Nothing;
+    let hidden = hiding.hidden.iter().map(|&window| window as HWND).collect();
+    drop(hiding);
+    show_again(hidden)
+}
+
+// Shows each window that still exists and was hidden, returning how many came back.
+fn show_again(windows: Vec<HWND>) -> usize {
+    windows.into_iter().filter(|&window| unsafe { IsWindow(window) != 0 && ShowWindow(window, SW_SHOW) == 0 }).count()
+}
+
+// Handles the window messages already waiting, so hooks and posted clicks get through.
+fn drain() {
+    let mut message: MSG = unsafe { std::mem::zeroed() };
+    while unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
 }
 
 // Handles window messages for the given time so hooks and posted clicks get through.
 fn pump(wait: Duration) {
     let until = Instant::now() + wait;
     loop {
-        let mut message: MSG = unsafe { std::mem::zeroed() };
-        while unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
-            unsafe {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
+        drain();
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
@@ -230,10 +231,7 @@ impl Automation {
 
 // Clicks the middle of the button by posting mouse messages to its window.
 fn press(window: HWND, button: RECT) {
-    let mut point = POINT {
-        x: (button.left + button.right) / 2,
-        y: (button.top + button.bottom) / 2,
-    };
+    let mut point = POINT { x: (button.left + button.right) / 2, y: (button.top + button.bottom) / 2 };
     unsafe { ScreenToClient(window, &mut point) };
     let position = (((point.y as u32 & 0xFFFF) << 16) | (point.x as u32 & 0xFFFF)) as isize;
     unsafe { PostMessageW(window, WM_MOUSEMOVE, 0, position) };
@@ -245,45 +243,33 @@ fn press(window: HWND, button: RECT) {
 
 // ------------ Processes ------------
 
-// Starts the official launcher in its own folder and returns its handle and pid.
-fn start(plan: &Plan) -> Result<(Owned, u32), String> {
-    let image = plan.launcher.to_string_lossy().to_string();
-    let application = wide(&image);
-    let mut command_line = wide(&cmdline::build_command_line(&image, &plan.arguments));
-    let folder = plan
-        .launcher
-        .parent()
-        .ok_or_else(|| format!("{} has no folder", plan.launcher.display()))?;
-    let directory = wide(&folder.to_string_lossy());
-    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    let started = unsafe {
-        CreateProcessW(
-            application.as_ptr(),
-            command_line.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            0,
-            std::ptr::null(),
-            directory.as_ptr(),
-            &startup,
-            &mut process,
-        )
-    };
-    if started == 0 {
-        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-        let reason = cmdline::describe_start_error(code).map(str::to_string).unwrap_or(format!("error {code}"));
-        return Err(format!("Windows refused to start {}: {reason}", plan.launcher.display()));
-    }
-    unsafe { CloseHandle(process.hThread) };
-    Ok((Owned(process.hProcess), process.dwProcessId))
-}
-
 // Tells whether the game client process is running.
 fn client_running(client: &str) -> bool {
     !find_processes(client).is_empty()
+}
+
+enum Waited {
+    Ended,
+    Unavailable,
+}
+
+// Waits on the running client's process until it ends, handling messages for the show hook, unless it can't be opened.
+fn wait_for_client(client: &str) -> Waited {
+    let Some(&pid) = find_processes(client).first() else {
+        return Waited::Ended;
+    };
+    let process = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) });
+    if process.0.is_null() {
+        return Waited::Unavailable;
+    }
+    loop {
+        drain();
+        match unsafe { MsgWaitForMultipleObjects(1, &process.0, 0, INFINITE, QS_ALLINPUT) } {
+            WAIT_OBJECT_0 => return Waited::Ended,
+            woke if woke == WAIT_OBJECT_0 + 1 => continue,
+            _ => return Waited::Unavailable,
+        }
+    }
 }
 
 // Returns the full exe path of a process, or none when it cannot be opened.
@@ -330,10 +316,14 @@ fn close_launcher(launcher: &Owned, pid: u32, folder: &Path) -> usize {
 
 // ------------ Run ------------
 
-// Starts the launcher out of sight, drives it until the game ends and returns the exit code.
-pub fn run(plan: &Plan, log: &mut dyn FnMut(&str)) -> i32 {
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    set_rule(Rule::Every);
+// Starts the launcher out of sight on this thread, drives it until the game ends and returns the exit code.
+pub fn run(plan: &Plan, start: &mut Start, log: &mut dyn FnMut(&str)) -> i32 {
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    {
+        let mut hiding = hiding();
+        hiding.rule = Rule::Every;
+        hiding.hidden.clear();
+    }
     let (launcher, pid) = match start(plan) {
         Ok(started) => started,
         Err(error) => {
@@ -343,12 +333,20 @@ pub fn run(plan: &Plan, log: &mut dyn FnMut(&str)) -> i32 {
     };
     log(&format!("{} started out of sight, pid {pid}", plan.launcher.display()));
     let hook = unsafe {
-        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, std::ptr::null_mut(), Some(on_show), pid, 0, WINEVENT_OUTOFCONTEXT)
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            std::ptr::null_mut(),
+            Some(on_show),
+            pid,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
     };
     if hook.is_null() {
         log("could not watch the launcher's windows as they open, falling back to checking every 50 ms");
     }
-    let code = drive(plan, &launcher, pid, log);
+    let code = drive(plan, &launcher, pid, !hook.is_null(), log);
     if !hook.is_null() {
         unsafe { UnhookWinEvent(hook) };
     }
@@ -356,7 +354,7 @@ pub fn run(plan: &Plan, log: &mut dyn FnMut(&str)) -> i32 {
 }
 
 // Presses Play when ready, waits out the game and its restarts, then closes the launcher.
-fn drive(plan: &Plan, launcher: &Owned, pid: u32, log: &mut dyn FnMut(&str)) -> i32 {
+fn drive(plan: &Plan, launcher: &Owned, pid: u32, hooked: bool, log: &mut dyn FnMut(&str)) -> i32 {
     let automation = Automation::new();
     if automation.is_none() {
         log("UI Automation is unavailable, so the Play button can't be pressed");
@@ -375,7 +373,7 @@ fn drive(plan: &Plan, launcher: &Owned, pid: u32, log: &mut dyn FnMut(&str)) -> 
             return EXIT_LAUNCHER;
         }
         sweep(pid);
-        if !ready && tick % LOG_EVERY == 0 && says_ready(&read_log(&plan.ready_log), pid, &plan.ready_line) {
+        if !ready && tick.is_multiple_of(LOG_EVERY) && says_ready(&read_log(&plan.ready_log), pid, &plan.ready_line) {
             ready = true;
             log(&format!("the launcher is ready after {} ms", started.elapsed().as_millis()));
         }
@@ -402,13 +400,23 @@ fn drive(plan: &Plan, launcher: &Owned, pid: u32, log: &mut dyn FnMut(&str)) -> 
     }
     log(&format!("{} started after {} ms", plan.client, started.elapsed().as_millis()));
     set_rule(match (gave_up, main) {
-        (false, Some(window)) => Rule::Only(window),
+        (false, Some(window)) => Rule::Only(window as isize),
         _ => Rule::Nothing,
     });
 
+    let mut by_handle = hooked;
     loop {
         while client_running(&plan.client) {
             sweep(pid);
+            if by_handle {
+                match wait_for_client(&plan.client) {
+                    Waited::Ended => continue,
+                    Waited::Unavailable => {
+                        by_handle = false;
+                        log("could not wait on the game's process, falling back to checking every 250 ms");
+                    }
+                }
+            }
             pump(WATCH_TICK);
         }
         let closed_at = Instant::now();

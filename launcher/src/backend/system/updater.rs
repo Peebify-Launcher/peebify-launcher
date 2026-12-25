@@ -2,21 +2,19 @@
 // Checks the latest GitHub release for a newer launcher, or an older one when rollbacks are allowed.
 // Its setup is downloaded, checked against the release key and unpacked ahead before it is offered or installed.
 
+use std::cmp::Ordering as VersionOrder;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use ed25519_dalek::{Signature, VerifyingKey};
 use parking_lot::RwLock;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256, Sha512};
 
 use crate::backend::system::host::{self, App};
-use crate::backend::{ok_response, ok_with};
 
 const RELEASES_API: &str = "https://api.github.com/repos/Peebify-Launcher/peebify-launcher-lite/releases";
 const RELEASES_PAGE: &str = "https://github.com/Peebify-Launcher/peebify-launcher-lite/releases";
@@ -25,10 +23,8 @@ const API_VERSION: &str = "2022-11-28";
 const SETUP_PREFIX: &str = "Peebify-Launcher-Lite-Setup-";
 const SIGNING_PAYLOAD_VERSION: &str = "peebify-release-v1";
 
-const RELEASE_PUBLIC_KEYS: &[&str] = &[
-    "SpPx/B4bxbSFiDTpL3IHWx3EsTBX78oth2KKurFwZ/I=",
-    "aCiVSk5aqsypqVMOydr/uIqpapuDOomlpuc0DONghms=",
-];
+const RELEASE_PUBLIC_KEYS: &[&str] =
+    &["SpPx/B4bxbSFiDTpL3IHWx3EsTBX78oth2KKurFwZ/I=", "aCiVSk5aqsypqVMOydr/uIqpapuDOomlpuc0DONghms="];
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(20);
 const FIRST_CHECK_SPREAD: Duration = Duration::from_secs(40);
@@ -56,6 +52,7 @@ const SETUP_LOG_SEEN_NAME: &str = "setup-log-seen.txt";
 const SETUP_RUN_START: &str = "---- peebify-installer start";
 const SETUP_RUN_END: &str = "---- peebify-installer exit";
 const SETUP_LINES: usize = 16;
+const SETUP_NEEDS_ADMIN: i32 = 7;
 const WHATS_NEW_NAME: &str = "whats-new.json";
 const AUTO_INSTALL_ATTEMPTS: u32 = 1;
 const GATE_REVEAL_GRACE: Duration = Duration::from_secs(2);
@@ -196,34 +193,26 @@ fn parse_feed(body: &[u8]) -> Result<Option<Release>, String> {
 // Semver order. A newer release is an update; an older one is a rollback, offered only while rollbacks are allowed
 // and never installed on its own.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VersionOrder {
-    RemoteNewer,
-    Same,
-    RemoteOlder,
-}
-
 // Compares two semver versions, treating an invalid one as the same so it is ignored.
 fn compare_versions(remote: &str, local: &str) -> VersionOrder {
     match (Version::parse(remote), Version::parse(local)) {
-        (Ok(r), Ok(l)) if r > l => VersionOrder::RemoteNewer,
-        (Ok(r), Ok(l)) if r < l => VersionOrder::RemoteOlder,
-        _ => VersionOrder::Same,
+        (Ok(r), Ok(l)) => r.cmp(&l),
+        _ => VersionOrder::Equal,
     }
 }
 
 // Tells whether a release may be offered: a newer one always, an older one only with rollbacks allowed.
 fn offerable(order: VersionOrder, rollback_allowed: bool) -> bool {
     match order {
-        VersionOrder::RemoteNewer => true,
-        VersionOrder::RemoteOlder => rollback_allowed,
-        VersionOrder::Same => false,
+        VersionOrder::Greater => true,
+        VersionOrder::Less => rollback_allowed,
+        VersionOrder::Equal => false,
     }
 }
 
 // Tells whether an install may go ahead, since automatic ones only install a newer version.
 fn auto_order_allowed(auto: bool, order: VersionOrder) -> bool {
-    !auto || order == VersionOrder::RemoteNewer
+    !auto || order == VersionOrder::Greater
 }
 
 // Compares the downloaded update's version with the running launcher's.
@@ -236,16 +225,39 @@ fn order_of(ready: &Ready) -> VersionOrder {
 // key, a release with no signature or one that does not verify is refused.
 
 // Decodes the release public keys built in, skipping placeholders and broken keys.
-fn trusted_release_keys() -> Vec<VerifyingKey> {
+fn trusted_release_keys() -> Vec<[u8; 32]> {
     RELEASE_PUBLIC_KEYS
         .iter()
         .filter(|key| !key.ends_with("_UNSET"))
-        .filter_map(|key| {
-            let decoded = base64::engine::general_purpose::STANDARD.decode(key.trim()).ok()?;
-            let bytes: [u8; 32] = decoded.try_into().ok()?;
-            VerifyingKey::from_bytes(&bytes).ok()
-        })
+        .filter_map(|key| base64::engine::general_purpose::STANDARD.decode(key.trim()).ok()?.try_into().ok())
         .collect()
+}
+
+// Every encoding of the eight Ed25519 points of small order, the canonical ones and the aliases above the field prime.
+const SMALL_ORDER_POINTS: [&str; 14] = [
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    "0100000000000000000000000000000000000000000000000000000000000080",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+];
+
+// Tells whether an Ed25519 signature over the message verifies under the key, refusing weak keys and malleable forms.
+pub(crate) fn ed25519_verifies(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    let small_order = |point: &[u8]| SMALL_ORDER_POINTS.contains(&hex::encode(point).as_str());
+    if small_order(key) || small_order(&signature[..32]) {
+        return false;
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key).verify(message, signature).is_ok()
 }
 
 // Builds the exact text a release signature covers.
@@ -255,7 +267,7 @@ fn signing_payload(version: &str, filename: &str, size: u64, sha512_base64: &str
 
 // Checks a release signature against the given keys, refusing unsigned releases and builds without keys.
 fn verify_with_keys(
-    keys: &[VerifyingKey],
+    keys: &[[u8; 32]],
     version: &str,
     filename: &str,
     size: u64,
@@ -273,9 +285,8 @@ fn verify_with_keys(
         .map_err(|e| format!("release {version} has a malformed signature: {e}"))?;
     let bytes: [u8; 64] =
         decoded.try_into().map_err(|_| format!("release {version} has a signature of the wrong length"))?;
-    let signature = Signature::from_bytes(&bytes);
     let payload = signing_payload(version, filename, size, sha512_base64);
-    if keys.iter().any(|key| key.verify_strict(&payload, &signature).is_ok()) {
+    if keys.iter().any(|key| ed25519_verifies(key, &payload, &bytes)) {
         return Ok(());
     }
     Err(format!("release {version} failed signature verification; refusing it"))
@@ -347,22 +358,20 @@ fn drop_unannounced_offer(ready: &Ready) {
 
 // Holds the update as the offer and tells the window, marking a rollback as one, and Windows while put away.
 fn offer(app: &App, ready: Ready) {
-    let is_downgrade = order_of(&ready) == VersionOrder::RemoteOlder;
-    let mut info = json!({
-        "version": ready.release.version,
-        "currentVersion": host::VERSION,
-        "url": ready.release.page,
-        "isDowngrade": is_downgrade,
-    });
-    if is_downgrade {
-        info["rollbackAllowed"] = json!(true);
-    }
+    let is_downgrade = order_of(&ready) == VersionOrder::Less;
+    let info = UpdateOffer {
+        version: ready.release.version.clone(),
+        current_version: host::VERSION.to_string(),
+        url: ready.release.page.clone(),
+        is_downgrade: Some(is_downgrade),
+        rollback_allowed: is_downgrade.then_some(true),
+    };
     log::info!("Offering launcher {} v{}.", if is_downgrade { "rollback to" } else { "update" }, ready.release.version);
     let version = ready.release.version.clone();
     let failed_before = updates_dir(app).is_some_and(|dir| auto_attempts_exhausted(&dir, &ready));
     *OFFER.write() = Some(ready);
     *LAST_ERROR.write() = None;
-    let _ = app.emit("launcher-update-available", info);
+    app.emit_typed(host::TypedEvent::LauncherUpdate(std::sync::Arc::new(info)));
     if !is_downgrade && !failed_before {
         use super::platform::{notify, open_link, Toast};
         use crate::views::text::{t, tv, Arg};
@@ -381,7 +390,7 @@ enum FoundUpdate {
 
 // Decides whether an update found now installs at once, waits for a blocker, or is only offered.
 fn found_update(at_start: bool, auto: bool, order: VersionOrder, blocker: Option<&'static str>) -> FoundUpdate {
-    if !(at_start && auto && order == VersionOrder::RemoteNewer) {
+    if !(at_start && auto && order == VersionOrder::Greater) {
         return FoundUpdate::Offer;
     }
     blocker.map_or(FoundUpdate::InstallNow, FoundUpdate::WaitFor)
@@ -421,7 +430,7 @@ async fn install_found(app: &App, ready: &Ready, at_start: bool) -> bool {
     *OFFER.write() = Some(ready.clone());
     match install_and_restart(app, true).await {
         Ok(InstallOutcome::Spawned) => true,
-        Ok(InstallOutcome::AutoExhausted) => {
+        Ok(InstallOutcome::AutoExhausted | InstallOutcome::NeedsWindow) => {
             drop_unannounced_offer(ready);
             false
         }
@@ -469,7 +478,7 @@ async fn check(app: &App, at_start: bool) -> Result<(), CheckError> {
             download(&dir, &release).await?
         }
     };
-    match (install_dir(), auto_install_blocker(app)) {
+    match (host::exe_dir(), auto_install_blocker(app)) {
         (Some(install), None) => {
             stage(&setup_path(&dir, &ready), &install).await;
         }
@@ -492,9 +501,17 @@ async fn guarded_check(app: &App, at_start: bool) -> Option<Result<(), CheckErro
     if CHECKING.swap(true, Ordering::SeqCst) {
         return None;
     }
-    let result = check(app, at_start).await;
-    CHECKING.store(false, Ordering::SeqCst);
-    Some(result)
+    let _flag = CheckInFlight;
+    Some(check(app, at_start).await)
+}
+
+struct CheckInFlight;
+
+impl Drop for CheckInFlight {
+    // Lets the next check run once this one ends, also when its future is dropped.
+    fn drop(&mut self) {
+        CHECKING.store(false, Ordering::SeqCst);
+    }
 }
 
 // Runs a check for the given reason, logging a failure.
@@ -536,6 +553,8 @@ pub(crate) fn start(app: &App) {
     let app = app.clone();
     host::spawn(async move {
         report_setup_run(&app);
+        let kept = app.clone();
+        let _ = host::spawn_blocking(move || discard_outdated(&kept)).await;
         if startup_update_active() {
             let mut guard = StartupGateGuard::new(&app);
             if run_startup_auto_update(&app).await {
@@ -567,7 +586,7 @@ pub(crate) fn recheck_after_reconnect(app: &App) {
 // Withdraws the offer and deletes the downloaded update in the background.
 fn withdraw_and_discard(app: &App, reason: &str) {
     forget_offer(app, reason);
-    if let Some(dir) = updates_dir(app) {
+    if let Some(dir) = updates_dir(app).filter(|dir| download_dir(dir).exists()) {
         host::spawn_blocking(move || discard(&dir));
     }
 }
@@ -580,7 +599,7 @@ pub(crate) fn setting_changed(app: &App, key: &str, value: &str) {
         "checkForUpdates" => withdraw_and_discard(app, "update checks were turned off"),
         "allowRollback" if on && checks_on(app) => spawn_check(app, "rollbacks allowed"),
         "allowRollback" if !on => {
-            let downgrade = OFFER.read().as_ref().is_some_and(|ready| order_of(ready) == VersionOrder::RemoteOlder);
+            let downgrade = OFFER.read().as_ref().is_some_and(|ready| order_of(ready) == VersionOrder::Less);
             if downgrade {
                 withdraw_and_discard(app, "rollbacks were turned off");
             }
@@ -592,37 +611,56 @@ pub(crate) fn setting_changed(app: &App, key: &str, value: &str) {
 // ------------ State For The Views ------------
 // Ready while a checked update or rollback waits, error after a failed check or install, idle otherwise.
 
-// Builds the update state the window shows, with the version on offer and any error.
-fn launcher_update_state(app: &App) -> Value {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UpdatePhase {
+    #[default]
+    Idle,
+    Ready,
+    Error,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct UpdateSnapshot {
+    pub state: UpdatePhase,
+    pub version: Option<String>,
+    pub url: Option<String>,
+    pub is_downgrade: bool,
+    pub error: Option<String>,
+    pub auto_exhausted: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct UpdateOffer {
+    pub version: String,
+    pub current_version: String,
+    pub url: String,
+    pub is_downgrade: Option<bool>,
+    pub rollback_allowed: Option<bool>,
+}
+
+// Gives the update state the window shows, with the version on offer and any error.
+pub(crate) fn launcher_update_state(app: &App) -> UpdateSnapshot {
     let offered = OFFER.read().clone();
     let error = LAST_ERROR.read().clone();
     let state = match (&error, &offered) {
-        (Some(_), _) => "error",
-        (None, Some(_)) => "ready",
-        (None, None) => "idle",
+        (Some(_), _) => UpdatePhase::Error,
+        (None, Some(_)) => UpdatePhase::Ready,
+        (None, None) => UpdatePhase::Idle,
     };
-    let mut out = json!({ "state": state });
+    let mut out = UpdateSnapshot { state, error: error.filter(|e| !e.is_empty()), ..UpdateSnapshot::default() };
     if let Some(ready) = offered {
-        out["version"] = json!(ready.release.version);
-        out["url"] = json!(ready.release.page);
-        out["isDowngrade"] = json!(order_of(&ready) == VersionOrder::RemoteOlder);
-        out["autoExhausted"] = json!(updates_dir(app).is_some_and(|dir| auto_attempts_exhausted(&dir, &ready)));
-    }
-    if let Some(error) = error {
-        out["error"] = json!(error);
+        out.version = Some(ready.release.version.clone()).filter(|v| !v.is_empty());
+        out.url = Some(ready.release.page.clone()).filter(|u| !u.is_empty());
+        out.is_downgrade = order_of(&ready) == VersionOrder::Less;
+        out.auto_exhausted = updates_dir(app).is_some_and(|dir| auto_attempts_exhausted(&dir, &ready));
     }
     out
 }
 
-// Gives the launcher update state to the window.
-pub(crate) async fn get_launcher_update_state(app: &App) -> Result<Value, String> {
-    Ok(ok_with(launcher_update_state(app)))
-}
-
-// Checks for an update now for the window and returns the state, with a short error when it failed.
-pub(crate) async fn check_launcher_update(app: &App) -> Result<Value, String> {
+// Checks for an update now for the window, giving a short error when the check failed.
+pub(crate) async fn check_launcher_update(app: &App) -> Result<(), String> {
     if INSTALL_SPAWNED.load(Ordering::SeqCst) {
-        return Ok(ok_with(launcher_update_state(app)));
+        return Ok(());
     }
     log::info!("Checking for a launcher update from the views.");
     *LAST_ERROR.write() = None;
@@ -630,12 +668,9 @@ pub(crate) async fn check_launcher_update(app: &App) -> Result<Value, String> {
         log::warn!("Launcher update check (check now) failed: {e}");
         let error = e.user_facing().to_string();
         *LAST_ERROR.write() = Some(error.clone());
-        let mut out = ok_with(launcher_update_state(app));
-        out["success"] = json!(false);
-        out["error"] = json!(error);
-        return Ok(out);
+        return Err(error);
     }
-    Ok(ok_with(launcher_update_state(app)))
+    Ok(())
 }
 
 // ------------ Update Settings ------------
@@ -651,9 +686,12 @@ pub(super) fn heal_update_settings(behavior: &mut serde_json::Map<String, Value>
 }
 
 // Shows the stored update behavior under the names the settings page uses.
-pub(super) fn settings_view(behavior: &serde_json::Map<String, Value>, flat: &mut serde_json::Map<String, Value>) {
+pub(super) fn settings_view(
+    behavior: &serde_json::Map<String, Value>,
+    shown: &mut std::collections::HashMap<String, super::config::SettingValue>,
+) {
     if behavior.get("updateBehavior").and_then(Value::as_str) == Some("auto-install") {
-        flat.insert("updateBehavior".to_string(), json!("auto"));
+        shown.insert("updateBehavior".to_string(), super::config::SettingValue::Text("auto".to_string()));
     }
 }
 
@@ -874,14 +912,9 @@ fn setup_path(dir: &Path, ready: &Ready) -> PathBuf {
     download_dir(dir).join(&ready.release.setup_name)
 }
 
-// Gives the folder the running launcher is installed in.
-fn install_dir() -> Option<PathBuf> {
-    std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf))
-}
-
 // Tells whether fetching ahead applies, which needs a release build in a real install.
 fn applies() -> bool {
-    !cfg!(debug_assertions) && install_dir().is_some_and(|dir| dir.join(INSTALL_MANIFEST_NAME).is_file())
+    !cfg!(debug_assertions) && host::exe_dir().is_some_and(|dir| dir.join(INSTALL_MANIFEST_NAME).is_file())
 }
 
 // Downloads a release's signature text, capped in size.
@@ -911,7 +944,7 @@ fn range_starts_at(headers: &reqwest::header::HeaderMap, from: u64) -> bool {
 
 // Streams the setup on from where a cut-off download stopped and returns the file's length.
 async fn stream_to(url: &str, dest: &Path, size: u64) -> Result<u64, String> {
-    use futures::StreamExt;
+    use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
     let kept = std::fs::metadata(dest).map(|meta| meta.len()).unwrap_or(0);
@@ -967,7 +1000,8 @@ async fn stream_to(url: &str, dest: &Path, size: u64) -> Result<u64, String> {
 fn hashes_of(path: &Path) -> std::io::Result<(u64, Vec<u8>, Vec<u8>)> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
-    let (mut sha512, mut sha256) = (Sha512::new(), Sha256::new());
+    let mut sha512 = ring::digest::Context::new(&ring::digest::SHA512);
+    let mut sha256 = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = vec![0u8; 1 << 20];
     let mut len = 0u64;
     loop {
@@ -979,7 +1013,7 @@ fn hashes_of(path: &Path) -> std::io::Result<(u64, Vec<u8>, Vec<u8>)> {
         sha256.update(&buf[..read]);
         len += read as u64;
     }
-    Ok((len, sha512.finalize().to_vec(), sha256.finalize().to_vec()))
+    Ok((len, sha512.finish().as_ref().to_vec(), sha256.finish().as_ref().to_vec()))
 }
 
 // Deletes everything in the download folder except the cut-off setup of this release.
@@ -1072,6 +1106,18 @@ fn fetch_speed(bytes: u64, secs: f64) -> String {
     format!("{speed:.1} KB/s")
 }
 
+// Returns setup's log, the newer of the one in the data folder and the one in the old per-user data folder setup used.
+fn setup_log() -> Option<PathBuf> {
+    let logs = [host::user_data_dir(), host::old_data_dir()];
+    let written = |path: &PathBuf| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    logs.into_iter()
+        .flatten()
+        .map(|dir| dir.join(host::LOGS_NAME).join("installer.log"))
+        .filter_map(|path| Some((written(&path)?, path)))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, path)| path)
+}
+
 // Returns the first line of setup's last run in its log and that run's other lines, progress steps left out.
 fn last_setup_run(text: &str) -> Option<(&str, Vec<&str>)> {
     let at = text.rfind(SETUP_RUN_START)?;
@@ -1092,10 +1138,10 @@ fn setup_progress(line: &str) -> bool {
 
 // Copies setup's last finished run into this log once, so logs sent from About show how the last update went.
 fn report_setup_run(app: &App) {
-    let (Some(data), Some(dir)) = (app.try_backend().map(|state| state.user_data.clone()), updates_dir(app)) else {
+    let (Some(log), Some(dir)) = (setup_log(), updates_dir(app)) else {
         return;
     };
-    let Ok(text) = std::fs::read_to_string(data.join("logs").join("installer.log")) else {
+    let Ok(text) = std::fs::read_to_string(log) else {
         return;
     };
     let finished = |notes: &Vec<&str>| notes.last().is_some_and(|line| line.contains(SETUP_RUN_END));
@@ -1108,16 +1154,25 @@ fn report_setup_run(app: &App) {
     }
     let clean = notes.last().is_some_and(|line| line.trim_end().ends_with("exit: 0"));
     log::info!("Setup's last run: {}", head.split(" args=").next().unwrap_or(head));
-    for line in notes {
+    for line in &notes {
         match clean {
             true => log::info!("  setup {line}"),
             false => log::warn!("  setup {line}"),
         }
     }
+    if needed_admin(&notes) {
+        log::info!("Setup needed administrator rights and never asks for them without a window; Update asks.");
+    }
     let noted = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&seen, head.trim()));
     if let Err(e) = noted {
         log::debug!("Could not note setup's last run as reported: {e}");
     }
+}
+
+// Tells whether setup's run stopped because it needed administrator rights it may not ask for without a window.
+fn needed_admin(notes: &[&str]) -> bool {
+    let code = format!("exit: {SETUP_NEEDS_ADMIN}");
+    notes.last().is_some_and(|line| line.trim_end().ends_with(&code))
 }
 
 // Reads the recorded ready update when its setup is still on disk at the listed size.
@@ -1132,7 +1187,7 @@ fn ready_on_disk(dir: &Path) -> Option<Ready> {
 fn sha512_file(path: &Path) -> std::io::Result<(u64, Vec<u8>)> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha512::new();
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA512);
     let mut buf = vec![0u8; 1 << 20];
     let mut len = 0u64;
     loop {
@@ -1143,7 +1198,7 @@ fn sha512_file(path: &Path) -> std::io::Result<(u64, Vec<u8>)> {
         hasher.update(&buf[..read]);
         len += read as u64;
     }
-    Ok((len, hasher.finalize().to_vec()))
+    Ok((len, hasher.finish().as_ref().to_vec()))
 }
 
 // Tells whether the downloaded setup still hashes and verifies as recorded.
@@ -1164,7 +1219,7 @@ fn discard(dir: &Path) {
     if !folder.exists() {
         return;
     }
-    if let Some(install) = install_dir() {
+    if let Some(install) = host::exe_dir() {
         let staged = install.join(STAGED_DIR_NAME);
         if staged.join(STAGE_STAMP_NAME).is_file() {
             let _ = std::fs::remove_dir_all(staged);
@@ -1174,18 +1229,29 @@ fn discard(dir: &Path) {
     log::info!("Dropped the downloaded launcher update.");
 }
 
-// Runs setup with /STAGE at low priority and tells whether it unpacked within the time allowed.
+// Deletes a downloaded update that may no longer be offered, such as the version now running.
+fn discard_outdated(app: &App) {
+    let Some(dir) = updates_dir(app) else {
+        return;
+    };
+    if let Some(ready) = ready_on_disk(&dir).filter(|ready| !offerable(order_of(ready), rollback_allowed(app))) {
+        log::info!("The downloaded launcher update v{} may no longer be offered.", ready.release.version);
+        discard(&dir);
+    }
+}
+
+// Runs setup with /STAGE at low priority and tells whether it unpacked in time, stopping it when dropped.
 async fn stage(setup: &Path, install: &Path) -> bool {
     use super::process::CREATE_NO_WINDOW;
-    use std::os::windows::process::CommandExt;
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
-    let mut command = std::process::Command::new(setup);
+    let mut command = tokio::process::Command::new(setup);
     command
         .arg("/STAGE")
         .arg("--install-dir")
         .arg(install)
-        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+        .kill_on_drop(true);
     if let Some(dir) = setup.parent() {
         command.current_dir(dir);
     }
@@ -1196,22 +1262,33 @@ async fn stage(setup: &Path, install: &Path) -> bool {
             return false;
         }
     };
-    let deadline = Instant::now() + STAGE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    log::warn!("Setup could not unpack the update ({status}).");
-                }
-                return status.success();
+    let unpacked = match tokio::time::timeout(STAGE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => {
+            if status.code() == Some(SETUP_NEEDS_ADMIN) {
+                log::info!("Setup needs administrator rights to unpack ahead, so the update unpacks on install.");
+            } else if !status.success() {
+                log::warn!("Setup could not unpack the update ({status}).");
             }
-            Ok(None) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(100)).await,
-            other => {
-                log::warn!("Setup did not finish unpacking the update ({other:?}), stopping it.");
-                let _ = child.kill();
-                return false;
-            }
+            status.success()
         }
+        other => {
+            log::warn!("Setup did not finish unpacking the update ({other:?}), stopping it.");
+            let _ = child.kill().await;
+            false
+        }
+    };
+    if !unpacked {
+        let install = install.to_path_buf();
+        let _ = host::spawn_blocking(move || drop_unstamped_stage(&install)).await;
+    }
+    unpacked
+}
+
+// Removes an unpacked copy that setup never stamped, which a stopped or failed unpack leaves half written.
+fn drop_unstamped_stage(install: &Path) {
+    let staged = install.join(STAGED_DIR_NAME);
+    if staged.is_dir() && stamped_version(install).is_none() {
+        let _ = std::fs::remove_dir_all(&staged);
     }
 }
 
@@ -1279,18 +1356,24 @@ fn keep_whats_new(dir: &Path, release: &Release) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WhatsNew {
+    pub version: String,
+    pub notes: String,
+}
+
 // Returns the kept release notes once when they belong to this version, deleting the note either way.
-fn take_whats_new_from(dir: &Path, version: &str) -> Option<Value> {
+fn take_whats_new_from(dir: &Path, version: &str) -> Option<WhatsNew> {
     let path = dir.join(WHATS_NEW_NAME);
     let note: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).unwrap_or(Value::Null);
     let _ = std::fs::remove_file(&path);
-    (note["version"].as_str() == Some(version)).then_some(note)
+    let kept = note["version"].as_str().filter(|kept| !kept.is_empty() && *kept == version)?;
+    Some(WhatsNew { version: kept.to_string(), notes: note["notes"].as_str().unwrap_or_default().to_string() })
 }
 
 // Hands the window what is new in this version once after an update, or nothing.
-pub(crate) async fn take_whats_new(app: &App) -> Result<Value, String> {
-    let note = updates_dir(app).and_then(|dir| take_whats_new_from(&dir, host::VERSION));
-    Ok(ok_with(json!({ "whatsNew": note })))
+pub(crate) fn take_whats_new(app: &App) -> Option<WhatsNew> {
+    updates_dir(app).and_then(|dir| take_whats_new_from(&dir, host::VERSION))
 }
 
 // Tells whether start-on-boot is on with a minimized or tray start.
@@ -1336,6 +1419,23 @@ fn spawn_setup(setup: &Path, args: Vec<std::ffi::OsString>) -> Result<(), String
 enum InstallOutcome {
     Spawned,
     AutoExhausted,
+    NeedsWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handoff {
+    Window,
+    Headless,
+    WaitForWindow,
+}
+
+// Picks how setup runs: with its window, silently, or not yet when silent setup would refuse to run unelevated.
+fn handoff_mode(auto: bool, visible: bool, stays_hidden: bool, elevated: bool) -> Handoff {
+    match auto && !visible && stays_hidden {
+        false => Handoff::Window,
+        true if elevated => Handoff::Headless,
+        true => Handoff::WaitForWindow,
+    }
 }
 
 // Hands off to setup once, and lets a later try run again when it did not start.
@@ -1357,8 +1457,8 @@ async fn hand_off(app: &App, auto: bool) -> Result<InstallOutcome, String> {
     let dir = updates_dir(app).ok_or(NOTHING_READY)?;
     let order = order_of(&ready);
     match order {
-        VersionOrder::Same => return Err(ALREADY_CURRENT.into()),
-        VersionOrder::RemoteOlder if !rollback_allowed(app) => {
+        VersionOrder::Equal => return Err(ALREADY_CURRENT.into()),
+        VersionOrder::Less if !rollback_allowed(app) => {
             return Err(format!(
                 "Peebify {} is older than your v{} and rolling back is turned off.",
                 ready.release.version,
@@ -1384,9 +1484,19 @@ async fn hand_off(app: &App, auto: bool) -> Result<InstallOutcome, String> {
         discard(&dir);
         return Err(DAMAGED.into());
     }
-    let install = install_dir().ok_or(SETUP_WONT_START)?;
+    let install = host::exe_dir().ok_or(SETUP_WONT_START)?;
     let visible = super::window::main_view().is_some_and(|view| view.visible.unwrap_or(false));
-    let headless = auto && !visible && boot_launch_stays_hidden(app);
+    let headless = match handoff_mode(auto, visible, boot_launch_stays_hidden(app), super::platform::is_elevated()) {
+        Handoff::Window => false,
+        Handoff::Headless => true,
+        Handoff::WaitForWindow => {
+            log::info!(
+                "install-and-restart: automatic update to v{} waits for the window to show",
+                ready.release.version
+            );
+            return Ok(InstallOutcome::NeedsWindow);
+        }
+    };
     if let Err(e) = record_attempt(&dir, &ready, host::VERSION) {
         log::warn!("install-and-restart: could not record the update attempt: {e}");
     }
@@ -1399,7 +1509,7 @@ async fn hand_off(app: &App, auto: bool) -> Result<InstallOutcome, String> {
     if let Some(state) = app.try_backend() {
         state.window.begin_exit();
     }
-    super::window::hide_main();
+    super::window::hide();
     log::info!("install-and-restart: setup is installing v{}, exiting", ready.release.version);
     super::logger::flush();
 
@@ -1407,7 +1517,7 @@ async fn hand_off(app: &App, auto: bool) -> Result<InstallOutcome, String> {
     host::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
         if let Some(state) = app.try_backend() {
-            state.game.playtime.checkpoint();
+            state.game.playtime.retry_finished(&app);
         }
         super::logger::end_session("update handoff");
         super::window::exit(0);
@@ -1415,23 +1525,29 @@ async fn hand_off(app: &App, auto: bool) -> Result<InstallOutcome, String> {
     Ok(InstallOutcome::Spawned)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallStart {
+    Started,
+    Deferred { exhausted: bool },
+}
+
 // Installs the offered update for the window, deferring an automatic one while something runs.
-pub(crate) async fn restart_and_install_update(app: &App, args: &[Value]) -> Result<Value, String> {
+pub(crate) async fn restart_and_install_update(app: &App, auto: bool) -> Result<InstallStart, String> {
     log::info!("Restart and update triggered from the views.");
-    let auto = args.first().and_then(|params| params.get("auto")).and_then(Value::as_bool) == Some(true);
     if auto {
         if let Some(reason) = auto_install_blocker(app) {
             log::info!("Automatic launcher update deferred because {reason}.");
-            return Ok(ok_with(json!({ "deferred": true })));
+            return Ok(InstallStart::Deferred { exhausted: false });
         }
     }
     match install_and_restart(app, auto).await {
-        Ok(InstallOutcome::Spawned) => Ok(ok_response()),
-        Ok(InstallOutcome::AutoExhausted) => Ok(ok_with(json!({ "deferred": true, "exhausted": true }))),
+        Ok(InstallOutcome::Spawned) => Ok(InstallStart::Started),
+        Ok(InstallOutcome::AutoExhausted) => Ok(InstallStart::Deferred { exhausted: true }),
+        Ok(InstallOutcome::NeedsWindow) => Ok(InstallStart::Deferred { exhausted: false }),
         Err(e) => {
             log::error!("updater.installAndRestart failed: {e}");
             *LAST_ERROR.write() = Some(e.clone());
-            Ok(json!({ "success": false, "error": e }))
+            Err(e)
         }
     }
 }
@@ -1453,9 +1569,9 @@ fn staged_startup_update(app: &App) -> Option<Ready> {
     }
     let dir = updates_dir(app)?;
     let ready = ready_on_disk(&dir)?;
-    let staged = install_dir().and_then(|install| stamped_version(&install));
+    let staged = host::exe_dir().and_then(|install| stamped_version(&install));
     let usable = verify_ready(&ready).is_ok()
-        && order_of(&ready) == VersionOrder::RemoteNewer
+        && order_of(&ready) == VersionOrder::Greater
         && staged.as_deref() == Some(ready.release.version.as_str())
         && !auto_attempts_exhausted(&dir, &ready);
     usable.then_some(ready)
@@ -1540,7 +1656,7 @@ async fn run_startup_auto_update(app: &App) -> bool {
     *OFFER.write() = Some(ready.clone());
     match install_and_restart(app, true).await {
         Ok(InstallOutcome::Spawned) => true,
-        Ok(InstallOutcome::AutoExhausted) => {
+        Ok(InstallOutcome::AutoExhausted | InstallOutcome::NeedsWindow) => {
             drop_unannounced_offer(&ready);
             false
         }
@@ -1620,6 +1736,16 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_needed_administrator_rights_is_told_apart() {
+        assert!(needed_admin(&["[1] update: refused", "[2] ---- peebify-installer exit: 7"]));
+        assert!(!needed_admin(&["[2] ---- peebify-installer exit: 1"]));
+        assert!(!needed_admin(&["[2] ---- peebify-installer exit: 17"]));
+        assert!(!needed_admin(&[]));
+        let setup = include_str!("../../../../installer/src/main.rs");
+        assert!(setup.contains(&format!("pub const NEEDS_ADMIN: i32 = {SETUP_NEEDS_ADMIN};")));
+    }
+
+    #[test]
     fn the_version_comes_from_the_tag() {
         assert_eq!(version_of_tag("v5.3.3").as_deref(), Some("5.3.3"));
         assert_eq!(version_of_tag("5.3.3").as_deref(), Some("5.3.3"));
@@ -1693,32 +1819,32 @@ mod tests {
         let body = serde_json::to_vec(&json!({ "tag_name": "v5.3.3", "prerelease": true, "assets": [] })).unwrap();
         assert_eq!(parse_feed(&body).unwrap(), None);
         assert!(parse_feed(b"[]").is_err());
-        assert_eq!(compare_versions("5.3.3", "5.3.2"), VersionOrder::RemoteNewer);
-        assert_eq!(compare_versions("5.2.1", "5.3.2"), VersionOrder::RemoteOlder);
-        assert_eq!(compare_versions("5.3.2", "5.3.2"), VersionOrder::Same);
-        assert_eq!(compare_versions("nightly", "5.3.2"), VersionOrder::Same);
-        assert!(offerable(VersionOrder::RemoteNewer, false));
-        assert!(offerable(VersionOrder::RemoteOlder, true));
-        assert!(!offerable(VersionOrder::RemoteOlder, false));
-        assert!(!offerable(VersionOrder::Same, true));
+        assert_eq!(compare_versions("5.3.3", "5.3.2"), VersionOrder::Greater);
+        assert_eq!(compare_versions("5.2.1", "5.3.2"), VersionOrder::Less);
+        assert_eq!(compare_versions("5.3.2", "5.3.2"), VersionOrder::Equal);
+        assert_eq!(compare_versions("nightly", "5.3.2"), VersionOrder::Equal);
+        assert!(offerable(VersionOrder::Greater, false));
+        assert!(offerable(VersionOrder::Less, true));
+        assert!(!offerable(VersionOrder::Less, false));
+        assert!(!offerable(VersionOrder::Equal, true));
     }
 
     #[test]
     fn an_automatic_update_only_installs_a_newer_build() {
-        assert!(auto_order_allowed(true, VersionOrder::RemoteNewer));
-        assert!(!auto_order_allowed(true, VersionOrder::Same));
-        assert!(!auto_order_allowed(true, VersionOrder::RemoteOlder));
-        assert!(auto_order_allowed(false, VersionOrder::RemoteOlder));
+        assert!(auto_order_allowed(true, VersionOrder::Greater));
+        assert!(!auto_order_allowed(true, VersionOrder::Equal));
+        assert!(!auto_order_allowed(true, VersionOrder::Less));
+        assert!(auto_order_allowed(false, VersionOrder::Less));
     }
 
     #[test]
     fn an_update_found_at_start_installs_at_once_only_with_automatic_updates_and_nothing_running() {
-        let newer = VersionOrder::RemoteNewer;
+        let newer = VersionOrder::Greater;
         assert_eq!(found_update(true, true, newer, None), FoundUpdate::InstallNow);
         assert_eq!(found_update(false, true, newer, None), FoundUpdate::Offer, "already open, the countdown asks");
         assert_eq!(found_update(true, false, newer, None), FoundUpdate::Offer);
-        assert_eq!(found_update(true, true, VersionOrder::RemoteOlder, None), FoundUpdate::Offer);
-        assert_eq!(found_update(true, true, VersionOrder::Same, None), FoundUpdate::Offer);
+        assert_eq!(found_update(true, true, VersionOrder::Less, None), FoundUpdate::Offer);
+        assert_eq!(found_update(true, true, VersionOrder::Equal, None), FoundUpdate::Offer);
         let game = auto_install_deferral(true, false);
         assert_eq!(found_update(true, true, newer, game), FoundUpdate::WaitFor("a game is running or launching"));
         let queue = auto_install_deferral(false, true);
@@ -1776,22 +1902,134 @@ mod tests {
         heal_update_settings(&mut behavior);
         assert!(!behavior.contains_key("updateBranch"));
         assert_eq!(behavior["updateBehavior"], json!("auto-install"));
-        let mut flat = serde_json::Map::new();
+        let mut flat = std::collections::HashMap::new();
         settings_view(&behavior, &mut flat);
-        assert_eq!(flat["updateBehavior"], json!("auto"));
+        assert_eq!(flat["updateBehavior"], super::super::config::SettingValue::Text("auto".to_string()));
         assert_eq!(setting_delta("updateBehavior", "auto").unwrap()["updateBehavior"], json!("auto-install"));
         assert_eq!(setting_delta("updateBehavior", "notify").unwrap()["updateBehavior"], json!("notify"));
         assert!(setting_delta("allowRollback", "true").is_none());
     }
 
-    fn test_key(seed: u8) -> ed25519_dalek::SigningKey {
-        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+    fn test_key(seed: u8) -> ring::signature::Ed25519KeyPair {
+        ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
     }
 
-    fn sign(key: &ed25519_dalek::SigningKey, version: &str, filename: &str, size: u64, sha: &str) -> String {
-        use ed25519_dalek::Signer;
-        let signature = key.sign(&signing_payload(version, filename, size, sha));
-        base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())
+    fn public(key: &ring::signature::Ed25519KeyPair) -> [u8; 32] {
+        use ring::signature::KeyPair;
+        key.public_key().as_ref().try_into().unwrap()
+    }
+
+    fn sign(
+        key: &ring::signature::Ed25519KeyPair,
+        version: &str,
+        filename: &str,
+        size: u64,
+        sha512_base64: &str,
+    ) -> String {
+        let signature = key.sign(&signing_payload(version, filename, size, sha512_base64));
+        base64::engine::general_purpose::STANDARD.encode(signature.as_ref())
+    }
+
+    fn unhex<const N: usize>(text: &str) -> [u8; N] {
+        hex::decode(text).unwrap().try_into().unwrap()
+    }
+
+    fn unbase64<const N: usize>(text: &str) -> [u8; N] {
+        base64::engine::general_purpose::STANDARD.decode(text).unwrap().try_into().unwrap()
+    }
+
+    const SMALL_ORDER_POINTS: [&str; 14] = [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ];
+
+    #[test]
+    fn ed25519_gives_the_rfc_8032_answers() {
+        let vectors = [
+            (
+                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "",
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            ),
+            (
+                "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+                "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+                "72",
+                "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+            ),
+            (
+                "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+                "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+                "af82",
+                "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+            ),
+        ];
+        for (index, (seed, key, message, signature)) in vectors.iter().enumerate() {
+            let (key, message, signature) = (unhex::<32>(key), hex::decode(message).unwrap(), unhex::<64>(signature));
+            let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&unhex::<32>(seed)).unwrap();
+            assert_eq!(public(&signer), key);
+            assert_eq!(signer.sign(&message).as_ref(), signature);
+            assert!(ed25519_verifies(&key, &message, &signature), "vector {index}");
+            let mut longer = message.clone();
+            longer.push(0);
+            assert!(!ed25519_verifies(&key, &longer, &signature));
+            for byte in [0, 31, 32, 63] {
+                let mut bent = signature;
+                bent[byte] ^= 0x01;
+                assert!(!ed25519_verifies(&key, &message, &bent), "vector {index} byte {byte}");
+            }
+            let other = unhex::<32>(vectors[(index + 1) % vectors.len()].1);
+            assert!(!ed25519_verifies(&other, &message, &signature));
+        }
+    }
+
+    #[test]
+    fn the_release_signer_s_answer_still_verifies() {
+        let key = test_key(7);
+        assert_eq!(public(&key), unbase64::<32>("6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw="));
+        let signed = "pK/OSJgwzPEQlU3fY5zDNeIxqwlFyFCsQZA7++ZkUba1g9S9r1up67RIb/dayhvWtVzNMr9VRC2V1dB1/vM0Cg==";
+        assert_eq!(sign(&key, "4.9.4", "setup.exe", 1, "c2hh"), signed);
+        assert!(verify_with_keys(&[public(&key)], "4.9.4", "setup.exe", 1, "c2hh", Some(signed)).is_ok());
+    }
+
+    #[test]
+    fn malleable_signatures_and_small_order_points_are_refused() {
+        use ring::signature::{UnparsedPublicKey, ED25519};
+        let key = public(&test_key(7));
+        let payload = signing_payload("4.9.4", "setup.exe", 1, "c2hh");
+        let check = |signature: &str| verify_with_keys(&[key], "4.9.4", "setup.exe", 1, "c2hh", Some(signature));
+
+        let s_plus_order = "pK/OSJgwzPEQlU3fY5zDNeIxqwlFyFCsQZA7++ZkUbaiV8oayr67Q4vlZpo5xPrqtVzNMr9VRC2V1dB1/vM0Gg==";
+        assert!(check(s_plus_order).is_err());
+
+        let identity_r = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAa1HwBP53EBFcwkNUwoDrQtA5sFJMNQ1f51RUCwJL/CQ==";
+        assert!(UnparsedPublicKey::new(&ED25519, key).verify(&payload, &unbase64::<64>(identity_r)).is_ok());
+        assert!(check(identity_r).is_err());
+
+        let base_point_and_one =
+            "WGZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let identity = unhex::<32>(SMALL_ORDER_POINTS[0]);
+        let forged = unbase64::<64>(base_point_and_one);
+        assert!(UnparsedPublicKey::new(&ED25519, identity).verify(b"anything", &forged).is_ok());
+        for point in SMALL_ORDER_POINTS {
+            assert!(!ed25519_verifies(&unhex::<32>(point), b"anything", &forged), "{point}");
+            let mut signature = unbase64::<64>(identity_r);
+            signature[..32].copy_from_slice(&unhex::<32>(point));
+            assert!(!ed25519_verifies(&key, &payload, &signature), "{point}");
+        }
     }
 
     #[test]
@@ -1805,7 +2043,7 @@ mod tests {
     #[test]
     fn a_good_signature_passes_and_a_tampered_field_fails() {
         let key = test_key(7);
-        let keys = [key.verifying_key()];
+        let keys = [public(&key)];
         let name = "Peebify-Launcher-Lite-Setup-5.1.2.exe";
         let sig = sign(&key, "5.2.1", name, 1234, "c2hh");
         let verify = |version: &str, filename: &str, size: u64, sha: &str| {
@@ -1823,13 +2061,29 @@ mod tests {
 
     #[test]
     fn a_missing_or_malformed_signature_is_refused() {
-        let keys = [test_key(7).verifying_key()];
+        let keys = [public(&test_key(7))];
         let check = |sig: Option<&str>| verify_with_keys(&keys, "5.3.3", "setup.exe", 1, "c2hh", sig);
         assert!(check(None).unwrap_err().contains("not signed"));
         assert!(check(Some(" \n")).unwrap_err().contains("not signed"));
         assert!(check(Some("not base64!")).unwrap_err().contains("malformed"));
         let short = base64::engine::general_purpose::STANDARD.encode([0u8; 63]);
         assert!(check(Some(&short)).unwrap_err().contains("wrong length"));
+    }
+
+    #[test]
+    fn the_hashes_give_the_known_answers() {
+        let dir = std::env::temp_dir().join(format!("peebify-sha512-kat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("million-a.bin");
+        std::fs::write(&path, vec![b'a'; 1_000_000]).unwrap();
+        let (len, sha512) = sha512_file(&path).unwrap();
+        let (both_len, both_sha512, sha256) = hashes_of(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let million_a = "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b";
+        assert_eq!((len, both_len), (1_000_000, 1_000_000));
+        assert_eq!(hex::encode(sha512), million_a);
+        assert_eq!(hex::encode(both_sha512), million_a);
+        assert_eq!(hex::encode(sha256), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     }
 
     #[test]
@@ -1915,6 +2169,28 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_automatic_update_waits_for_the_window_when_not_elevated() {
+        assert_eq!(handoff_mode(true, false, true, false), Handoff::WaitForWindow);
+        assert_eq!(handoff_mode(true, false, true, true), Handoff::Headless);
+        assert_eq!(handoff_mode(true, true, true, false), Handoff::Window);
+        assert_eq!(handoff_mode(true, false, false, false), Handoff::Window);
+        assert_eq!(handoff_mode(false, false, true, false), Handoff::Window);
+    }
+
+    #[test]
+    fn a_stopped_unpack_leaves_no_unstamped_copy() {
+        let dir = crate::backend::system::fs_util::TempDir::new("unstamped-stage");
+        std::fs::create_dir_all(dir.path().join(STAGED_DIR_NAME).join("bin")).unwrap();
+        drop_unstamped_stage(dir.path());
+        assert!(!dir.path().join(STAGED_DIR_NAME).exists());
+
+        std::fs::create_dir_all(dir.path().join(STAGED_DIR_NAME)).unwrap();
+        std::fs::write(dir.path().join(STAGED_DIR_NAME).join(STAGE_STAMP_NAME), br#"{"version":"1.3.0"}"#).unwrap();
+        drop_unstamped_stage(dir.path());
+        assert!(dir.path().join(STAGED_DIR_NAME).join(STAGE_STAMP_NAME).exists());
+    }
+
+    #[test]
     fn a_ready_record_round_trips_and_a_mismatched_hash_fails_its_check() {
         let key = test_key(7);
         let name = "Peebify-Launcher-Lite-Setup-5.3.3.exe";
@@ -1923,5 +2199,19 @@ mod tests {
         let parsed: Ready = serde_json::from_slice(&serde_json::to_vec(&ready).unwrap()).unwrap();
         assert_eq!(parsed, ready);
         assert!(verify_ready(&ready).is_err(), "signed by a test key, not the release key");
+    }
+
+    #[test]
+    fn what_is_new_is_shown_once_and_only_by_its_own_version() {
+        let dir = crate::backend::system::fs_util::TempDir::new("whats-new");
+        let mut next = release("9.9.9");
+        next.notes = "- Faster downloads".into();
+        keep_whats_new(dir.path(), &next);
+        assert_eq!(take_whats_new_from(dir.path(), "9.9.8"), None);
+        assert!(!dir.path().join(WHATS_NEW_NAME).exists(), "a note for another version is dropped");
+        keep_whats_new(dir.path(), &next);
+        let note = take_whats_new_from(dir.path(), "9.9.9").unwrap();
+        assert_eq!(note, WhatsNew { version: "9.9.9".into(), notes: "- Faster downloads".into() });
+        assert_eq!(take_whats_new_from(dir.path(), "9.9.9"), None);
     }
 }

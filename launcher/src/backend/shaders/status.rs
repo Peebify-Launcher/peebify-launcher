@@ -7,36 +7,34 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use peebify_helpers::shaders::pack::Key;
+use peebify_helpers::shaders::nvapi::Limit;
+use peebify_helpers::shaders::pack::{version_label, Key};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::backend::library::game_profiles::{self, Engine, ShaderProfile};
 use crate::backend::shaders::amd::{careful_secs, GameKey};
 use crate::backend::shaders::cache::{
     self, api_for, can_compile, profile_api, ApiSeen, CacheLoss, CacheSize, WarmedFile,
 };
-use crate::backend::shaders::cloud::game_version;
+use crate::backend::shaders::cloud::{game_turn, game_version, CloudView};
 use crate::backend::shaders::compile::at_background_priority;
 use crate::backend::shaders::d3dscache::{self, FoldState, When};
 use crate::backend::shaders::gpu::{self, Caps, Gpu, Vendor};
-use crate::backend::shaders::jobs::{Conditions, Kind, Outcome, Source, Trigger};
+use crate::backend::shaders::jobs::{Conditions, Kind, Outcome, QueueView, Source, Trigger};
 use crate::backend::shaders::library::{
-    key_of, mtime_ms, write_atomic, Library, INDEX_FILE, LIBRARY_FILE, RECORDING_ASIDE_FILE, RECORDING_FILE,
+    file_len, key_of, mtime_ms, write_atomic, Library, INDEX_FILE, LIBRARY_FILE, RECORDING_ASIDE_FILE, RECORDING_FILE,
     SHARED_FILE,
 };
 use crate::backend::shaders::plan::{self, file_stamp, stamp_now, PlanTarget, Replan, PLANNER_VERSION};
-use crate::backend::shaders::recorder::RECORD_SETTLE;
+use crate::backend::shaders::recorder::{Live, RecordBlock, TraversalBlock, RECORD_SETTLE};
+use crate::backend::shaders::share::{drop_outdated, load_saved};
 use crate::backend::shaders::unity::{self, READER_VERSION};
-use crate::backend::shaders::verdict::{self, complete, coverage_percent, key_counts, Auto, Judged, KeyCounts};
-use crate::backend::shaders::warm::{
-    auto_memory_gb, auto_threads, logical_cpus, max_memory_gb, ram_gb, rate_for, secs_for, threads_for, ColdRun, Speed,
-};
-use crate::backend::shaders::{amd, recorder, service, warm, Phase, ShaderService};
-use crate::backend::system::host::{self, App};
-use crate::backend::{arg_str, ok_with};
+use crate::backend::shaders::verdict::{self, complete, key_counts, Auto, Judged, KeyCounts, StatusCode, Why, WhyVars};
+use crate::backend::shaders::warm::{ram_gb, rate_for, secs_for, threads_for, ColdRun, Speed};
+use crate::backend::shaders::{recorder, service, warm, Phase, ShaderProgress, ShaderService};
+use crate::backend::system::host::{self, App, TypedEvent};
 
-const QUEUE_EVENT: &str = "shader-queue";
 pub(super) const STATE_FILE: &str = "state.json";
 const BAD_STATE_FILE: &str = "state.json.bad";
 pub(super) const WARMED_FILE: &str = "warmed.bin";
@@ -51,8 +49,8 @@ static STATE_TURN: Mutex<()> = Mutex::new(());
 // ------------ What Can Be Compiled ------------
 // A game opts in with a profile "shaders" key and runs DirectX 11 or 12 on an NVIDIA, AMD or Intel card, or Vulkan on
 // NVIDIA; it compiles from files or recordings as the card allows (shared ones while downloading), driver cache on.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::backend) enum Unsupported {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Unsupported {
     Game,
     NotDirectX,
     NeedsRecording,
@@ -143,7 +141,7 @@ impl ShaderService {
         let check = check_support(game_profiles::shader_profile(profile), &api, gpu, recorded, scan_found(&state))
             .and_then(|()| gpu.map_or(Ok(()), |(vendor, caps)| cache::cache_hold(vendor, caps)));
         let verdict = support_verdict(check, self.installed(game_id));
-        Support { api, dir, state, recorded, verdict, ray_tracing: ray_tracing_on(&self.app) }
+        Support { api, dir, state, recorded, verdict, ray_tracing: true }
     }
 }
 
@@ -211,6 +209,7 @@ pub(in crate::backend) struct GameState {
     pub(super) cache_partial: u64,
     pub(super) secs_partial: f64,
     pub(super) print: String,
+    pub(super) kept_version: String,
     pub(super) created: Option<usize>,
     pub(super) counts_partial: Counts,
     pub(super) last: Option<Counts>,
@@ -243,9 +242,9 @@ pub(in crate::backend) struct GameState {
 
 #[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(default, rename_all = "camelCase")]
-pub(super) struct TraversalRun {
-    pub(super) active: bool,
-    pub(super) placed: u64,
+pub(crate) struct TraversalRun {
+    pub(crate) active: bool,
+    pub(crate) placed: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -354,16 +353,25 @@ pub(super) fn needs_scan(state: &GameState, fingerprint: &str) -> bool {
     state.scan.as_ref().is_none_or(|scan| scan.fingerprint != fingerprint)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Coverage {
+    Files,
+    Partial,
+    Recording,
+    #[default]
+    None,
+}
+
 // Returns where a game's shaders come from for the page: files, a partial scan, a recording or none.
-fn coverage(files: bool, scanned: bool, recorded: bool, dx11: bool) -> &'static str {
+fn coverage(files: bool, scanned: bool, recorded: bool, dx11: bool) -> Coverage {
     if dx11 && files {
-        "files"
+        Coverage::Files
     } else if dx11 && scanned {
-        "partial"
+        Coverage::Partial
     } else if recorded {
-        "recording"
+        Coverage::Recording
     } else {
-        "none"
+        Coverage::None
     }
 }
 
@@ -518,13 +526,15 @@ pub(super) fn load_keys(path: &Path, state: &GameState) -> Option<KeyFile> {
 
 // Reads a key file's owner and keys, giving a headerless old one the saved owner.
 fn read_keys(path: &Path, state: &GameState) -> Option<KeyFile> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.starts_with(KEYS_MAGIC) {
-        let (identity, sections) = decode_keys(&bytes)?;
-        return Some(KeyFile { identity, keys: sections.into_iter().next()?, legacy: false });
-    }
-    let keys = legacy_keys(&bytes)?;
-    Some(KeyFile { identity: target_identity(&state.driver, &state.exe, &state.api), keys, legacy: true })
+    let (identity, sections, legacy) = key_file(&std::fs::read(path).ok()?, state)?;
+    Some(KeyFile { identity, keys: sections.into_iter().next()?, legacy })
+}
+
+// Decodes a key file into its owner and key sets, a headerless old one under the saved owner, or nothing when damaged.
+fn key_file(bytes: &[u8], state: &GameState) -> Option<(String, Vec<HashSet<Key>>, bool)> {
+    let view = view_keys(bytes, state)?;
+    let sections = view.sections.into_iter().map(key_set).collect::<Option<_>>()?;
+    Some((view.identity, sections, view.legacy))
 }
 
 // Writes a key file holding one set of keys under its owner.
@@ -590,23 +600,15 @@ pub(super) struct WarmedKeys {
 
 // Reads the compiled items, their units and unfinished work, treating an old file as items only.
 pub(super) fn load_warmed(path: &Path, state: &GameState) -> Option<WarmedKeys> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.starts_with(KEYS_MAGIC) {
-        let (identity, sections) = decode_keys(&bytes)?;
-        let mut sections = sections.into_iter();
-        let items = sections.next()?;
-        let units = sections.next().unwrap_or_default();
-        let partial = sections.next().unwrap_or_default();
-        return Some(WarmedKeys { identity, items, units, partial, legacy: false });
+    let (identity, sections, legacy) = key_file(&std::fs::read(path).ok()?, state)?;
+    if legacy && state.driver.is_empty() {
+        return None;
     }
-    let items = legacy_keys(&bytes)?;
-    (!state.driver.is_empty()).then(|| WarmedKeys {
-        identity: target_identity(&state.driver, &state.exe, &state.api),
-        items,
-        units: HashSet::new(),
-        partial: HashSet::new(),
-        legacy: true,
-    })
+    let mut sections = sections.into_iter();
+    let items = sections.next()?;
+    let units = sections.next().unwrap_or_default();
+    let partial = sections.next().unwrap_or_default();
+    Some(WarmedKeys { identity, items, units, partial, legacy })
 }
 
 // Writes the compiled items and units, adding the unfinished section only when it has keys.
@@ -636,7 +638,11 @@ pub(super) fn view_keys<'a>(bytes: &'a [u8], state: &GameState) -> Option<KeyVie
         return Some(KeyView { identity, sections, legacy: false });
     }
     let keys = legacy_view(bytes)?;
-    Some(KeyView { identity: target_identity(&state.driver, &state.exe, &state.api), sections: vec![keys], legacy: true })
+    Some(KeyView {
+        identity: target_identity(&state.driver, &state.exe, &state.api),
+        sections: vec![keys],
+        legacy: true,
+    })
 }
 
 // Encodes an owner and its key sections, sorted, into the key file format.
@@ -712,11 +718,6 @@ pub(super) fn take_u32(bytes: &[u8]) -> Option<(u32, &[u8])> {
     Some((u32::from_le_bytes(*head), rest))
 }
 
-// Reads a headerless old key file into a set of keys.
-fn legacy_keys(bytes: &[u8]) -> Option<HashSet<Key>> {
-    legacy_view(bytes).map(|keys| keys.iter().copied().collect())
-}
-
 // Views a headerless old key file's keys, or nothing unless they are whole and strictly sorted.
 fn legacy_view(bytes: &[u8]) -> Option<&[Key]> {
     let (keys, rest) = bytes.as_chunks::<20>();
@@ -724,8 +725,8 @@ fn legacy_view(bytes: &[u8]) -> Option<&[Key]> {
 }
 
 // ------------ Settings ------------
-// A game's own "After an update" and ray tracing choices win over the Shaders settings, pre-compiling off turns both
-// off, and a game left out of Add all ready still compiles from its own buttons, before launch and in the background.
+// The Shaders settings: pre-compiling off turns background compiles and sharing off, and a game left out of Add all
+// ready still compiles from its own buttons, before launch and in the background.
 
 // Reads a shader setting from the behavior settings.
 pub(super) fn behavior(app: &App, key: &str) -> Value {
@@ -737,11 +738,24 @@ pub(super) fn precompile_on(app: &App) -> bool {
     behavior(app, "shaderPrecompile") != Value::Bool(false)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Background {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Background {
     Ask,
     Idle,
     Off,
+}
+
+impl Background {
+    pub(crate) const ALL: [Background; 3] = [Background::Ask, Background::Idle, Background::Off];
+
+    // Returns the setting's saved word for this mode.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Background::Ask => "ask",
+            Background::Idle => "idle",
+            Background::Off => "off",
+        }
+    }
 }
 
 // Returns how background compiles run: ask, when idle, or off when pre-compiling is off.
@@ -772,36 +786,17 @@ pub(super) fn before_launch_mode(app: &App) -> BeforeLaunch {
     }
 }
 
-// Returns the recording size limit in MB, or the default when the setting is unreadable.
-pub(super) fn record_limit_mb(app: &App) -> u32 {
-    behavior(app, "shaderRecordLimit")
-        .as_str()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(DEFAULT_RECORD_LIMIT_MB)
-}
-
-// Works out the upload and download switches from the policy, pre-compiling and each setting.
-fn share_flags_from(policy: bool, master: bool, upload: &Value, download: &Value) -> (bool, bool) {
-    let on = |setting: &Value| policy && master && *setting != Value::Bool(false);
+// Works out the upload and download switches from the ones that cover all sharing and each setting.
+fn share_flags_from(master: bool, upload: &Value, download: &Value) -> (bool, bool) {
+    let on = |setting: &Value| master && *setting != Value::Bool(false);
     (on(upload), on(download))
 }
 
-// Returns the user's own upload and download choices, ignoring the server policy.
-pub(super) fn own_share_flags(app: &App) -> (bool, bool) {
-    let (upload, download) = (behavior(app, "shaderShareUpload"), behavior(app, "shaderShareDownload"));
-    share_flags_from(
-        true,
-        precompile_on(app) && crate::backend::system::remote_config::peebify_content_on(app),
-        &upload,
-        &download,
-    )
-}
-
-// Returns whether shaders upload and download, with the server policy applied.
+// Returns whether shaders upload and download: the user's own choices, off with pre-compiling or online content.
 pub(super) fn share_flags(app: &App) -> (bool, bool) {
-    let policy = app.backend().policy.shader_sharing();
-    let (upload, download) = own_share_flags(app);
-    (policy && upload, policy && download)
+    let (upload, download) = (behavior(app, "shaderShareUpload"), behavior(app, "shaderShareDownload"));
+    let master = precompile_on(app) && crate::backend::system::remote_config::peebify_content_on(app);
+    share_flags_from(master, &upload, &download)
 }
 
 // Tells whether pre-compiling is on for this game, which it is unless turned off.
@@ -814,22 +809,17 @@ pub(super) fn shared_on(app: &App) -> bool {
     share_flags(app).1
 }
 
-// Tells whether ray tracing pipelines are compiled, which they are unless turned off.
-pub(super) fn ray_tracing_on(app: &App) -> bool {
-    behavior(app, "shaderRayTracing") != Value::Bool(false)
-}
-
 // ------------ Queue State ------------
-// The queue as the page reads it, the same JSON in the overview and the "shader-queue" event, sent only on change, with
-// estimates from each game's speed and remaining work; a compile stalled for a minute has none.
+// The queue as the page reads it, in the overview and in the queue event, sent only on change, with estimates from
+// each game's speed and remaining work; a compile stalled for a minute has none.
 impl ShaderService {
     // Returns the queue as the page reads it, under the current conditions.
-    pub(super) fn queue_json(&self) -> Value {
-        self.queue_json_with(&self.conditions())
+    pub(super) fn queue_view(&self) -> QueueView {
+        self.queue_view_with(&self.conditions())
     }
 
     // Builds the queue state with each item's time left and cache size under these conditions.
-    fn queue_json_with(&self, conditions: &Conditions) -> Value {
+    fn queue_view_with(&self, conditions: &Conditions) -> QueueView {
         let gpu = self.gpu();
         let (queue, running, suspended) = {
             let inner = self.inner.lock();
@@ -842,7 +832,7 @@ impl ShaderService {
         let (speeds, started, card_missing) = (self.speeds(), queue.started(), self.gpu_missing());
         let blocked = |id: &str| self.blocked(id, queue.get(id).map(|item| item.kind), card_missing);
         let suspended = suspended.as_ref().map(|(id, wait)| (id.as_str(), *wait));
-        queue.state_json(conditions, suspended, blocked, |item| {
+        queue.state_view(conditions, suspended, blocked, |item| {
             let dir = game_dir(&self.app, &item.game_id);
             let state = load_state(&dir);
             let live = running
@@ -857,7 +847,7 @@ impl ShaderService {
                 (Some((p, expected, _)), _) => Some(p.left_secs(expected)),
                 (None, _) if item.careful => careful_secs(&dir, &state, counts.as_ref().map_or(0, |(_, c)| c.items)),
                 (None, _) => {
-                    let threads = threads_for(&self.app, item.source == Source::Background && !started);
+                    let threads = threads_for(item.source == Source::Background && !started);
                     secs_for(pending, gpu.as_ref().and_then(|gpu| rate_for(&state, &api, gpu, &speeds, threads)))
                 }
             };
@@ -901,112 +891,145 @@ impl ShaderService {
     // Sends the queue state event only when it differs from the last one sent.
     fn send_queue_with(&self, conditions: Option<Conditions>) {
         let _turn = self.emit_turn.lock();
-        let json = match conditions {
-            Some(conditions) => self.queue_json_with(&conditions),
-            None => self.queue_json(),
-        };
-        let text = json.to_string();
+        let view = Arc::new(self.queue_view_with(&conditions.unwrap_or_else(|| self.conditions())));
         {
             let mut inner = self.inner.lock();
-            if inner.last_queue == text {
+            if inner.last_queue.as_deref() == Some(&*view) {
                 return;
             }
-            inner.last_queue = text;
+            inner.last_queue = Some(Arc::clone(&view));
         }
-        let _ = self.app.emit(QUEUE_EVENT, json);
+        self.app.emit_typed(TypedEvent::ShaderQueue(view));
     }
 }
 
 // ------------ Overview ------------
-// The overview the Shaders page reads, with each game's status, recording size and last compile.
+// The overview the Shaders page reads: the card, the driver's cache and its limit, the PC's memory, the queue, the
+// shared shaders and each game's status, recording size and job.
 
-// Returns the game id argument when it names a known shader game.
-pub(in crate::backend::shaders) fn shader_game_arg(args: &[Value], index: usize) -> Option<&str> {
-    arg_str(args, index).filter(|id| game_profiles::shader_game_ids().any(|known| known == *id))
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CacheView {
+    pub(crate) used_bytes: u64,
+    pub(crate) link_missing: Option<String>,
+    pub(crate) limit: Option<Limit>,
+    pub(crate) can_change: bool,
+    pub(crate) fixed_cap_bytes: Option<u64>,
+    pub(crate) cap_used_bytes: Option<u64>,
+    pub(crate) game_cap_bytes: Option<u64>,
 }
 
-// Tells whether the caller asked for fresh cache figures instead of the remembered ones.
-fn wants_fresh(args: &[Value]) -> bool {
-    match args.first() {
-        Some(Value::Bool(fresh)) => *fresh,
-        Some(Value::Object(options)) => options.get("fresh") == Some(&Value::Bool(true)),
-        _ => false,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GameStatus {
+    pub(crate) game_id: String,
+    pub(crate) supported: bool,
+    pub(crate) reason: Option<Unsupported>,
+    pub(crate) ready: bool,
+    pub(crate) plan_stale: bool,
+    pub(crate) status: StatusCode,
+    pub(crate) why: Option<Why>,
+    pub(crate) why_vars: WhyVars,
+    pub(crate) api: String,
+    pub(crate) enabled: bool,
+    pub(crate) mods_active: bool,
+    pub(crate) shaders: usize,
+    pub(crate) items: usize,
+    pub(crate) pending: usize,
+    pub(crate) compiled: usize,
+    pub(crate) unsupported: usize,
+    pub(crate) refused: Option<usize>,
+    pub(crate) crashed: usize,
+    pub(crate) recorded_only: bool,
+    pub(crate) last_compile_ms: Option<i64>,
+    pub(crate) estimate_secs: Option<f64>,
+    pub(crate) job: Option<ShaderProgress>,
+    pub(crate) cache_bytes: Option<u64>,
+    pub(crate) cache_on_disk: Option<u64>,
+    pub(crate) windows_cache_bytes: Option<u64>,
+    pub(crate) cache_estimate: Option<u64>,
+    pub(crate) cache_verdict: Option<CacheLoss>,
+    pub(crate) coverage: Coverage,
+    pub(crate) recordable: bool,
+    pub(crate) record_block: Option<RecordBlock>,
+    pub(crate) record_enabled: bool,
+    pub(crate) record_again: bool,
+    pub(crate) recorded: usize,
+    pub(crate) recorder_missed: bool,
+    pub(crate) traversal_block: Option<TraversalBlock>,
+    pub(crate) traversal_enabled: bool,
+    pub(crate) traversal_run: Option<TraversalRun>,
+    pub(crate) shared: usize,
+    pub(crate) recording_bytes: u64,
+    pub(crate) recording_aside_bytes: u64,
+    pub(crate) shared_bytes: u64,
+    pub(crate) library_bytes: u64,
+    pub(crate) recorder: Option<Live>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Overview {
+    pub(crate) gpu: Option<Gpu>,
+    pub(crate) cache: CacheView,
+    pub(crate) ram_gb: f64,
+    pub(crate) queue: QueueView,
+    pub(crate) games: Vec<GameStatus>,
+    pub(crate) cloud: CloudView,
+}
+
+// Fails with the page's words unless the id names a known shader game.
+pub(in crate::backend::shaders) fn shader_game(game_id: &str) -> Result<(), String> {
+    match game_profiles::shader_game_ids().any(|known| known == game_id) {
+        true => Ok(()),
+        false => Err("Unknown game".to_string()),
     }
 }
 
-// Returns the Shaders page overview: card, cache, threads, memory, queue, cloud and every game.
-pub async fn overview(app: &App, args: &[Value]) -> Result<Value, String> {
+// Returns the Shaders page overview, measuring the driver's cache afresh when asked.
+pub(crate) async fn overview(app: &App, fresh: bool) -> Result<Overview, String> {
     let ram = ram_gb();
-    if wants_fresh(args) {
+    if fresh {
         gpu::forget_cache_limit();
         cache::forget_cache_used();
     }
     let handle = app.clone();
-    let (gpu, limit, (free, missing), games, used, queue, cleanup) = host::spawn_blocking(move || {
+    let (gpu, limit, missing, games, used, queue) = host::spawn_blocking(move || {
         let service = handle.backend().shaders.clone();
         let gpu = service.gpu();
         let vendor = gpu.as_ref().map(|g| g.vendor);
         let caps = gpu.as_ref().map(Gpu::caps);
         let limit = caps.filter(|c| c.cache_limit_settable).and_then(|_| gpu::cache_limit());
-        let dir = vendor.and_then(cache::cache_dir);
         let missing = vendor.and_then(cache::missing_link).map(|dir| dir.display().to_string());
-        let free = dir
-            .as_deref()
-            .filter(|_| missing.is_none())
-            .and_then(|dir| crate::backend::system::fs_util::existing_probe_dir(dir))
-            .and_then(|probe| crate::backend::system::fs_util::disk_free_total(&probe).ok())
-            .map(|(free, _)| free);
         let speeds = service.speeds();
-        let games: Vec<Value> = game_profiles::shader_game_ids()
+        let games: Vec<GameStatus> = game_profiles::shader_game_ids()
             .filter(|id| service.installed(id))
             .map(|id| game_status(&handle, id, &speeds))
             .collect();
         let used = vendor.map(cache::cache_used).unwrap_or(0);
         let fixed = caps.and_then(|c| c.fixed_cap_bytes).zip(vendor.map(cache::cap_used));
-        let cleanup = super::d3dscache::cleanup();
-        (gpu, limit, (free, missing), games, (used, fixed), service.queue_json(), cleanup)
+        (gpu, limit, missing, games, (used, fixed), service.queue_view())
     })
     .await
     .map_err(|e| e.to_string())?;
     let (used, fixed) = used;
-    let can_change = gpu.as_ref().is_some_and(|g| g.caps().cache_limit_settable);
-    Ok(ok_with(json!({
-        "gpu": gpu.as_ref().map(|g| json!({ "vendor": g.vendor.as_str(), "name": g.name, "driverVersion": g.driver_version })),
-        "cache": {
-            "usedBytes": used,
-            "freeBytes": free,
-            "linkMissing": missing,
-            "limit": limit.map(|l| json!({ "raw": l.raw, "isDefault": l.is_default, "bytes": l.bytes(), "off": l.off() })),
-            "canChange": can_change,
-            "fixedCapBytes": fixed.map(|(cap, _)| cap),
-            "capUsedBytes": fixed.map(|(_, used)| used),
-            "gameCapBytes": gpu.as_ref().and_then(|g| g.caps().game_cap_bytes),
-        },
-        "cleanup": json!({ "present": cleanup.present, "kept": cleanup.kept, "clears": cleanup.clears }),
-        "threads": {
-            "auto": auto_threads(false),
-            "max": logical_cpus(),
-            "background": { "auto": auto_threads(true) },
-        },
-        "memory": { "auto": auto_memory_gb(ram), "max": max_memory_gb(ram), "ramGb": ram.round() },
-        "queue": queue,
-        "cloud": super::cloud::status(),
-        "games": games,
-    })))
-}
-
-// Returns a file's size in a game's shader folder, or zero when missing.
-fn file_bytes(dir: &Path, name: &str) -> u64 {
-    std::fs::metadata(dir.join(name)).map_or(0, |m| m.len())
+    let caps = gpu.as_ref().map(Gpu::caps);
+    let cache = CacheView {
+        used_bytes: used,
+        link_missing: missing,
+        limit,
+        can_change: caps.is_some_and(|c| c.cache_limit_settable),
+        fixed_cap_bytes: fixed.map(|(cap, _)| cap),
+        cap_used_bytes: fixed.map(|(_, used)| used),
+        game_cap_bytes: caps.and_then(|c| c.game_cap_bytes),
+    };
+    Ok(Overview { gpu, cache, ram_gb: ram.round(), queue, games, cloud: super::cloud::status() })
 }
 
 // Returns the size of the game's recording together with the one set aside.
 pub(in crate::backend::shaders) fn recording_bytes(dir: &Path) -> u64 {
-    file_bytes(dir, RECORDING_FILE) + file_bytes(dir, RECORDING_ASIDE_FILE)
+    file_len(&dir.join(RECORDING_FILE)) + file_len(&dir.join(RECORDING_ASIDE_FILE))
 }
 
 // Builds one game's row for the Shaders page, with its support, counts, sizes, recording and job.
-fn game_status(app: &App, game_id: &str, speeds: &[Speed]) -> Value {
+fn game_status(app: &App, game_id: &str, speeds: &[Speed]) -> GameStatus {
     let service = app.backend().shaders.clone();
     let shaders = game_profiles::shader_profile(game_profiles::profile(game_id));
     let judged = service.judge(game_id);
@@ -1014,102 +1037,69 @@ fn game_status(app: &App, game_id: &str, speeds: &[Speed]) -> Value {
     let Judged { support, gpu, cache, counts, status, plan_stale } = judged;
     let Support { api, dir, state, recorded: has_recording, verdict, .. } = support;
     let reason = verdict.err();
-    let (items, pending) = (counts.items, counts.pending);
+    let pending = counts.pending;
     let sized = |gpu: &Gpu| cache_size(game_id, &dir, &state, gpu, &counts, None);
     let windows = gpu.as_ref().and_then(|gpu| d3dscache::launched_bytes(app, game_id, &state, gpu));
     let driver = gpu.as_ref().and_then(|gpu| cache::on_disk_for(gpu.vendor, &state));
     let on_disk = disk_total(driver, windows);
     let size = gpu.as_ref().filter(|_| reason.is_none()).map(sized);
-    let rate = gpu.as_ref().and_then(|gpu| rate_for(&state, &api, gpu, speeds, threads_for(app, false)));
+    let rate = gpu.as_ref().and_then(|gpu| rate_for(&state, &api, gpu, speeds, threads_for(false)));
     let block = recorder::record_block(app, game_id);
     let traversal_block = recorder::traversal_block(app, game_id);
     let recordable = block.is_none();
     let view = recordable.then(|| recorder::session_view(game_id)).flatten();
     let live = recorder::live_status(&dir, view.as_ref());
-    let stays = app.backend().game.is_game_active_id(game_id) && recorder::left_in_game(&dir);
-    let recorded = match live.get("total").and_then(Value::as_u64) {
-        Some(count) => count as usize,
+    let recorded = match live {
+        Some(live) => live.total,
         None => Library::pack_shaders(&dir, RECORDING_FILE),
     };
-    let compiled_once = state.last.is_some() || complete(&state, pending);
-    let covered = if complete(&state, pending) { items.saturating_sub(pending) } else { items };
     let files = shaders.is_some_and(|s| s.files);
-    let (enabled, use_shared) = (game_enabled(app, game_id), shared_on(app));
-    json!({
-        "gameId": game_id,
-        "engine": shaders.map(|s| s.engine.as_str()),
-        "lastCompileSecs": state.last_compile_secs,
-        "cacheBytes": if windows.is_some() { on_disk } else { state.cache_bytes },
-        "cacheOnDisk": on_disk,
-        "windowsCacheBytes": windows,
-        "cacheEstimate": size.and_then(|size| size.estimate),
-        "cacheVerdict": cache.map(CacheLoss::code),
-        "ownCache": game_path(app, game_id).is_some_and(|root| cache::own_cache(Path::new(&root))),
-        "kept": gpu.as_ref().filter(|gpu| gpu.caps().keep_aside).map(|_| amd::kept_now(&dir)),
-        "estimateSecs": secs_for(pending, rate),
-        "supported": reason.is_none(),
-        "reason": reason.map(Unsupported::code),
-        "ready": reason.is_none() && enabled && wants,
-        "planStale": plan_stale,
-        "status": status.code(),
-        "why": status.why(),
-        "whyVars": status.why_vars(),
-        "api": api,
-        "enabled": enabled,
-        "modsActive": crate::backend::mods::active_for(app, game_id, game_profiles::profile(game_id)),
-        "rayTracingObjects": Library::ray_tracing_objects(&dir, use_shared),
-        "shaders": state.shaders,
-        "items": items,
-        "pending": pending,
-        "compiled": counts.compiled,
-        "unsupported": counts.unsupported,
-        "refused": counts.refused,
-        "crashed": counts.crashed,
-        "hung": state.last.map(|last| last.hung),
-        "leftOut": state.left_out,
-        "recordedOnly": state.recorded_only,
-        "coveragePercent": reason.is_none().then(|| coverage_percent(counts.compiled, covered, state.left_out)).flatten(),
-        "lastCompileMs": state.last_compile_ms,
-        "lastCompile": compiled_once.then(|| last_compile(&state)),
-        "job": service.job_json(game_id),
-        "scan": state.scan.as_ref().map(|scan| json!({
-            "filesWithShaders": scan.files_with_shaders,
-            "files": scan.files,
-            "unreadable": scan.unreadable,
-            "blobs": scan.blobs,
-        })),
-        "coverage": coverage(files, scan_found(&state), has_recording, api == "dx11"),
-        "recordable": recordable,
-        "recordBlock": block,
-        "recordEnabled": recordable && recorder::opted_in(app, game_id),
-        "recordAgain": recordable && !recorder::opted_in(app, game_id) && recorder::asks_again(&dir),
-        "recorded": recorded,
-        "recorderMissed": recordable && state.recorder_missed,
-        "traversalBlock": traversal_block,
-        "traversalEnabled": traversal_block.is_none() && recorder::traversal_opted_in(app, game_id),
-        "traversalRun": state.traversal,
-        "recordingBytes": recording_bytes(&dir),
-        "recordingAsideBytes": file_bytes(&dir, RECORDING_ASIDE_FILE),
-        "sharedBytes": file_bytes(&dir, SHARED_FILE),
-        "libraryBytes": file_bytes(&dir, LIBRARY_FILE),
-        "shared": use_shared.then(|| Library::pack_shaders(&dir, SHARED_FILE)).unwrap_or(0),
-        "sharedPipelines": use_shared.then(|| Library::shared_pipelines(&dir)).unwrap_or(0),
-        "cloud": super::cloud::game_json(&dir),
-        "recorder": live,
-        "recorderStays": stays,
-    })
-}
-
-// Builds the last compile's time, duration, driver, API, cache size and counts for the page.
-fn last_compile(state: &GameState) -> Value {
-    json!({
-        "atMs": state.complete_ms.filter(|ms| *ms != COMPLETE_UNKNOWN).or(state.last_compile_ms),
-        "secs": state.last_compile_secs,
-        "driverVersion": Some(&state.driver_label).filter(|label| !label.is_empty()),
-        "api": Some(&state.api).filter(|api| !api.is_empty()),
-        "cacheBytes": state.cache_bytes,
-        "counts": state.last,
-    })
+    let enabled = game_enabled(app, game_id);
+    GameStatus {
+        game_id: game_id.to_string(),
+        supported: reason.is_none(),
+        reason,
+        ready: reason.is_none() && enabled && wants,
+        plan_stale,
+        status: status.code(),
+        why: status.why(),
+        why_vars: status.why_vars(),
+        enabled,
+        mods_active: crate::backend::mods::active_for(app, game_id, game_profiles::profile(game_id)),
+        shaders: state.shaders,
+        items: counts.items,
+        pending,
+        compiled: counts.compiled,
+        unsupported: counts.unsupported,
+        refused: counts.refused,
+        crashed: counts.crashed,
+        recorded_only: state.recorded_only,
+        last_compile_ms: state.last_compile_ms,
+        estimate_secs: secs_for(pending, rate),
+        job: service.job(game_id),
+        cache_bytes: if windows.is_some() { on_disk } else { state.cache_bytes },
+        cache_on_disk: on_disk,
+        windows_cache_bytes: windows,
+        cache_estimate: size.and_then(|size| size.estimate),
+        cache_verdict: cache,
+        coverage: coverage(files, scan_found(&state), has_recording, api == "dx11"),
+        recordable,
+        record_block: block,
+        record_enabled: recordable && recorder::opted_in(app, game_id),
+        record_again: recordable && !recorder::opted_in(app, game_id) && recorder::asks_again(&dir),
+        recorded,
+        recorder_missed: recordable && state.recorder_missed,
+        traversal_block,
+        traversal_enabled: traversal_block.is_none() && recorder::traversal_opted_in(app, game_id),
+        traversal_run: state.traversal,
+        shared: if shared_on(app) { Library::pack_shaders(&dir, SHARED_FILE) } else { 0 },
+        recording_bytes: recording_bytes(&dir),
+        recording_aside_bytes: file_len(&dir.join(RECORDING_ASIDE_FILE)),
+        shared_bytes: file_len(&dir.join(SHARED_FILE)),
+        library_bytes: file_len(&dir.join(LIBRARY_FILE)),
+        recorder: live,
+        api,
+    }
 }
 
 // ------------ Shader Freshness ------------
@@ -1132,12 +1122,7 @@ fn stat_files(data_dir: Option<&Path>, files: &[String]) -> Vec<(String, String)
 }
 
 // Builds the game's fingerprint from the reader and game versions, exe, manager files and shader files.
-fn fingerprint_of(
-    exe: &Path,
-    data_dir: Option<&Path>,
-    files: &[(String, String)],
-    version: Option<&str>,
-) -> String {
+fn fingerprint_of(exe: &Path, data_dir: Option<&Path>, files: &[(String, String)], version: Option<&str>) -> String {
     let (managers, held) = match data_dir {
         Some(dir) => (managers_of(dir), files_hash(dir, files)),
         None => (String::new(), String::new()),
@@ -1234,6 +1219,55 @@ impl ShaderService {
     }
 }
 
+// ------------ A New Game Version ------------
+// What was recorded in or shared for another version of a game goes once, when a new version is first seen installed:
+// after an update, at start, before a compile and before a recorded launch. The driver's own cache is left to it.
+
+// Drops what Peebify keeps of a game's other versions unless that was done for this one, telling whether any went.
+pub(super) fn keep_version(game_id: &str, dir: &Path, version: Option<&str>) -> bool {
+    let Some(label) = version.and_then(version_label).filter(|_| dir.is_dir()) else {
+        return false;
+    };
+    if load_state(dir).kept_version == label {
+        return false;
+    }
+    let turn = game_turn(game_id);
+    let dropped = Library::keep_version(dir, label).and_then(|recorded| match turn.try_lock() {
+        Ok(_turn) => drop_outdated(dir, &load_saved(dir), Some(label)).map(|shared| (recorded, shared)),
+        Err(_) => Ok((recorded, false)),
+    });
+    let (recorded, shared) = match dropped {
+        Ok(dropped) => dropped,
+        Err(e) => {
+            log::warn!("shaders: {game_id}: what older versions left could not be dropped, so it is tried again: {e}");
+            return false;
+        }
+    };
+    let _ = update_state(dir, |state| state.kept_version = label.to_string());
+    if recorded == 0 && !shared {
+        return false;
+    }
+    let too = if shared { " and the shared shaders" } else { "" };
+    log::info!("shaders: {game_id} is on {label}, so {recorded} recorded entries{too} of other versions were dropped");
+    true
+}
+
+impl ShaderService {
+    // Drops what other versions of a closed game left, unless its job runs, and makes its plan again without them.
+    pub(super) async fn drop_older(self: &Arc<Self>, game_id: &str) {
+        let id = game_id.to_string();
+        let dropped = self.blocking(move |service| {
+            let free = !service.game_running(&id, When::Start) && service.job(&id).is_none();
+            let app = &service.app;
+            free && keep_version(&id, &game_dir(app, &id), game_version(app, &id).as_deref())
+        });
+        if dropped.await == Some(true) {
+            self.emit_idle(game_id);
+            self.refresh_stale();
+        }
+    }
+}
+
 // ------------ Stale Plans ------------
 // A plan is stale when its stamp differs from what it would be made from now (ray tracing choice included), plan.bin is
 // gone with something to plan, a Unity game was never read, or a launch cut its learning short (made again once).
@@ -1241,7 +1275,11 @@ const CUT: &str = "|cut";
 
 // Marks a plan stamp as cut short by a launch, so the plan is made again once.
 pub(super) fn kept_stamp(stamp: String, cut: bool) -> String {
-    if cut { format!("{stamp}{CUT}") } else { stamp }
+    if cut {
+        format!("{stamp}{CUT}")
+    } else {
+        stamp
+    }
 }
 
 // Tells whether the plan's stamp is out of date, or plan.bin is gone while there is something to plan.
@@ -1329,7 +1367,9 @@ impl ShaderService {
                 false
             }
             Err(e) => {
-                log::warn!("shaders: {game_id}'s plan couldn't be made again, so it isn't tried again until it changes: {e}");
+                log::warn!(
+                    "shaders: {game_id}'s plan couldn't be made again, so it isn't tried again until it changes: {e}"
+                );
                 let dir = game_dir(&self.app, game_id);
                 let stamp = stamp_now(&dir, &api_now, vendor_now, traced_now);
                 let _ = update_state(&dir, |state| state.replan_failed = stamp);
@@ -1398,6 +1438,7 @@ impl ShaderService {
             let app = self.app.clone();
             host::spawn(async move {
                 let service = service(&app);
+                service.drop_older(&id).await;
                 service.refresh_plan(&id).await;
                 service.background_trigger(&id, Trigger::Startup).await;
                 service.scan_trigger(&id).await;
@@ -1543,10 +1584,10 @@ mod tests {
     use super::{ScanRecord, *};
 
     // ------------ Shader Status Tests ------------
-    // Which games each card can pre-compile and why not, scans and coverage, saved state from older builds, the last
-    // compile, the settings, and what the Shaders page's overview and queue read.
+    // Which games each card can pre-compile and why not, scans and coverage, saved state from older builds, the
+    // settings, and the games the Shaders page's calls take.
 
-    fn unity(files: bool) -> Option<ShaderProfile<'static>> {
+    fn unity(files: bool) -> Option<ShaderProfile> {
         Some(ShaderProfile {
             engine: Engine::Unity,
             api: None,
@@ -1664,16 +1705,15 @@ mod tests {
     }
 
     #[test]
-    fn the_routes_take_only_a_game_with_a_shaders_profile() {
+    fn the_page_calls_take_only_a_game_with_a_shaders_profile() {
         let plain = game_profiles::GAME_IDS
             .iter()
-            .find(|id| game_profiles::profile(id).get("shaders").is_none())
+            .find(|id| game_profiles::profile(id).shaders.is_none())
             .expect("a game without a shaders key");
-        assert_eq!(shader_game_arg(&[json!("bd2")], 0), Some("bd2"));
-        assert_eq!(shader_game_arg(&[json!("not-a-game")], 0), None, "an unknown id doesn't fall back to another game");
-        assert_eq!(shader_game_arg(&[json!(plain)], 0), None);
-        assert_eq!(shader_game_arg(&[json!(5)], 0), None);
-        assert_eq!(shader_game_arg(&[], 0), None);
+        assert_eq!(shader_game("bd2"), Ok(()));
+        assert_eq!(shader_game("not-a-game"), Err("Unknown game".to_string()), "an unknown id is refused");
+        assert!(shader_game(plain).is_err());
+        assert!(shader_game("").is_err());
     }
 
     #[test]
@@ -1701,13 +1741,13 @@ mod tests {
 
     #[test]
     fn coverage_says_where_a_games_shaders_come_from() {
-        assert_eq!(coverage(true, false, false, true), "files");
-        assert_eq!(coverage(true, true, true, true), "files");
-        assert_eq!(coverage(false, true, true, true), "partial");
-        assert_eq!(coverage(false, false, true, true), "recording");
-        assert_eq!(coverage(false, false, false, true), "none");
-        assert_eq!(coverage(true, true, false, false), "none", "files only help on DirectX 11");
-        assert_eq!(coverage(true, true, true, false), "recording");
+        assert_eq!(coverage(true, false, false, true), Coverage::Files);
+        assert_eq!(coverage(true, true, true, true), Coverage::Files);
+        assert_eq!(coverage(false, true, true, true), Coverage::Partial);
+        assert_eq!(coverage(false, false, true, true), Coverage::Recording);
+        assert_eq!(coverage(false, false, false, true), Coverage::None);
+        assert_eq!(coverage(true, true, false, false), Coverage::None, "files only help on DirectX 11");
+        assert_eq!(coverage(true, true, true, false), Coverage::Recording);
     }
 
     #[test]
@@ -1767,45 +1807,12 @@ mod tests {
     }
 
     #[test]
-    fn the_last_compile_says_when_how_long_on_which_driver_and_what_became_of_its_items() {
-        let last = Counts { items: 100, created: 90, refused: 6, unbuilt: 3, crashed: 1, hung: 0 };
-        let state = GameState {
-            driver_label: "617.14".into(),
-            api: "dx12".into(),
-            last_compile_ms: Some(9),
-            complete_ms: Some(8),
-            last_compile_secs: Some(42.0),
-            cache_bytes: Some(4096),
-            last: Some(last),
-            ..GameState::default()
-        };
-        let json = last_compile(&state);
-        assert_eq!((json["atMs"].as_i64(), json["secs"].as_f64()), (Some(8), Some(42.0)));
-        assert_eq!((json["driverVersion"].as_str(), json["api"].as_str()), (Some("617.14"), Some("dx12")));
-        assert_eq!(
-            json["counts"],
-            json!({ "items": 100, "created": 90, "refused": 6, "unbuilt": 3, "crashed": 1, "hung": 0 })
-        );
-        let old = GameState { complete_ms: Some(COMPLETE_UNKNOWN), last: None, driver_label: String::new(), ..state };
-        let json = last_compile(&old);
-        assert_eq!(
-            (json["atMs"].as_i64(), json["counts"].clone(), json["driverVersion"].clone()),
-            (Some(9), Value::Null, Value::Null)
-        );
-    }
-
-    #[test]
-    fn sharing_needs_the_server_the_precompile_switch_and_its_own_setting() {
+    fn sharing_needs_the_precompile_switch_and_its_own_setting() {
         let (on, off, unset) = (json!(true), json!(false), Value::Null);
-        assert_eq!(share_flags_from(true, true, &on, &unset), (true, true), "a missing setting is on");
-        assert_eq!(share_flags_from(false, true, &on, &on), (false, false), "the server turned sharing off");
-        assert_eq!(share_flags_from(true, false, &on, &on), (false, false), "pre-compiling is off");
-        assert_eq!(share_flags_from(true, true, &off, &on), (false, true));
-        assert_eq!(
-            share_flags_from(true, true, &json!("false"), &off),
-            (true, false),
-            "only a real false turns it off"
-        );
+        assert_eq!(share_flags_from(true, &on, &unset), (true, true), "a missing setting is on");
+        assert_eq!(share_flags_from(false, &on, &on), (false, false), "pre-compiling is off");
+        assert_eq!(share_flags_from(true, &off, &on), (false, true));
+        assert_eq!(share_flags_from(true, &json!("false"), &off), (true, false), "only a real false turns it off");
     }
 
     #[test]
@@ -1833,12 +1840,9 @@ mod tests {
     }
 
     #[test]
-    fn the_overview_refreshes_the_cache_limit_only_when_asked() {
-        assert!(!wants_fresh(&[]));
-        assert!(!wants_fresh(&[json!(false)]));
-        assert!(wants_fresh(&[json!(true)]));
-        assert!(wants_fresh(&[json!({ "fresh": true })]));
-        assert!(!wants_fresh(&[json!({ "fresh": 1 })]));
+    fn the_background_modes_keep_their_saved_words() {
+        let words: Vec<&str> = Background::ALL.iter().map(|mode| mode.as_str()).collect();
+        assert_eq!(words, ["ask", "idle", "off"]);
     }
 
     fn gpu(driver: &str) -> Gpu {
@@ -2447,7 +2451,11 @@ mod tests {
 
         let quiet = Print::before(&exe, Some(&data), Vec::new(), Some("2.6.0".into()));
         let settled = quiet.settled(&found);
-        assert_eq!(settled, print_now(&exe, &data, &[bundle.clone()]), "the print over what the read found");
+        assert_eq!(
+            settled,
+            print_now(&exe, &data, std::slice::from_ref(&bundle)),
+            "the print over what the read found"
+        );
 
         let busy = Print::before(&exe, Some(&data), vec![bundle.clone()], Some("2.6.0".into()));
         let taken = busy.taken.clone();
@@ -2486,6 +2494,35 @@ mod tests {
     }
 
     #[test]
+    fn a_games_older_versions_are_dropped_once_for_each_version_seen_installed() {
+        use peebify_helpers::shaders::pack::{encode, header, Record};
+        let dir = std::env::temp_dir().join(format!("peebify-kept-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!keep_version("kept-test", &dir, Some("4.0.0")) && !dir.exists(), "an unused game gets no folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        let recorded = |label: &str| {
+            Library::mark_session(&dir, label, 0).unwrap();
+            let mut file = std::fs::read(dir.join(RECORDING_FILE)).unwrap();
+            file.extend(encode(&Record::Blob { key: [7; 20], bytes: b"DXBC" }));
+            std::fs::write(dir.join(RECORDING_FILE), file).unwrap();
+        };
+        recorded("3.8.0");
+        save_state(&dir, &GameState { launched_name: "Game.exe".into(), ..GameState::default() }).unwrap();
+        std::fs::write(dir.join("shared.json"), br#"{"versions":[[1,"3.8.0"]]}"#).unwrap();
+        std::fs::write(dir.join(SHARED_FILE), header()).unwrap();
+        assert!(!keep_version("kept-test", &dir, None), "a version that can't be read drops nothing");
+        assert!(keep_version("kept-test", &dir, Some("4.0.0")));
+        assert!(!dir.join(RECORDING_FILE).exists() && !dir.join(SHARED_FILE).exists());
+        let state = load_state(&dir);
+        assert_eq!((state.kept_version.as_str(), state.launched_name.as_str()), ("4.0.0", "Game.exe"));
+
+        recorded("4.0.0");
+        assert!(!keep_version("kept-test", &dir, Some("4.0.0")), "it was done for this version");
+        assert_eq!(Library::pack_shaders(&dir, RECORDING_FILE), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_plan_is_stale_until_it_is_made_from_what_is_saved_now() {
         let dir = std::env::temp_dir().join(format!("peebify-fresh-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2500,7 +2537,8 @@ mod tests {
             verdict: Ok(()),
             ray_tracing,
         };
-        let stale = |state: &GameState, api: &str, vendor, engine| plan_stale(&support(state, api, true), vendor, engine);
+        let stale =
+            |state: &GameState, api: &str, vendor, engine| plan_stale(&support(state, api, true), vendor, engine);
         assert!(stale(&state, "dx11", Vendor::Nvidia, unity), "a Unity game nothing was read from");
         state.plan_stamp = stamp_now(&dir, "dx11", Vendor::Nvidia, true);
         assert!(!stale(&state, "dx11", Vendor::Nvidia, Some(Engine::Unreal)));
@@ -2586,7 +2624,7 @@ mod tests {
 
     #[test]
     fn a_unity_direct3d_11_game_is_scanned_on_its_own_whenever_pre_compiling_is_on() {
-        let hidden = Some(ShaderProfile {
+        let profile = ShaderProfile {
             engine: Engine::Unity,
             api: None,
             admin: false,
@@ -2594,13 +2632,14 @@ mod tests {
             cache_bytes_per_item: None,
             log: None,
             recorder: true,
-        });
+        };
+        let hidden = Some(profile);
         let nvidia = Some(gpu::caps(Vendor::Nvidia));
         assert!(wants_auto_scan(true, hidden, "dx11", nvidia), "whatever happens after an update");
         assert!(!wants_auto_scan(false, hidden, "dx11", nvidia), "pre-compiling turned off");
-        let readable = Some(ShaderProfile { files: true, ..hidden.unwrap() });
+        let readable = Some(ShaderProfile { files: true, ..profile });
         assert!(wants_auto_scan(true, readable, "dx11", nvidia), "its first plan comes from a scan too");
-        let unreal = Some(ShaderProfile { engine: Engine::Unreal, ..hidden.unwrap() });
+        let unreal = Some(ShaderProfile { engine: Engine::Unreal, ..profile });
         assert!(!wants_auto_scan(true, unreal, "dx11", nvidia));
         assert!(!wants_auto_scan(true, None, "dx11", nvidia));
         assert!(!wants_auto_scan(true, hidden, "dx12", nvidia));

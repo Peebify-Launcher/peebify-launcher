@@ -3,19 +3,19 @@
 // left click that opens the flyout.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 use peebify_ui::thread::Ui;
 use peebify_ui::tray::{Entry, Pixels, TrayEvent};
 use serde_json::{json, Map, Value};
 
-use crate::backend::BackendState;
 use crate::backend::downloads::queue;
 use crate::backend::library::game_profiles;
 use crate::backend::system::fs_util;
 use crate::backend::system::host::{self, App};
+use crate::backend::BackendState;
 use crate::views::assets;
 use crate::views::text::{has, t, tv, Arg};
 
@@ -137,8 +137,12 @@ fn tip(headline: Option<&queue::Headline>, quit_pending: bool, jobs_left: usize)
 
 // Sets the tray tooltip to the launcher's live fact.
 pub(crate) fn refresh_tip(state: &BackendState) {
-    let headline = queue::headline();
-    peebify_ui::tray::set_tip(&tip(headline.as_ref(), state.window.quit_pending(), queue::jobs_left()));
+    let headline = queue::headline(&state.engine.queue);
+    peebify_ui::tray::set_tip(&tip(
+        headline.as_ref(),
+        state.window.quit_pending(),
+        queue::jobs_left(&state.engine.queue),
+    ));
 }
 
 // ------------ Icon And Menu ------------
@@ -174,7 +178,11 @@ pub(crate) fn add(state: &BackendState) -> Result<(), String> {
     }
     let icon = icon()?;
     update(state);
-    let tip = tip(queue::headline().as_ref(), state.window.quit_pending(), queue::jobs_left());
+    let tip = tip(
+        queue::headline(&state.engine.queue).as_ref(),
+        state.window.quit_pending(),
+        queue::jobs_left(&state.engine.queue),
+    );
     for attempt in 0..ADD_TRIES {
         if attempt > 0 {
             std::thread::sleep(ADD_RETRY_DELAY);
@@ -228,10 +236,80 @@ fn small_icon_side() -> u32 {
 // Decodes the built-in icon image into RGBA pixels of the given side, failing when it is missing or broken.
 fn decode(png: Option<&[u8]>, side: u32) -> Result<Pixels, String> {
     let png = png.ok_or_else(|| format!("{ICON_ASSET} is not built in"))?;
-    let image = image::load_from_memory(png).map_err(|e| format!("tray icon load failed: {e}"))?;
-    let image = image.resize_exact(side, side, image::imageops::FilterType::Lanczos3).into_rgba8();
-    let (width, height) = image.dimensions();
-    Ok(Pixels { width, height, rgba: image.into_raw() })
+    let failed = |e: png::DecodingError| format!("tray icon load failed: {e}");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+    let wanted = png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA;
+    decoder.set_transformations(wanted);
+    let mut reader = decoder.read_info().map_err(failed)?;
+    let mut buffer = vec![0; reader.output_buffer_size().ok_or("tray icon load failed: the image is too large")?];
+    let frame = reader.next_frame(&mut buffer).map_err(failed)?;
+    buffer.truncate(frame.buffer_size());
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => buffer,
+        _ => buffer.as_chunks::<2>().0.iter().flat_map(|pair| [pair[0], pair[0], pair[0], pair[1]]).collect(),
+    };
+    let rgba = lanczos(&rgba, (frame.width, frame.height), (side, side));
+    Ok(Pixels { width: side, height: side, rgba })
+}
+
+// Returns, for each output position along one side, the first source position and its normalised Lanczos-3 weights.
+fn lanczos_taps(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
+    let kernel = |x: f32| {
+        let sinc = |t: f32| if t == 0.0 { 1.0 } else { (t * std::f32::consts::PI).sin() / (t * std::f32::consts::PI) };
+        if x.abs() < 3.0 {
+            sinc(x) * sinc(x / 3.0)
+        } else {
+            0.0
+        }
+    };
+    let ratio = from as f32 / to as f32;
+    let stretch = ratio.max(1.0);
+    let support = 3.0 * stretch;
+    (0..to)
+        .map(|at| {
+            let centre = (at as f32 + 0.5) * ratio;
+            let first = ((centre - support).floor() as i64).clamp(0, i64::from(from) - 1);
+            let last = ((centre + support).ceil() as i64).clamp(first + 1, i64::from(from));
+            let mut weights: Vec<f32> = (first..last).map(|i| kernel((i as f32 - (centre - 0.5)) / stretch)).collect();
+            let sum: f32 = weights.iter().sum();
+            weights.iter_mut().for_each(|weight| *weight /= sum);
+            (first as usize, weights)
+        })
+        .collect()
+}
+
+// Resizes RGBA pixels with a Lanczos-3 filter, columns first into floats and then rows, rounding at the end.
+fn lanczos(rgba: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
+    if from == to {
+        return rgba.to_vec();
+    }
+    let (width, height) = (from.0 as usize, to.1 as usize);
+    let mut tall = vec![0f32; width * height * 4];
+    for (y, (first, weights)) in lanczos_taps(from.1, to.1).into_iter().enumerate() {
+        for x in 0..width {
+            for (i, weight) in weights.iter().enumerate() {
+                let source = ((first + i) * width + x) * 4;
+                for channel in 0..4 {
+                    tall[(y * width + x) * 4 + channel] += f32::from(rgba[source + channel]) * weight;
+                }
+            }
+        }
+    }
+    let mut out = vec![0u8; to.0 as usize * height * 4];
+    let columns = lanczos_taps(from.0, to.0);
+    for y in 0..height {
+        for (x, (first, weights)) in columns.iter().enumerate() {
+            let mut sum = [0f32; 4];
+            for (i, weight) in weights.iter().enumerate() {
+                let source = (y * width + first + i) * 4;
+                (0..4).for_each(|channel| sum[channel] += tall[source + channel] * weight);
+            }
+            for (channel, value) in sum.into_iter().enumerate() {
+                out[(y * to.0 as usize + x) * 4 + channel] = value.clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+    out
 }
 
 // ------------ Menu Actions ------------
@@ -280,19 +358,30 @@ fn on_event(ui: &mut Ui, event: TrayEvent) {
             ui.after(std::time::Duration::ZERO, move |ui| crate::views::flyout::toggle(ui, icon));
         }
         Some(Action::Quit) => state.window.request_quit(),
-        Some(Action::Launch(game_id)) => launch_in_background(&app, game_id),
+        Some(Action::Launch(game_id)) => launch_in_background(&app, game_id, false),
         None => {}
     }
 }
 
 // Starts a game in the background, as the tray, a shortcut or a link asks, reporting a launch that fails.
-pub(super) fn launch_in_background(app: &App, game_id: String) {
+pub(super) fn launch_in_background(app: &App, game_id: String, from_outside: bool) {
     let app = app.clone();
     host::spawn(async move {
         let game = app.backend().game.clone();
-        let result = game.launch_game(Some(&game_id)).await;
+        let result = game.launch_game(Some(&game_id), from_outside).await;
+        if result["pressPlay"] == Value::Bool(true) {
+            show_for_play(&app, &game_id, &result);
+            return;
+        }
         report_launch(&app, Some(&game_id), &result);
     });
+}
+
+// Shows the window on a game a start from outside Peebify may not begin by itself, saying to press Play.
+fn show_for_play(app: &App, game_id: &str, result: &Value) {
+    let _ = app.emit("open-view", json!({ "page": "home", "gameId": game_id }));
+    app.backend().window.show_asked();
+    let _ = app.emit("game-launch-failed", json!({ "gameId": game_id, "reason": result["error"] }));
 }
 
 // Tells the window and a background notice why a tray launch failed, staying quiet if the game runs.
@@ -301,13 +390,9 @@ fn report_launch(app: &App, target: Option<&str>, result: &Value) {
         return;
     }
     let state = app.backend();
-    let game_id = target
-        .map(str::to_string)
-        .unwrap_or_else(|| state.config.active_game_id());
+    let game_id = target.map(str::to_string).unwrap_or_else(|| state.config.active_game_id());
     let profile = game_profiles::profile(&game_id);
-    let error = result["error"]
-        .as_str()
-        .unwrap_or("The game could not be launched.");
+    let error = result["error"].as_str().unwrap_or("The game could not be launched.");
     if state.game.is_game_active_id(game_profiles::profile_id(profile)) {
         log::info!("Tray launch skipped: {error}");
         return;
@@ -356,10 +441,9 @@ fn fit(key: &str, value: Value) -> Option<Value> {
 // Reads the stored state, dropping keys that do not fit, and starts empty when the file is unreadable.
 fn load(path: &Path) -> Map<String, Value> {
     match fs_util::read_json_store(path) {
-        Ok(Some(Value::Object(stored))) => stored
-            .into_iter()
-            .filter_map(|(key, value)| fit(&key, value).map(|value| (key, value)))
-            .collect(),
+        Ok(Some(Value::Object(stored))) => {
+            stored.into_iter().filter_map(|(key, value)| fit(&key, value).map(|value| (key, value))).collect()
+        }
         Ok(_) => Map::new(),
         Err(e) => {
             log::warn!("[ui-state] {e}, so the interface starts from its defaults");
@@ -398,8 +482,7 @@ impl Store {
     // Gives the in-memory values, loading them from disk on first use.
     fn values(&mut self) -> &mut Map<String, Value> {
         let path = self.path();
-        self.values
-            .get_or_insert_with(|| path.map(|path| load(&path)).unwrap_or_default())
+        self.values.get_or_insert_with(|| path.map(|path| load(&path)).unwrap_or_default())
     }
 
     // Gives the stored value for a key, if any.
@@ -409,8 +492,8 @@ impl Store {
 
     // Stores a value in memory and tells whether a save is now needed, refusing wrong shapes.
     fn put(&mut self, key: &str, value: Value) -> Result<bool, String> {
-        let value = fit(key, value)
-            .ok_or_else(|| format!("{key} is not interface state, or its value has the wrong shape"))?;
+        let value =
+            fit(key, value).ok_or_else(|| format!("{key} is not interface state, or its value has the wrong shape"))?;
         let values = self.values();
         if values.get(key) == Some(&value) {
             return Ok(false);
@@ -563,7 +646,7 @@ mod tests {
         assert_eq!(games, vec![third.to_string(), first.to_string(), second.to_string()]);
         let listed: Vec<(u32, String)> = launches(&menu).iter().map(|entry| (entry.id, entry.label.clone())).collect();
         assert_eq!(listed, vec![(100, name_of(third)), (101, name_of(first)), (102, name_of(second))]);
-        assert!(launches(&menu).iter().all(|entry| entry.enabled && !entry.separator && entry.children.is_empty()));
+        assert!(launches(&menu).iter().all(|entry| entry.enabled && !entry.separator));
         assert!(menu[2..5].iter().all(|entry| entry.id >= FIRST_LAUNCH_ID));
     }
 
@@ -642,10 +725,7 @@ mod tests {
         let (menu, _) = entries(&facts(&[], &[], &[]));
         let shape: Vec<(u32, String, bool)> =
             menu.iter().map(|entry| (entry.id, entry.label.clone(), entry.separator)).collect();
-        assert_eq!(
-            shape,
-            vec![(1, t("tray.open"), false), (0, String::new(), true), (2, t("tray.quit"), false)]
-        );
+        assert_eq!(shape, vec![(1, t("tray.open"), false), (0, String::new(), true), (2, t("tray.quit"), false)]);
         let waiting = Snapshot { quit_pending: true, ..facts(&[], &[], &[]) };
         assert_eq!(entries(&waiting).0[2].label, t("tray.quitNow"));
         assert!(shape.iter().all(|(_, label, separator)| *separator || !label.starts_with("tray.")));
@@ -680,6 +760,33 @@ mod tests {
         assert!(icon().is_ok_and(|icon| icon.width == side && icon.height == side));
         assert!(decode(None, 16).is_err());
         assert!(decode(Some(b"not a png"), 16).is_err());
+    }
+
+    #[test]
+    fn the_tray_icon_keeps_the_pixels_its_lanczos_resize_always_gave() {
+        let png = assets::get(ICON_ASSET).unwrap();
+        let sizes = [
+            (16, 0x9c11_427a_c92a_d3a4u64),
+            (20, 0x6b67_ea6a_4e77_7045),
+            (24, 0x6adc_f22b_d5c1_bd22),
+            (32, 0xd020_f459_c304_d15f),
+            (40, 0x9ca6_d93a_bfdc_144e),
+            (48, 0xd170_c8ab_3ea4_3035),
+            (64, 0x2801_499a_6707_8528),
+            (256, 0x544e_5629_0b06_9d17),
+        ];
+        for (side, want) in sizes {
+            let rgba = decode(Some(png), side).unwrap().rgba;
+            let hash =
+                rgba.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+            assert_eq!(hash, want, "side {side}");
+        }
+        let gray = lanczos(&[0, 0, 0, 255, 255, 255, 255, 255].repeat(8), (4, 4), (2, 2));
+        assert!(gray
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 255 && pixel[0] == pixel[1] && pixel[1] == pixel[2]));
     }
 
     #[test]

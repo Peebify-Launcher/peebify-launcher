@@ -23,7 +23,7 @@ use peebify_ui::path::{PathLook, Shape};
 use peebify_ui::runs::{Run, Trim};
 use peebify_ui::scene::{NodeId, Property, Scene};
 use peebify_ui::scroll::{Axis, Bar, ScrollLook};
-use peebify_ui::spring::{Driven, Motion, Spring};
+use peebify_ui::spring::Spring;
 use peebify_ui::stage::Stage;
 use peebify_ui::text::{hit_run, Font, LineHeight, TextLook};
 use peebify_ui::video::{self, VideoError, VideoLook, VideoState};
@@ -35,17 +35,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use crate::backend::system::fs_util::ui_may_open;
 use crate::views::app::Cx;
 use crate::views::assets::{
-    self, MediaSrc, X, ALERT_TRIANGLE, EASE_IN, EASE_IN_OUT, EASE_STANDARD, EDGE_LEAD, EDGE_TRAIL, HOVER_MS, LINEAR,
-    LOADER_2, PULSE, SEARCH, SPIN, SPRING_FLOW, SPRING_JELLY, SPRING_POUR,
+    self, MediaSrc, ALERT_TRIANGLE, EASE_IN_OUT, EDGE_LEAD, EDGE_TRAIL, HOVER_MS, LINEAR, PULSE, SEARCH, SPIN,
+    SPRING_JELLY, X,
 };
 use crate::views::data::{base_of, GameId};
-use crate::views::dialogs::{InstallModalBody, InstallProps};
+use crate::views::dialogs::{InstallModalBody, InstallProps, WhatsNewBody, WhatsNewProps};
 use crate::views::ipc::open_external;
-use crate::views::menus::{Hint, HintProps, Placement};
 use crate::views::store::{self, Changed, Confirm, ConfirmExtra, Modal as StoreModal};
 use crate::views::text::{formatted, t, tv, Arg, Formatted, Span};
 use crate::views::{
-    black, hairline, pill, text, white, InputLook, Recipe, ACCENT_B, BACKDROP, DANGER_SOFT, RADIUS_KEY, RADIUS_SMALL,
+    black, hairline, pill, text, white, InputLook, Recipe, BACKDROP, DANGER_SOFT, RADIUS_KEY, RADIUS_SMALL,
     RADIUS_TILE, RADIUS_UI, RED, TEXT_INPUT, Z_MODAL,
 };
 
@@ -153,6 +152,11 @@ pub fn label(text: &str, font: Font, color: Color) -> TextLook {
 // Returns a style placed in the normal flow.
 pub fn flow() -> Style {
     Style { position: Position::Relative, ..Style::default() }
+}
+
+// Returns a style that fills its parent from edge to edge.
+pub fn filled() -> Style {
+    Style { position: Position::Absolute, inset: Edges::all(Dim::Px(0.0)), ..Style::default() }
 }
 
 // Returns padding from its horizontal and vertical amounts.
@@ -288,16 +292,6 @@ impl FormattedText {
         text
     }
 
-    // Lays the line out again when its props change.
-    pub fn set(&mut self, cx: &mut Cx, props: FormattedProps) {
-        if self.props.as_ref() == Some(&props) {
-            return;
-        }
-        if let Some(scene) = cx.scene() {
-            self.dress(scene, props);
-        }
-    }
-
     // Opens the link that was clicked, or the first link on Enter, and returns its address.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<String> {
         if self.laid.links.is_empty() {
@@ -311,13 +305,6 @@ impl FormattedText {
         let url = self.laid.links.get(link as usize)?.clone();
         open_external(cx, &url);
         Some(url)
-    }
-
-    // Takes the shortcut's keys off the screen.
-    pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
     }
 
     // Returns which link lies under the pointer, if any.
@@ -346,8 +333,8 @@ impl FormattedText {
 }
 
 // ------------ Controls ------------
-// The small input controls the launcher and the overlay share: buttons and filter chips, the on/off switch, and the
-// segmented control with its arrow key rule.
+// The small input controls the launcher and the overlay share: buttons, the on/off switch, and the segmented control
+// with its arrow key rule.
 
 const PRESS: f32 = 0.97;
 
@@ -360,7 +347,6 @@ pub enum Variant {
     #[default]
     Neutral,
     Danger,
-    Accent,
     Dashed,
 }
 
@@ -419,13 +405,6 @@ fn skin(variant: Variant, size: Size, disabled: bool) -> Skin {
         (Variant::Danger, true) => {
             plain(tinted(RED, 0.08), tinted(RED, 0.4), tinted(RED, 0.14), tinted(RED, 0.4), DANGER_SOFT)
         }
-        (Variant::Accent, _) => plain(
-            tinted(ACCENT_B, 0.12),
-            tinted(ACCENT_B, 0.45),
-            tinted(ACCENT_B, 0.22),
-            tinted(ACCENT_B, 0.6),
-            white(1.0),
-        ),
         (Variant::Dashed, _) => Skin {
             dashed: true,
             ink: Ink { rest: white(0.65), hover: white(1.0) },
@@ -487,11 +466,9 @@ impl ActionButton {
         (!self.props.disabled && activated(cx, self.node, event)).then_some(())
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the button off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Applies the skin, size, input and spoken name, replanting the icon when it changed.
@@ -522,7 +499,10 @@ impl ActionButton {
         };
         scene.set_content(self.node, Content::Box(rest.clone()));
         scene.set_style(self.node, style);
-        scene.set_style(self.label, if stacked { Style { align_self: Some(Align::Center), ..flow() } } else { Style::default() });
+        scene.set_style(
+            self.label,
+            if stacked { Style { align_self: Some(Align::Center), ..flow() } } else { Style::default() },
+        );
         let mut input = pressable(Focus::Stop, props.disabled);
         if props.disabled && !compact {
             (input.disabled, input.inert) = (false, true);
@@ -556,157 +536,6 @@ impl ActionButton {
             scene.set_content(icon, Content::Path(glyph(shape.shape, color)));
             ink_to(scene, icon, skin.ink, self.hovered);
         }
-        ink_to(scene, self.label, skin.ink, self.hovered);
-    }
-}
-
-// ------------ Chip ------------
-// A filter chip that stays pressed while its filter is on, with an optional tooltip below it.
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ChipProps {
-    pub label: String,
-    pub active: bool,
-    pub disabled: bool,
-    pub tip: Option<String>,
-    pub compact: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ChipSkin {
-    fill: Color,
-    hover_fill: Color,
-    border: Color,
-    ink: Ink,
-    opacity: f32,
-}
-
-// Returns a chip's fill, border, ink and opacity for its on, compact and disabled states.
-fn chip_skin(active: bool, compact: bool, disabled: bool) -> ChipSkin {
-    let skin = match (compact, active) {
-        (false, true) => ChipSkin {
-            fill: white(0.1),
-            hover_fill: white(0.1),
-            border: white(0.16),
-            ink: Ink::fixed(white(1.0)),
-            opacity: 1.0,
-        },
-        (false, false) => ChipSkin {
-            fill: white(0.0),
-            hover_fill: white(0.05),
-            border: white(0.08),
-            ink: Ink { rest: white(0.55), hover: white(1.0) },
-            opacity: 1.0,
-        },
-        (true, true) => ChipSkin {
-            fill: white(0.1),
-            hover_fill: white(0.1),
-            border: white(0.22),
-            ink: Ink::fixed(white(1.0)),
-            opacity: 1.0,
-        },
-        (true, false) => ChipSkin {
-            fill: white(0.04),
-            hover_fill: white(0.04),
-            border: white(0.1),
-            ink: Ink { rest: white(0.6), hover: white(0.85) },
-            opacity: 1.0,
-        },
-    };
-    ChipSkin { opacity: if compact && disabled { 0.3 } else { skin.opacity }, ..skin }
-}
-
-pub struct Chip {
-    hint: Hint,
-    button: NodeId,
-    label: NodeId,
-    props: ChipProps,
-    hovered: bool,
-}
-
-impl Chip {
-    // Plants a chip inside its tooltip with the given label.
-    pub fn plant(cx: &mut Cx, parent: NodeId, props: ChipProps) -> Chip {
-        let tip = HintProps { tip: props.tip.clone(), placement: Placement::Bottom, wrap: None };
-        let mut hint = Hint::plant(cx, parent, tip);
-        let Some(scene) = cx.scene() else {
-            return Chip { hint, button: parent, label: parent, props, hovered: false };
-        };
-        let button = scene.add(hint.node, plain_box());
-        let label = scene.add(button, Content::Text(label("", super::sans(12.5, 500), white(1.0))));
-        hint.focus_with(button);
-        let mut chip = Chip { hint, button, label, props: ChipProps::default(), hovered: false };
-        chip.dress(scene, props);
-        chip
-    }
-
-    // Returns the chip's outer node, its tooltip holder.
-    pub fn node(&self) -> NodeId {
-        self.hint.node
-    }
-
-    // Updates the chip's tooltip and look when its props change.
-    pub fn set(&mut self, cx: &mut Cx, props: ChipProps) {
-        if props == self.props {
-            return;
-        }
-        self.hint.set(cx, HintProps { tip: props.tip.clone(), placement: Placement::Bottom, wrap: None });
-        if let Some(scene) = cx.scene() {
-            self.dress(scene, props);
-        }
-    }
-
-    // Tracks hover and reports a press, never while the chip is disabled.
-    pub fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<()> {
-        if self.hint.event(cx, event) {
-            return None;
-        }
-        if let Event::Hover { node, on } = event {
-            if *node == self.button {
-                self.hovered = *on;
-                if let Some(scene) = cx.scene() {
-                    self.shade(scene);
-                }
-            }
-            return None;
-        }
-        (!self.props.disabled && activated(cx, self.button, event)).then_some(())
-    }
-
-    // Removes the chip together with its tooltip.
-    pub fn remove(self, cx: &mut Cx) {
-        self.hint.remove(cx);
-    }
-
-    // Applies the chip's box, input and pressed state for screen readers.
-    fn dress(&mut self, scene: &mut Scene, props: ChipProps) {
-        let skin = chip_skin(props.active, props.compact, props.disabled);
-        let radius = if props.compact { RADIUS_TILE } else { RADIUS_UI };
-        let rest = plate(skin.fill, Some((skin.border, false)), radius);
-        let hover = plate(skin.hover_fill, Some((skin.border, false)), radius);
-        let style = Style { align: Align::Center, padding: pad(13.0, 8.0), ..flow() };
-        let mut input = pressable(Focus::Stop, props.disabled);
-        (input.disabled, input.inert) = (false, props.disabled);
-        if props.disabled && !props.compact {
-            input.cursor = Cursor::Default;
-        }
-        let access = Access { checked: Some(props.active), ..Access::new(Role::Button, &props.label) };
-        scene.set_content(self.button, Content::Box(rest.clone()));
-        scene.set_style(self.button, style);
-        scene.set_input(self.button, input);
-        scene.set_states(self.button, lit(&rest, hover, None));
-        scene.set_access(self.button, access);
-        scene.set(self.button, Property::Opacity, skin.opacity);
-        self.props = props;
-        self.shade(scene);
-    }
-
-    // Draws the chip's label in the ink for the current hover state.
-    fn shade(&self, scene: &mut Scene) {
-        let skin = chip_skin(self.props.active, self.props.compact, self.props.disabled);
-        let font = if self.props.compact { super::sans(12.0, 500) } else { super::sans(12.5, 500) };
-        let look = label(&self.props.label, font, skin.ink.drawn(self.hovered));
-        scene.set_content(self.label, Content::Text(look));
         ink_to(scene, self.label, skin.ink, self.hovered);
     }
 }
@@ -778,11 +607,9 @@ impl Toggle {
         (!props.disabled && activated(cx, self.node, event)).then_some(!props.checked)
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the switch off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Draws the track and moves the knob, springing it only when already laid out.
@@ -790,7 +617,13 @@ impl Toggle {
         let compact = props.compact;
         let (size, radius) = if compact { ((46.0, 26.0), RADIUS_TILE) } else { ((52.0, 28.0), RADIUS_UI) };
         let border = if compact && props.checked { white(0.3) } else { white(0.15) };
-        let hovered = if props.disabled { border } else if compact { white(0.4) } else { white(0.3) };
+        let hovered = if props.disabled {
+            border
+        } else if compact {
+            white(0.4)
+        } else {
+            white(0.3)
+        };
         let rest = plate(black(0.3), Some((border, false)), radius);
         let hover = plate(black(0.3), Some((hovered, false)), radius);
         let press_scale = (!compact && !props.disabled).then_some(PRESS);
@@ -1029,11 +862,9 @@ impl SegmentedControl {
         }
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the control off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Returns the node of the picked option, if any.
@@ -1231,7 +1062,7 @@ fn clamp(props: &SliderProps, value: f32) -> f32 {
 // Clamps a value and snaps it to the nearest step, rounding halves up, or only clamps with no step.
 fn snap(props: &SliderProps, value: f32) -> f32 {
     let clamped = clamp(props, value);
-    if !(props.step > 0.0) {
+    if props.step.is_nan() || props.step <= 0.0 {
         return clamped;
     }
     clamp(props, (clamped / props.step + 0.5).floor() * props.step)
@@ -1368,13 +1199,6 @@ impl Slider {
                 (to != props.value).then_some(SliderOut::Commit(to))
             }
             _ => None,
-        }
-    }
-
-    // Takes the shortcut's keys off the screen.
-    pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
         }
     }
 
@@ -1593,11 +1417,6 @@ impl Slider {
     }
 }
 
-// Returns a style that fills its parent from edge to edge.
-fn filled() -> Style {
-    Style { position: Position::Absolute, inset: Edges::all(Dim::Px(0.0)), ..Style::default() }
-}
-
 // ------------ Search Field ------------
 // A search box with a magnifier and a clear button. Escape clears what you typed.
 
@@ -1760,11 +1579,9 @@ impl SearchField {
         }
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the search field off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Empties the field, hides the clear button and reports the clear.
@@ -1918,11 +1735,9 @@ impl ProgressBar {
         }
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the bar off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Draws the track and fill for the bar's size, value and compact look, with its progress role.
@@ -2133,11 +1948,9 @@ impl SettingCard {
         }
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the card off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Draws the row's fill, title, icon tile and description for its props, dimmed and inert while disabled.
@@ -2178,11 +1991,8 @@ impl SettingCard {
         match (&props.description, self.description) {
             (Some(text), at) => {
                 let node = at.unwrap_or_else(|| scene.insert(self.column, 1, plain_text()));
-                let (size, leading, gap) = if props.compact {
-                    (11.5, LineHeight::Times(1.45), 3.0)
-                } else {
-                    (12.5, super::LEADING_SNUG, 4.0)
-                };
+                let (size, leading, gap) =
+                    if props.compact { (11.5, LineHeight::Times(1.45), 3.0) } else { (12.5, super::LEADING_SNUG, 4.0) };
                 let room = MEASURE * measure;
                 let mut look = label(text, super::sans(size, 400), white(0.55));
                 (look.line_height, look.wrap, look.break_anywhere) = (leading, Some(room), !props.compact);
@@ -2253,11 +2063,9 @@ impl GroupBox {
         }
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the box off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Sets the box look and its rounded clip.
@@ -2306,11 +2114,9 @@ impl GroupLabel {
         }
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the label off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Draws the uppercase heading and its hint, leaving the hint out when compact.
@@ -2400,81 +2206,19 @@ impl SettingsGroup {
         self.props = props;
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the group off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
 // ------------ Loading ------------
-// A skeleton pulses between full and half opacity over 2 s, and the spinner is Lucide's loader turning once a second.
-// Both rest under reduced motion.
+// A loading placeholder pulses between full and half opacity over 2 s, and rests under reduced motion.
 
 // Makes a node pulse like a loading placeholder, unless motion is reduced.
 pub fn pulse(scene: &mut Scene, node: NodeId) {
     if !reduced() {
         scene.repeat(node, PULSE.property, PULSE.from, PULSE.to, PULSE.timed, PULSE.alternate);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SkeletonProps {
-    pub size: (Dim, Dim),
-    pub radius: f32,
-    pub fill: Color,
-}
-
-pub struct Skeleton {
-    pub node: NodeId,
-}
-
-impl Skeleton {
-    // Plants a pulsing placeholder box of the given size, radius and fill.
-    pub fn plant(cx: &mut Cx, parent: NodeId, props: SkeletonProps) -> Skeleton {
-        let Some(scene) = cx.scene() else {
-            return Skeleton { node: parent };
-        };
-        let node = scene.add(parent, Content::Box(plate(props.fill, None, props.radius)));
-        scene.set_style(node, Style { size: props.size, shrink: 0.0, ..flow() });
-        pulse(scene, node);
-        Skeleton { node }
-    }
-
-    // Takes the shortcut's keys off the screen.
-    pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SpinnerProps {
-    pub size: f32,
-    pub color: Color,
-}
-
-pub struct Spinner {
-    pub node: NodeId,
-}
-
-impl Spinner {
-    // Plants a spinning loader icon of the given size and colour.
-    pub fn plant(cx: &mut Cx, parent: NodeId, props: SpinnerProps) -> Spinner {
-        let Some(scene) = cx.scene() else {
-            return Spinner { node: parent };
-        };
-        let icon = Icon { shape: LOADER_2, size: props.size, spin: true };
-        Spinner { node: plant_icon(scene, parent, icon, props.color) }
-    }
-
-    // Takes the shortcut's keys off the screen.
-    pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
     }
 }
 
@@ -2491,13 +2235,12 @@ pub struct PageProps {
 }
 
 // ------------ The Frame ------------
-// The page fills its parent and scrolls, its column starting with the heading and header_right over a hairline.
+// The page fills its parent and scrolls, its column starting with the heading and a right-hand slot over a hairline.
 // A page plants its own sections into body after the header.
 
 pub struct GlassPage {
     pub node: NodeId,
     pub body: NodeId,
-    pub header_right: NodeId,
     heading: NodeId,
     title: NodeId,
     subtitle: Option<NodeId>,
@@ -2508,15 +2251,8 @@ impl GlassPage {
     // Plants the scrolling page frame with its header, heading and right-hand slot.
     pub fn plant(cx: &mut Cx, parent: NodeId, props: PageProps) -> GlassPage {
         let Some(scene) = cx.scene() else {
-            let gone = GlassPage {
-                node: parent,
-                body: parent,
-                header_right: parent,
-                heading: parent,
-                title: parent,
-                subtitle: None,
-                props: None,
-            };
+            let gone =
+                GlassPage { node: parent, body: parent, heading: parent, title: parent, subtitle: None, props: None };
             return gone;
         };
         let node = scene.add(parent, Content::Scroll(SCROLL));
@@ -2534,7 +2270,7 @@ impl GlassPage {
         scene.set_style(heading, Style { direction: Direction::Column, ..flow() });
         scene.set_style(title, flow());
         scene.set_style(header_right, Style { align: Align::Center, ..flow() });
-        let mut page = GlassPage { node, body, header_right, heading, title, subtitle: None, props: None };
+        let mut page = GlassPage { node, body, heading, title, subtitle: None, props: None };
         page.dress(scene, props);
         page
     }
@@ -2549,11 +2285,9 @@ impl GlassPage {
         }
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the page off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Writes the title and adds, updates or removes the subtitle line.
@@ -2594,57 +2328,17 @@ fn header_style() -> Style {
 }
 
 // ------------ Modals ------------
-// The dialog shell (it dims the window, keeps the focus inside, closes on Escape or a press on the dim, grows from its
-// opener), the confirm body, the dialog buttons every body shares, and the root showing the modal store's dialog.
+// The dim fades on its own under the glass panel, which fades with its controls at its final size.
+// The shell keeps focus inside and closes on Escape or a press on the dim.
 
-const ENTER: Timed = Timed { curve: EASE_STANDARD, ms: 180 };
-const EXIT: Timed = Timed { curve: EASE_IN, ms: 140 };
-const CONTENT_DELAY_MS: u64 = 80;
-const RISE: (f32, f32) = (0.96, 10.0);
-const SINK: (f32, f32) = (0.97, 8.0);
-const GROW_LEAST: f32 = 0.15;
-const GROW_MOST: f32 = 0.6;
+const DIM_IN: Timed = Timed { curve: assets::EASE_OUT, ms: 220 };
+const PANEL_IN: Timed = Timed { curve: assets::EASE, ms: 180 };
+const PANEL_OUT: Timed = Timed { curve: assets::EASE_OUT, ms: 140 };
+const DIM_OUT: Timed = Timed { curve: EASE_IN_OUT, ms: 180 };
 const SIDE_ROOM: f32 = 24.0;
 const TALLEST: f32 = 88.0;
-const LONGEST_MS: u64 = 4000;
 const WRAPS: f32 = 100_000.0;
 const DIALOG_SCROLL: ScrollLook = ScrollLook { axis: Axis::Vertical, bar: Bar::Hover(6.0), fade: 0.0, contain: true };
-
-// ------------ Growing Out Of The Opener ------------
-// A dialog starts from the focused opener's centre, scaled by its width over the dialog's, kept between 0.15 and 0.6.
-// With no opener it rises in place, and shrinking back lasts as long as the pour spring, at least the fade.
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Grow {
-    pub x: f32,
-    pub y: f32,
-    pub scale: f32,
-}
-
-// Returns where the dialog grows from and its starting scale, or nothing when it should rise in place.
-pub fn grow_from(opener: Option<Rect>, window: (f32, f32), width: f32) -> Option<Grow> {
-    let rect = opener.filter(|rect| rect.w > 0.0 && width > 0.0)?;
-    let x = rect.x + rect.w / 2.0 - window.0 / 2.0;
-    let y = rect.y + rect.h / 2.0 - window.1 / 2.0;
-    Some(Grow { x, y, scale: (rect.w / width).clamp(GROW_LEAST, GROW_MOST) })
-}
-
-// Returns how many milliseconds the spring takes to settle over the distance, capped at four seconds.
-fn settle_ms(spring: Spring, distance: f32) -> u64 {
-    let start = peebify_ui::clock::now();
-    let mut probe = Driven::new(0.0);
-    probe.go(distance, Motion::Spring(spring), start);
-    (0..=LONGEST_MS / 10)
-        .map(|step| step * 10)
-        .find(|ms| probe.settled(start + Duration::from_millis(*ms)))
-        .unwrap_or(LONGEST_MS)
-}
-
-// Returns how long closing takes: the pour spring back to the opener, at least the fade.
-fn exit_ms(from: Option<Grow>) -> u64 {
-    let pour = from.map_or(0, |grow| settle_ms(SPRING_POUR, grow.x.abs().max(grow.y.abs())));
-    pour.max(u64::from(EXIT.ms))
-}
 
 // Returns the dialog's glass look with the interface radius.
 fn dialog_look() -> GlassLook {
@@ -2653,7 +2347,7 @@ fn dialog_look() -> GlassLook {
 
 // ------------ Modal ------------
 // The dialog sits in a modal layer: a dim over the window and a glass panel at most 88 % tall, scrolling past that.
-// Closing plays the entry back, returns the focus to the opener and reports Gone once finished.
+// Closing fades the panel ahead of the dim, returns the focus to the opener and reports Gone once finished.
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModalProps {
@@ -2661,13 +2355,12 @@ pub struct ModalProps {
     pub labelled_by: Option<NodeId>,
     pub description: Option<String>,
     pub dismiss_on_backdrop: bool,
-    pub grow: bool,
 }
 
 impl Default for ModalProps {
-    // Returns the default dialog: 430 wide, closing on a press on the dim and growing from its opener.
+    // Returns the default dialog: 430 wide, closing on a press on the dim.
     fn default() -> ModalProps {
-        ModalProps { width: 430.0, labelled_by: None, description: None, dismiss_on_backdrop: true, grow: true }
+        ModalProps { width: 430.0, labelled_by: None, description: None, dismiss_on_backdrop: true }
     }
 }
 
@@ -2683,7 +2376,6 @@ pub struct Modal {
     backdrop: NodeId,
     panel: NodeId,
     trap: Option<TrapId>,
-    from: Option<Grow>,
     leaving: Option<u32>,
     props: ModalProps,
 }
@@ -2691,12 +2383,8 @@ pub struct Modal {
 impl Modal {
     // Opens the dialog layer with its dim and glass panel and starts the entry animation.
     pub fn open(cx: &mut Cx, props: ModalProps) -> Option<Modal> {
-        let client = window::client(cx.ui, cx.window);
         let look = dialog_look();
         let scene = cx.scene()?;
-        let opener = focus::focused(scene).and_then(|node| scene.bounds(node));
-        let from =
-            if props.grow && !reduced() { grow_from(opener, (client.w, client.h), props.width) } else { None };
         let (layer, group) = layer::open_layer(scene, Z_MODAL, Dismiss { escape: true, ..Dismiss::default() });
         let whole = Edges::all(Dim::Px(0.0));
         let room = Edges { top: 0.0, right: SIDE_ROOM, bottom: 0.0, left: SIDE_ROOM };
@@ -2723,9 +2411,13 @@ impl Modal {
         scene.set_clip(inner, Clip::Rounded(Corners::all(RADIUS_UI - 1.0)));
         scene.set_style(scroll, shrinking);
         scene.set_style(body, Style { direction: Direction::Column, shrink: 0.0, ..flow() });
-        let modal = Modal { body, layer, backdrop, panel, trap: None, from, leaving: None, props: props.clone() };
+        let modal = Modal { body, layer, backdrop, panel, trap: None, leaving: None, props: props.clone() };
         modal.dress(scene, &props);
-        modal.enter(scene);
+        for (node, fade) in [(backdrop, DIM_IN), (panel, PANEL_IN)] {
+            scene.prepare_reveal(node);
+            scene.set(node, Property::Opacity, 0.0);
+            scene.animate(node, &[(Property::Opacity, 1.0)], assets::css_curve(fade.curve, fade.ms));
+        }
         Some(modal)
     }
 
@@ -2757,11 +2449,6 @@ impl Modal {
         }
     }
 
-    // Tells whether the dialog is closing.
-    pub fn leaving(&self) -> bool {
-        self.leaving.is_some()
-    }
-
     // Plays the dialog's exit and starts the timer that reports it gone, once only.
     pub fn close(&mut self, cx: &mut Cx) {
         if self.leaving.is_some() {
@@ -2772,18 +2459,23 @@ impl Modal {
                 focus::untrap(scene, trap);
             }
             layer::set_dismiss(scene, self.layer, Dismiss::default());
-            scene.animate(self.backdrop, &[(Property::Opacity, 0.0)], EXIT);
-            scene.animate(self.panel, &[(Property::Glass, 0.0)], EXIT);
-            scene.animate(self.body, &[(Property::Opacity, 0.0)], EXIT);
-            match self.from {
-                Some(grow) => {
-                    let to = [(Property::OffsetX, grow.x), (Property::OffsetY, grow.y), (Property::Scale, grow.scale)];
-                    scene.animate(self.panel, &to, SPRING_POUR);
-                }
-                None => scene.animate(self.panel, &[(Property::Scale, SINK.0), (Property::OffsetY, SINK.1)], EXIT),
+            for (node, fade) in [(self.panel, PANEL_OUT), (self.backdrop, DIM_OUT)] {
+                scene.animate(node, &[(Property::Opacity, 0.0)], assets::css_curve(fade.curve, fade.ms));
             }
         }
-        self.leaving = Some(cx.timer(Duration::from_millis(exit_ms(self.from))));
+        let longest = DIM_OUT.ms.max(PANEL_OUT.ms);
+        let delay = if reduced() { Duration::ZERO } else { Duration::from_millis(u64::from(longest)) };
+        self.leaving = Some(cx.timer(delay));
+    }
+
+    // Closes the dialog's layer at once, without the exit, for a view that is going away.
+    pub fn remove(mut self, cx: &mut Cx) {
+        if let Some(scene) = cx.scene() {
+            if let Some(trap) = self.trap.take() {
+                focus::untrap(scene, trap);
+            }
+            layer::close_layer(scene, self.layer);
+        }
     }
 
     // Returns Close on Escape or a press on the dim, and Gone once the exit has finished.
@@ -2801,16 +2493,6 @@ impl Modal {
                 Some(ModalOut::Close)
             }
             _ => None,
-        }
-    }
-
-    // Releases the focus trap and closes the layer at once, with no exit animation.
-    pub fn remove(mut self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            if let Some(trap) = self.trap.take() {
-                focus::untrap(scene, trap);
-            }
-            layer::close_layer(scene, self.layer);
         }
     }
 
@@ -2832,32 +2514,6 @@ impl Modal {
             ..Access::new(Role::Dialog, "")
         };
         scene.set_access(self.panel, access);
-    }
-
-    // Starts the entry: fading in the glass, dim and contents while the panel grows or rises.
-    fn enter(&self, scene: &mut Scene) {
-        scene.set(self.panel, Property::Glass, 0.0);
-        scene.animate(self.panel, &[(Property::Glass, 1.0)], ENTER);
-        scene.set(self.backdrop, Property::Opacity, 0.0);
-        scene.animate(self.backdrop, &[(Property::Opacity, 1.0)], ENTER);
-        scene.set(self.body, Property::Opacity, 0.0);
-        let shown = [(Property::Opacity, 1.0)];
-        match self.from {
-            Some(grow) => {
-                scene.set(self.panel, Property::OffsetX, grow.x);
-                scene.set(self.panel, Property::OffsetY, grow.y);
-                scene.set(self.panel, Property::Scale, grow.scale);
-                let home = [(Property::OffsetX, 0.0), (Property::OffsetY, 0.0), (Property::Scale, 1.0)];
-                scene.animate(self.panel, &home, SPRING_FLOW);
-                scene.animate_after(self.body, &shown, ENTER, Duration::from_millis(CONTENT_DELAY_MS));
-            }
-            None => {
-                scene.set(self.panel, Property::Scale, RISE.0);
-                scene.set(self.panel, Property::OffsetY, RISE.1);
-                scene.animate(self.panel, &[(Property::Scale, 1.0), (Property::OffsetY, 0.0)], ENTER);
-                scene.animate(self.body, &shown, ENTER);
-            }
-        }
     }
 }
 
@@ -2950,11 +2606,9 @@ impl DialogButton {
         (!self.props.disabled && activated(cx, self.node, event)).then_some(())
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the button off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Draws the button's box, input, states and icon for its tone, faded to 40 % while off.
@@ -3145,13 +2799,6 @@ impl ConfirmBody {
         }
     }
 
-    // Dresses the body again when its props changed.
-    pub fn set(&mut self, cx: &mut Cx, props: ConfirmProps) {
-        if props != self.props {
-            self.dress(cx, props);
-        }
-    }
-
     // Returns Close for Cancel, Extra for the second choice and Confirmed for the confirm button.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<ConfirmOut> {
         if self.cancel.as_mut().and_then(|button| button.event(cx, event)).is_some() {
@@ -3163,11 +2810,9 @@ impl ConfirmBody {
         self.confirm.as_mut().and_then(|button| button.event(cx, event)).map(|_| ConfirmOut::Confirmed)
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the dialog's text and buttons off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Replaces the list under the message with a scrolling box of its lines, hiding the box when there are none.
@@ -3179,7 +2824,8 @@ impl ConfirmBody {
         scene.set_style(frame, list_style(!lines.is_empty()));
         let scroll = (!lines.is_empty()).then(|| {
             let scroll = scene.add(frame, Content::Scroll(DIALOG_SCROLL));
-            let shrinking = Style { direction: Direction::Column, shrink: 1.0, min: (Dim::Auto, Dim::Px(0.0)), ..flow() };
+            let shrinking =
+                Style { direction: Direction::Column, shrink: 1.0, min: (Dim::Auto, Dim::Px(0.0)), ..flow() };
             scene.set_style(scroll, shrinking);
             let inner = scene.add(scroll, Content::Group);
             let padded = Style { direction: Direction::Column, padding: Edges::all(12.0), shrink: 0.0, ..flow() };
@@ -3266,7 +2912,8 @@ impl ConfirmBody {
 
 enum Shown {
     Confirm { body: ConfirmBody, run: store::Run, extra: Option<ConfirmExtra> },
-    Install(InstallModalBody),
+    Install(Box<InstallModalBody>),
+    WhatsNew(WhatsNewBody),
 }
 
 impl Shown {
@@ -3275,12 +2922,14 @@ impl Shown {
         match self {
             Shown::Confirm { body, .. } => body.remove(cx),
             Shown::Install(body) => body.remove(cx),
+            Shown::WhatsNew(body) => body.remove(cx),
         }
     }
 }
 
 const CONFIRM_WIDTH: f32 = 420.0;
 const INSTALL_WIDTH: f32 = 780.0;
+const WHATS_NEW_WIDTH: f32 = 540.0;
 
 // Returns the store changes the dialog root redraws for.
 pub fn reads() -> Changed {
@@ -3292,23 +2941,24 @@ fn same(wanted: &StoreModal, shown: &Shown) -> bool {
     match (wanted, shown) {
         (StoreModal::Confirm(confirm), Shown::Confirm { run, .. }) => Rc::ptr_eq(&confirm.on_confirm, run),
         (StoreModal::Install(id), Shown::Install(body)) => base_of(body.game()) == base_of(*id),
+        (StoreModal::WhatsNew { .. }, Shown::WhatsNew(_)) => true,
         _ => false,
     }
 }
 
-// Returns the dialog frame for a store dialog: its width, dim behaviour, growth and description.
+// Returns the dialog frame for a store dialog: its width, dim behaviour and description.
 fn frame_of(wanted: &StoreModal) -> ModalProps {
     let width = match wanted {
         StoreModal::Install(_) => INSTALL_WIDTH,
+        StoreModal::WhatsNew { .. } => WHATS_NEW_WIDTH,
         StoreModal::Confirm(_) => CONFIRM_WIDTH,
     };
     let dismiss_on_backdrop = true;
-    let grow = !matches!(wanted, StoreModal::Install(_));
     let description = match wanted {
         StoreModal::Confirm(confirm) => Some(confirm.message.clone()),
         _ => None,
     };
-    ModalProps { width, labelled_by: None, description, dismiss_on_backdrop, grow }
+    ModalProps { width, labelled_by: None, description, dismiss_on_backdrop }
 }
 
 // Returns the confirm body props for a store confirm, with the lines under its message and any second choice.
@@ -3377,6 +3027,7 @@ impl ModalRoot {
                 out.is_some()
             }
             Shown::Install(body) => closing || body.event(cx, event).is_some(),
+            Shown::WhatsNew(body) => closing || body.event(cx, event).is_some(),
         };
         if closed {
             store::close(cx.stores);
@@ -3424,7 +3075,11 @@ impl ModalRoot {
             }
             StoreModal::Install(id) => {
                 let body = InstallModalBody::plant(cx, modal.body, InstallProps { id });
-                (body.title, None, Shown::Install(body))
+                (body.title, None, Shown::Install(Box::new(body)))
+            }
+            StoreModal::WhatsNew { version, notes } => {
+                let body = WhatsNewBody::plant(cx, modal.body, WhatsNewProps { version, notes });
+                (body.title, body.first(), Shown::WhatsNew(body))
             }
         };
         modal.set(cx, ModalProps { labelled_by: Some(title), ..props });
@@ -3454,14 +3109,14 @@ impl ModalRoot {
 // or, on a game switch, reveals it as a wave from the rail icon you clicked, with a video already moving.
 
 const FADE: Timed = Timed { curve: EASE_IN_OUT, ms: 600 };
-const QUICK: Timed = Timed { curve: EASE_IN_OUT, ms: 200 };
+const QUICK: Timed = Timed { curve: assets::EASE_OUT, ms: 120 };
 const WAVE: Timed = Timed { curve: Curve { x1: 0.3, y1: 0.6, x2: 0.25, y2: 1.0 }, ms: 750 };
 const HOLD: Duration = Duration::from_millis(1250);
 const GIVE_UP: Duration = Duration::from_secs(4);
 
 // ------------ The Layer Stack ------------
 // Layers in drawing order, newest on top; a plain change keeps one ready layer under it, a wave keeps two.
-// A change waits for a wave's reveal, or 4 s if it never gets ready; layers under a ready one go 1.25 s later.
+// A change waits for a wave's reveal, or 4 s if it never gets ready. Quick fades release older layers sooner.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Wave {
@@ -3595,6 +3250,11 @@ impl Stack {
         self.layers.drain(..at).map(|layer| layer.id).collect()
     }
 
+    // Returns the newest layer's id when older layers still sit under it.
+    fn over_older(&self) -> Option<u32> {
+        self.layers.last().filter(|_| self.layers.len() > 1).map(|top| top.id)
+    }
+
     // Records a layer's failure, which reveals it, or drops it when the caller takes failures.
     fn fail(&mut self, id: u32, taken: bool) -> Failure {
         let Some(at) = self.layers.iter().position(|layer| layer.id == id) else {
@@ -3617,6 +3277,11 @@ impl Stack {
     // Returns the source of the newest layer once it is ready.
     fn showing(&self) -> Option<&MediaSrc> {
         self.layers.last().filter(|top| top.ready).map(|top| &top.src)
+    }
+
+    // Returns the source of the newest ready layer under the top one.
+    fn under(&self) -> Option<&MediaSrc> {
+        self.layers.iter().rev().skip(1).find(|layer| layer.ready).map(|layer| &layer.src)
     }
 
     // Returns the source of the newest layer, ready or not.
@@ -3772,9 +3437,22 @@ impl CrossfadeMedia {
         self.stack.showing()
     }
 
+    // Returns the source that shows until the newest one has faded in over it.
+    pub fn under(&self) -> Option<&MediaSrc> {
+        self.stack.under()
+    }
+
     // Returns the newest source asked for, even while it still loads.
     pub fn newest(&self) -> Option<&MediaSrc> {
         self.stack.newest()
+    }
+
+    // Puts the newest source in place at once and lets go of what is under it, for a window nobody sees.
+    pub fn settle(&mut self, cx: &mut Cx) {
+        if let Some(id) = self.stack.over_older() {
+            self.reveal(cx, id);
+            self.prune(cx, id);
+        }
     }
 
     // Releases every video and removes the widget.
@@ -3784,9 +3462,7 @@ impl CrossfadeMedia {
                 video::release(cx.ui, *video);
             }
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // ------------ Following The Source ------------
@@ -3895,7 +3571,9 @@ impl CrossfadeMedia {
                 None => scene.set(node, Property::Opacity, 1.0),
             }
         }
-        let timer = cx.timer(HOLD);
+        let hold =
+            if self.stack.quick && layer.wave.is_none() { self.stack.fade() + Duration::from_millis(80) } else { HOLD };
+        let timer = cx.timer(hold);
         self.timers.push((timer, Due::Prune(id)));
         if self.stack.pending(&self.props.src) {
             self.follow(cx);
@@ -3936,9 +3614,7 @@ impl CrossfadeMedia {
         self.timers
             .retain(|(_, due)| !matches!(due, Due::Prune(id) | Due::Ready(id) | Due::Fail(id) if ids.contains(id)));
         for shown in gone {
-            if let Some(scene) = cx.scene() {
-                scene.remove(shown.node);
-            }
+            cx.drop_node(shown.node);
             if let Some((video, _)) = shown.video {
                 video::release(cx.ui, video);
             }
@@ -3990,7 +3666,7 @@ fn open(cx: &mut Cx, path: &Path, playing: bool) -> VideoId {
 
 // Returns an image look that covers the box at the given focus point.
 fn cover(source: Source, at: Option<(f32, f32)>) -> ImageLook {
-    ImageLook { fit: Fit::Cover, at: at.unwrap_or((0.5, 0.5)), ..ImageLook::of(source) }
+    ImageLook { at: at.unwrap_or((0.5, 0.5)), ..assets::media_image(source) }
 }
 
 // Returns a video look that covers the box at the given focus point.
@@ -4142,24 +3818,12 @@ mod tests {
         let danger = skin(Variant::Danger, Size::Sm, false);
         assert_eq!((danger.border.a, danger.hover_fill.a, danger.ink.rest), (0.4, 0.16, DANGER_SOFT));
         assert_eq!(skin(Variant::Danger, Size::Compact, false).hover_border.a, 0.4);
-        let accent = skin(Variant::Accent, Size::Md, false);
-        assert_eq!((accent.fill, accent.hover_border.a), (tinted(ACCENT_B, 0.12), 0.6));
         let dashed = skin(Variant::Dashed, Size::Md, false);
         assert!(dashed.dashed && dashed.ink == Ink { rest: white(0.65), hover: white(1.0) });
-        assert_eq!(skin(Variant::Accent, Size::Md, true).opacity, 0.4);
+        assert_eq!(skin(Variant::Dashed, Size::Md, true).opacity, 0.4);
         let off = skin(Variant::Danger, Size::Compact, true);
         assert_eq!((off.fill, off.border, off.opacity), (white(0.04), white(0.1), 1.0));
         assert_eq!(off.ink, Ink::fixed(white(0.3)));
-    }
-
-    #[test]
-    fn chip_skins_brighten_the_inactive_label_on_hover() {
-        let idle = chip_skin(false, false, false);
-        assert_eq!((idle.border, idle.hover_fill, idle.ink.rest), (white(0.08), white(0.05), white(0.55)));
-        assert_eq!(chip_skin(true, false, false).border, white(0.16));
-        assert_eq!(chip_skin(true, true, false).border, white(0.22));
-        assert_eq!(chip_skin(false, true, false).ink, Ink { rest: white(0.6), hover: white(0.85) });
-        assert_eq!((chip_skin(false, true, true).opacity, chip_skin(false, false, true).opacity), (0.3, 1.0));
     }
 
     #[test]
@@ -4347,31 +4011,16 @@ mod tests {
     }
 
     // ------------ Modals Tests ------------
-    // Where a dialog grows from and how long it takes to shrink back, the dialog button tones, and the confirm body's
-    // labels, focus and what closing it means; the size and manners of each dialog the root shows.
+    // The dialog buttons, confirm labels and focus, the fades, and the size and dismissal rules of each dialog.
 
     #[test]
-    fn a_dialog_grows_from_its_openers_centre_at_a_kept_scale() {
-        let opener = Rect { x: 100.0, y: 50.0, w: 120.0, h: 40.0 };
-        let grow = grow_from(Some(opener), (1000.0, 700.0), 420.0);
-        assert_eq!(grow, Some(Grow { x: -340.0, y: -280.0, scale: 120.0 / 420.0 }));
-        let tiny = Rect { w: 10.0, ..opener };
-        assert_eq!(grow_from(Some(tiny), (1000.0, 700.0), 420.0).map(|grow| grow.scale), Some(0.15));
-        let wide = Rect { w: 400.0, ..opener };
-        assert_eq!(grow_from(Some(wide), (1000.0, 700.0), 420.0).map(|grow| grow.scale), Some(0.6));
-        assert_eq!(grow_from(Some(Rect { w: 0.0, ..opener }), (1000.0, 700.0), 420.0), None);
-        assert_eq!(grow_from(None, (1000.0, 700.0), 420.0), None);
-    }
-
-    #[test]
-    fn shrinking_back_waits_for_the_pour_spring_and_at_least_the_fade() {
-        assert_eq!(exit_ms(None), 140);
-        let far = exit_ms(Some(Grow { x: -340.0, y: -280.0, scale: 0.3 }));
-        if reduced() {
-            assert_eq!(far, 140);
-        } else {
-            assert!(far > 300 && far < LONGEST_MS, "{far}");
+    fn the_panel_fades_in_ahead_of_the_dim_and_leaves_before_it() {
+        let along = |fade: Timed, ms: f32| fade.curve.y(ms / fade.ms as f32);
+        for ms in [45.0, 90.0, 135.0] {
+            assert!(along(PANEL_IN, ms) > along(DIM_IN, ms), "opening at {ms} ms");
+            assert!(along(PANEL_OUT, ms) > along(DIM_OUT, ms), "closing at {ms} ms");
         }
+        assert_eq!((DIM_IN.ms, PANEL_IN.ms, PANEL_OUT.ms, DIM_OUT.ms), (220, 180, 140, 180));
     }
 
     #[test]
@@ -4430,12 +4079,14 @@ mod tests {
     }
 
     #[test]
-    fn each_dialog_has_its_width_and_only_install_rises() {
+    fn each_dialog_has_its_width() {
         let frame = |wanted: StoreModal| {
             let props = frame_of(&wanted);
-            (props.width, props.grow, props.dismiss_on_backdrop)
+            (props.width, props.dismiss_on_backdrop)
         };
-        assert_eq!(frame(StoreModal::Install(GameId::Wuwa)), (780.0, false, true));
+        assert_eq!(frame(StoreModal::Install(GameId::Wuwa)), (780.0, true));
+        let notes = StoreModal::WhatsNew { version: "5.4.5".into(), notes: "- Faster".into() };
+        assert_eq!(frame(notes), (540.0, true));
         assert!(reads().meets(Changed::MODAL) && reads().meets(Changed::NOW));
     }
 
@@ -4562,6 +4213,35 @@ mod tests {
         assert!(stack.ready(4, now));
         assert_eq!(stack.prune(4), vec![2]);
         assert_eq!(ids(&stack), [4]);
+    }
+
+    #[test]
+    fn a_still_that_never_painted_takes_the_place_of_the_video_under_it() {
+        let (mut stack, now) = (Stack::default(), Instant::now());
+        assert_eq!(stack.over_older(), None);
+        pushed(stack.change(&src("video"), None, false, now));
+        assert_eq!(stack.over_older(), None, "the first layer has nothing under it to let go");
+        stack.ready(1, now);
+        pushed(stack.change(&src("still"), None, true, now));
+        assert_eq!(stack.over_older(), Some(2));
+        assert!(stack.ready(2, now));
+        assert_eq!(stack.prune(2), vec![1]);
+        assert_eq!((stack.over_older(), stack.showing()), (None, Some(&src("still"))));
+    }
+
+    #[test]
+    fn a_settled_still_shows_under_the_layer_over_it_until_it_is_pruned() {
+        let (mut stack, now) = (Stack::default(), Instant::now());
+        assert_eq!(stack.under(), None);
+        pushed(stack.change(&src("still"), None, true, now));
+        stack.ready(1, now);
+        assert_eq!(stack.under(), None);
+        pushed(stack.change(&src("video"), None, false, now));
+        assert_eq!((stack.under(), stack.newest()), (Some(&src("still")), Some(&src("video"))));
+        stack.ready(2, now);
+        assert_eq!(stack.under(), Some(&src("still")), "a video that only starts to fade in does not cover it yet");
+        stack.prune(2);
+        assert_eq!(stack.under(), None);
     }
 
     #[test]

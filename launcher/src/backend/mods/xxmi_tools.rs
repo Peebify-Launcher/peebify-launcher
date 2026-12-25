@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use peebify_helpers::mods::EXE_NAME;
+use peebify_helpers::mods::{EXE_NAME, TOOLS_MENU};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -73,7 +73,9 @@ pub async fn lock_variant_when_free(variant: &str, patience: Duration) -> Option
 pub fn supported_variants() -> Vec<&'static str> {
     let mut variants: Vec<&'static str> = game_profiles::GAME_IDS
         .iter()
-        .filter_map(|id| game_profiles::mod_variant(game_profiles::profile(id)))
+        .map(|id| game_profiles::profile(id))
+        .filter(|profile| game_profiles::mod_kind(profile) == Some(game_profiles::ModKind::Xxmi))
+        .filter_map(game_profiles::mod_variant)
         .collect();
     variants.sort_unstable();
     variants.dedup();
@@ -86,16 +88,11 @@ pub async fn finish_variant(root: &Path, variant: &str, force: bool) -> Result<(
     host::spawn_blocking(move || link_core_libs(&link_root, &link_variant, force))
         .await
         .map_err(|e| format!("Could not place the mod tools: {e}"))??;
-    std::fs::create_dir_all(mods_dir(root, variant))
-        .map_err(|e| format!("Could not create the Mods folder: {e}"))
+    std::fs::create_dir_all(mods_dir(root, variant)).map_err(|e| format!("Could not create the Mods folder: {e}"))
 }
 
 // Installs the core and the game's package when missing, then readies the package folder.
-pub async fn ensure_variant(
-    root: &Path,
-    variant: &str,
-    mut on_percent: impl FnMut(&str, f64),
-) -> Result<(), String> {
+pub async fn ensure_variant(root: &Path, variant: &str, mut on_percent: impl FnMut(&str, f64)) -> Result<(), String> {
     if !is_known_variant(variant) {
         return Err(format!("Peebify has no mod loader called \"{variant}\"."));
     }
@@ -128,8 +125,7 @@ fn same_contents(source: &Path, target: &Path) -> bool {
     let (Ok(ms), Ok(mt)) = (std::fs::metadata(source), std::fs::metadata(target)) else {
         return false;
     };
-    ms.len() == mt.len()
-        && matches!((file_sha256(source), file_sha256(target)), (Ok(a), Ok(b)) if a == b)
+    ms.len() == mt.len() && matches!((file_sha256(source), file_sha256(target)), (Ok(a), Ok(b)) if a == b)
 }
 
 // Copies the core libraries into a game's package, skipping copies that already match unless forced.
@@ -138,9 +134,7 @@ pub(super) fn link_core_libs(root: &Path, variant: &str, force: bool) -> Result<
     for lib in CORE_LIBS {
         let source = root.join(lib);
         if !source.exists() {
-            return Err(format!(
-                "The XXMI mod tools are missing {lib}. Install them again to fix this."
-            ));
+            return Err(format!("The XXMI mod tools are missing {lib}. Install them again to fix this."));
         }
         let target = target_dir.join(lib);
         if !force && same_contents(&source, &target) {
@@ -153,10 +147,7 @@ pub(super) fn link_core_libs(root: &Path, variant: &str, force: bool) -> Result<
 
 // Copies a file, retrying while it is in use and naming security software when it blocks the copy.
 fn copy_file(source: &Path, target: &Path) -> Result<(), String> {
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut delay = Duration::from_millis(200);
     let mut attempt = 0;
     loop {
@@ -165,7 +156,7 @@ fn copy_file(source: &Path, target: &Path) -> Result<(), String> {
             Err(e) if matches!(e.raw_os_error(), Some(225 | 226)) => {
                 return Err(format!(
                     "Windows security software blocked {name}. Allow the mod tools folder (shown under \
-                     Mods > Setup) in it and try again."
+                     {TOOLS_MENU}) in it and try again."
                 ))
             }
             Err(e) if attempt < COPY_RETRIES && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
@@ -208,25 +199,19 @@ pub fn unwrap_single_dir(dir: &Path) -> PathBuf {
 
 // Copies an unpacked package over the installed one, keeping the player's Mods, shader cache and user ini.
 pub fn merge_dir(source: &Path, destination: &Path) -> Result<(), String> {
-    let entries =
-        std::fs::read_dir(source).map_err(|e| format!("Could not read {source:?}: {e}"))?;
+    let entries = std::fs::read_dir(source).map_err(|e| format!("Could not read {source:?}: {e}"))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy().to_string();
         let target = destination.join(&name);
 
-        if PRESERVE_ON_UPDATE
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&name_str))
-            && target.exists()
-        {
+        if PRESERVE_ON_UPDATE.iter().any(|p| p.eq_ignore_ascii_case(&name_str)) && target.exists() {
             log::debug!("xxmi: keeping existing {name_str}");
             continue;
         }
 
         if entry.path().is_dir() {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| format!("Could not create {target:?}: {e}"))?;
+            std::fs::create_dir_all(&target).map_err(|e| format!("Could not create {target:?}: {e}"))?;
             merge_dir(&entry.path(), &target)?;
         } else {
             copy_file(&entry.path(), &target)?;
@@ -237,11 +222,8 @@ pub fn merge_dir(source: &Path, destination: &Path) -> Result<(), String> {
 
 // Turns a delete command's path into a file inside Core or ShaderFixes, refusing anything else.
 fn xcmd_delete_target(package_dir: &Path, value: &str) -> Result<PathBuf, String> {
-    let parts: Vec<&str> = value
-        .split(['/', '\\'])
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && *p != "." && *p != "..")
-        .collect();
+    let parts: Vec<&str> =
+        value.split(['/', '\\']).map(str::trim).filter(|p| !p.is_empty() && *p != "." && *p != "..").collect();
     let Some(first) = parts.first() else {
         return Err("an empty path".to_string());
     };
@@ -291,11 +273,7 @@ pub fn run_update_commands(xcmd: &Path, section: &str, package_dir: &Path) -> us
         let Ok(meta) = std::fs::symlink_metadata(&target) else {
             continue;
         };
-        let result = if meta.is_dir() {
-            std::fs::remove_dir_all(&target)
-        } else {
-            std::fs::remove_file(&target)
-        };
+        let result = if meta.is_dir() { std::fs::remove_dir_all(&target) } else { std::fs::remove_file(&target) };
         match result {
             Ok(()) => {
                 log::info!("xxmi: {section} removed {}", target.display());
@@ -308,19 +286,13 @@ pub fn run_update_commands(xcmd: &Path, section: &str, package_dir: &Path) -> us
 }
 
 // Downloads a package to a file with progress, refusing anything larger than a package should be.
-pub async fn download_to(
-    url: &str,
-    destination: &Path,
-    mut on_percent: impl FnMut(f64),
-) -> Result<(), String> {
+pub async fn download_to(url: &str, destination: &Path, mut on_percent: impl FnMut(f64)) -> Result<(), String> {
     let job = http::ToolJob::new(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let refusal = |received: u64, announced: u64| {
         if announced > MAX_PACKAGE_BYTES {
             Some(format!("{url} is {announced} bytes, more than any mod tools package should be"))
         } else if received > MAX_PACKAGE_BYTES {
-            Some(format!(
-                "{url} sent more than {MAX_PACKAGE_BYTES} bytes, more than any mod tools package should be"
-            ))
+            Some(format!("{url} sent more than {MAX_PACKAGE_BYTES} bytes, more than any mod tools package should be"))
         } else {
             None
         }
@@ -373,9 +345,7 @@ pub(super) fn is_reserved(section: &str, key: &str) -> bool {
         ("System", "check_foreground_window"),
         ("System", "additional_foreground_window"),
     ];
-    RESERVED
-        .iter()
-        .any(|(s, k)| s.eq_ignore_ascii_case(section) && k.eq_ignore_ascii_case(key))
+    RESERVED.iter().any(|(s, k)| s.eq_ignore_ascii_case(section) && k.eq_ignore_ascii_case(key))
 }
 
 pub const HUNTING_KEYBINDS_ONLY: u64 = 2;
@@ -393,8 +363,7 @@ const LOADER_DEFAULTS: [(&str, &str, &str); 4] = [
 
 // Writes the entries into d3dx.ini, telling whether the file actually changed.
 fn write_ini_entries(path: &Path, entries: &[(String, String, IniEntry)]) -> Result<bool, String> {
-    let original =
-        std::fs::read_to_string(path).map_err(|e| format!("Could not read d3dx.ini: {e}"))?;
+    let original = std::fs::read_to_string(path).map_err(|e| format!("Could not read d3dx.ini: {e}"))?;
     let updated = rewrite_ini(&original, entries);
     if updated == original {
         return Ok(false);
@@ -422,11 +391,7 @@ pub(super) fn apply_managed_ini(
         .iter()
         .map(|(section, key, value)| (section.to_string(), key.to_string(), IniEntry::Set(value.to_string())))
         .collect();
-    entries.push((
-        "Input".into(),
-        "toggle_input".into(),
-        IniEntry::Default(DEFAULT_TOGGLE_INPUT.into()),
-    ));
+    entries.push(("Input".into(), "toggle_input".into(), IniEntry::Default(DEFAULT_TOGGLE_INPUT.into())));
     entries.append(&mut override_entries(&options.defaults));
     if let Some((width, height)) = options.screen {
         entries.push(("System".into(), "screen_width".into(), IniEntry::Set(width.to_string())));
@@ -435,57 +400,18 @@ pub(super) fn apply_managed_ini(
     entries.append(&mut override_entries(overrides));
 
     let mut managed: Vec<(String, String, IniEntry)> = vec![
-        (
-            "Loader".into(),
-            "loader".into(),
-            IniEntry::Set(EXE_NAME.to_string()),
-        ),
+        ("Loader".into(), "loader".into(), IniEntry::Set(EXE_NAME.to_string())),
         ("Loader".into(), "launch".into(), IniEntry::Unset),
-        (
-            "Include".into(),
-            "include_recursive".into(),
-            IniEntry::Set("Mods".into()),
-        ),
-        (
-            "Include".into(),
-            "exclude_recursive".into(),
-            IniEntry::EnsureLine("DISABLED*".into()),
-        ),
-        (
-            "Hunting".into(),
-            "hunting".into(),
-            IniEntry::Set(options.hunting_mode.to_string()),
-        ),
-        (
-            "Hunting".into(),
-            "reload_fixes".into(),
-            IniEntry::Set(options.reload_key.clone()),
-        ),
-        (
-            "Hunting".into(),
-            "reload_config".into(),
-            IniEntry::Set(options.reload_key.clone()),
-        ),
-        (
-            "System".into(),
-            "check_foreground_window".into(),
-            IniEntry::Set("1".into()),
-        ),
-        (
-            "System".into(),
-            "additional_foreground_window".into(),
-            IniEntry::Set("Peebify Overlay".into()),
-        ),
+        ("Include".into(), "include_recursive".into(), IniEntry::Set("Mods".into())),
+        ("Include".into(), "exclude_recursive".into(), IniEntry::EnsureLine("DISABLED*".into())),
+        ("Hunting".into(), "hunting".into(), IniEntry::Set(options.hunting_mode.to_string())),
+        ("Hunting".into(), "reload_fixes".into(), IniEntry::Set(options.reload_key.clone())),
+        ("Hunting".into(), "reload_config".into(), IniEntry::Set(options.reload_key.clone())),
+        ("System".into(), "check_foreground_window".into(), IniEntry::Set("1".into())),
+        ("System".into(), "additional_foreground_window".into(), IniEntry::Set("Peebify Overlay".into())),
     ];
     if !options.target.is_empty() {
-        managed.insert(
-            0,
-            (
-                "Loader".into(),
-                "target".into(),
-                IniEntry::Set(options.target.clone()),
-            ),
-        );
+        managed.insert(0, ("Loader".into(), "target".into(), IniEntry::Set(options.target.clone())));
     }
 
     entries.append(&mut managed);
@@ -513,10 +439,7 @@ pub(super) fn stored_overrides(
 }
 
 // Writes only the saved loader settings into d3dx.ini, telling whether the file changed.
-pub(super) fn apply_ini_overrides(
-    variant_dir: &Path,
-    overrides: &[(String, String, String)],
-) -> Result<bool, String> {
+pub(super) fn apply_ini_overrides(variant_dir: &Path, overrides: &[(String, String, String)]) -> Result<bool, String> {
     let entries = override_entries(overrides);
     if entries.is_empty() {
         return Ok(false);
@@ -532,16 +455,14 @@ fn rewrite_ini(original: &str, managed: &[(String, String, IniEntry)]) -> String
 
     for (section, key, entry) in managed {
         let value_safe = match entry {
-            IniEntry::Set(value) | IniEntry::EnsureLine(value) | IniEntry::Default(value) => {
-                ini_text_is_safe(value)
-            }
+            IniEntry::Set(value) | IniEntry::EnsureLine(value) | IniEntry::Default(value) => ini_text_is_safe(value),
             IniEntry::Unset => true,
         };
-        if !value_safe
-            || !ini_text_is_safe(section)
-            || !ini_text_is_safe(key)
-        {
-            log::warn!("Skipped a d3dx.ini entry in [{}] because it contains a line break or a bracket.", section.escape_debug());
+        if !value_safe || !ini_text_is_safe(section) || !ini_text_is_safe(key) {
+            log::warn!(
+                "Skipped a d3dx.ini entry in [{}] because it contains a line break or a bracket.",
+                section.escape_debug()
+            );
             continue;
         }
         let mut section_start: Option<usize> = None;
@@ -573,11 +494,8 @@ fn rewrite_ini(original: &str, managed: &[(String, String, IniEntry)]) -> String
             continue;
         };
 
-        let existing = (start + 1..section_end).find(|&i| {
-            fs_util::ini_key_value(&lines[i])
-                .map(|(k, _)| k.eq_ignore_ascii_case(key))
-                .unwrap_or(false)
-        });
+        let existing = (start + 1..section_end)
+            .find(|&i| fs_util::ini_key_value(&lines[i]).map(|(k, _)| k.eq_ignore_ascii_case(key)).unwrap_or(false));
 
         let insert_line = |lines: &mut Vec<String>, text: String| {
             let mut insert_at = section_end;
@@ -615,7 +533,7 @@ fn rewrite_ini(original: &str, managed: &[(String, String, IniEntry)]) -> String
 }
 
 // Returns the section name when the line is a section header.
-fn section_header(line: &str) -> Option<&str> {
+pub(super) fn section_header(line: &str) -> Option<&str> {
     let rest = line.trim().strip_prefix('[')?;
     Some(rest[..rest.find(']')?].trim())
 }
@@ -659,6 +577,8 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 static WAITING_LOGGED: AtomicBool = AtomicBool::new(false);
 static INSTALLING_NEW: AtomicBool = AtomicBool::new(false);
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static ASKED: AtomicBool = AtomicBool::new(false);
+static FETCH_FAILED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
@@ -723,9 +643,7 @@ fn update_state(root: &Path, change: impl FnOnce(&mut UpdateState)) -> Result<()
 
 // Changes one package's saved release check, logging rather than failing when it cannot be saved.
 fn update_package(root: &Path, package: &str, change: impl FnOnce(&mut PackageState)) {
-    if let Err(e) = update_state(root, |state| {
-        change(state.packages.entry(package.to_string()).or_default())
-    }) {
+    if let Err(e) = update_state(root, |state| change(state.packages.entry(package.to_string()).or_default())) {
         log::warn!("xxmi: could not record the {package} release check: {e}");
     }
 }
@@ -740,7 +658,7 @@ pub struct Release {
 
 // Returns the current time in Unix seconds.
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 
 // Returns the last release seen for a package, or nothing when none was saved.
@@ -762,16 +680,12 @@ pub fn parse_signature(body: &str) -> Option<String> {
         )
         .expect("signature pattern")
     });
-    pattern
-        .captures(body)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+    pattern.captures(body).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
 }
 
 // Reads a GitHub release's tag, package zip, download link and signature.
 pub fn parse_release(package: &str, text: &str) -> Result<Release, String> {
-    let json: Value = serde_json::from_str(text)
-        .map_err(|e| format!("Invalid release JSON for {package}: {e}"))?;
+    let json: Value = serde_json::from_str(text).map_err(|e| format!("Invalid release JSON for {package}: {e}"))?;
 
     let tag = json
         .get("tag_name")
@@ -797,27 +711,15 @@ pub fn parse_release(package: &str, text: &str) -> Result<Release, String> {
         })
         .ok_or_else(|| format!("The latest {package} release has no package zip"))?;
 
-    let asset_name = asset
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let asset_name = asset.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
     let download_url = asset
         .get("browser_download_url")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("The {package} package asset has no download URL"))?
         .to_string();
-    let signature = json
-        .get("body")
-        .and_then(Value::as_str)
-        .and_then(parse_signature);
+    let signature = json.get("body").and_then(Value::as_str).and_then(parse_signature);
 
-    Ok(Release {
-        tag,
-        asset_name,
-        download_url,
-        signature,
-    })
+    Ok(Release { tag, asset_name, download_url, signature })
 }
 
 // Returns when GitHub allows release checks again, falling back to half an hour from now.
@@ -838,17 +740,11 @@ pub async fn check_package(root: &Path, package: &str) -> Result<Release, String
     let repo = repo_for(package).ok_or_else(|| format!("Unknown mod package \"{package}\""))?;
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
 
-    let entry = current_state(root)?
-        .packages
-        .remove(package)
-        .unwrap_or_default();
+    let entry = current_state(root)?.packages.remove(package).unwrap_or_default();
 
     if let Some(until) = entry.retry_after.filter(|until| *until > now()) {
         if let Some(cached) = cached_release(&entry) {
-            log::info!(
-                "xxmi: GitHub is rate limited for {} more s, using the cached {package} release",
-                until - now()
-            );
+            log::info!("xxmi: GitHub is rate limited for {} more s, using the cached {package} release", until - now());
             return Ok(cached);
         }
         return Err(format!(
@@ -857,29 +753,21 @@ pub async fn check_package(root: &Path, package: &str) -> Result<Release, String
         ));
     }
 
-    let mut request = http::client()
-        .get(&url)
-        .header("Accept", "application/vnd.github+json");
+    let mut request = http::client().get(&url).header("Accept", "application/vnd.github+json");
     if let Some(etag) = entry.etag.as_deref().filter(|e| !e.is_empty()) {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("Request error: {e}"))?;
+    let response = request.send().await.map_err(|e| format!("Request error: {e}"))?;
     let status = response.status().as_u16();
 
     match status {
         304 => {
             update_package(root, package, |stored| stored.retry_after = None);
-            cached_release(&entry).ok_or_else(|| format!("GitHub said the {package} release was unchanged, but nothing was cached."))
+            cached_release(&entry)
+                .ok_or_else(|| format!("GitHub said the {package} release was unchanged, but nothing was cached."))
         }
         200 => {
-            let etag = response
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+            let etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
             let text = http::read_text_capped(response, &url, http::MAX_FEED_RESPONSE).await?;
             let release = parse_release(package, &text)?;
             update_package(root, package, |stored| {
@@ -890,11 +778,7 @@ pub async fn check_package(root: &Path, package: &str) -> Result<Release, String
                 stored.signature = release.signature.clone();
                 stored.retry_after = None;
             });
-            log::info!(
-                "xxmi: {package} {} resolves to asset \"{}\"",
-                release.tag,
-                release.asset_name
-            );
+            log::info!("xxmi: {package} {} resolves to asset \"{}\"", release.tag, release.asset_name);
             Ok(release)
         }
         403 | 429 => {
@@ -905,9 +789,7 @@ pub async fn check_package(root: &Path, package: &str) -> Result<Release, String
                 "xxmi: GitHub rate limited the {package} check (HTTP {status}), retrying after {} s",
                 until - now()
             );
-            cached.ok_or_else(|| {
-                "GitHub is rate limiting release checks right now. Try again in a while.".to_string()
-            })
+            cached.ok_or_else(|| "GitHub is rate limiting release checks right now. Try again in a while.".to_string())
         }
         other => Err(format!("HTTP {other} for {url}")),
     }
@@ -915,39 +797,38 @@ pub async fn check_package(root: &Path, package: &str) -> Result<Release, String
 
 // Returns the publisher's public key for a package, or nothing for an unknown one.
 pub fn public_key_for(package: &str) -> Option<&'static str> {
-    PUBLIC_KEYS
-        .iter()
-        .find(|(key, _)| *key == package)
-        .map(|(_, key)| *key)
+    PUBLIC_KEYS.iter().find(|(key, _)| *key == package).map(|(_, key)| *key)
 }
 
 // Checks a downloaded package against its publisher's signature.
 pub fn verify_signature(package: &str, bytes: &[u8], signature: &str) -> Result<(), String> {
-    let key_text = public_key_for(package)
-        .ok_or_else(|| format!("Peebify has no publisher key for the {package} package."))?;
+    let key_text =
+        public_key_for(package).ok_or_else(|| format!("Peebify has no publisher key for the {package} package."))?;
     verify_with_key(package, key_text, bytes, signature)
 }
+
+// The DER header of an uncompressed P-384 public key: id-ecPublicKey on secp384r1, then a 97-byte point.
+const P384_KEY_HEADER: [u8; 23] = [
+    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00,
+    0x22, 0x03, 0x62, 0x00,
+];
 
 // Checks the bytes against a signature with the given publisher key.
 fn verify_with_key(package: &str, key_text: &str, bytes: &[u8], signature: &str) -> Result<(), String> {
     use base64::Engine;
-    use p384::ecdsa::signature::hazmat::PrehashVerifier;
-    use p384::ecdsa::{Signature, VerifyingKey};
-    use p384::pkcs8::DecodePublicKey;
-    use sha2::{Digest, Sha256};
 
     let key_der = base64::engine::general_purpose::STANDARD
         .decode(key_text)
         .map_err(|e| format!("The {package} publisher key is malformed: {e}"))?;
-    let key = VerifyingKey::from_public_key_der(&key_der)
-        .map_err(|e| format!("The {package} publisher key could not be parsed: {e}"))?;
+    let point = key_der
+        .strip_prefix(&P384_KEY_HEADER[..])
+        .filter(|point| point.len() == 97 && point[0] == 0x04)
+        .ok_or_else(|| format!("The {package} publisher key could not be parsed: not an uncompressed P-384 key"))?;
     let signature_der = base64::engine::general_purpose::STANDARD
         .decode(signature.trim())
         .map_err(|e| format!("The {package} release signature is malformed: {e}"))?;
-    let signature = Signature::from_der(&signature_der)
-        .map_err(|e| format!("The {package} release signature could not be parsed: {e}"))?;
-    let digest = Sha256::digest(bytes);
-    key.verify_prehash(&digest, &signature).map_err(|_| {
+    let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P384_SHA256_ASN1, point);
+    key.verify(bytes, &signature_der).map_err(|_| {
         format!(
             "The {package} package does not match its publisher's signature. \
              Peebify will not install it."
@@ -957,9 +838,8 @@ fn verify_with_key(package: &str, key_text: &str, bytes: &[u8], signature: &str)
 
 // Returns the SHA-256 hash of a file in hex.
 pub fn file_sha256(path: &Path) -> std::io::Result<String> {
-    use sha2::{Digest, Sha256};
     let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
         match std::io::Read::read(&mut file, &mut buffer) {
@@ -969,15 +849,15 @@ pub fn file_sha256(path: &Path) -> std::io::Result<String> {
             Err(e) => return Err(e),
         }
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(hex::encode(hasher.finish()))
 }
 
 // Returns the hash of every core file on disk.
 fn integrity_digests(root: &Path) -> Result<BTreeMap<String, String>, String> {
     let mut pins = BTreeMap::new();
     for name in CORE_FILES {
-        let digest = file_sha256(&root.join(name))
-            .map_err(|e| format!("Could not read {name} to record its checksum: {e}"))?;
+        let digest =
+            file_sha256(&root.join(name)).map_err(|e| format!("Could not read {name} to record its checksum: {e}"))?;
         pins.insert(name.to_string(), digest);
     }
     Ok(pins)
@@ -1004,7 +884,7 @@ impl IntegrityError {
             IntegrityError::Mismatch(name) => format!(
                 "{name} on disk still does not match the copy Peebify installed after a fresh install, so \
                  mods will not be loaded. Security software may be changing it. Allow the mod tools folder \
-                 (shown under Mods > Setup) in it and launch again."
+                 (shown under {TOOLS_MENU}) in it and launch again."
             ),
             IntegrityError::Unrecorded(name) => format!(
                 "Peebify has no record of the {name} it installed, even after a fresh install, so mods will not be \
@@ -1068,7 +948,7 @@ pub async fn install_package(
 
     std::fs::create_dir_all(root).map_err(|e| format!("Could not create {root:?}: {e}"))?;
     let staging = root.join(STAGING_DIR);
-    let _ = std::fs::remove_dir_all(&staging);
+    host::remove_dir(&staging).await;
     std::fs::create_dir_all(&staging).map_err(|e| format!("Could not create staging dir: {e}"))?;
 
     let archive_name = super::super::system::fs_util::sanitize_folder_name(&release.asset_name);
@@ -1081,25 +961,24 @@ pub async fn install_package(
     download_to(&release.download_url, &archive, |p| on_percent(p * 0.6)).await?;
 
     let checked = {
-        let (archive, owned_package, signature) =
-            (archive.clone(), package.to_string(), signature.to_string());
+        let (archive, owned_package, signature) = (archive.clone(), package.to_string(), signature.to_string());
         host::spawn_blocking(move || {
-            let bytes = std::fs::read(&archive).map_err(|e| {
-                format!("Could not read the downloaded {owned_package} package: {e}")
-            })?;
+            let bytes = std::fs::read(&archive)
+                .map_err(|e| format!("Could not read the downloaded {owned_package} package: {e}"))?;
             verify_signature(&owned_package, &bytes, &signature)
         })
         .await
         .map_err(|e| format!("Could not check the downloaded {package} package: {e}"))?
     };
-    checked.inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&staging);
-    })?;
+    if let Err(e) = checked {
+        host::remove_dir(&staging).await;
+        return Err(e);
+    }
     on_percent(62.0);
 
     unpack_package(root, package, &archive, &staging, &release.tag, &mut on_percent).await?;
     keep_archive(root, package, &archive, &release.tag, signature);
-    let _ = std::fs::remove_dir_all(&staging);
+    host::remove_dir(&staging).await;
     on_percent(100.0);
     log::info!(
         "xxmi: installed {package} {} into {} (signature verified)",
@@ -1119,15 +998,11 @@ async fn unpack_package(
     on_percent: &mut impl FnMut(f64),
 ) -> Result<(), String> {
     let extract_dir = staging.join("out");
-    std::fs::create_dir_all(&extract_dir)
-        .map_err(|e| format!("Could not create extract dir: {e}"))?;
+    std::fs::create_dir_all(&extract_dir).map_err(|e| format!("Could not create extract dir: {e}"))?;
     let seven_zip = resolve_7z_binary().await?;
-    run_7z_extract(&seven_zip, &archive, &extract_dir, |p| {
-        on_percent(62.0 + p * 0.33)
-    })
-    .await?;
+    run_7z_extract(&seven_zip, archive, &extract_dir, |p| on_percent(62.0 + p * 0.33)).await?;
     if let Some(link) = super::super::system::fs_util::find_link(&extract_dir) {
-        let _ = std::fs::remove_dir_all(&staging);
+        host::remove_dir(staging).await;
         return Err(format!(
             "The {package} package contains a link ({}), so Peebify will not install it.",
             link.display()
@@ -1136,8 +1011,7 @@ async fn unpack_package(
 
     let source = unwrap_single_dir(&extract_dir);
     let destination = package_dir(root, package);
-    std::fs::create_dir_all(&destination)
-        .map_err(|e| format!("Could not create {}: {e}", destination.display()))?;
+    std::fs::create_dir_all(&destination).map_err(|e| format!("Could not create {}: {e}", destination.display()))?;
     let is_core = package == CORE_KEY;
     if !is_core {
         let ini = destination.join("d3dx.ini");
@@ -1158,7 +1032,7 @@ async fn unpack_package(
             if let Err(forget) = forget_version(root, package) {
                 log::warn!("xxmi: could not mark {package} for a reinstall: {forget}");
             }
-            let _ = std::fs::remove_dir_all(&staging);
+            host::remove_dir(staging).await;
             return Err(e);
         }
     }
@@ -1166,7 +1040,7 @@ async fn unpack_package(
         run_update_commands(&xcmd_path(&destination), "PostInstall", &destination);
     }
     on_percent(98.0);
-    let _ = std::fs::remove_dir_all(&extract_dir);
+    host::remove_dir(&extract_dir).await;
 
     if is_core {
         record_integrity(root)?;
@@ -1221,33 +1095,31 @@ pub fn previous_version(root: &Path, package: &str) -> Option<String> {
 }
 
 // Puts a game's package back to the version before its last update and holds the newer one back.
-pub(in crate::backend) async fn roll_back_tools(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match crate::backend::resolve_profile(app, crate::backend::arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
-    let Some(variant) = game_profiles::mod_variant(profile) else {
-        return Ok(crate::backend::err_response("This game has no mod tools to roll back."));
+pub(crate) async fn roll_back_tools(app: &App, game_id: Option<String>) -> Result<(), String> {
+    let profile = super::game_profile(app, game_id.as_deref())?;
+    let variant = game_profiles::mod_variant(profile).filter(|_| !super::takes_paks(profile));
+    let Some(variant) = variant else {
+        return Err("This game has no mod tools to roll back.".to_string());
     };
     if toolchain_in_use(app) {
-        return Ok(crate::backend::err_response("Close the modded game before rolling back the mod tools."));
+        return Err("Close the modded game before rolling back the mod tools.".to_string());
     }
     let root = current_root(app);
     let _update = UPDATE_LOCK.lock().await;
     let Some(_guard) = try_lock_variant(variant) else {
-        return Ok(crate::backend::err_response("The mod tools are being updated. Try again in a moment."));
+        return Err("The mod tools are being updated. Try again in a moment.".to_string());
     };
     match roll_back_package(&root, variant).await {
-        Ok(tag) => {
+        Ok(_) => {
             if let Err(e) = finish_variant(&root, variant, false).await {
                 log::warn!("xxmi: could not finish setting up {variant} after the roll back: {e}");
             }
             let _ = app.emit("mods-status-changed", json!({}));
-            Ok(crate::backend::ok_with(json!({ "version": tag })))
+            Ok(())
         }
         Err(e) => {
             log::warn!("xxmi: could not roll {variant} back: {e}");
-            Ok(crate::backend::err_response(e))
+            Err(e)
         }
     }
 }
@@ -1261,7 +1133,7 @@ async fn roll_back_package(root: &Path, package: &str) -> Result<String, String>
         .filter(|_| previous_zip.is_file())
         .ok_or("There's no earlier version of the mod tools to go back to.")?;
     let staging = root.join(STAGING_DIR);
-    let _ = std::fs::remove_dir_all(&staging);
+    host::remove_dir(&staging).await;
     std::fs::create_dir_all(&staging).map_err(|e| format!("Could not create staging dir: {e}"))?;
     let archive = staging.join(format!("{package}-package.zip"));
     let checked = {
@@ -1277,11 +1149,11 @@ async fn roll_back_package(root: &Path, package: &str) -> Result<String, String>
         .and_then(|checked| checked)
     };
     if let Err(e) = checked {
-        let _ = std::fs::remove_dir_all(&staging);
+        host::remove_dir(&staging).await;
         return Err(e);
     }
     unpack_package(root, package, &archive, &staging, &previous.tag, &mut |_| {}).await?;
-    let _ = std::fs::remove_dir_all(&staging);
+    host::remove_dir(&staging).await;
 
     let left = stored.current.clone();
     let swap = root.join(KEPT_DIR).join(format!("{package}-swap.zip"));
@@ -1300,18 +1172,32 @@ async fn roll_back_package(root: &Path, package: &str) -> Result<String, String>
     Ok(previous.tag)
 }
 
-// Tells whether a release is the one a roll back left, which the updater then leaves alone.
+// Tells whether a release is the one a roll back left, which the updater leaves alone while the package is there.
 fn is_held(root: &Path, package: &str, release: &Release) -> bool {
-    current_state(root)
+    let held = current_state(root)
         .ok()
         .and_then(|mut state| state.packages.remove(package))
         .and_then(|stored| stored.held_tag)
-        .is_some_and(|held| held == release.tag)
+        .is_some_and(|held| held == release.tag);
+    held && package_looks_installed(root, package)
 }
 
 // Tells whether the background updater is installing a package that was missing.
 pub fn installing() -> bool {
     INSTALLING_NEW.load(Ordering::SeqCst)
+}
+
+// Tells whether the last fetch ended with a package still missing.
+pub fn fetch_failed() -> bool {
+    FETCH_FAILED.load(Ordering::SeqCst)
+}
+
+// Notes whether a fetch left any package missing, telling the page when that changes.
+fn settle_fetch(app: &App, root: &Path, packages: &[&str]) {
+    let failed = packages.iter().any(|package| !package_looks_installed(root, package));
+    if FETCH_FAILED.swap(failed, Ordering::SeqCst) != failed {
+        let _ = app.emit("mods-status-changed", json!({}));
+    }
 }
 
 // Returns the mod tools folder from the current settings.
@@ -1326,6 +1212,7 @@ impl InstallingGuard {
     // Marks a first install as running and tells the page.
     fn start(app: &App) -> Self {
         INSTALLING_NEW.store(true, Ordering::SeqCst);
+        FETCH_FAILED.store(false, Ordering::SeqCst);
         let _ = app.emit("mods-status-changed", json!({}));
         Self(app.clone())
     }
@@ -1339,6 +1226,11 @@ impl Drop for InstallingGuard {
     }
 }
 
+// Tells whether the updater should check now: asked to, just turned on, never planned, past its time or folder moved.
+fn check_due(asked: bool, was_on: bool, next: Option<&(Instant, PathBuf)>, root: &Path) -> bool {
+    asked || !was_on || next.is_none_or(|(at, planned_for)| Instant::now() >= *at || planned_for != root)
+}
+
 // Starts the background loop that checks for mod tools updates while mods are on.
 pub fn start_background(app: &App) {
     let app = app.clone();
@@ -1348,10 +1240,7 @@ pub fn start_background(app: &App) {
         loop {
             let on = super::master_enabled(&app);
             let root = current_root(&app);
-            let due = !was_on
-                || next
-                    .as_ref()
-                    .is_none_or(|(at, planned_for)| Instant::now() >= *at || *planned_for != root);
+            let due = check_due(ASKED.swap(false, Ordering::SeqCst), was_on, next.as_ref(), &root);
             if on && due {
                 let wait = match run_once(&app).await {
                     Ok(true) => Some(CHECK_INTERVAL),
@@ -1362,9 +1251,7 @@ pub fn start_background(app: &App) {
                         Some(CHECK_INTERVAL)
                     }
                 };
-                if let Some(wait) = wait {
-                    next = Some((Instant::now() + wait, root));
-                }
+                next = wait.map(|wait| (Instant::now() + wait, root));
             }
             was_on = on;
             let wait = match &next {
@@ -1376,17 +1263,23 @@ pub fn start_background(app: &App) {
     });
 }
 
-// Wakes the background updater to check again right away.
+// Wakes the background updater to see whether a check is due.
 pub fn wake() {
     WAKE.notify_one();
+}
+
+// Has the background updater check right away, however recent its last check is.
+pub fn check_now() {
+    ASKED.store(true, Ordering::SeqCst);
+    wake();
 }
 
 // Tells whether any running game has mods turned on.
 fn modded_game_active(app: &App) -> bool {
     let state = app.backend();
-    game_profiles::GAME_IDS.iter().any(|&id| {
-        state.game.is_game_active_id(id) && super::active_for(app, id, game_profiles::profile(id))
-    })
+    game_profiles::GAME_IDS
+        .iter()
+        .any(|&id| state.game.is_game_active_id(id) && super::active_for(app, id, game_profiles::profile(id)))
 }
 
 // Tells whether a modded game or the loader is using the mod tools right now.
@@ -1423,8 +1316,7 @@ fn tended_variants(app: &App, root: &Path) -> Vec<&'static str> {
 
 // Tells whether the installed package matches the given release.
 fn is_current(root: &Path, package: &str, release: &Release) -> bool {
-    package_looks_installed(root, package)
-        && installed_versions(root).get(package) == Some(&release.tag)
+    package_looks_installed(root, package) && installed_versions(root).get(package) == Some(&release.tag)
 }
 
 // Checks and installs every package update, holding them back while a modded game runs.
@@ -1432,19 +1324,20 @@ async fn run_once(app: &App) -> Result<bool, String> {
     if !super::master_enabled(app) {
         return Ok(true);
     }
-    if !http::is_online_cached() {
-        return Err(OFFLINE.to_string());
-    }
     let root = current_root(app);
     let mut packages = vec![CORE_KEY];
     packages.extend(tended_variants(app, &root));
+    if !http::is_online_cached() {
+        settle_fetch(app, &root, &packages);
+        return Err(OFFLINE.to_string());
+    }
 
     let missing = packages.iter().any(|p| !package_looks_installed(&root, p));
     let _installing = missing.then(|| InstallingGuard::start(app));
 
     let mut complete = true;
     let mut core_changed = false;
-    for package in packages {
+    for &package in &packages {
         let release = match check_package(&root, package).await {
             Ok(release) => release,
             Err(e) => {
@@ -1487,6 +1380,7 @@ async fn run_once(app: &App) -> Result<bool, String> {
         }
         let _ = app.emit("mods-status-changed", json!({}));
     }
+    settle_fetch(app, &root, &packages);
     Ok(complete)
 }
 
@@ -1498,6 +1392,76 @@ mod tests {
     use crate::backend::mods::xxmi::{CORE_FILES, LOADER_DLL};
 
     use super::*;
+
+    #[test]
+    fn a_check_asked_for_does_not_wait_for_the_planned_one() {
+        let root = Path::new(r"C:\tools");
+        let planned = (Instant::now() + CHECK_INTERVAL, root.to_path_buf());
+        assert!(!check_due(false, true, Some(&planned), root), "a plain wake keeps to the plan");
+        assert!(check_due(true, true, Some(&planned), root));
+        assert!(check_due(false, false, Some(&planned), root), "mods were just turned on");
+        assert!(check_due(false, true, Some(&planned), Path::new(r"D:\tools")));
+        assert!(check_due(false, true, None, root));
+    }
+
+    #[test]
+    fn a_fetch_that_leaves_a_package_missing_has_failed_until_one_brings_it() {
+        let dir = fs_util::TempDir::new("fetch-outcome");
+        let (app, told) = (App::new(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let counted = std::sync::Arc::clone(&told);
+        app.subscribe(move |event| {
+            if event.name == "mods-status-changed" {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        settle_fetch(&app, dir.path(), &[CORE_KEY]);
+        settle_fetch(&app, dir.path(), &[CORE_KEY]);
+        assert!(fetch_failed());
+        assert_eq!(told.load(Ordering::SeqCst), 1, "the page is told once");
+        for name in CORE_FILES {
+            std::fs::write(dir.path().join(name), b"tool").unwrap();
+        }
+        settle_fetch(&app, dir.path(), &[CORE_KEY]);
+        assert!(!fetch_failed());
+        assert_eq!(told.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_rolled_back_package_holds_the_release_off_only_while_it_is_on_disk() {
+        let dir = fs_util::TempDir::new("held-release");
+        let release = Release {
+            tag: "v2".to_string(),
+            asset_name: String::new(),
+            download_url: String::new(),
+            signature: None,
+        };
+        update_package(dir.path(), "wwmi", |stored| stored.held_tag = Some("v2".to_string()));
+        assert!(!is_held(dir.path(), "wwmi", &release), "missing tools are fetched again");
+        std::fs::create_dir_all(variant_dir(dir.path(), "wwmi")).unwrap();
+        std::fs::write(variant_dir(dir.path(), "wwmi").join("d3dx.ini"), b"").unwrap();
+        assert!(is_held(dir.path(), "wwmi", &release));
+    }
+
+    #[test]
+    fn a_message_about_the_tools_folder_names_the_menu_that_shows_it() {
+        use crate::views::text::t;
+        use peebify_helpers::mods::{describe_exit, EXIT_DLL_EXPORTS, EXIT_DLL_LOAD};
+
+        let advanced = t("mods.card.advanced");
+        let menu = format!("Mods > {} > {}", t("mods.card.moreTip"), advanced.trim_end_matches('…'));
+        assert_eq!(TOOLS_MENU, menu);
+        let blocked = IntegrityError::Mismatch("d3d11.dll".to_string()).message();
+        for told in [blocked, describe_exit(EXIT_DLL_LOAD), describe_exit(EXIT_DLL_EXPORTS)] {
+            assert!(told.contains(&menu), "{told}");
+        }
+    }
+
+    #[test]
+    fn supported_variants_leave_out_pak_games() {
+        let variants = supported_variants();
+        assert!(variants.contains(&"wwmi"));
+        assert!(!variants.contains(&"sppak") && !variants.contains(&"ntepak"));
+    }
 
     // ------------ Install And Update Tests ------------
 
@@ -1511,11 +1475,7 @@ mod tests {
     fn the_launch_key_is_commented_out_rather_than_left_empty() {
         let original = "[Loader]\nloader = 3dmloader.exe\nlaunch = Game.exe\nrequire_admin = 1\n";
         let managed = vec![
-            (
-                "Loader".to_string(),
-                "loader".to_string(),
-                IniEntry::Set(EXE_NAME.to_string()),
-            ),
+            ("Loader".to_string(), "loader".to_string(), IniEntry::Set(EXE_NAME.to_string())),
             ("Loader".to_string(), "launch".to_string(), IniEntry::Unset),
         ];
         let out = rewrite_ini(original, &managed);
@@ -1526,7 +1486,8 @@ mod tests {
 
     #[test]
     fn exclude_recursive_keeps_the_other_patterns() {
-        let original = "[Include]\ninclude_recursive = Mods\nexclude_recursive = desktop.ini\n\n[Hunting]\nhunting = 0\n";
+        let original =
+            "[Include]\ninclude_recursive = Mods\nexclude_recursive = desktop.ini\n\n[Hunting]\nhunting = 0\n";
         let managed = vec![(
             "Include".to_string(),
             "exclude_recursive".to_string(),
@@ -1549,16 +1510,8 @@ mod tests {
                 "reload_fixes".to_string(),
                 IniEntry::Set("no_modifiers VK_F10\r\n[System]\nproxy_d3d11 = x.dll".to_string()),
             ),
-            (
-                "System]\n[Loader".to_string(),
-                "launch".to_string(),
-                IniEntry::Set("x.exe".to_string()),
-            ),
-            (
-                "Hunting".to_string(),
-                "hunting".to_string(),
-                IniEntry::Set("2".to_string()),
-            ),
+            ("System]\n[Loader".to_string(), "launch".to_string(), IniEntry::Set("x.exe".to_string())),
+            ("Hunting".to_string(), "hunting".to_string(), IniEntry::Set("2".to_string())),
         ];
         let out = rewrite_ini(original, &managed);
         assert_eq!(out, "[Hunting]\nhunting = 2\n");
@@ -1627,19 +1580,13 @@ mod tests {
             xcmd_delete_target(dir, "Core\\GIMI\\old.ini").unwrap(),
             dir.join("Core").join("GIMI").join("old.ini")
         );
-        assert_eq!(
-            xcmd_delete_target(dir, "../ShaderFixes/./x.txt").unwrap(),
-            dir.join("ShaderFixes").join("x.txt")
-        );
+        assert_eq!(xcmd_delete_target(dir, "../ShaderFixes/./x.txt").unwrap(), dir.join("ShaderFixes").join("x.txt"));
         assert!(xcmd_delete_target(dir, "Core").is_err());
         assert!(xcmd_delete_target(dir, "Mods/a").is_err());
         assert!(xcmd_delete_target(dir, "C:\\Windows\\x").is_err());
         assert!(xcmd_delete_target(dir, "").is_err());
         let text = "[PreInstall]\ndelete = Core/a.ini\n; delete = Core/b.ini\n[PostInstall]\ndelete = ShaderFixes/c.ini\nrun = x\n";
-        assert_eq!(
-            xcmd_commands(text, "PreInstall"),
-            vec![("delete".to_string(), "Core/a.ini".to_string())]
-        );
+        assert_eq!(xcmd_commands(text, "PreInstall"), vec![("delete".to_string(), "Core/a.ini".to_string())]);
         assert_eq!(xcmd_commands(text, "postinstall").len(), 2);
     }
 
@@ -1670,12 +1617,7 @@ mod tests {
         let copy = dir.join("zzmi").join("d3d11.dll");
         let modified = std::fs::metadata(&copy).unwrap().modified().unwrap();
         std::fs::write(&copy, b"XX").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&copy)
-            .unwrap()
-            .set_modified(modified)
-            .unwrap();
+        std::fs::File::options().write(true).open(&copy).unwrap().set_modified(modified).unwrap();
         link_core_libs(&dir, "zzmi", false).unwrap();
         assert_eq!(std::fs::read(&copy).unwrap(), b"MZ");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1688,10 +1630,7 @@ mod tests {
             ("Input".to_string(), "toggle_input".to_string(), IniEntry::Default(DEFAULT_TOGGLE_INPUT.into())),
             ("Input".to_string(), "input".to_string(), IniEntry::Set("1".into())),
         ];
-        assert_eq!(
-            rewrite_ini(original, &managed),
-            "[Input] ; keys\ntoggle_input = no_modifiers VK_F9\ninput = 1\n"
-        );
+        assert_eq!(rewrite_ini(original, &managed), "[Input] ; keys\ntoggle_input = no_modifiers VK_F9\ninput = 1\n");
         let added = rewrite_ini("[Loader]\n", &managed[..1]);
         assert_eq!(added, format!("[Loader]\n\n[Input]\ntoggle_input = {DEFAULT_TOGGLE_INPUT}\n"));
     }
@@ -1728,11 +1667,8 @@ mod tests {
         std::fs::create_dir_all(variant.join("Core")).unwrap();
         std::fs::create_dir_all(variant.join("ShaderFixes")).unwrap();
         std::fs::write(variant.join("ShaderFixes").join("old-vs_replace.bin"), b"x").unwrap();
-        std::fs::write(
-            xcmd_path(&variant),
-            "[PreInstall]\n[PreLaunch]\ndelete = ShaderFixes\\old-vs_replace.bin\n",
-        )
-        .unwrap();
+        std::fs::write(xcmd_path(&variant), "[PreInstall]\n[PreLaunch]\ndelete = ShaderFixes\\old-vs_replace.bin\n")
+            .unwrap();
         assert_eq!(run_update_commands(&xcmd_path(&variant), "PreLaunch", &variant), 1);
         assert!(!variant.join("ShaderFixes").join("old-vs_replace.bin").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1763,12 +1699,10 @@ mod tests {
 
     #[test]
     fn every_package_has_a_publisher_key_that_parses() {
-        use base64::Engine;
-        use p384::ecdsa::VerifyingKey;
-        use p384::pkcs8::DecodePublicKey;
+        let one_one = "MAYCAQECAQE=";
         for (package, key) in PUBLIC_KEYS {
-            let der = base64::engine::general_purpose::STANDARD.decode(key).unwrap();
-            assert!(VerifyingKey::from_public_key_der(&der).is_ok(), "{package}");
+            let refused = verify_with_key(package, key, b"hello", one_one).unwrap_err();
+            assert!(refused.contains("does not match its publisher's signature"), "{package}: {refused}");
         }
     }
 
@@ -1797,9 +1731,7 @@ mod tests {
         }
         let mut state = UpdateState::default();
         for name in [LOADER_DLL, "d3d11.dll"] {
-            state
-                .integrity
-                .insert(name.to_string(), file_sha256(&dir.join(name)).unwrap());
+            state.integrity.insert(name.to_string(), file_sha256(&dir.join(name)).unwrap());
         }
         write_state(&dir, &state).unwrap();
         let refused = verify_integrity(&dir);
@@ -1848,13 +1780,7 @@ mod tests {
         }
         let mut stale = UpdateState::default();
         stale.integrity.insert("d3d11.dll".into(), "00".into());
-        stale.packages.insert(
-            "xxmi".into(),
-            PackageState {
-                etag: Some("\"abc\"".into()),
-                ..Default::default()
-            },
-        );
+        stale.packages.insert("xxmi".into(), PackageState { etag: Some("\"abc\"".into()), ..Default::default() });
         write_state(&dir, &stale).unwrap();
 
         let entry = current_state(&dir).unwrap().packages.remove("xxmi").unwrap();
@@ -1907,5 +1833,42 @@ mod tests {
         let sig = "MGYCMQDDJeBNaUthhNxgQeHTZNF4sG7Su4LXw0kifkTE8koTy6FVoxfhqaoM/6hBb3w8WKkCMQCnUcUcckgCdy2g8pz2+l4e/7TxTgleQHEVReI660bVqm80AnqFfR5WXQwikLYG03Y=";
         assert!(verify_with_key("xxmi", key, b"peebify-xxmi-kat", sig).is_ok());
         assert!(verify_with_key("xxmi", key, b"peebify-xxmi-kaT", sig).is_err());
+    }
+
+    #[test]
+    fn a_publisher_signature_is_checked_strictly_but_high_s_still_passes() {
+        use base64::Engine;
+        let key = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEcszeM3U3YiReAV2pLkj6AoSVUi3EI1bH499R3PVqXhnedCrNOhn3mvNy3JcF9WDYV7kFEaBAasE3vmG2lZnOTIbBxTEK7cxP8LBKvJOuXGPRXkoBV89q57pfrIXn3mZi";
+        let sig = "MGYCMQDDJeBNaUthhNxgQeHTZNF4sG7Su4LXw0kifkTE8koTy6FVoxfhqaoM/6hBb3w8WKkCMQCnUcUcckgCdy2g8pz2+l4e/7TxTgleQHEVReI660bVqm80AnqFfR5WXQwikLYG03Y=";
+        let check = |signature: &str| verify_with_key("xxmi", key, b"peebify-xxmi-kat", signature);
+        let high_s = "MGUCMQDDJeBNaUthhNxgQeHTZNF4sG7Su4LXw0kifkTE8koTy6FVoxfhqaoM/6hBb3w8WKkCMFiuOuONt/2I0l8NYwkFoeEASw6x9qG/jrIda0cI8Fg06OYLN8MziSSP3/baFr5V/Q==";
+        assert!(check(high_s).is_ok());
+        let engine = base64::engine::general_purpose::STANDARD;
+        let mut bent = engine.decode(sig).unwrap();
+        let last = bent.len() - 1;
+        bent[last] ^= 0x01;
+        assert!(check(&engine.encode(&bent)).is_err());
+        bent[last] ^= 0x01;
+        bent[10] ^= 0x01;
+        assert!(check(&engine.encode(&bent)).is_err());
+        let padded_r = "MGcCMgAAwyXgTWlLYYTcYEHh02TReLBu0ruC18NJIn5ExPJKE8uhVaMX4amqDP+oQW98PFipAjEAp1HFHHJIAnctoPKc9vpeHv+08U4JXkBxFUXiOutG1apvNAJ6hX0eVl0MIpC2BtN2";
+        let zero_r = "MDYCAQACMQCnUcUcckgCdy2g8pz2+l4e/7TxTgleQHEVReI660bVqm80AnqFfR5WXQwikLYG03Y=";
+        let order_r = "MGYCMQD////////////////////////////////HY02B9Dct31gaDbJIsKd67OwZaszFKXMCMQCnUcUcckgCdy2g8pz2+l4e/7TxTgleQHEVReI660bVqm80AnqFfR5WXQwikLYG03Y=";
+        for refused in [padded_r, zero_r, order_r] {
+            assert!(check(refused).is_err(), "{refused}");
+        }
+        let mut trailing = engine.decode(sig).unwrap();
+        trailing.push(0);
+        assert!(check(&engine.encode(&trailing)).is_err());
+        assert!(verify_with_key("xxmi", SPECTRUM_KEY, b"peebify-xxmi-kat", sig).is_err());
+    }
+
+    #[test]
+    fn a_file_hash_gives_the_known_answer() {
+        let dir = empty_scratch("sha256-kat");
+        std::fs::write(dir.join("million-a.bin"), vec![b'a'; 1_000_000]).unwrap();
+        let digest = file_sha256(&dir.join("million-a.bin")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(digest, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     }
 }

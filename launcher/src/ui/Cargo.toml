@@ -7,6 +7,9 @@ license = "GPL-3.0-only"
 edition = "2021"
 publish = false
 
+[features]
+bench-alloc = []
+
 [lib]
 name = "peebify_ui"
 path = "lib.rs"
@@ -18,7 +21,7 @@ accesskit_windows = "=0.35.3"
 image-webp = "=0.2.5"
 png = "=0.18.1"
 log = "0.4"
-taffy = "=0.15.1"
+taffy = { version = "=0.15.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"] }
 windows-collections = "0.3"
 windows-core = "0.62"
 windows-numerics = "0.3"

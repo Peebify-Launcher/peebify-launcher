@@ -12,7 +12,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ};
 
@@ -22,13 +21,17 @@ use crate::backend::shaders::cache::{file_id, CacheLoss, TRIMMED_SHARE};
 use crate::backend::shaders::compile::{client_exe, take_compile_fields};
 use crate::backend::shaders::gpu::{self, Gpu, Vendor};
 use crate::backend::shaders::jobs::{Kind, Outcome, Trigger};
-use crate::backend::shaders::status::{game_dir, game_path, load_state, unreached, update_state, GameState, WARMED_FILE};
+use crate::backend::shaders::library::file_len;
+use crate::backend::shaders::status::{
+    game_dir, game_path, load_state, unreached, update_state, GameState, WARMED_FILE,
+};
 use crate::backend::shaders::verdict::{complete, forget_counts};
 use crate::backend::shaders::warm::{no_flush, Target};
 use crate::backend::shaders::{Phase, ShaderService};
 use crate::backend::system::fs_util::free_bytes_for;
-use crate::backend::system::host::{self, App};
+use crate::backend::system::host::{self, App, TypedEvent};
 use crate::backend::system::process;
+use crate::backend::system::sqlite::{self, Connection};
 
 const FOLD_DRIVER: u32 = 621;
 const CRC_POLY: u64 = 0x92C6_4265_D321_39A4;
@@ -59,7 +62,6 @@ static QUIT: AtomicBool = AtomicBool::new(false);
 static HALTED: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 static WAIT_NOTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static GAME_STOPPED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-const FOLD_WAITS_EVENT: &str = "shader-fold-waits";
 
 // ------------ The Driver Boundary ------------
 // Today's driver and Windows decide whether a compile lands in D3DSCache, which builds before 26100 do not keep.
@@ -274,9 +276,9 @@ pub(super) fn sidecar(db: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-// Returns the D3DSCache folder under Local AppData, or nothing when that is unset.
+// Returns the D3DSCache folder under the desktop user's Local AppData, or nothing when Windows names none.
 pub(super) fn root() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("D3DSCache"))
+    crate::backend::system::host::local_app_data().map(|local| local.join("D3DSCache"))
 }
 
 // ------------ Reading A Folder ------------
@@ -296,7 +298,9 @@ pub(super) struct Folder {
 type Stamp = Vec<(String, u64, Option<SystemTime>)>;
 
 static FOLDERS: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Folder)>>> = LazyLock::new(Default::default);
-static RAW: LazyLock<Mutex<HashMap<PathBuf, (Stamp, BTreeSet<String>)>>> = LazyLock::new(Default::default);
+type RawCache = HashMap<PathBuf, (Stamp, BTreeSet<String>)>;
+
+static RAW: LazyLock<Mutex<RawCache>> = LazyLock::new(Default::default);
 static MISSED: LazyLock<Mutex<HashMap<String, BTreeSet<PathBuf>>>> = LazyLock::new(Default::default);
 
 // Builds the SQLite immutable URI for a db so it opens without taking a lock.
@@ -306,16 +310,14 @@ fn immutable_uri(db: &Path) -> String {
 }
 
 // Opens a db read-only without a lock, so a running game is never disturbed.
-pub(super) fn open_immutable(db: &Path) -> rusqlite::Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    Connection::open_with_flags(immutable_uri(db), flags)
+pub(super) fn open_immutable(db: &Path) -> sqlite::Result<Connection> {
+    Connection::open_read_only(&immutable_uri(db))
 }
 
 // Lists the table names in one schema of a db.
-pub(super) fn tables(conn: &Connection, schema: &str) -> rusqlite::Result<BTreeSet<String>> {
-    let mut stmt = conn.prepare(&format!("SELECT name FROM {schema}.sqlite_master WHERE type = 'table'"))?;
-    let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
-    names.collect()
+pub(super) fn tables(conn: &Connection, schema: &str) -> sqlite::Result<BTreeSet<String>> {
+    let sql = format!("SELECT name FROM {schema}.sqlite_master WHERE type = 'table'");
+    Ok(conn.rows(&sql, &[], |row| row.get::<String>(0))?.into_iter().collect())
 }
 
 // Tells whether the tables are a D3DSCache db's keys, vals and app_id.
@@ -333,9 +335,8 @@ pub(super) fn sql_paths(db: &Path) -> Option<BTreeSet<String>> {
     if !cache_tables(&names) {
         return None;
     }
-    let mut stmt = conn.prepare("SELECT exe_path FROM app_id").ok()?;
-    let rows = stmt.query_map([], |row| row.get::<_, Option<String>>(0)).ok()?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().ok().map(|paths| paths.into_iter().flatten().collect())
+    let rows = conn.rows("SELECT exe_path FROM app_id", &[], |row| row.get::<Option<String>>(0)).ok()?;
+    Some(rows.into_iter().flatten().collect())
 }
 
 // Tells whether a path is a link or junction.
@@ -614,7 +615,8 @@ pub(super) fn staged_folders(
     let roots = stage_roots(dir);
     let mut paths: Vec<PathBuf> = staged_names(dir, exe_name).iter().map(|name| root.join(name)).collect();
     let created = |path: &Path| std::fs::metadata(path).and_then(|m| m.created()).ok().map(millis);
-    let since_made = |made: Option<i64>| matches!((since_ms, made), (Some(since), Some(made)) if made >= since - SINCE_SLACK_MS);
+    let since_made =
+        |made: Option<i64>| matches!((since_ms, made), (Some(since), Some(made)) if made >= since - SINCE_SLACK_MS);
     match (all, since_ms) {
         (true, _) => paths.extend(folders_in(root)),
         (false, Some(_)) => paths.extend(folders_in(root).into_iter().filter(|path| since_made(created(path)))),
@@ -763,12 +765,20 @@ impl ShaderService {
     // Tells the page once that the game's fold waits for it to close.
     fn note_fold_waits(&self, game_id: &str) {
         if WAIT_NOTED.lock().insert(game_id.to_string()) {
-            let _ = self.app.emit(FOLD_WAITS_EVENT, serde_json::json!({ "gameId": game_id }));
+            self.app.emit_typed(TypedEvent::ShaderFoldWaits(Arc::from(game_id)));
         }
     }
 
     // Runs the fold on the calling thread with progress, saves the result and says how it ended.
-    fn fold_now(self: &Arc<Self>, game_id: &str, dir: &Path, exe: &Path, exe_name: &str, when: When, rescue: bool) -> Folded {
+    fn fold_now(
+        self: &Arc<Self>,
+        game_id: &str,
+        dir: &Path,
+        exe: &Path,
+        exe_name: &str,
+        when: When,
+        rescue: bool,
+    ) -> Folded {
         let Some(root) = root() else {
             return Folded::Done;
         };
@@ -783,7 +793,8 @@ impl ShaderService {
         let own = matches!(when, When::Compiled | When::Stopped);
         let shown = Arc::new(AtomicBool::new(false));
         let report: Option<Report> = (when != When::Launch).then(|| {
-            let (service, id, shown, started) = (Arc::clone(self), game_id.to_string(), Arc::clone(&shown), Instant::now());
+            let (service, id, shown, started) =
+                (Arc::clone(self), game_id.to_string(), Arc::clone(&shown), Instant::now());
             Box::new(move |done: u64, total: u64| {
                 let rate = hand_rate(done, started.elapsed().as_secs_f64());
                 let (done, total) = ((done >> 20) as usize, (total >> 20).max(1) as usize);
@@ -796,8 +807,21 @@ impl ShaderService {
         });
         let (home, moved, bytes) = (None, 0, (0, 0));
         let started = Instant::now();
-        let mut run =
-            FoldRun { root, dir: dir_buf, game_id, game, identity, stop, state, home, moved, cheap, report, bytes, when };
+        let mut run = FoldRun {
+            root,
+            dir: dir_buf,
+            game_id,
+            game,
+            identity,
+            stop,
+            state,
+            home,
+            moved,
+            cheap,
+            report,
+            bytes,
+            when,
+        };
         let all = run.fold(exe_name, rescue);
         if run.bytes.1 > 0 || run.moved > 0 {
             let rest = match (run.stop.now(), all) {
@@ -806,7 +830,11 @@ impl ShaderService {
                 (false, true) => "",
             };
             let ms = started.elapsed().as_millis();
-            log::info!("shaders: {game_id}: the hand-over {} ended in {ms} ms with {} dbs in{rest}", when.note(), run.moved);
+            log::info!(
+                "shaders: {game_id}: the hand-over {} ended in {ms} ms with {} dbs in{rest}",
+                when.note(),
+                run.moved
+            );
         }
         if run.moved > 0 {
             run.record();
@@ -867,7 +895,8 @@ impl ShaderService {
         api: &str,
     ) -> Result<(), String> {
         let since = no_flush(gpu, api) && state.d3dscache.since_ms.is_none();
-        let windows = driver_moved(gpu).then(windows_keeps).filter(|keeps| state.d3dscache.windows_keeps != Some(*keeps));
+        let windows =
+            driver_moved(gpu).then(windows_keeps).filter(|keeps| state.d3dscache.windows_keeps != Some(*keeps));
         if !since && windows.is_none() {
             return Ok(());
         }
@@ -1060,7 +1089,9 @@ fn rescued(state: &mut GameState, dir: &Path, game_id: &str, moved: usize, all: 
         let _ = std::fs::remove_file(dir.join(WARMED_FILE));
         forget_counts(dir);
         state.complete_ms = None;
-        log::info!("shaders: {game_id}: its last compile never reached the game's D3DSCache folder, so it compiles again");
+        log::info!(
+            "shaders: {game_id}: its last compile never reached the game's D3DSCache folder, so it compiles again"
+        );
     }
 }
 
@@ -1107,7 +1138,8 @@ impl FoldRun<'_> {
             return Ok(Home { path: folder.path, exe });
         }
         let state = &self.state;
-        let remembered = !state.folder.is_empty() && self.game.owns(&state.exe) && folder_name(&state.exe) == state.folder;
+        let remembered =
+            !state.folder.is_empty() && self.game.owns(&state.exe) && folder_name(&state.exe) == state.folder;
         let path = self.root.join(&state.folder);
         let empty = |path: &Path| listing(path).is_none_or(|(stamp, _)| stamp.is_empty());
         let home = if is_link(&path) { followed(&path) } else { Some(path) };
@@ -1183,7 +1215,7 @@ impl FoldRun<'_> {
             let started = Instant::now();
             let how = if target.exists() {
                 let game = &self.game;
-                let into = len_of(&target);
+                let into = file_len(&target);
                 merge_db(db, &target, &|path| game.owns(path), identity.as_ref(), &self.stop)?;
                 format!("merged into the game's {} db", megabytes(into))
             } else {
@@ -1243,7 +1275,10 @@ impl FoldRun<'_> {
             self.state.made = made;
             self.home = None;
         } else {
-            log::info!("shaders: {}: the game moved, so its compiled pipelines follow it to its new folder", self.game_id);
+            log::info!(
+                "shaders: {}: the game moved, so its compiled pipelines follow it to its new folder",
+                self.game_id
+            );
         }
         self.settle(&old, result, false)
     }
@@ -1254,7 +1289,10 @@ impl FoldRun<'_> {
         match result {
             Ok(_) => {
                 let _ = std::fs::remove_dir_all(folder);
-                log::info!("shaders: {id}: the compiled pipelines in {} went into its D3DSCache folder", folder.display());
+                log::info!(
+                    "shaders: {id}: the compiled pipelines in {} went into its D3DSCache folder",
+                    folder.display()
+                );
                 true
             }
             Err(Fail::Wait(why)) => {
@@ -1262,19 +1300,28 @@ impl FoldRun<'_> {
                 false
             }
             Err(Fail::Damaged(why)) => {
-                log::warn!("shaders: {id}: the compile's Windows shader cache is damaged ({why}), so it compiles again");
+                log::warn!(
+                    "shaders: {id}: the compile's Windows shader cache is damaged ({why}), so it compiles again"
+                );
                 self.state.damaged = true;
                 let _ = std::fs::remove_dir_all(folder);
                 true
             }
             Err(Fail::Refuse(why)) if park => match park_folder(folder, &waiting_dir(&self.dir)) {
                 Ok(at) => {
-                    log::warn!("shaders: {id}: {} can't go in ({why}), so it waits in {}", folder.display(), at.display());
+                    log::warn!(
+                        "shaders: {id}: {} can't go in ({why}), so it waits in {}",
+                        folder.display(),
+                        at.display()
+                    );
                     self.state.refused = if why == OTHER_COMPILER { REFUSED_COMPILER.into() } else { String::new() };
                     true
                 }
                 Err(e) => {
-                    log::warn!("shaders: {id}: {} can't go in ({why}) and couldn't be set aside ({e})", folder.display());
+                    log::warn!(
+                        "shaders: {id}: {} can't go in ({why}) and couldn't be set aside ({e})",
+                        folder.display()
+                    );
                     false
                 }
             },
@@ -1294,7 +1341,11 @@ impl FoldRun<'_> {
         self.bytes.1 = folders.chain(moving).map(|path| folder_bytes(&path)).sum();
         if self.bytes.1 > 0 {
             let size = megabytes(self.bytes.1);
-            log::info!("shaders: {}: {size} of compiled pipelines go into its D3DSCache {}", self.game_id, self.when.note());
+            log::info!(
+                "shaders: {}: {size} of compiled pipelines go into its D3DSCache {}",
+                self.game_id,
+                self.when.note()
+            );
             self.advance(0);
         }
         let mut all = self.adopt_moved();
@@ -1306,7 +1357,11 @@ impl FoldRun<'_> {
             if let Some(made_by) = folder_compiler(&folder.path) {
                 for waiting in waiting_folders(&self.dir) {
                     if folder_compiler(&waiting).is_some_and(|other| other != made_by) {
-                        log::info!("shaders: {}: {} was an older driver's, so it was removed", self.game_id, waiting.display());
+                        log::info!(
+                            "shaders: {}: {} was an older driver's, so it was removed",
+                            self.game_id,
+                            waiting.display()
+                        );
                         let _ = std::fs::remove_dir_all(&waiting);
                     }
                 }
@@ -1343,7 +1398,8 @@ impl FoldRun<'_> {
         if found.name == self.state.made || is_link(&made) {
             return;
         }
-        let Some(ours) = read_folder(&made).filter(|f| !f.unreadable && f.paths.iter().all(|p| self.game.owns(p))) else {
+        let Some(ours) = read_folder(&made).filter(|f| !f.unreadable && f.paths.iter().all(|p| self.game.owns(p)))
+        else {
             return;
         };
         let before = listing(&made).map(|(stamp, _)| stamp).unwrap_or_default();
@@ -1352,10 +1408,14 @@ impl FoldRun<'_> {
             return;
         };
         let after = listing(&made).map(|(stamp, _)| stamp).unwrap_or_default();
-        let expected: Stamp = before.into_iter().filter(|(name, ..)| !moved.iter().any(|m| name.starts_with(m))).collect();
+        let expected: Stamp =
+            before.into_iter().filter(|(name, ..)| !moved.iter().any(|m| name.starts_with(m))).collect();
         let free = ours.dbs.iter().all(|db| !held(db));
         if after == expected && free && std::fs::remove_dir_all(&made).is_ok() {
-            log::info!("shaders: {}: the D3DSCache folder made before its first run went into the one it uses", self.game_id);
+            log::info!(
+                "shaders: {}: the D3DSCache folder made before its first run went into the one it uses",
+                self.game_id
+            );
             (self.state.made, self.state.folder, self.state.exe) = (String::new(), found.name, exe);
         }
     }
@@ -1460,19 +1520,22 @@ fn reg_number(key: &winreg::RegKey, name: &str) -> i64 {
 
 // Collects the DirectX shader cache identities registered for an exe path, noting unreadable keys.
 pub(super) fn registry_read(final_path: &str) -> RegistryRead {
-    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
     use winreg::RegKey;
     let mut read = RegistryRead::default();
-    let open = |parent: &RegKey, path: &str, read: &mut RegistryRead| match parent.open_subkey_with_flags(path, KEY_READ) {
-        Ok(key) => Some(key),
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(_) => {
-            read.unreadable = true;
-            None
-        }
-    };
-    for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-        let Some(cache) = open(&RegKey::predef(hive), SHADER_CACHE_KEY, &mut read) else {
+    let open =
+        |parent: &RegKey, path: &str, read: &mut RegistryRead| match parent.open_subkey_with_flags(path, KEY_READ) {
+            Ok(key) => Some(key),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(_) => {
+                read.unreadable = true;
+                None
+            }
+        };
+    let user = crate::backend::system::platform::user_registry();
+    read.unreadable = user.is_err();
+    for hive in [Some(RegKey::predef(HKEY_LOCAL_MACHINE)), user.ok()].into_iter().flatten() {
+        let Some(cache) = open(&hive, SHADER_CACHE_KEY, &mut read) else {
             continue;
         };
         for installer in cache.enum_keys().collect::<Vec<_>>() {
@@ -1549,11 +1612,6 @@ pub(super) fn held(path: &Path) -> bool {
         Ok(_) => false,
         Err(e) => e.kind() != ErrorKind::NotFound,
     }
-}
-
-// Returns a file's size, zero when it is missing.
-fn len_of(path: &Path) -> u64 {
-    std::fs::metadata(path).map_or(0, |m| m.len())
 }
 
 // Tells whether two paths are on the same volume.
@@ -1708,30 +1766,33 @@ pub(super) enum Fail {
     Damaged(String),
 }
 
-impl From<rusqlite::Error> for Fail {
+const ADD_MISSING: &str = "INSERT INTO main.keys(key, last_accessed) SELECT s.key, s.last_accessed FROM staged.keys s \
+     WHERE NOT EXISTS (SELECT 1 FROM main.keys m WHERE m.key = s.key) ORDER BY s.keyid; \
+     INSERT INTO main.vals(keyid, type, value) SELECT m.keyid, v.type, v.value FROM staged.vals v \
+     JOIN staged.keys s ON s.keyid = v.keyid JOIN main.keys m ON m.key = s.key \
+     WHERE NOT EXISTS (SELECT 1 FROM main.vals x WHERE x.keyid = m.keyid AND x.type = v.type);";
+
+impl From<sqlite::Error> for Fail {
     // Turns a SQLite error into a wait when the game started or the db was busy, else a refusal.
-    fn from(e: rusqlite::Error) -> Fail {
-        match e.sqlite_error_code() {
-            Some(ErrorCode::OperationInterrupted) => Fail::Wait("the game started".into()),
-            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
-                Fail::Wait("it is in use by another process".into())
-            }
+    fn from(e: sqlite::Error) -> Fail {
+        match e.code() {
+            Some(sqlite::INTERRUPT) => Fail::Wait("the game started".into()),
+            Some(sqlite::BUSY | sqlite::LOCKED) => Fail::Wait("it is in use by another process".into()),
             _ => Fail::Refuse(e.to_string()),
         }
     }
 }
 
 // Opens a db for writing without waiting on locks.
-fn open_rw(db: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+fn open_rw(db: &Path) -> sqlite::Result<Connection> {
+    let conn = Connection::open_read_write(db)?;
     conn.busy_timeout(Duration::ZERO)?;
     Ok(conn)
 }
 
 // Runs SQLite's quick check on one schema and tells whether it passed.
-fn quick_check(conn: &Connection, schema: &str) -> rusqlite::Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA {schema}.quick_check"))?;
-    let rows: Vec<String> = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+fn quick_check(conn: &Connection, schema: &str) -> sqlite::Result<bool> {
+    let rows: Vec<String> = conn.rows(&format!("PRAGMA {schema}.quick_check"), &[], |row| row.get(0))?;
     Ok(rows == ["ok"])
 }
 
@@ -1740,13 +1801,13 @@ pub(super) fn intact(db: &Path, stop: &Arc<Stop>) -> Result<(), Fail> {
     let damaged = |why: String| Fail::Damaged(format!("{} {why}", db.display()));
     let watch = Arc::clone(stop);
     let checked = open_rw(db).and_then(|mut conn| {
-        conn.progress_handler(PROGRESS_STEPS, Some(move || watch.now()))?;
+        conn.progress_handler(PROGRESS_STEPS, move || watch.now())?;
         quick_check(&conn, "main")
     });
     match checked {
         Ok(true) => Ok(()),
         Ok(false) => Err(damaged("fails SQLite's check".into())),
-        Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)) => {
+        Err(e) if matches!(e.code(), Some(sqlite::CORRUPT | sqlite::NOTADB)) => {
             Err(damaged(format!("is damaged ({e})")))
         }
         Err(e) => Err(Fail::Wait(format!("{} couldn't be checked ({e})", db.display()))),
@@ -1754,15 +1815,15 @@ pub(super) fn intact(db: &Path, stop: &Arc<Stop>) -> Result<(), Fail> {
 }
 
 // Returns a db schema's tables and their SQL as one text, to compare two dbs.
-fn fingerprint(conn: &Connection, schema: &str) -> rusqlite::Result<String> {
+fn fingerprint(conn: &Connection, schema: &str) -> sqlite::Result<String> {
     let sql = format!("SELECT name || ':' || ifnull(sql, '') FROM {schema}.sqlite_master");
-    let mut rows: Vec<String> = conn.prepare(&sql)?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut rows: Vec<String> = conn.rows(&sql, &[], |row| row.get(0))?;
     rows.sort();
     Ok(rows.join("|"))
 }
 
 // Returns a db's compiler rows as one text, or nothing without a compiler table.
-fn compiler(conn: &Connection, schema: &str) -> rusqlite::Result<Option<String>> {
+fn compiler(conn: &Connection, schema: &str) -> sqlite::Result<Option<String>> {
     if !tables(conn, schema)?.contains("compiler_id") {
         return Ok(None);
     }
@@ -1770,7 +1831,7 @@ fn compiler(conn: &Connection, schema: &str) -> rusqlite::Result<Option<String>>
         "SELECT ifnull(abi, '') || ':' || ifnull(version, '') || ':' || ifnull(family, '') FROM {schema}.compiler_id \
          ORDER BY id"
     );
-    let rows: Vec<String> = conn.prepare(&sql)?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let rows: Vec<String> = conn.rows(&sql, &[], |row| row.get(0))?;
     Ok(Some(rows.join("|")))
 }
 
@@ -1784,7 +1845,7 @@ pub(super) fn folder_compiler(folder: &Path) -> Option<String> {
 
 // Folds a db's write-ahead log into it, waiting when that can't finish.
 fn checkpoint(conn: &Connection) -> Result<(), Fail> {
-    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", &[], |row| row.get(0))?;
     match busy {
         0 => Ok(()),
         _ => Err(Fail::Wait("its write-ahead log couldn't be checkpointed".into())),
@@ -1796,12 +1857,11 @@ fn stamp_db(db: &Path, exe: &str, identity: Option<&AppIdentity>, adapter: bool)
     let conn = open_rw(db)?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let stamped = (|| -> Result<(), Fail> {
-        conn.execute("UPDATE app_id SET exe_path = ?1", [exe])?;
-        let (rows, named): (i64, i64) = conn.query_row(
-            "SELECT count(*), count(CASE WHEN exe_path = ?1 THEN 1 END) FROM app_id",
-            [exe],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        conn.execute("UPDATE app_id SET exe_path = ?1", &[&exe])?;
+        let (rows, named): (i64, i64) =
+            conn.query_row("SELECT count(*), count(CASE WHEN exe_path = ?1 THEN 1 END) FROM app_id", &[&exe], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
         if rows == 0 || rows != named {
             return Err(Fail::Refuse("its app_id rows couldn't all name the game's exe".into()));
         }
@@ -1809,7 +1869,7 @@ fn stamp_db(db: &Path, exe: &str, identity: Option<&AppIdentity>, adapter: bool)
             let id = identity.cloned().unwrap_or_default();
             conn.execute(
                 "UPDATE app_id SET app_name = ?1, engine_name = ?2, app_version = ?3, engine_version = ?4",
-                params![id.name, id.engine, id.version, id.engine_version],
+                &[&id.name, &id.engine, &id.version, &id.engine_version],
             )?;
         }
         Ok(conn.execute_batch("COMMIT")?)
@@ -1822,9 +1882,15 @@ fn stamp_db(db: &Path, exe: &str, identity: Option<&AppIdentity>, adapter: bool)
 }
 
 // Moves or copies a staged db in as the game's, checked and stamped, never replacing a file.
-pub(super) fn copy_db(staged: &Path, target: &Path, exe: &str, identity: Option<&AppIdentity>, stop: &Stop) -> Result<(), Fail> {
+pub(super) fn copy_db(
+    staged: &Path,
+    target: &Path,
+    exe: &str,
+    identity: Option<&AppIdentity>,
+    stop: &Stop,
+) -> Result<(), Fail> {
     let adapter = target.file_name().is_some_and(|n| db_name(&n.to_string_lossy()) == Some(true));
-    if len_of(&sidecar(target, "-wal")) > 0 {
+    if file_len(&sidecar(target, "-wal")) > 0 {
         return Err(Fail::Refuse("a write-ahead log sits where the game's db would go".into()));
     }
     {
@@ -1840,7 +1906,7 @@ pub(super) fn copy_db(staged: &Path, target: &Path, exe: &str, identity: Option<
     let home = target.parent().ok_or_else(|| Fail::Refuse("the game's folder is missing".into()))?;
     if same_volume(staged, home) {
         stamp_db(staged, exe, identity, adapter)?;
-        if len_of(&sidecar(staged, "-wal")) > 0 || held(staged) {
+        if file_len(&sidecar(staged, "-wal")) > 0 || held(staged) {
             return Err(Fail::Wait("it was opened again before it could move".into()));
         }
         stop.fail()?;
@@ -1856,11 +1922,12 @@ pub(super) fn copy_db(staged: &Path, target: &Path, exe: &str, identity: Option<
             .share_mode(FILE_SHARE_READ)
             .open(staged)
             .map_err(|e| Fail::Wait(format!("it couldn't be read alone ({e})")))?;
-        let mut copy = OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| Fail::Wait(e.to_string()))?;
+        let mut copy =
+            OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| Fail::Wait(e.to_string()))?;
         std::io::copy(&mut source, &mut copy).map_err(|e| Fail::Wait(e.to_string()))?;
         drop(copy);
         stamp_db(&temp, exe, identity, adapter)?;
-        if len_of(&sidecar(&temp, "-wal")) > 0 {
+        if file_len(&sidecar(&temp, "-wal")) > 0 {
             return Err(Fail::Wait("its copy kept a write-ahead log".into()));
         }
         stop.fail()?;
@@ -1875,13 +1942,13 @@ pub(super) fn copy_db(staged: &Path, target: &Path, exe: &str, identity: Option<
 }
 
 // Tells whether the staged db holds keys or values the game's db lacks.
-fn missing_entries(conn: &Connection) -> rusqlite::Result<bool> {
+fn missing_entries(conn: &Connection) -> sqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM staged.keys s WHERE NOT EXISTS (SELECT 1 FROM main.keys m WHERE m.key = s.key)) \
          OR EXISTS (SELECT 1 FROM staged.vals v JOIN staged.keys s ON s.keyid = v.keyid \
          JOIN main.keys m ON m.key = s.key \
          WHERE NOT EXISTS (SELECT 1 FROM main.vals x WHERE x.keyid = m.keyid AND x.type = v.type))",
-        [],
+        &[],
         |row| row.get(0),
     )
 }
@@ -1900,10 +1967,10 @@ pub(super) fn merge_db(
     }
     let mut conn = open_rw(target)?;
     let watch = Arc::clone(stop);
-    conn.progress_handler(PROGRESS_STEPS, Some(move || watch.now()))?;
+    conn.progress_handler(PROGRESS_STEPS, move || watch.now())?;
     conn.execute_batch("PRAGMA main.locking_mode = EXCLUSIVE")?;
-    conn.query_row("SELECT count(*) FROM main.sqlite_master", [], |row| row.get::<_, i64>(0))?;
-    conn.execute("ATTACH DATABASE ?1 AS staged", [staged.to_string_lossy().into_owned()])?;
+    conn.query_row("SELECT count(*) FROM main.sqlite_master", &[], |row| row.get::<i64>(0))?;
+    conn.execute("ATTACH DATABASE ?1 AS staged", &[&staged.to_string_lossy().into_owned()])?;
     if fingerprint(&conn, "main")? != fingerprint(&conn, "staged")? {
         return Err(Fail::Refuse("its tables differ from the game's db".into()));
     }
@@ -1916,14 +1983,15 @@ pub(super) fn merge_db(
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let merged = (|| -> Result<(), Fail> {
         let sql = "SELECT exe_path, app_name, engine_name, ifnull(app_version, 0), ifnull(engine_version, 0) FROM main.app_id";
-        let rows: Vec<(Option<String>, AppIdentity)> = conn
-            .prepare(sql)?
-            .query_map([], |row| {
-                let identity =
-                    AppIdentity { name: row.get(1)?, engine: row.get(2)?, version: row.get(3)?, engine_version: row.get(4)? };
-                Ok((row.get(0)?, identity))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<(Option<String>, AppIdentity)> = conn.rows(sql, &[], |row| {
+            let identity = AppIdentity {
+                name: row.get(1)?,
+                engine: row.get(2)?,
+                version: row.get(3)?,
+                engine_version: row.get(4)?,
+            };
+            Ok((row.get(0)?, identity))
+        })?;
         if rows.iter().any(|(exe, _)| !exe.as_deref().is_some_and(owns)) {
             return Err(Fail::Refuse("the game's db names another exe".into()));
         }
@@ -1936,20 +2004,14 @@ pub(super) fn merge_db(
                     "UPDATE main.app_id SET app_name = ?1, engine_name = ?2, app_version = ?3, engine_version = ?4 \
                      WHERE app_name IS NULL AND engine_name IS NULL AND ifnull(app_version, 0) = 0 \
                      AND ifnull(engine_version, 0) = 0",
-                    params![registered.name, registered.engine, registered.version, registered.engine_version],
+                    &[&registered.name, &registered.engine, &registered.version, &registered.engine_version],
                 )?;
             }
         }
         if !missing {
             return Ok(conn.execute_batch("COMMIT")?);
         }
-        conn.execute_batch(
-            "INSERT INTO main.keys(key, last_accessed) SELECT s.key, s.last_accessed FROM staged.keys s \
-             WHERE NOT EXISTS (SELECT 1 FROM main.keys m WHERE m.key = s.key) ORDER BY s.keyid; \
-             INSERT INTO main.vals(keyid, type, value) SELECT m.keyid, v.type, v.value FROM staged.vals v \
-             JOIN staged.keys s ON s.keyid = v.keyid JOIN main.keys m ON m.key = s.key \
-             WHERE NOT EXISTS (SELECT 1 FROM main.vals x WHERE x.keyid = m.keyid AND x.type = v.type);",
-        )?;
+        conn.execute_batch(ADD_MISSING)?;
         stop.fail()?;
         Ok(conn.execute_batch("COMMIT")?)
     })();
@@ -2061,8 +2123,7 @@ pub(super) fn trimmed(
         return (waiting == Some(false)).then_some(CacheLoss::Gone);
     }
     let written_since = |db: &DbSeen, made: i64| db.modified_ms.is_none_or(|written| made <= written);
-    let made_after =
-        |db: &DbSeen| matches!((db.created_ms, fold_ms), (Some(made), Some(fold)) if made > fold && written_since(db, made));
+    let made_after = |db: &DbSeen| matches!((db.created_ms, fold_ms), (Some(made), Some(fold)) if made > fold && written_since(db, made));
     let held = |name: &str| {
         let same = |db: &&DbSeen| db.name.eq_ignore_ascii_case(name) && !made_after(db);
         now.iter().filter(same).map(|db| db.len).max().unwrap_or(0)
@@ -2250,38 +2311,50 @@ impl ShaderService {
 }
 
 // ------------ Windows' Disk Cleanup ------------
-// Windows' automatic cleanup empties D3DSCache when the "D3D Shader Cache" handler's Autorun is 1 and Storage Sense is
-// on (its policy, else the user's switch). Kept: Autorun is 0. Only read here; the GPU tool changes it as administrator.
+// Windows' automatic cleanup may empty D3DSCache while the "D3D Shader Cache" handler's Autorun is not 0. Keeping it
+// saves the old value as PeebifyAutorun (u32::MAX for none) and sets 0; uninstall puts the old value back.
 const CLEANUP_HANDLER: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\D3D Shader Cache";
-const SENSE_POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\StorageSense";
-const SENSE_USER: &str = r"Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy";
+const CLEANUP_AUTORUN: &str = "Autorun";
+const CLEANUP_SAVED: &str = "PeebifyAutorun";
+const CLEANUP_NO_VALUE: u32 = u32::MAX;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(super) struct Cleanup {
-    pub(super) present: bool,
-    pub(super) kept: bool,
-    pub(super) clears: bool,
+// Tells whether a cleanup handler exists that is not yet kept away from compiled shaders.
+fn cleanup_unkept(autorun: Option<Option<u32>>) -> bool {
+    autorun.is_some_and(|value| value != Some(0))
 }
 
-// Works out whether Windows' cleanup keeps or empties D3DSCache from its registry values.
-fn cleanup_of(autorun: Option<Option<u32>>, policy: Option<u32>, user: Option<u32>) -> Cleanup {
-    let Some(autorun) = autorun else {
-        return Cleanup::default();
-    };
-    let sense = policy.or(user) == Some(1);
-    Cleanup { present: true, kept: autorun == Some(0), clears: autorun == Some(1) && sense }
-}
-
-// Reads Windows' Disk Cleanup and Storage Sense settings for D3DSCache.
-pub(super) fn cleanup() -> Cleanup {
-    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+// Tells whether Windows' disk cleanup may still empty D3DSCache.
+pub(super) fn cleanup_unkept_now() -> bool {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
-    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let dword = |key: &RegKey, name: &str| key.get_value::<u32, _>(name).ok();
-    let autorun = machine.open_subkey(CLEANUP_HANDLER).ok().map(|handler| dword(&handler, "Autorun"));
-    let policy = machine.open_subkey(SENSE_POLICY).ok().and_then(|key| dword(&key, "AllowStorageSenseGlobal"));
-    let user = RegKey::predef(HKEY_CURRENT_USER).open_subkey(SENSE_USER).ok().and_then(|key| dword(&key, "01"));
-    cleanup_of(autorun, policy, user)
+    let handler = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(CLEANUP_HANDLER).ok();
+    cleanup_unkept(handler.map(|handler| handler.get_value::<u32, _>(CLEANUP_AUTORUN).ok()))
+}
+
+// Keeps Windows' disk cleanup away from D3DSCache, saving the old setting first and checking the change stuck.
+pub(super) fn keep_from_cleanup() -> Result<(), String> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE};
+    use winreg::RegKey;
+
+    let handler = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(CLEANUP_HANDLER, KEY_QUERY_VALUE | KEY_SET_VALUE)
+        .map_err(|e| format!("Windows' disk cleanup setting couldn't be opened ({e})."))?;
+    let now = handler.get_value::<u32, _>(CLEANUP_AUTORUN).ok();
+    if now == Some(0) {
+        return Ok(());
+    }
+    if handler.get_value::<u32, _>(CLEANUP_SAVED).is_err() {
+        handler
+            .set_value(CLEANUP_SAVED, &now.unwrap_or(CLEANUP_NO_VALUE))
+            .map_err(|e| format!("Windows' disk cleanup setting couldn't be saved ({e})."))?;
+    }
+    handler
+        .set_value(CLEANUP_AUTORUN, &0u32)
+        .map_err(|e| format!("Windows' disk cleanup setting couldn't be changed ({e})."))?;
+    match handler.get_value::<u32, _>(CLEANUP_AUTORUN) {
+        Ok(0) => Ok(()),
+        _ => Err("Windows' disk cleanup setting didn't keep the change.".to_string()),
+    }
 }
 
 // ------------ Tests ------------
@@ -2300,16 +2373,16 @@ pub(super) mod tests {
     fn folder_names_are_the_crc_64_of_the_exe_path_as_windows_names_them() {
         let cases = [
             (
-                r"C:\Users\Yudoki\AppData\Roaming\Peebify Launcher\shaders\zzz\stage\Zenless Zone Zero\ZenlessZoneZero.exe",
-                "2fce204f074eac3e",
+                r"C:\Users\Player\AppData\Roaming\Peebify Launcher\shaders\zzz\stage\Zenless Zone Zero\ZenlessZoneZero.exe",
+                "c683e6d9aff2ce0f",
             ),
             (
-                r"C:\Users\Yudoki\AppData\Local\Programs\Peebify Launcher\games\Zenless Zone Zero\ZenlessZoneZero.exe",
-                "1bf11e2878681b5c",
+                r"C:\Users\Player\AppData\Local\Programs\Peebify Launcher\games\Zenless Zone Zero\ZenlessZoneZero.exe",
+                "c4087c60c35721cb",
             ),
             (
-                r"C:\Users\Yudoki\AppData\Local\Programs\Peebify Launcher\games\Wuthering Waves\Client\Binaries\Win64\Client-Win64-Shipping.exe",
-                "6c98ef40b4c68a33",
+                r"C:\Users\Player\AppData\Local\Programs\Peebify Launcher\games\Wuthering Waves\Client\Binaries\Win64\Client-Win64-Shipping.exe",
+                "d0da91b400cd73db",
             ),
         ];
         for (exe, name) in cases {
@@ -2476,11 +2549,11 @@ pub(super) mod tests {
         std::fs::create_dir_all(&home).unwrap();
         make_db(&home.join(ADAPTER), &exe_path, "NV_GB202", &[(b"k1", b"one")]);
         let small = home.join("F4EB2D6C-ED2B-4BDD-AD9D-F913287E6768.dxcache");
-        let conn = rusqlite::Connection::open(&small).unwrap();
-        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).unwrap();
+        let conn = sqlite::Connection::open(&small).unwrap();
+        conn.keep_log_on_close().unwrap();
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;").unwrap();
         conn.execute_batch(crate::backend::shaders::d3dscache::tests::SCHEMA).unwrap();
-        conn.execute("INSERT INTO app_id VALUES (0, ?1, NULL, NULL, 0, 0, 7)", [&exe_path]).unwrap();
+        conn.execute("INSERT INTO app_id VALUES (0, ?1, NULL, NULL, 0, 0, 7)", &[&exe_path]).unwrap();
         drop(conn);
         assert!(std::fs::metadata(sidecar(&small, "-wal")).is_ok_and(|m| m.len() > 0), "the tables stay in the log");
         assert_eq!(sql_paths(&small), Some(BTreeSet::new()), "an empty main file names no exe yet");
@@ -2577,7 +2650,7 @@ pub(super) mod tests {
     #[test]
     fn a_folder_that_cant_be_set_aside_waits_and_keeps_the_compile_pending() {
         let base = temp("park-fails");
-        let (folder, data) = (base.join("2fce204f074eac3e"), base.join("data"));
+        let (folder, data) = (base.join("c683e6d9aff2ce0f"), base.join("data"));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(waiting_dir(&data), b"a file where the waiting folder goes").unwrap();
@@ -2588,7 +2661,7 @@ pub(super) mod tests {
         assert!(run.settle(&folder, Err(Fail::Refuse("another identity".into())), true));
         assert!(!folder.exists() && waiting_folders(&data).len() == 1);
         assert_eq!(run.state.refused, "", "another identity isn't cleared by a run of the game");
-        let compiled_by_another = base.join("1bf11e2878681b5c");
+        let compiled_by_another = base.join("c4087c60c35721cb");
         std::fs::create_dir_all(&compiled_by_another).unwrap();
         assert!(run.settle(&compiled_by_another, Err(Fail::Refuse(OTHER_COMPILER.into())), true));
         assert_eq!(run.state.refused, REFUSED_COMPILER, "one run of the game rewrites the compiler row");
@@ -2652,7 +2725,7 @@ pub(super) mod tests {
         let mut all = base.clone();
         rescued(&mut all, &dir, "zzz", 2, true);
         assert!(all.d3dscache.kept);
-        std::fs::create_dir_all(waiting_dir(&dir).join("2fce204f074eac3e")).unwrap();
+        std::fs::create_dir_all(waiting_dir(&dir).join("c683e6d9aff2ce0f")).unwrap();
         let mut parked = base.clone();
         rescued(&mut parked, &dir, "zzz", 0, true);
         assert!(!parked.d3dscache.kept && parked.complete_ms == Some(5), "it waits to go in");
@@ -2672,7 +2745,8 @@ pub(super) mod tests {
         CREATE TABLE app_id(id INTEGER PRIMARY KEY, exe_path TEXT, app_name TEXT, engine_name TEXT, app_version INTEGER, \
         engine_version INTEGER, app_profile_version INTEGER); \
         CREATE TABLE compiler_id(id INTEGER PRIMARY KEY, abi INTEGER, version INTEGER, family TEXT);";
-    pub(crate) const ADAPTER: &str = "6F75932F-7DFC-4FB0-B4B8-12DE1AC415DA_VEN_10DE&DEV_2B85&SUBSYS_1431&REV_A1.dxcache";
+    pub(crate) const ADAPTER: &str =
+        "6F75932F-7DFC-4FB0-B4B8-12DE1AC415DA_VEN_10DE&DEV_2B85&SUBSYS_1431&REV_A1.dxcache";
 
     pub(crate) fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("peebify-d3ds-{name}-{}", std::process::id()));
@@ -2682,20 +2756,20 @@ pub(super) mod tests {
     }
 
     pub(crate) fn make_db(path: &Path, exe: &str, family: &str, keys: &[(&[u8], &[u8])]) {
-        let conn = Connection::open(path).unwrap();
+        let conn = sqlite::Connection::open(path).unwrap();
         conn.execute_batch(&format!("PRAGMA journal_mode = WAL; {SCHEMA}")).unwrap();
-        conn.execute("INSERT INTO app_id VALUES (0, ?1, NULL, NULL, 0, 0, 7)", [exe]).unwrap();
-        conn.execute("INSERT INTO compiler_id VALUES (0, 5, 5, ?1)", [family]).unwrap();
+        conn.execute("INSERT INTO app_id VALUES (0, ?1, NULL, NULL, 0, 0, 7)", &[&exe]).unwrap();
+        conn.execute("INSERT INTO compiler_id VALUES (0, 5, 5, ?1)", &[&family]).unwrap();
         for (key, value) in keys {
-            conn.execute("INSERT INTO keys(key, last_accessed) VALUES (?1, 1.0)", [key]).unwrap();
-            conn.execute("INSERT INTO vals VALUES (last_insert_rowid(), 1, ?1)", [value]).unwrap();
+            conn.execute("INSERT INTO keys(key, last_accessed) VALUES (?1, 1.0)", &[key]).unwrap();
+            conn.execute("INSERT INTO vals VALUES (last_insert_rowid(), 1, ?1)", &[value]).unwrap();
         }
     }
 
     pub(crate) fn values(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let conn = Connection::open(path).unwrap();
-        let mut stmt = conn.prepare("SELECT k.key, v.value FROM keys k JOIN vals v ON v.keyid = k.keyid ORDER BY k.key").unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect()
+        let conn = sqlite::Connection::open(path).unwrap();
+        let sql = "SELECT k.key, v.value FROM keys k JOIN vals v ON v.keyid = k.keyid ORDER BY k.key";
+        conn.rows(sql, &[], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
     }
 
     pub(crate) fn never() -> Arc<Stop> {
@@ -2704,7 +2778,8 @@ pub(super) mod tests {
 
     #[test]
     fn the_registry_decides_one_identity_refuses_several_and_otherwise_stamps_none() {
-        let one = AppIdentity { name: Some("Game".into()), engine: Some("Unity".into()), version: 3, engine_version: 2022 };
+        let one =
+            AppIdentity { name: Some("Game".into()), engine: Some("Unity".into()), version: 3, engine_version: 2022 };
         let other = AppIdentity { version: 4, ..one.clone() };
         let read = |unreadable, found: Vec<AppIdentity>| RegistryRead { unreadable, found };
         assert_eq!(decide_identity(&read(false, vec![])), Ok(None));
@@ -2769,10 +2844,12 @@ pub(super) mod tests {
         make_db(&staged, r"C:\data\stage\Game.exe", "NV_GB202", &[(b"k2", b"two")]);
         make_db(&target, r"C:\Games\Game.exe", "NV_GB202", &[]);
         let owns = |path: &str| path == r"C:\Games\Game.exe";
-        let one = AppIdentity { name: Some("Game".into()), engine: Some("Unity".into()), version: 3, engine_version: 2022 };
+        let one =
+            AppIdentity { name: Some("Game".into()), engine: Some("Unity".into()), version: 3, engine_version: 2022 };
         merge_db(&staged, &target, &owns, Some(&one), &never()).unwrap();
-        let conn = Connection::open(&target).unwrap();
-        let stamped: (String, i64) = conn.query_row("SELECT app_name, app_version FROM app_id", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let conn = sqlite::Connection::open(&target).unwrap();
+        let stamped: (String, i64) =
+            conn.query_row("SELECT app_name, app_version FROM app_id", &[], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(stamped, ("Game".to_string(), 3));
         drop(conn);
         let other = AppIdentity { version: 9, ..one };
@@ -2796,7 +2873,10 @@ pub(super) mod tests {
         assert!(!sidecar(&moved, "-wal").exists(), "it goes in checkpointed");
         let again = from.join(ADAPTER);
         make_db(&again, r"C:\data\stage\Game.exe", "NV_GB202", &[]);
-        assert!(matches!(copy_db(&again, &moved, r"C:\Games\Game.exe", None, &never()), Err(Fail::Wait(_))), "never replaced");
+        assert!(
+            matches!(copy_db(&again, &moved, r"C:\Games\Game.exe", None, &never()), Err(Fail::Wait(_))),
+            "never replaced"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2816,6 +2896,89 @@ pub(super) mod tests {
         drop(holder);
         assert!(!held(&good));
         assert!(!held(&dir.join("missing.dxcache")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_halt_inside_the_merge_rolls_the_games_db_back_whole() {
+        let dir = temp("halt");
+        let (staged, target) = (dir.join("s.dxcache"), dir.join("t.dxcache"));
+        let keys: Vec<(Vec<u8>, Vec<u8>)> =
+            (0..400u32).map(|n| (format!("key{n:04}").into_bytes(), vec![n as u8; 64])).collect();
+        let pairs: Vec<(&[u8], &[u8])> = keys.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+        make_db(&staged, r"C:\data\stage\Game.exe", "NV_GB202", &pairs);
+        make_db(&target, r"C:\Games\Game.exe", "NV_GB202", &[(b"k1", b"old")]);
+        let mut conn = sqlite::Connection::open_read_write(&target).unwrap();
+        conn.execute("ATTACH DATABASE ?1 AS staged", &[&staged.to_string_lossy().into_owned()]).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        conn.progress_handler(100, move || counted.fetch_add(1, Ordering::SeqCst) >= 5).unwrap();
+        let halted = conn.execute_batch(ADD_MISSING).unwrap_err();
+        assert_eq!(Fail::from(halted), Fail::Wait("the game started".into()));
+        let _ = conn.execute_batch("ROLLBACK");
+        drop(conn);
+        assert!(calls.load(Ordering::SeqCst) > 5, "it stopped inside the insert");
+        assert_eq!(values(&target), vec![(b"k1".to_vec(), b"old".to_vec())], "nothing of the halted merge stays");
+        assert!(intact(&target, &never()).is_ok());
+        merge_db(&staged, &target, &|path| path == r"C:\Games\Game.exe", None, &never()).unwrap();
+        assert_eq!(values(&target).len(), 401, "the next fold puts it all in");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_db_another_program_has_locked_waits_and_nothing_panics() {
+        let dir = temp("locked");
+        let locked = dir.join(ADAPTER);
+        let holder = sqlite::Connection::open(&locked).unwrap();
+        holder.execute_batch(SCHEMA).unwrap();
+        holder.execute("INSERT INTO app_id VALUES (0, ?1, NULL, NULL, 0, 0, 7)", &[&r"C:\Games\Game.exe"]).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let checked = intact(&locked, &never());
+        assert!(
+            matches!(&checked, Err(Fail::Wait(why)) if why.ends_with("couldn't be checked (database is locked)")),
+            "{checked:?}"
+        );
+        let into = dir.join("game");
+        std::fs::create_dir_all(&into).unwrap();
+        let copied = copy_db(&locked, &into.join(ADAPTER), r"C:\Games\Game.exe", None, &never());
+        assert_eq!(copied, Err(Fail::Wait("it is in use by another process".into())));
+        let staged = dir.join("s.dxcache");
+        make_db(&staged, r"C:\data\stage\Game.exe", "NV_GB202", &[(b"k1", b"one")]);
+        let merged = merge_db(&staged, &locked, &|path| path == r"C:\Games\Game.exe", None, &never());
+        assert_eq!(merged, Err(Fail::Wait("the game's db is in use by another process".into())));
+        holder.execute_batch("COMMIT").unwrap();
+        drop(holder);
+        assert!(intact(&locked, &never()).is_ok());
+        assert!(!into.join(ADAPTER).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_db_is_damaged_and_nothing_reading_it_panics_or_writes_to_it() {
+        let dir = temp("corrupt");
+        let bad = dir.join(ADAPTER);
+        make_db(&bad, r"C:\Games\Game.exe", "NV_GB202", &[(b"k1", b"one")]);
+        let mut bytes = std::fs::read(&bad).unwrap();
+        bytes[100..4096].fill(0xff);
+        std::fs::write(&bad, &bytes).unwrap();
+        let checked = intact(&bad, &never());
+        assert!(
+            matches!(&checked, Err(Fail::Damaged(why)) if why.ends_with("is damaged (database disk image is malformed)")),
+            "{checked:?}"
+        );
+        assert_eq!(sql_paths(&bad), None);
+        assert_eq!(folder_compiler(&dir), None);
+        let staged = dir.join("s.dxcache");
+        make_db(&staged, r"C:\data\stage\Game.exe", "NV_GB202", &[(b"k2", b"two")]);
+        let merged = merge_db(&staged, &bad, &|path| path == r"C:\Games\Game.exe", None, &never());
+        assert_eq!(merged, Err(Fail::Refuse("database disk image is malformed".into())));
+        let into = dir.join("game");
+        std::fs::create_dir_all(&into).unwrap();
+        let copied = copy_db(&bad, &into.join(ADAPTER), r"C:\Games\Game.exe", None, &never());
+        assert_eq!(copied, Err(Fail::Refuse("database disk image is malformed".into())));
+        assert!(!into.join(ADAPTER).exists());
+        assert_eq!(std::fs::read(&bad).unwrap(), bytes, "nothing wrote to it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2858,12 +3021,12 @@ pub(super) mod tests {
     #[test]
     fn a_folder_set_aside_takes_a_free_name_and_a_cut_short_copy_is_cleared() {
         let dir = temp("park");
-        let (folder, waiting) = (dir.join("2fce204f074eac3e"), dir.join("d3dscache"));
+        let (folder, waiting) = (dir.join("c683e6d9aff2ce0f"), dir.join("d3dscache"));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(ADAPTER), b"db").unwrap();
-        std::fs::create_dir_all(waiting.join("2fce204f074eac3e")).unwrap();
+        std::fs::create_dir_all(waiting.join("c683e6d9aff2ce0f")).unwrap();
         let at = park_folder(&folder, &waiting).unwrap();
-        assert_eq!(at, waiting.join("2fce204f074eac3e-2"));
+        assert_eq!(at, waiting.join("c683e6d9aff2ce0f-2"));
         assert!(at.join(ADAPTER).exists() && !folder.exists());
         let leftover = waiting.join(format!("abc{COPYING}"));
         std::fs::create_dir_all(&leftover).unwrap();
@@ -2886,7 +3049,12 @@ pub(super) mod tests {
     }
 
     fn compiled() -> GameState {
-        let fold = FoldState { folder: "1bf11e2878681b5c".into(), kept: true, windows_keeps: Some(true), ..FoldState::default() };
+        let fold = FoldState {
+            folder: "c4087c60c35721cb".into(),
+            kept: true,
+            windows_keeps: Some(true),
+            ..FoldState::default()
+        };
         GameState {
             driver: "10de:2b85:1431196e:0020000000100835".into(),
             driver_label: "621.01".into(),
@@ -2897,14 +3065,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn windows_cleanup_clears_compiled_shaders_only_with_autorun_on_and_storage_sense_on() {
-        assert_eq!(cleanup_of(None, Some(1), Some(1)), Cleanup::default(), "no handler, nothing to say");
-        let on = cleanup_of(Some(Some(1)), None, Some(1));
-        assert_eq!(on, Cleanup { present: true, kept: false, clears: true });
-        assert!(!cleanup_of(Some(Some(1)), Some(0), Some(1)).clears, "the policy wins over the user's switch");
-        assert!(!cleanup_of(Some(Some(1)), None, None).clears, "Storage Sense off");
-        assert_eq!(cleanup_of(Some(Some(0)), None, Some(1)), Cleanup { present: true, kept: true, clears: false });
-        assert_eq!(cleanup_of(Some(None), None, Some(1)), Cleanup { present: true, kept: false, clears: false });
+    fn windows_cleanup_needs_keeping_only_while_its_handler_has_autorun_not_zero() {
+        assert!(!cleanup_unkept(None), "no handler, nothing to keep");
+        assert!(cleanup_unkept(Some(Some(1))));
+        assert!(cleanup_unkept(Some(None)), "no Autorun value");
+        assert!(!cleanup_unkept(Some(Some(0))), "already kept");
     }
 
     #[test]
@@ -2916,7 +3081,10 @@ pub(super) mod tests {
         assert!(!decides(&unkept), "the dbs of an older compile weren't kept");
         assert!(!decides(&GameState { driver_label: "617.42".into(), ..state.clone() }), "compiled before 621");
         let older_windows = FoldState { windows_keeps: Some(false), ..state.d3dscache.clone() };
-        assert!(!decides(&GameState { d3dscache: older_windows, ..state.clone() }), "Windows kept nothing in D3DSCache");
+        assert!(
+            !decides(&GameState { d3dscache: older_windows, ..state.clone() }),
+            "Windows kept nothing in D3DSCache"
+        );
         assert!(!dx_counts(&state));
         assert!(dx_counts(&GameState { d3dscache: FoldState { traced: true, ..FoldState::default() }, ..state }));
     }
@@ -2930,7 +3098,11 @@ pub(super) mod tests {
         let all = [seen(ADAPTER, 1_000, Some(5)), seen(PLAIN, 200, Some(5))];
         assert_eq!(trimmed(&recorded, &all, Some(10), Some(false)), None);
         let grown = [seen(ADAPTER, 900, Some(5)), seen(PLAIN, 5_000, Some(5))];
-        assert_eq!(trimmed(&recorded, &grown, Some(10), Some(false)), None, "one db's growth counts only up to its record");
+        assert_eq!(
+            trimmed(&recorded, &grown, Some(10), Some(false)),
+            None,
+            "one db's growth counts only up to its record"
+        );
         let lost = [seen(ADAPTER, 600, Some(5)), seen(PLAIN, 5_000, Some(5))];
         assert_eq!(trimmed(&recorded, &lost, Some(10), Some(false)), Some(CacheLoss::PartGone), "800 of 1,200");
         let again = [seen(ADAPTER, 1_000, Some(11)), seen(PLAIN, 200, Some(5))];
@@ -2939,11 +3111,23 @@ pub(super) mod tests {
         let copied = [DbSeen { modified_ms: Some(4), ..seen(ADAPTER, 1_000, Some(11)) }, seen(PLAIN, 200, Some(5))];
         assert_eq!(trimmed(&recorded, &copied, Some(10), Some(false)), None, "restored or copied across drives");
         let written = [DbSeen { modified_ms: Some(30), ..seen(ADAPTER, 1_000, Some(11)) }, seen(PLAIN, 200, Some(5))];
-        assert_eq!(trimmed(&recorded, &written, Some(10), Some(false)), Some(CacheLoss::PartGone), "made again, then written");
+        assert_eq!(
+            trimmed(&recorded, &written, Some(10), Some(false)),
+            Some(CacheLoss::PartGone),
+            "made again, then written"
+        );
         let unknown = [DbSeen { modified_ms: None, ..seen(ADAPTER, 1_000, Some(11)) }, seen(PLAIN, 200, Some(5))];
-        assert_eq!(trimmed(&recorded, &unknown, Some(10), Some(false)), Some(CacheLoss::PartGone), "no write time read");
+        assert_eq!(
+            trimmed(&recorded, &unknown, Some(10), Some(false)),
+            Some(CacheLoss::PartGone),
+            "no write time read"
+        );
         let other = [seen("A".repeat(36).as_str(), 9_999, Some(5))];
-        assert_eq!(trimmed(&recorded, &other, Some(10), Some(false)), Some(CacheLoss::PartGone), "another db isn't the game's");
+        assert_eq!(
+            trimmed(&recorded, &other, Some(10), Some(false)),
+            Some(CacheLoss::PartGone),
+            "another db isn't the game's"
+        );
         assert_eq!(trimmed(&[], &other, Some(10), Some(false)), None, "nothing recorded");
         let cased = [seen(&ADAPTER.to_lowercase(), 1_000, Some(5)), seen(PLAIN, 200, Some(5))];
         assert_eq!(trimmed(&recorded, &cased, Some(10), Some(false)), None, "names in any case");
@@ -2953,7 +3137,7 @@ pub(super) mod tests {
     fn presence_lists_only_the_recorded_folders_and_waits_for_a_compile_or_fold() {
         let base = temp("presence");
         let (root, dir) = (base.join("D3DSCache"), base.join("data"));
-        let home = root.join("1bf11e2878681b5c");
+        let home = root.join("c4087c60c35721cb");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(home.join(ADAPTER), vec![0u8; 1_000]).unwrap();
@@ -2962,16 +3146,18 @@ pub(super) mod tests {
         state.d3dscache.dbs = vec![db(ADAPTER, 1_000)];
         state.d3dscache.read_ms = Some(millis(SystemTime::now()) + 60_000);
         assert_eq!(presence(&root, &dir, &state, || true), None);
-        let listed = seen_dbs(&root, &["1bf11e2878681b5c".into()]).unwrap();
+        let listed = seen_dbs(&root, &["c4087c60c35721cb".into()]).unwrap();
         assert_eq!(listed.len(), 1, "only the dbs, never the WAL");
         std::fs::remove_file(home.join(ADAPTER)).unwrap();
         assert_eq!(presence(&root, &dir, &state, || true), Some(CacheLoss::Gone));
         assert_eq!(presence(&root, &dir, &state, || false), None, "a fold or compile of the game runs");
-        let compiling = GameState { d3dscache: FoldState { since_ms: Some(1), ..state.d3dscache.clone() }, ..state.clone() };
+        let compiling =
+            GameState { d3dscache: FoldState { since_ms: Some(1), ..state.d3dscache.clone() }, ..state.clone() };
         assert_eq!(presence(&root, &dir, &compiling, || true), None, "staged output not in yet");
-        std::fs::create_dir_all(waiting_dir(&dir).join("2fce204f074eac3e")).unwrap();
+        std::fs::create_dir_all(waiting_dir(&dir).join("c683e6d9aff2ce0f")).unwrap();
         assert_eq!(presence(&root, &dir, &state, || true), None, "it waits to go in");
-        let unrecorded = GameState { d3dscache: FoldState { folder: String::new(), ..state.d3dscache.clone() }, ..state };
+        let unrecorded =
+            GameState { d3dscache: FoldState { folder: String::new(), ..state.d3dscache.clone() }, ..state };
         assert_eq!(presence(&root, &dir, &unrecorded, || true), None, "no folder on record");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -3007,9 +3193,16 @@ pub(super) mod tests {
         if made.is_ok_and(|out| out.status.success()) {
             assert_eq!(folders_bytes(&base, &["aaa".into(), "ddd".into()]), None, "a link is skipped");
         }
-        let state = GameState { d3dscache: FoldState { folder: "aaa".into(), made: "../x".into(), ..FoldState::default() }, ..compiled() };
+        let state = GameState {
+            d3dscache: FoldState { folder: "aaa".into(), made: "../x".into(), ..FoldState::default() },
+            ..compiled()
+        };
         let names = game_names(&state, Some(Path::new(r"C:\Games\Game.exe")));
-        assert_eq!(names, vec![folder_name(r"C:\Games\Game.exe"), "aaa".to_string()], "a name that isn't a folder name is dropped");
+        assert_eq!(
+            names,
+            vec![folder_name(r"C:\Games\Game.exe"), "aaa".to_string()],
+            "a name that isn't a folder name is dropped"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3067,15 +3260,15 @@ pub(super) mod tests {
         let broken = root.join("abc");
         std::fs::create_dir_all(&broken).unwrap();
         std::fs::write(broken.join(PLAIN), b"not a database").unwrap();
-        let parked = waiting_dir(&dir).join("2fce204f074eac3e");
+        let parked = waiting_dir(&dir).join("c683e6d9aff2ce0f");
         std::fs::create_dir_all(&parked).unwrap();
         std::fs::write(parked.join(ADAPTER), b"x").unwrap();
         let state = GameState::default();
-        let only_ours = clear_folders(&root, &dir, &state, &[exe.clone()], "Game.exe", false);
+        let only_ours = clear_folders(&root, &dir, &state, std::slice::from_ref(&exe), "Game.exe", false);
         assert_eq!(only_ours.folders, 1);
         assert!(gone(&staged_dir) && game_dir.exists(), "below 621 the game's own folder stays");
         assert!(gone(&waiting_dir(&dir)), "the waiting folder goes");
-        let all = clear_folders(&root, &dir, &state, &[exe.clone()], "Game.exe", true);
+        let all = clear_folders(&root, &dir, &state, std::slice::from_ref(&exe), "Game.exe", true);
         assert_eq!(all.folders, 1);
         assert!(gone(&game_dir), "the game's folder goes on 621");
         assert!(other_dir.join(ADAPTER).exists(), "another exe's folder stays");

@@ -4,13 +4,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use peebify_transfer::Sealed;
 use peebify_transfer::part::discard_part;
+use peebify_transfer::Sealed;
 use serde_json::{json, Value};
 
 use crate::backend::downloads::engine::{JobCore, JobKind};
@@ -22,6 +22,8 @@ use crate::backend::system::fs_util::manifest_key;
 use crate::backend::system::host;
 
 const LOGGED_INVALID_FILES: usize = 25;
+const GAMING_WORKERS: usize = 2;
+const GAMING_RECHECK: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileCheck {
@@ -45,6 +47,8 @@ impl FileCheck {
     }
 }
 
+type StampedHash = ((u64, u64), String);
+
 pub struct FileValidator;
 
 impl FileValidator {
@@ -66,7 +70,7 @@ impl FileValidator {
         expected_md5: &str,
         cancelled: Option<&AtomicBool>,
         mut on_progress: impl FnMut(u64),
-    ) -> Result<(FileCheck, Option<String>), String> {
+    ) -> Result<(FileCheck, Option<StampedHash>), String> {
         let meta = match std::fs::metadata(path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((FileCheck::Missing, None)),
@@ -82,6 +86,7 @@ impl FileValidator {
             return Ok((FileCheck::Valid, None));
         }
 
+        let stamp = if meta.is_file() { modified_nanos(&meta).map(|time| (meta.len(), time)) } else { None };
         match crate::backend::system::fs_util::checksum_file(
             path,
             expected_md5,
@@ -89,10 +94,10 @@ impl FileValidator {
             &mut |n| on_progress(n),
         ) {
             Ok(actual) if crate::backend::system::fs_util::checksum_matches(expected_md5, &actual) => {
-                Ok((FileCheck::Valid, Some(actual)))
+                Ok((FileCheck::Valid, stamp.map(|at| (at, actual))))
             }
-            Ok(actual) => Ok((FileCheck::HashMismatch, Some(actual))),
-            Err(e) if e == crate::backend::system::fs_util::CANCELLED_MSG => {
+            Ok(actual) => Ok((FileCheck::HashMismatch, stamp.map(|at| (at, actual)))),
+            Err(e) if e.kind == crate::backend::system::fs_util::FailureKind::Cancelled => {
                 Err("Validation cancelled".to_string())
             }
             Err(e) => {
@@ -107,7 +112,7 @@ impl FileValidator {
 // Checksums a check already read, with each file's size and time then, so a later step can skip a reread.
 // An answer holds only while the file keeps that size and time, and only for a checksum of the same kind.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Hashed(HashMap<String, Vec<((u64, u64), String)>>);
+pub(super) struct Hashed(HashMap<String, Vec<StampedHash>>);
 
 impl Hashed {
     // Remembers a checksum read for a file at the given size and modified time.
@@ -147,11 +152,11 @@ pub(super) async fn check_files(
     status: &str,
     after_fetch: bool,
 ) -> Result<Vec<(Entry, FileCheck)>, String> {
-    check_hashing(job, dir, files, quick, status, after_fetch).await.map(|(flagged, _)| flagged)
+    check_hashing::<false>(job, dir, files, quick, status, after_fetch).await.map(|(flagged, _)| flagged)
 }
 
 // Checks the files with progress, returning the bad ones and the checksums it read along the way.
-pub(super) async fn check_hashing(
+pub(super) async fn check_hashing<const RETAIN: bool>(
     job: &Arc<JobCore>,
     dir: &Path,
     files: Vec<Entry>,
@@ -190,7 +195,8 @@ pub(super) async fn check_hashing(
     let flagged = host::spawn_blocking(move || {
         let (job, report) = (worker_job, worker_report);
         let cancelled = job.gate.flag();
-        par_scan(&files, workers, "validation worker", Vec::new, |scratch, file| {
+        let playing = || crate::backend::system::http::shared_transfer().is_playing();
+        par_scan(&files, workers, "validation worker", playing, Vec::new, |scratch, file| {
             job.block_while_paused();
             if cancelled.load(Ordering::SeqCst) {
                 return Err("Validation cancelled".to_string());
@@ -210,15 +216,18 @@ pub(super) async fn check_hashing(
                 job.block_while_paused();
             };
             let (flagged, noted) = match &file.source {
-                Source::Chunks { .. } => (super::manifest::scan_chunks(&path, file, scratch, cancelled, &mut on_progress)?, None),
+                Source::Chunks { .. } => {
+                    (super::manifest::scan_chunks(&path, file, scratch, cancelled, &mut on_progress)?, None)
+                }
                 Source::Segments { .. } => {
                     (super::manifest::scan_segments(&path, file, quick, scratch, cancelled, &mut on_progress)?, None)
                 }
                 _ => {
                     let expected = if quick { String::new() } else { file.hash.expected() };
-                    let stamp = on_disk_stamp(&dir, &file.path);
-                    let (check, actual) = FileValidator::hashed(&path, file.size, &expected, Some(cancelled), &mut on_progress)?;
-                    let noted = stamp.zip(actual).map(|(stamp, actual)| (manifest_key(&file.path), stamp, actual));
+                    let (check, actual) =
+                        FileValidator::hashed(&path, file.size, &expected, Some(cancelled), &mut on_progress)?;
+                    let noted =
+                        actual.filter(|_| RETAIN).map(|(stamp, actual)| (manifest_key(&file.path), stamp, actual));
                     ((check != FileCheck::Valid).then(|| (file.clone(), check)), noted)
                 }
             };
@@ -265,11 +274,12 @@ pub(super) async fn check_hashing(
     Ok((flagged, hashed))
 }
 
-// Runs a scan over the items on several threads and returns what it found in item order.
+// Runs a scan over the items on several threads, two calm ones while a game plays, and returns finds in item order.
 pub(super) fn par_scan<T, S, R>(
     items: &[T],
     workers: usize,
     label: &str,
+    playing: impl Fn() -> bool + Sync,
     init: impl Fn() -> S + Sync,
     scan: impl Fn(&mut S, &T) -> Result<Option<R>, String> + Sync,
 ) -> Result<Vec<R>, String>
@@ -278,7 +288,7 @@ where
     R: Send,
 {
     let workers = workers.min(items.len()).max(1);
-    let cursor = AtomicUsize::new(0);
+    let (cursor, started) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let stop = AtomicBool::new(false);
     let first_error: Mutex<Option<String>> = Mutex::new(None);
     let fail = |e: String| {
@@ -295,12 +305,18 @@ where
                 scope.spawn(|| {
                     let mut state = init();
                     let mut local: Vec<(usize, R)> = Vec::new();
+                    let spare = started.fetch_add(1, Ordering::SeqCst) >= GAMING_WORKERS;
                     while !stop.load(Ordering::SeqCst) {
+                        let gaming = playing();
+                        if spare && gaming && cursor.load(Ordering::SeqCst) < items.len() {
+                            std::thread::sleep(GAMING_RECHECK);
+                            continue;
+                        }
                         let index = cursor.fetch_add(1, Ordering::SeqCst);
                         let Some(item) = items.get(index) else {
                             break;
                         };
-                        match scan(&mut state, item) {
+                        match peebify_transfer::beside_game(gaming, || scan(&mut state, item)) {
                             Ok(Some(found)) => local.push((index, found)),
                             Ok(None) => {}
                             Err(e) => {
@@ -335,13 +351,14 @@ pub(in crate::backend) const INSTALL_MARKER_FILE: &str = ".peebify-install";
 
 // Tells whether a folder exists and holds nothing.
 fn dir_is_empty(dir: &Path) -> bool {
-    std::fs::read_dir(dir)
-        .map(|mut entries| entries.next().is_none())
-        .unwrap_or(false)
+    std::fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(false)
 }
 
 // Checks the install folder is writable and short enough, then marks it as this game's install.
 pub(super) fn prepare_install_dir(install_path: &Path, game_id: &str) -> Result<(), String> {
+    if game_profiles::is_windows_folder(install_path) {
+        return Err(game_profiles::WINDOWS_FOLDER_REFUSAL.to_string());
+    }
     let owned_dir = !install_path.exists() || dir_is_empty(install_path);
 
     let profile = game_profiles::profile(game_id);
@@ -363,18 +380,15 @@ pub(super) fn prepare_install_dir(install_path: &Path, game_id: &str) -> Result<
             log::warn!("{} is not writable: {e}", install_path.display());
             crate::backend::system::fs_util::not_writable_message(install_path)
         } else {
-            crate::backend::system::fs_util::fmt_io(
-                &format!("Could not prepare {}", install_path.display()),
-                e,
-            )
+            crate::backend::system::fs_util::fmt_io(&format!("Could not prepare {}", install_path.display()), e)
         }
     };
     crate::backend::system::fs_util::probe_writable(install_path).map_err(|e| not_writable(&e))?;
 
     let marker = install_path.join(INSTALL_MARKER_FILE);
     if marker.exists() {
-        let owner = read_install_marker(install_path)
-            .and_then(|m| m.get("gameId").and_then(Value::as_str).map(str::to_string));
+        let owner =
+            read_install_marker(install_path).and_then(|m| m.get("gameId").and_then(Value::as_str).map(str::to_string));
         if owner.as_deref() == Some(game_id) {
             return Ok(());
         }
@@ -387,7 +401,7 @@ pub(super) fn prepare_install_dir(install_path: &Path, game_id: &str) -> Result<
     let payload = json!({
         "gameId": game_id,
         "ownedDir": owned_dir,
-        "startedAt": chrono::Utc::now().to_rfc3339(),
+        "startedAt": jiff::Timestamp::now().to_string(),
     });
     let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
     let tmp = crate::backend::system::fs_util::tmp_sibling(&marker);
@@ -422,12 +436,7 @@ fn read_install_marker(install_path: &Path) -> Option<Value> {
 // Tells whether Peebify made the install folder itself, or None when it has no marker.
 pub(in crate::backend) fn install_marker_owns_dir(install_path: &Path) -> Option<bool> {
     let marker = read_install_marker(install_path)?;
-    Some(
-        marker
-            .get("ownedDir")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-    )
+    Some(marker.get("ownedDir").and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
 // Lists every file under a folder.
@@ -464,39 +473,39 @@ fn is_part_artifact(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    PART_ARTIFACT_SUFFIXES
-        .iter()
-        .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
+    PART_ARTIFACT_SUFFIXES.iter().any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
 }
 
-// Returns the keys of every file the install record lists.
-fn recorded_keys(install_path: &Path) -> HashSet<String> {
-    Record::load(install_path).files().iter().map(|file| manifest_key(&file.path)).collect()
+// Returns the keys of every file the install record lists, counting the game's kept file list for older installs.
+fn recorded_keys(install_path: &Path, game_id: &str) -> HashSet<String> {
+    let publisher = super::manifest::publisher(game_profiles::profile(game_id));
+    let kept = super::manifest::kept_index(&*publisher);
+    Record::load_with(install_path, kept).files().iter().map(|file| manifest_key(&file.path)).collect()
 }
 
 // Removes abandoned part files older than the given age that the record does not list, with counts.
 pub(in crate::backend) fn sweep_orphaned_parts(
     install_path: &Path,
+    game_id: &str,
     min_age: std::time::Duration,
 ) -> (u64, u64) {
     if !install_path.is_dir() {
         return (0, 0);
     }
 
-    let files = list_paths(install_path);
-    let recorded = recorded_keys(install_path);
+    let parts: Vec<PathBuf> = list_paths(install_path).into_iter().filter(|f| is_part_artifact(f)).collect();
+    if parts.is_empty() {
+        return (0, 0);
+    }
+    let recorded = recorded_keys(install_path, game_id);
 
     let mut removed_files = 0u64;
     let mut removed_bytes = 0u64;
-    for file in files.iter().filter(|f| is_part_artifact(f) && stray_artifact(install_path, f, &recorded)) {
+    for file in parts.iter().filter(|f| stray_artifact(install_path, f, &recorded)) {
         let Ok(meta) = std::fs::symlink_metadata(file) else {
             continue;
         };
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age >= min_age);
+        let stale = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= min_age);
         if !stale {
             continue;
         }
@@ -524,17 +533,14 @@ pub(in crate::backend) fn sweep_orphaned_parts(
 // Removes an unfinished install, the whole folder when Peebify made it, otherwise only its part files.
 pub(super) fn discard_partial_install_for(install_path: &Path, game_id: &str) -> (u64, u64) {
     let Some(marker) = read_install_marker(install_path) else {
-        log::info!(
-            "Discard: no install marker at {}; leaving the folder untouched.",
-            install_path.display()
-        );
+        log::info!("Discard: no install marker at {}; leaving the folder untouched.", install_path.display());
         return (0, 0);
     };
     let owned_dir = marker_owns_dir_for(&marker, game_id);
 
     let mut files = list_paths(install_path);
     if !owned_dir {
-        let recorded = recorded_keys(install_path);
+        let recorded = recorded_keys(install_path, game_id);
         files.retain(|f| {
             (is_part_artifact(f) && stray_artifact(install_path, f, &recorded))
                 || f.file_name().is_some_and(|n| n == INSTALL_MARKER_FILE)
@@ -571,29 +577,107 @@ pub(super) fn discard_partial_install_for(install_path: &Path, game_id: &str) ->
     (removed_files, removed_bytes)
 }
 
-// Reads the entries of a saved resource index file, or an empty list when it is missing or broken.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::backend) struct SavedIndex {
+    #[serde(default, alias = "resources")]
+    pub(in crate::backend) resource: Vec<SavedEntry>,
+    #[serde(default)]
+    pub(in crate::backend) zip_infos: Vec<Value>,
+    #[serde(default)]
+    pub(in crate::backend) group_infos: Vec<Value>,
+    #[serde(default)]
+    pub(in crate::backend) delete_files: Vec<Value>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(from = "Value")]
+pub(in crate::backend) struct SavedEntry {
+    pub(in crate::backend) entry: Entry,
+    pub(in crate::backend) from_folder: bool,
+}
+
+impl From<Value> for SavedEntry {
+    // Drops each temporary JSON object as soon as the ordinary entry reader has converted it.
+    fn from(value: Value) -> Self {
+        Self::of(&value)
+    }
+}
+
+impl SavedEntry {
+    // Reads one resource row, noting whether it names a folder it is fetched from.
+    fn of(value: &Value) -> Self {
+        Self { entry: Entry::from_json(value, ""), from_folder: value.get("fromFolder").is_some() }
+    }
+}
+
+impl SavedIndex {
+    // Builds the index from a whole JSON tree, taking resource over resources and skipping lists of the wrong type.
+    fn of(data: &Value) -> Self {
+        let list = |key: &str| data.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let rows = data.get("resource").or_else(|| data.get("resources")).and_then(Value::as_array);
+        Self {
+            resource: rows.map(|rows| rows.iter().map(SavedEntry::of).collect()).unwrap_or_default(),
+            zip_infos: list("zipInfos"),
+            group_infos: list("groupInfos"),
+            delete_files: list("deleteFiles"),
+        }
+    }
+}
+
+// Parses a resource index one row at a time, reading the whole tree only when it has both spellings or odd types.
+pub(in crate::backend) fn parse_index(text: &str) -> serde_json::Result<SavedIndex> {
+    match serde_json::from_str::<SavedIndex>(text) {
+        Err(error) if error.is_data() => serde_json::from_str::<Value>(text).map(|data| SavedIndex::of(&data)),
+        parsed => parsed,
+    }
+}
+
+// Reads a saved index file's entries, or none when it is missing or unreadable.
 pub(super) fn read_index_file(path: &Path) -> Vec<Entry> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let Ok(data) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
-    };
-    data.get("resource")
-        .or_else(|| data.get("resources"))
-        .and_then(|v| v.as_array())
-        .map(|list| list.iter().map(|v| Entry::from_json(v, "")).collect())
-        .unwrap_or_default()
+    parse_index(&text).map(|index| index.resource.into_iter().map(|row| row.entry).collect()).unwrap_or_default()
 }
 
-// Saves the local resource index used for quick repair, doing nothing for an empty list.
-pub(super) fn write_local_index(dir: &Path, files: &[Entry]) {
+#[derive(serde::Serialize)]
+struct LocalIndex<'a> {
+    #[serde(serialize_with = "serialize_entries")]
+    resource: &'a [Entry],
+}
+
+// Serializes one entry at a time to avoid holding two complete JSON trees during a save.
+fn serialize_entries<S: serde::Serializer>(files: &[Entry], serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row<'a> {
+        dest: &'a str,
+        size: String,
+        md5: String,
+        full_url: Option<&'a str>,
+    }
+    serializer.collect_seq(files.iter().map(|entry| Row {
+        dest: &entry.path,
+        size: entry.size.to_string(),
+        md5: entry.hash.expected(),
+        full_url: Some(entry.url()).filter(|url| !url.is_empty()),
+    }))
+}
+
+// Saves the named local resource index used for quick repair, doing nothing for an empty list.
+pub(super) fn write_local_index(dir: &Path, name: &str, files: &[Entry]) {
     if files.is_empty() {
         return;
     }
-    let listed: Vec<Value> = files.iter().map(Entry::to_json).collect();
-    let text = serde_json::to_string_pretty(&json!({ "resource": listed })).unwrap_or_default();
-    match crate::backend::system::fs_util::write_atomic(&dir.join(LOCAL_INDEX_FILE), text.as_bytes()) {
+    let bytes = match serde_json::to_vec_pretty(&LocalIndex { resource: files }) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            log::error!("Could not serialize the local game resources index: {error}");
+            return;
+        }
+    };
+    match crate::backend::system::fs_util::write_atomic(&dir.join(name), &bytes) {
         Ok(()) => log::info!("Local game resources index saved for quick repair."),
         Err(e) => log::error!("Failed to save local resources index: {e}"),
     }
@@ -603,11 +687,7 @@ pub(super) fn write_local_index(dir: &Path, files: &[Entry]) {
 // launcherDownloadConfig.json, which the game's official launcher reads, names the installed version.
 
 // Writes the version file the game's official launcher reads.
-pub fn update_game_config_file(
-    sealed: &Sealed,
-    install_path: &Path,
-    version: &str,
-) -> Result<(), String> {
+pub fn update_game_config_file(sealed: &Sealed, install_path: &Path, version: &str) -> Result<(), String> {
     write_game_config(sealed, install_path, version, None, None)
 }
 
@@ -660,7 +740,7 @@ pub(super) fn remove_part_files(install_path: &Path, dests: &[String]) {
 // An untouched file skips its checksum, and older installs are read from the records older Peebify kept.
 pub(in crate::backend::downloads) const INSTALL_RECORD_FILE: &str = "peebify-install.json";
 const INSTALL_RECORD_FORMAT: &str = "peebify-install-v1";
-pub(in crate::backend::downloads) const LOCAL_INDEX_FILE: &str = "LocalGameResources.json";
+pub(in crate::backend) const LOCAL_INDEX_FILE: &str = "LocalGameResources.json";
 const SOPHON_RECORD_FILE: &str = "PeebifySophonManifest.json";
 const SPLIT_RECORD_FILE: &str = "PeebifyManifest.json";
 const BD2_RECORD_FILE: &str = "peebify_bd2_files.json";
@@ -679,7 +759,7 @@ pub(in crate::backend) struct Record {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     leftovers: Vec<RecordEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    unknown: Option<Unknown>,
+    pub(in crate::backend::downloads) unknown: Option<Unknown>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -697,8 +777,41 @@ pub(in crate::backend) struct Tidied {
 struct RecordHead {
     format: String,
     version: String,
-    #[serde(rename = "files")]
-    _files: serde::de::IgnoredAny,
+    files: Count,
+    #[serde(default)]
+    unknown: Option<Unknown>,
+}
+
+struct Count(usize);
+
+impl<'de> serde::Deserialize<'de> for Count {
+    // Counts the items of a list without keeping any of them.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Counter;
+        impl<'de> serde::de::Visitor<'de> for Counter {
+            type Value = Count;
+
+            // Names what the counter reads, for parse errors.
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list")
+            }
+
+            // Steps over every item of the list, counting them.
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Count, A::Error> {
+                let mut count = 0;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    count += 1;
+                }
+                Ok(Count(count))
+            }
+        }
+        deserializer.deserialize_seq(Counter)
+    }
+}
+
+pub(in crate::backend) struct Summary {
+    pub(in crate::backend) files: usize,
+    pub(in crate::backend::downloads) unknown: Option<Unknown>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -755,22 +868,27 @@ fn verdict(recorded: Option<&RecordEntry>, size: u64, hash: &str, on_disk: Optio
 impl Record {
     // Reads the install record in a folder, building one from older records when there is none.
     pub(in crate::backend) fn load(dir: &Path) -> Self {
+        Self::load_with(dir, None)
+    }
+
+    // Reads the install record in a folder, building one from older records and the kept file list when there is none.
+    pub(in crate::backend) fn load_with(dir: &Path, kept_index: Option<&str>) -> Self {
         let read = std::fs::read_to_string(dir.join(INSTALL_RECORD_FILE))
             .ok()
             .and_then(|text| serde_json::from_str::<Self>(&text).ok());
         match read {
             Some(record) if record.format == INSTALL_RECORD_FORMAT => record,
-            _ => Self::migrated(dir),
+            _ => Self::migrated(dir, kept_index),
         }
     }
 
-    // Builds an install record from the records an older Peebify left, merging the scan, index and split ones.
-    fn migrated(dir: &Path) -> Self {
+    // Builds an install record from the records an older Peebify left, merging the scan, kept index and split ones.
+    fn migrated(dir: &Path, kept_index: Option<&str>) -> Self {
         if let Some(record) = read_sophon_record(dir).or_else(|| read_bd2_record(dir)) {
             return record;
         }
         let mut files = read_scan_record(dir);
-        for entry in read_index_file(&dir.join(LOCAL_INDEX_FILE)) {
+        for entry in kept_index.map(|name| read_index_file(&dir.join(name))).unwrap_or_default() {
             files.entry(manifest_key(&entry.path)).or_insert_with(|| RecordEntry {
                 path: entry.path.to_string(),
                 size: entry.size,
@@ -801,26 +919,41 @@ impl Record {
         &self.leftovers
     }
 
-    // Returns the count and size of the unknown files the last clean-up found, if it counted them.
-    pub(in crate::backend::downloads) fn unknown(&self) -> Option<Unknown> {
-        self.unknown
-    }
-
     // Tells whether an unfinished update is holding the record.
     pub(in crate::backend::downloads) fn held(&self) -> bool {
         self.pending.is_some()
     }
 
+    // Reads the head of a current install record, leaving its file list unread, or nothing when there is none.
+    fn head_at(dir: &Path) -> Option<RecordHead> {
+        let text = std::fs::read_to_string(dir.join(INSTALL_RECORD_FILE)).ok()?;
+        serde_json::from_str::<RecordHead>(&text).ok().filter(|head| head.format == INSTALL_RECORD_FORMAT)
+    }
+
     // Returns the installed version the record names, reading only its head, or None when it has none.
     pub(in crate::backend) fn version_at(dir: &Path) -> Option<String> {
-        let head = std::fs::read_to_string(dir.join(INSTALL_RECORD_FILE))
-            .ok()
-            .and_then(|text| serde_json::from_str::<RecordHead>(&text).ok());
-        let version = match head {
-            Some(head) if head.format == INSTALL_RECORD_FORMAT => head.version,
-            _ => Self::migrated(dir).version,
+        let version = match Self::head_at(dir) {
+            Some(head) => head.version,
+            None => Self::older_version(dir).unwrap_or_default(),
         };
         Some(version).filter(|version| !version.is_empty())
+    }
+
+    // Returns how many files the record lists and its unknown-file counts, reading only the head of a current one.
+    pub(in crate::backend) fn summary_at(dir: &Path) -> Summary {
+        match Self::head_at(dir) {
+            Some(head) => Summary { files: head.files.0, unknown: head.unknown },
+            None => {
+                let record = Self::migrated(dir, None);
+                Summary { files: record.files.len(), unknown: record.unknown }
+            }
+        }
+    }
+
+    // Returns the version the older records name, the only ones of them that carry one.
+    fn older_version(dir: &Path) -> Option<String> {
+        let older = read_sophon_record(dir).or_else(|| read_bd2_record(dir)).or_else(|| read_split_record(dir));
+        older.map(|record| record.version)
     }
 
     // Makes a record of the files now on disk at their expected size, stamped with their modified time.
@@ -904,10 +1037,7 @@ impl Record {
 
     // Returns the recorded files as manifest entries.
     pub(in crate::backend) fn entries(&self) -> Vec<Entry> {
-        self.files
-            .iter()
-            .map(|f| Entry::new(f.path.as_str(), f.size, Hash::parse(&f.hash), ""))
-            .collect()
+        self.files.iter().map(|f| Entry::new(f.path.as_str(), f.size, Hash::parse(&f.hash), "")).collect()
     }
 
     // Sorts the files into trusted and stale by the record, trusting none while an update holds it.
@@ -916,8 +1046,7 @@ impl Record {
         if self.pending.is_some() || self.files.is_empty() {
             return triage;
         }
-        let recorded: HashMap<String, &RecordEntry> =
-            self.files.iter().map(|f| (manifest_key(&f.path), f)).collect();
+        let recorded: HashMap<String, &RecordEntry> = self.files.iter().map(|f| (manifest_key(&f.path), f)).collect();
         for file in files {
             let key = manifest_key(&file.path);
             let on_disk = on_disk_stamp(dir, &file.path);
@@ -958,11 +1087,11 @@ pub(in crate::backend::downloads) fn forget_record(dir: &Path, leftovers: Vec<Re
 }
 
 // Saves a clean-up's leftovers and unknown-file counts into the record, skipping when nothing changed.
-pub(in crate::backend::downloads) async fn keep_tidied(dir: &Path, tidied: Tidied) {
+pub(in crate::backend::downloads) async fn keep_tidied(dir: &Path, kept_index: Option<&'static str>, tidied: Tidied) {
     let dir = dir.to_path_buf();
     let kept = host::spawn_blocking(move || {
-        let mut record = Record::load(&dir);
-        let unknown = Some(tidied.unknown).filter(|_| !record.files.is_empty());
+        let mut record = Record::load_with(&dir, kept_index);
+        let unknown = (!record.files.is_empty()).then_some(tidied.unknown);
         if record.leftovers == tidied.leftovers && record.unknown == unknown {
             return Ok(());
         }
@@ -999,9 +1128,9 @@ pub(in crate::backend::downloads) async fn record_install(dir: &Path, manifest: 
         };
         Record { groups, leftovers, unknown, ..Record::of(&dir, &version, &files) }.save(&dir)
     })
-        .await
-        .map_err(|e| format!("install record task panicked: {e}"))
-        .and_then(|saved| saved);
+    .await
+    .map_err(|e| format!("install record task panicked: {e}"))
+    .and_then(|saved| saved);
     match saved {
         Ok(()) => log::info!("Install record saved for quick repair and the next update."),
         Err(e) => log::warn!("Could not save {INSTALL_RECORD_FILE}: {e}"),
@@ -1021,11 +1150,7 @@ struct ScanRecord {
 
 // Returns a file's modified time in nanoseconds since 1970, or None when it cannot be read.
 pub(in crate::backend::downloads) fn modified_nanos(meta: &std::fs::Metadata) -> Option<u64> {
-    let since = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
+    let since = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
     u64::try_from(since.as_nanos()).ok()
 }
 
@@ -1054,11 +1179,9 @@ fn read_scan_record(install_path: &Path) -> HashMap<String, RecordEntry> {
         return HashMap::new();
     };
     match serde_json::from_str::<ScanRecord>(&text) {
-        Ok(record) if record.format == SCAN_RECORD_FORMAT => record
-            .files
-            .into_iter()
-            .map(|entry| (entry.path.clone(), entry))
-            .collect(),
+        Ok(record) if record.format == SCAN_RECORD_FORMAT => {
+            record.files.into_iter().map(|entry| (entry.path.clone(), entry)).collect()
+        }
         _ => HashMap::new(),
     }
 }
@@ -1146,8 +1269,6 @@ fn read_bd2_record(dir: &Path) -> Option<Record> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use crate::backend::downloads::manifest::{Manifest, Pack};
     use crate::backend::system::fs_util::TempDir;
 
@@ -1164,10 +1285,114 @@ mod tests {
         Record { files: files.iter().map(RecordEntry::of).collect(), ..Record::default() }
     }
 
+    #[test]
+    fn a_check_keeps_two_workers_busy_beside_a_game_and_all_of_them_once_it_closes() {
+        let (busy, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let scan = |_: &mut (), item: &usize| {
+            most.fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(15));
+            busy.fetch_sub(1, Ordering::SeqCst);
+            Ok(Some(*item))
+        };
+        let items: Vec<usize> = (0..24).collect();
+        assert_eq!(par_scan(&items, 6, "scan", || true, || (), scan).unwrap(), items);
+        assert!(most.swap(0, Ordering::SeqCst) <= 2, "a game keeps the check to two workers");
+        assert_eq!(par_scan(&items, 6, "scan", || false, || (), scan).unwrap(), items);
+        assert!(most.swap(0, Ordering::SeqCst) > 2);
+
+        let items: Vec<usize> = (0..200).collect();
+        let closes = Instant::now() + Duration::from_millis(60);
+        assert_eq!(par_scan(&items, 6, "scan", || Instant::now() < closes, || (), scan).unwrap(), items);
+        assert!(most.load(Ordering::SeqCst) > 2, "the waiting workers join in when the game closes");
+
+        let failed = par_scan(&items, 6, "scan", || true, || (), |(), _| Err::<Option<()>, _>("stopped".to_string()));
+        assert_eq!(failed.unwrap_err(), "stopped");
+    }
+
     const HELLO_MD5: &str = "5d41402abc4b2a76b9719d911017c592";
 
     fn check(path: &Path, size: u64, md5: &str) -> FileCheck {
         FileValidator::check(path, size, md5, None, |_| {}).unwrap()
+    }
+
+    #[test]
+    #[ignore = "run with cargo xtask benchmark"]
+    fn benchmark_local_index() {
+        let dir = TempDir::new("index-benchmark");
+        let path = dir.path().join(LOCAL_INDEX_FILE);
+        let files: Vec<_> =
+            (0..100_000).map(|i| Entry::new(format!("asset-{i}.bin"), 5, Hash::parse(HELLO_MD5), "")).collect();
+        #[cfg(feature = "bench-alloc")]
+        let sample = crate::allocations::Sample::start();
+        let start = std::time::Instant::now();
+        let listed: Vec<Value> = files.iter().map(Entry::to_json).collect();
+        let reference = serde_json::to_vec_pretty(&json!({ "resource": listed })).unwrap();
+        let baseline = start.elapsed();
+        #[cfg(feature = "bench-alloc")]
+        sample.finish("index reference");
+        drop(listed);
+        #[cfg(feature = "bench-alloc")]
+        let sample = crate::allocations::Sample::start();
+        let start = std::time::Instant::now();
+        let bytes = serde_json::to_vec_pretty(&LocalIndex { resource: &files }).unwrap();
+        let elapsed = start.elapsed();
+        #[cfg(feature = "bench-alloc")]
+        sample.finish("index save");
+        assert!(bytes == reference);
+        println!("100000 entries encoded in {elapsed:?}, reference {baseline:?}, {} bytes", bytes.len());
+        std::fs::write(&path, bytes).unwrap();
+        #[cfg(feature = "bench-alloc")]
+        let sample = crate::allocations::Sample::start();
+        let start = std::time::Instant::now();
+        let loaded = read_index_file(&path);
+        let elapsed = start.elapsed();
+        #[cfg(feature = "bench-alloc")]
+        sample.finish("index read");
+        println!("100000 entries read in {elapsed:?}");
+        assert!(loaded == files);
+    }
+
+    #[test]
+    #[ignore = "run with cargo xtask benchmark"]
+    fn benchmark_ordinary_validation() {
+        let dir = TempDir::new("validation-benchmark");
+        let count = if std::env::var_os("PEEBIFY_BENCH_DISTINCT").is_some() { 100_000 } else { 1000 };
+        let files: Vec<_> = (0..count).map(|i| format!("asset-{i}.bin")).collect();
+        for name in &files {
+            std::fs::write(dir.path().join(name), b"hello").unwrap();
+        }
+        for rounds in [1, 100] {
+            for _ in 0..3 {
+                #[cfg(feature = "bench-alloc")]
+                let sample = crate::allocations::Sample::start();
+                let start = std::time::Instant::now();
+                for name in files.iter().cycle().take(1000 * rounds) {
+                    let path = crate::backend::system::fs_util::safe_join(dir.path(), name).unwrap();
+                    let (check, actual) = FileValidator::hashed(&path, 5, "", None, |_| {}).unwrap();
+                    assert_eq!(check, FileCheck::Valid);
+                    assert!(std::hint::black_box(actual).is_none());
+                }
+                #[cfg(feature = "bench-alloc")]
+                sample.finish("validation");
+                println!("quick validation {} checks on {count} warm files: {:?}", 1000 * rounds, start.elapsed());
+            }
+        }
+        for rounds in [1, 100] {
+            #[cfg(feature = "bench-alloc")]
+            let sample = crate::allocations::Sample::start();
+            let start = std::time::Instant::now();
+            let mut bytes = 0;
+            for name in files.iter().cycle().take(1000 * rounds) {
+                let path = crate::backend::system::fs_util::safe_join(dir.path(), name).unwrap();
+                let (check, actual) = FileValidator::hashed(&path, 5, HELLO_MD5, None, |n| bytes += n).unwrap();
+                assert_eq!(check, FileCheck::Valid);
+                assert!(actual.is_some());
+            }
+            #[cfg(feature = "bench-alloc")]
+            sample.finish("full validation");
+            assert_eq!(bytes, 5000 * rounds as u64);
+            println!("full validation {} checks, {bytes} bytes hashed: {:?}", 1000 * rounds, start.elapsed());
+        }
     }
 
     #[test]
@@ -1178,10 +1403,7 @@ mod tests {
 
         assert_eq!(check(&dir.0.join("absent.bin"), 5, HELLO_MD5), FileCheck::Missing);
         assert_eq!(check(&file, 6, HELLO_MD5), FileCheck::SizeMismatch);
-        assert_eq!(
-            check(&file, 5, "00000000000000000000000000000000"),
-            FileCheck::HashMismatch
-        );
+        assert_eq!(check(&file, 5, "00000000000000000000000000000000"), FileCheck::HashMismatch);
         assert_eq!(check(&file, 5, &HELLO_MD5.to_uppercase()), FileCheck::Valid);
     }
 
@@ -1375,6 +1597,94 @@ mod tests {
         assert!(Record::load(dir.path()).version.is_empty(), "a record of another format is ignored");
     }
 
+    #[tokio::test]
+    #[ignore = "run with cargo xtask benchmark"]
+    async fn benchmark_repair_scan() {
+        use crate::backend::system::fs_util::md5_hex;
+        let dir = TempDir::new("repair-benchmark");
+        let core = JobCore::new(host::App::new(), JobKind::Repair, game_profiles::profile("wuwa"));
+        let samples = [5, 4096, 16384, 65536].map(|size| {
+            let bytes = vec![7u8; size];
+            let hash = Hash::parse(&md5_hex(&bytes));
+            (bytes, hash)
+        });
+        let files: Vec<_> = (0..10_000)
+            .map(|i| {
+                let (data, hash) = &samples[i % samples.len()];
+                let name = format!("asset-{i}.bin");
+                dir.write(&name, data);
+                Entry::new(name, data.len() as u64, *hash, "")
+            })
+            .collect();
+        for retain in [true, false, false, true] {
+            let input = files.clone();
+            #[cfg(feature = "bench-alloc")]
+            let sample = crate::allocations::Sample::start();
+            let start = std::time::Instant::now();
+            let (bad, hashes) = if retain {
+                check_hashing::<true>(&core, dir.path(), input, false, "test", false).await.unwrap()
+            } else {
+                check_hashing::<false>(&core, dir.path(), input, false, "test", false).await.unwrap()
+            };
+            let elapsed = start.elapsed();
+            #[cfg(feature = "bench-alloc")]
+            sample.finish(if retain { "patch hashes" } else { "repair scan" });
+            println!("10000 distinct mixed-size files retain={retain} elapsed={elapsed:?}");
+            assert!(bad.is_empty());
+            assert_eq!(hashes.0.len(), if retain { files.len() } else { 0 });
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_checks_every_file_without_retaining_patch_metadata() {
+        let dir = TempDir::new("repair-retention");
+        let core = JobCore::new(host::App::new(), JobKind::Repair, game_profiles::profile("wuwa"));
+        let files: Vec<_> = ["valid", "bad", "missing"]
+            .into_iter()
+            .map(|path| Entry::new(path, 5, Hash::parse(HELLO_MD5), ""))
+            .collect();
+        dir.write("valid", b"hello");
+        dir.write("bad", b"world");
+        let (bad, hashes) =
+            check_hashing::<false>(&core, dir.path(), files.clone(), false, "test", false).await.unwrap();
+        assert!(hashes.0.is_empty());
+        assert_eq!(bad, vec![(files[1].clone(), FileCheck::HashMismatch), (files[2].clone(), FileCheck::Missing)]);
+        let (invalid, hashes) =
+            check_hashing::<true>(&core, dir.path(), files.clone(), false, "test", false).await.unwrap();
+        assert_eq!(bad, invalid);
+        assert_eq!(hashes.0.len(), 2);
+        core.gate.cancel();
+        assert!(check_files(&core, dir.path(), files, false, "test", false).await.is_err());
+    }
+
+    #[test]
+    fn local_index_preserves_old_keys_order_and_invalid_index_behavior() {
+        let dir = TempDir::new("index-spellings");
+        let path = dir.path().join(LOCAL_INDEX_FILE);
+        let files = [
+            Entry::new("a.bin", 5, Hash::parse(HELLO_MD5), ""),
+            Entry::new("b.bin", 5, Hash::Crc32(17), "https://cdn.example/b.bin"),
+            Entry::new("c.bin", u64::MAX, Hash::Crc64(128), ""),
+            Entry::new("d.bin", 0, Hash::None, "https://cdn.example/d.bin"),
+        ];
+        let rows: Vec<_> = files.iter().map(Entry::to_json).collect();
+        let expected = serde_json::to_vec_pretty(&json!({ "resource": rows })).unwrap();
+        write_local_index(dir.path(), LOCAL_INDEX_FILE, &files);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        for data in [
+            json!({ "resources": rows }),
+            json!({ "resource": rows, "resources": [] }),
+            json!({ "resource": rows, "unknown": true }),
+        ] {
+            std::fs::write(&path, data.to_string()).unwrap();
+            assert_eq!(read_index_file(&path), files);
+        }
+        std::fs::write(&path, json!({ "resource": null, "resources": rows }).to_string()).unwrap();
+        assert!(read_index_file(&path).is_empty());
+        std::fs::write(&path, &expected[..expected.len() - 1]).unwrap();
+        assert!(read_index_file(&path).is_empty());
+    }
+
     #[test]
     fn an_older_install_is_read_from_its_scan_record_and_local_index() {
         let dir = TempDir::new("record-migration");
@@ -1386,15 +1696,16 @@ mod tests {
             Entry::new("Client/a.pak", 10, Hash::parse(MD5_A), "https://cdn.example/Client/a.pak"),
             Entry::new("Client/old.pak", 4, Hash::parse(MD5_B), ""),
         ];
-        write_local_index(dir.path(), &listed);
-        write_local_index(dir.path(), &[]);
+        write_local_index(dir.path(), LOCAL_INDEX_FILE, &listed);
+        write_local_index(dir.path(), LOCAL_INDEX_FILE, &[]);
         assert_eq!(
             read_index_file(&dir.path().join(LOCAL_INDEX_FILE)),
             listed,
             "an empty list is never written over it"
         );
 
-        let record = Record::load(dir.path());
+        assert_eq!(Record::load(dir.path()).files.len(), 1, "with no kept index only the scan record is read");
+        let record = Record::load_with(dir.path(), Some(LOCAL_INDEX_FILE));
         assert_eq!(record.files.len(), 2);
         let trusted = record.triage(dir.path(), &[Entry::new("Client/a.pak", 10, Hash::parse(MD5_A), "")]);
         assert_eq!(trusted.trusted.len(), 1, "the scan record's modified time carries over");
@@ -1416,9 +1727,9 @@ mod tests {
             "files": [{ "path": "Data/a.bin", "size": 5, "crc32": 3 }],
         });
         dir.write(SPLIT_RECORD_FILE, old.to_string().as_bytes());
-        write_local_index(dir.path(), &[Entry::new("Bundles/b.bundle", 4, Hash::parse(MD5_A), "")]);
+        write_local_index(dir.path(), LOCAL_INDEX_FILE, &[Entry::new("Bundles/b.bundle", 4, Hash::parse(MD5_A), "")]);
 
-        let mut record = Record::load(dir.path());
+        let mut record = Record::load_with(dir.path(), Some(LOCAL_INDEX_FILE));
         assert_eq!((record.version.as_str(), record.packs.len(), record.files.len()), ("1.0.2", 1, 2));
         let listed = record.entries();
         assert_eq!(listed.iter().find(|f| &*f.path == "Data/a.bin").map(|f| f.hash), Some(Hash::Crc32(3)));
@@ -1455,7 +1766,9 @@ mod tests {
         let saved = std::fs::read_to_string(dir.path().join(INSTALL_RECORD_FILE)).unwrap();
         assert!(saved.contains("\"leftovers\"") && saved.contains("\"unknown\""), "{saved}");
         assert_eq!(Record::load(dir.path()).leftovers(), waiting);
-        assert_eq!(Record::load(dir.path()).unknown(), Some(Unknown { files: 3, bytes: 30 }));
+        assert_eq!(Record::load(dir.path()).unknown, Some(Unknown { files: 3, bytes: 30 }));
+        let summary = Record::summary_at(dir.path());
+        assert_eq!((summary.files, summary.unknown), (1, Some(Unknown { files: 3, bytes: 30 })), "read from the head");
         assert!(
             !Record::load(dir.path()).files().iter().any(|f| f.path == "Client/old.pak"),
             "a leftover is not an installed file"
@@ -1463,14 +1776,14 @@ mod tests {
 
         record_install(dir.path(), &manifest, None).await;
         assert_eq!(Record::load(dir.path()).leftovers(), waiting, "a job that cleaned nothing keeps the list");
-        assert_eq!(Record::load(dir.path()).unknown().map(|unknown| unknown.files), Some(3));
+        assert_eq!(Record::load(dir.path()).unknown.map(|unknown| unknown.files), Some(3));
         Record::hold(dir.path(), "2.1");
         assert_eq!(Record::load(dir.path()).leftovers(), waiting);
 
-        keep_tidied(dir.path(), tidied(&[], 0)).await;
+        keep_tidied(dir.path(), None, tidied(&[], 0)).await;
         let cleared = std::fs::read_to_string(dir.path().join(INSTALL_RECORD_FILE)).unwrap();
         assert!(!cleared.contains("leftovers") && Record::load(dir.path()).files().len() == 1, "{cleared}");
-        assert_eq!(Record::load(dir.path()).unknown(), Some(Unknown::default()));
+        assert_eq!(Record::load(dir.path()).unknown, Some(Unknown::default()));
         assert!(Record::load(dir.path()).held(), "saving the list leaves the rest of the record as it was");
 
         forget_record(dir.path(), waiting.clone());
@@ -1480,12 +1793,12 @@ mod tests {
         forget_record(dir.path(), Vec::new());
         assert!(!dir.path().join(INSTALL_RECORD_FILE).exists());
 
-        keep_tidied(dir.path(), tidied(&[], 2)).await;
+        keep_tidied(dir.path(), None, tidied(&[], 2)).await;
         assert!(!dir.path().join(INSTALL_RECORD_FILE).exists(), "nothing to remember writes no record");
         let old = json!({ "format": INSTALL_RECORD_FORMAT, "version": "1.0", "files": [{ "path": "a", "size": 1, "hash": MD5_A }] });
         dir.write(INSTALL_RECORD_FILE, old.to_string().as_bytes());
         assert!(Record::load(dir.path()).leftovers().is_empty(), "a record from before the list still loads");
-        assert_eq!(Record::load(dir.path()).unknown(), None, "and says nothing was counted yet");
+        assert_eq!(Record::load(dir.path()).unknown, None, "and says nothing was counted yet");
         let stamped = RecordEntry::of(&Entry::new("Client/a.pak", 10, Hash::parse(MD5_A), ""));
         assert!(!stamped.untouched(dir.path()), "an entry without a modified time is never taken as untouched");
         let on_disk = Record::of(dir.path(), "2.0", &manifest.entries);
@@ -1508,6 +1821,7 @@ mod tests {
             .unwrap();
         assert_eq!(same(current.path()).as_deref(), Some("3.1.0"));
         assert_eq!(Record::load(current.path()).files.len(), 50_000);
+        assert_eq!(Record::summary_at(current.path()).files, 50_000);
 
         let sophon = TempDir::new("version-sophon");
         let applied = json!({ "format": "sophon-v1", "tag": " 5.3.0 ", "categories": [{ "matchingField": "game", "files": [] }] });
@@ -1534,7 +1848,7 @@ mod tests {
         let scanned = TempDir::new("version-scan");
         let record = json!({ "format": SCAN_RECORD_FORMAT, "files": [{ "path": "a", "size": 1, "hash": MD5_A }] });
         scanned.write(SCAN_RECORD_FILE, record.to_string().as_bytes());
-        write_local_index(scanned.path(), &[Entry::new("b", 4, Hash::parse(MD5_B), "")]);
+        write_local_index(scanned.path(), LOCAL_INDEX_FILE, &[Entry::new("b", 4, Hash::parse(MD5_B), "")]);
         assert_eq!(same(scanned.path()), None, "the scan record and local index name no version");
         assert_eq!(same(TempDir::new("version-none").path()), None);
     }
@@ -1582,10 +1896,7 @@ mod tests {
                 ("Client/missing.pak".to_string(), 4),
             ],
         );
-        assert_eq!(
-            short,
-            HashSet::from(["Client/short.pak".to_string(), "Client/missing.pak".to_string()])
-        );
+        assert_eq!(short, HashSet::from(["Client/short.pak".to_string(), "Client/missing.pak".to_string()]));
         remove_part_files(dir.path(), &["Client/ok.pak".to_string()]);
         assert!(!part.exists());
         assert!(dir.path().join("Client/ok.pak").exists());
@@ -1620,8 +1931,8 @@ mod tests {
         let reconcile = dir.write("Game/c.bin.512.peebify-part", b"x");
         let game_file = dir.write("Client/a.pak", b"x");
 
-        assert_eq!(sweep_orphaned_parts(dir.path(), Duration::from_secs(3600)).0, 0);
-        assert_eq!(sweep_orphaned_parts(dir.path(), Duration::ZERO).0, 3);
+        assert_eq!(sweep_orphaned_parts(dir.path(), "wuwa", Duration::from_secs(3600)).0, 0);
+        assert_eq!(sweep_orphaned_parts(dir.path(), "wuwa", Duration::ZERO).0, 3);
 
         assert!(!repair.exists() && !nte.exists() && !reconcile.exists());
         assert!(game_file.exists());
@@ -1641,7 +1952,7 @@ mod tests {
         let mut record = recorded(&[Entry::new("Client/a.pak", 1, Hash::None, "")]);
         record.save(dir.path()).unwrap();
 
-        sweep_orphaned_parts(dir.path(), Duration::ZERO);
+        sweep_orphaned_parts(dir.path(), "wuwa", Duration::ZERO);
 
         assert!(!known.exists() && !sidecar.exists() && !identity.exists() && !named.exists());
         assert!(mine.exists(), "a file of the user's that ends in .part was removed");

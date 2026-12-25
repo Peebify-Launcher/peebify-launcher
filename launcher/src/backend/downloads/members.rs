@@ -5,12 +5,12 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use peebify_transfer::control::RunGate;
-use peebify_transfer::fsx::ContentHasher;
+use peebify_transfer::fsx::{ContentHasher, FailureKind, TransferError};
 use peebify_transfer::progress::ProgressTracker;
 use peebify_transfer::{JobHooks, Ledger, Sealed};
 use tokio::runtime::Handle;
@@ -23,6 +23,7 @@ const REMOTE_PROBE_CHUNK: u64 = 256 * 1024;
 const RANGE_RETRIES: u32 = 3;
 const RANGE_RETRY_DELAY_MS: u64 = 1500;
 const IO_BUF: usize = 1024 * 1024;
+const RANGE_CANCELLED: &str = "cancelled";
 
 // ------------ Reading Packs ------------
 // A reader that makes the split packs look like one big file: it streams the same bytes over HTTP range requests, with
@@ -70,7 +71,7 @@ impl JobHooks for Detached {
     }
 
     // Tells whether Peebify's own server can be reached, to tell an outage from a dead mirror.
-    fn reaches_home(&self) -> futures::future::BoxFuture<'static, bool> {
+    fn reaches_home(&self) -> futures_util::future::BoxFuture<'static, bool> {
         Box::pin(crate::backend::system::http::reaches_home())
     }
 }
@@ -79,7 +80,7 @@ const STREAM_BATCH: usize = 1024 * 1024;
 const STREAM_AHEAD: usize = 8;
 const CANCEL_POLL: Duration = Duration::from_millis(250);
 
-type StreamItem = Result<bytes::Bytes, String>;
+type StreamItem = Result<bytes::Bytes, TransferError>;
 
 struct RangeStream {
     start: u64,
@@ -97,9 +98,9 @@ impl Drop for RangeStream {
 }
 
 enum RangeFailure {
-    Fatal(io::Error),
-    Gone(String),
-    Retry(String),
+    Fatal(TransferError),
+    Gone(TransferError),
+    Retry(TransferError),
 }
 
 trait BoundedRead: Read + Seek {
@@ -125,15 +126,15 @@ fn range_end(pos: u64, chunk: u64, total: u64, limit: Option<u64>) -> u64 {
 
 impl HttpRangeReader {
     // Opens a reader over the split packs as one file, failing when there are no pack URLs.
-    fn open(packs: Arc<[Pack]>, job: Arc<dyn JobHooks>, handle: Handle) -> Result<Self, String> {
+    fn open(packs: Arc<[Pack]>, job: Arc<dyn JobHooks>, handle: Handle) -> Result<Self, TransferError> {
         if packs.is_empty() {
-            return Err("no pack URLs to read from".to_string());
+            return Err(TransferError::new(FailureKind::Gone, "no pack URLs to read from"));
         }
         let mut starts = Vec::with_capacity(packs.len());
         let mut total = 0u64;
         for pack in packs.iter() {
             starts.push(total);
-            total += pack.size;
+            total = total.checked_add(pack.size).ok_or("the package sizes add up past what a file can hold")?;
         }
         Ok(Self {
             reader: peebify_transfer::RangeReader::new(crate::backend::system::http::shared_transfer()),
@@ -159,37 +160,33 @@ impl HttpRangeReader {
     }
 
     // Runs a range request up to three times with growing waits, stopping at once when cancelled or gone.
-    fn with_retries<T>(
-        &self,
-        mut attempt_once: impl FnMut() -> Result<T, RangeFailure>,
-    ) -> io::Result<T> {
-        let mut last_err = String::new();
+    fn with_retries<T>(&self, mut attempt_once: impl FnMut() -> Result<T, RangeFailure>) -> io::Result<T> {
+        let mut last_err = TransferError::from(String::new());
         for attempt in 1..=RANGE_RETRIES {
             if self.job.gate().is_cancelled() {
-                return Err(io::Error::other("cancelled"));
+                return Err(TransferError::cancelled(RANGE_CANCELLED).into_io());
             }
             match attempt_once() {
                 Ok(value) => return Ok(value),
-                Err(RangeFailure::Fatal(e)) => return Err(e),
-                Err(RangeFailure::Gone(message)) => return Err(io::Error::other(message)),
-                Err(RangeFailure::Retry(message)) => last_err = message,
+                Err(RangeFailure::Fatal(e) | RangeFailure::Gone(e)) => return Err(e.into_io()),
+                Err(RangeFailure::Retry(e)) => last_err = e,
             }
             if attempt < RANGE_RETRIES {
-                std::thread::sleep(Duration::from_millis(RANGE_RETRY_DELAY_MS * u64::from(attempt)));
+                wait_before_retry(Duration::from_millis(RANGE_RETRY_DELAY_MS * u64::from(attempt)), self.job.gate());
             }
         }
-        Err(io::Error::other(last_err))
+        Err(last_err.into_io())
     }
 
     // Sorts a range error into cancelled or fatal, gone for good, or worth another try.
-    fn failure(&self, error: String) -> RangeFailure {
+    fn failure(&self, error: TransferError) -> RangeFailure {
         if self.job.gate().is_cancelled() {
-            return RangeFailure::Fatal(io::Error::other("cancelled"));
+            return RangeFailure::Fatal(TransferError::cancelled(RANGE_CANCELLED));
         }
-        if error == peebify_transfer::chunks::RANGE_IGNORED {
-            return RangeFailure::Fatal(io::Error::other(error));
+        if error.kind == FailureKind::Unsupported {
+            return RangeFailure::Fatal(error);
         }
-        if crate::backend::system::http::permanent_client_status(&error).is_some() {
+        if error.permanent_status().is_some() {
             return RangeFailure::Gone(error);
         }
         RangeFailure::Retry(error)
@@ -199,9 +196,7 @@ impl HttpRangeReader {
     fn fetch_range(&self, part: usize, offset: u64, len: u64) -> io::Result<bytes::Bytes> {
         let url = &self.packs[part].url;
         self.with_retries(|| {
-            self.handle
-                .block_on(self.reader.fetch(&*self.job, url, offset, offset + len))
-                .map_err(|e| self.failure(e))
+            self.handle.block_on(self.reader.fetch(&*self.job, url, offset, offset + len)).map_err(|e| self.failure(e))
         })
     }
 
@@ -247,13 +242,7 @@ impl HttpRangeReader {
                 }
             }
         });
-        Ok(RangeStream {
-            start,
-            next: start,
-            end,
-            rx,
-            pump,
-        })
+        Ok(RangeStream { start, next: start, end, rx, pump })
     }
 
     // Waits for the next batch of a range stream, checking for a cancel while it waits.
@@ -270,14 +259,14 @@ impl HttpRangeReader {
             }
         });
         match item {
-            None => Err(RangeFailure::Fatal(io::Error::other("cancelled"))),
+            None => Err(RangeFailure::Fatal(TransferError::cancelled(RANGE_CANCELLED))),
             Some(Some(Ok(bytes))) => Ok(bytes),
-            Some(Some(Err(message))) => Err(self.failure(message)),
-            Some(None) => Err(RangeFailure::Retry(format!(
+            Some(Some(Err(error))) => Err(self.failure(error)),
+            Some(None) => Err(RangeFailure::Retry(TransferError::network(format!(
                 "short range response ({} of {} bytes)",
                 stream.next - stream.start,
                 stream.end - stream.start
-            ))),
+            )))),
         }
     }
 
@@ -286,10 +275,7 @@ impl HttpRangeReader {
         let idx = self.locate(pos);
         let part_end = self.starts[idx] + self.packs[idx].size;
         let end = range_end(pos, self.total - pos, self.total, self.limit).min(part_end);
-        let mut stream = self
-            .stream
-            .take()
-            .filter(|s| s.next == pos && s.next < s.end);
+        let mut stream = self.stream.take().filter(|s| s.next == pos && s.next < s.end);
         let (mut live, bytes) = self.with_retries(|| {
             let mut live = match stream.take() {
                 Some(live) => live,
@@ -341,8 +327,7 @@ impl Read for HttpRangeReader {
         if self.pos >= self.total || out.is_empty() {
             return Ok(0);
         }
-        let in_buffer =
-            self.pos >= self.buf_start && self.pos < self.buf_start + self.buf.len() as u64;
+        let in_buffer = self.pos >= self.buf_start && self.pos < self.buf_start + self.buf.len() as u64;
         if !in_buffer {
             self.fill(self.pos)?;
         }
@@ -370,10 +355,7 @@ fn resolve_seek(pos: u64, total: u64, from: SeekFrom) -> io::Result<u64> {
         SeekFrom::Current(offset) => pos as i128 + offset as i128,
     };
     if target < 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "seek before start",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before start"));
     }
     Ok(target as u64)
 }
@@ -386,56 +368,42 @@ struct Extracted {
     downloaded: u64,
 }
 
+type MemberReader<'r> = (Box<dyn Read + 'r>, std::rc::Rc<std::cell::Cell<u64>>);
+
 // Returns a decoder for one member's bytes and a counter of how many compressed bytes it read.
-fn entry_reader<'r, R: BoundedRead>(
-    reader: &'r mut R,
-    entry: &CdEntry,
-) -> Result<(Box<dyn Read + 'r>, std::rc::Rc<std::cell::Cell<u64>>), String> {
+fn entry_reader<'r, R: BoundedRead>(reader: &'r mut R, entry: &CdEntry) -> Result<MemberReader<'r>, TransferError> {
+    let path = &entry.path;
     if entry.flags & 0x1 != 0 {
-        return Err(format!("'{}' is encrypted, which is unsupported", entry.path));
+        let message = format!("'{path}' is encrypted, which is unsupported");
+        return Err(TransferError::new(FailureKind::Unsupported, message));
     }
-    reader.bound(Some(
-        entry
-            .header_start
-            .saturating_add(30 + 2 * 65_535)
-            .saturating_add(entry.csize),
-    ));
+    reader.bound(Some(entry.header_start.saturating_add(30 + 2 * 65_535).saturating_add(entry.csize)));
     reader
         .seek(SeekFrom::Start(entry.header_start))
-        .map_err(|e| format!("seek to '{}': {e}", entry.path))?;
+        .map_err(|e| read_failure(&e, FailureKind::Other, |e| format!("seek to '{path}': {e}")))?;
     let mut header = [0u8; 30];
     reader
         .read_exact(&mut header)
-        .map_err(|e| format!("read local header of '{}': {e}", entry.path))?;
+        .map_err(|e| read_failure(&e, FailureKind::Other, |e| format!("read local header of '{path}': {e}")))?;
     if rd_u32(&header, 0) != Some(LOCAL_HEADER_SIG as u64) {
-        return Err(format!("bad local header signature for '{}'", entry.path));
+        return Err(format!("bad local header signature for '{path}'").into());
     }
     let name_len = rd_u16(&header, 26).expect("fixed-size header");
     let extra_len = rd_u16(&header, 28).expect("fixed-size header");
-    reader.bound(Some(
-        entry
-            .header_start
-            .saturating_add(30 + name_len + extra_len)
-            .saturating_add(entry.csize),
-    ));
+    reader.bound(Some(entry.header_start.saturating_add(30 + name_len + extra_len).saturating_add(entry.csize)));
     reader
         .seek(SeekFrom::Current((name_len + extra_len) as i64))
-        .map_err(|e| format!("seek past header of '{}': {e}", entry.path))?;
+        .map_err(|e| read_failure(&e, FailureKind::Other, |e| format!("seek past header of '{path}': {e}")))?;
 
     let consumed = std::rc::Rc::new(std::cell::Cell::new(0u64));
-    let bounded = CountingReader {
-        inner: reader.by_ref().take(entry.csize),
-        count: std::rc::Rc::clone(&consumed),
-    };
+    let bounded = CountingReader { inner: reader.by_ref().take(entry.csize), count: std::rc::Rc::clone(&consumed) };
     let decoder: Box<dyn Read + 'r> = match entry.method {
         METHOD_STORED => Box::new(bounded),
         METHOD_DEFLATE => Box::new(flate2::read::DeflateDecoder::new(bounded)),
         METHOD_DEFLATE64 => Box::new(deflate64::Deflate64Decoder::new(bounded)),
         other => {
-            return Err(format!(
-                "'{}' uses unsupported compression method {other}",
-                entry.path
-            ))
+            let message = format!("'{path}' uses unsupported compression method {other}");
+            return Err(TransferError::new(FailureKind::Unsupported, message));
         }
     };
     Ok((decoder, consumed))
@@ -450,12 +418,11 @@ fn extract_one<R: BoundedRead>(
     progress: &dyn Fn(u64),
     wrote: &dyn Fn(u64),
     ledger: Option<&Ledger>,
-) -> Result<Extracted, String> {
+) -> Result<Extracted, TransferError> {
     let final_path = safe_join(install_dir, &entry.path)?;
     if let Some(parent) = final_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            crate::backend::system::fs_util::fmt_io(&format!("Could not create {}", parent.display()), &e)
-        })?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| TransferError::io(&format!("Could not create {}", parent.display()), &e))?;
     }
     let tmp_path = {
         let mut name = final_path.file_name().unwrap_or_default().to_os_string();
@@ -464,9 +431,9 @@ fn extract_one<R: BoundedRead>(
     };
     let (mut decoder, consumed) = entry_reader(reader, entry)?;
 
-    let result = (|| -> Result<(u64, std::fs::File), String> {
+    let result = (|| -> Result<(u64, std::fs::File), TransferError> {
         let mut out = std::fs::File::create(&tmp_path)
-            .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
+            .map_err(|e| TransferError::io_worded(format!("failed to create {}: {e}", tmp_path.display()), &e))?;
         let expected = Hash::Crc32(entry.crc32).expected();
         let mut hasher = ContentHasher::for_expected(&expected);
         let mut buf = vec![0u8; IO_BUF];
@@ -474,9 +441,9 @@ fn extract_one<R: BoundedRead>(
         let mut reported = 0u64;
         loop {
             checkpoint(gate)?;
-            let n = decoder
-                .read(&mut buf)
-                .map_err(|e| format!("stream error for '{}': {e}", entry.path))?;
+            let n = decoder.read(&mut buf).map_err(|e| {
+                read_failure(&e, FailureKind::Validation, |e| format!("stream error for '{}': {e}", entry.path))
+            })?;
             let now = consumed.get();
             if now > reported {
                 progress(now - reported);
@@ -486,26 +453,24 @@ fn extract_one<R: BoundedRead>(
                 break;
             }
             if written.saturating_add(n as u64) > entry.size {
-                return Err(format!(
-                    "'{}' decompressed to more than the {} bytes it declares",
-                    entry.path, entry.size
-                ));
+                let message =
+                    format!("'{}' decompressed to more than the {} bytes it declares", entry.path, entry.size);
+                return Err(TransferError::new(FailureKind::Validation, message));
             }
             hasher.update(&buf[..n]);
             io::Write::write_all(&mut out, &buf[..n])
-                .map_err(|e| format!("write error for '{}': {e}", entry.path))?;
+                .map_err(|e| TransferError::io_worded(format!("write error for '{}': {e}", entry.path), &e))?;
             wrote(n as u64);
             written += n as u64;
         }
-        io::Write::flush(&mut out).map_err(|e| e.to_string())?;
+        io::Write::flush(&mut out).map_err(|e| TransferError::io_worded(e.to_string(), &e))?;
         if written != entry.size {
-            return Err(format!(
-                "'{}' decompressed to {written} bytes, expected {}",
-                entry.path, entry.size
-            ));
+            let message = format!("'{}' decompressed to {written} bytes, expected {}", entry.path, entry.size);
+            return Err(TransferError::new(FailureKind::Validation, message));
         }
         if hasher.finish() != expected {
-            return Err(format!("checksum mismatch after fetching '{}'", entry.path));
+            let message = format!("checksum mismatch after fetching '{}'", entry.path);
+            return Err(TransferError::new(FailureKind::Validation, message));
         }
         Ok((written, out))
     })();
@@ -522,25 +487,27 @@ fn extract_one<R: BoundedRead>(
         Some(ledger) => ledger.complete_part(Some(Arc::new(out)), tmp_path, final_path, true, || {}),
         None => {
             drop(out);
-            crate::backend::system::fs_util::finalize_replace(&tmp_path, &final_path)
-                .map_err(|e| format!("failed to finalize {}: {e}", final_path.display()))?;
+            peebify_transfer::fsx::replace_file(&tmp_path, &final_path)
+                .map_err(|e| e.reworded(|e| format!("failed to finalize {}: {e}", final_path.display())))?;
         }
     }
-    Ok(Extracted {
-        written,
-        downloaded: consumed.get(),
-    })
+    Ok(Extracted { written, downloaded: consumed.get() })
 }
 
 // Waits while the job is paused and returns the cancelled error once it is cancelled.
-fn checkpoint(gate: &RunGate) -> Result<(), String> {
+fn checkpoint(gate: &RunGate) -> Result<(), TransferError> {
     while gate.is_stopped() && !gate.is_cancelled() {
         std::thread::sleep(Duration::from_millis(200));
     }
     match gate.is_cancelled() {
-        true => Err(crate::backend::system::fs_util::CANCELLED_MSG.to_string()),
+        true => Err(TransferError::cancelled(crate::backend::system::fs_util::CANCELLED_MSG)),
         false => Ok(()),
     }
+}
+
+// Rewords an IO error from reading an archive, keeping the failure it carries and sorting a plain one as given.
+fn read_failure(e: &io::Error, plain: FailureKind, wording: impl FnOnce(&str) -> String) -> TransferError {
+    TransferError::from_io(e, plain).reworded(wording)
 }
 
 impl BoundedRead for std::fs::File {}
@@ -559,6 +526,20 @@ pub(in crate::backend) fn read_member(archive: Vec<u8>, name: &str, max: u64) ->
     Ok(out)
 }
 
+// Unpacks the one file of a zip held in memory with the given name in any folder and any case, refusing a second.
+pub(in crate::backend) fn read_named_member(archive: Vec<u8>, name: &str, max: u64) -> Result<Vec<u8>, String> {
+    let mut reader = io::Cursor::new(archive);
+    let named = |path: &str| path.rsplit(['/', '\\']).next().is_some_and(|file| file.eq_ignore_ascii_case(name));
+    let mut found = read_central_directory(&mut reader)?.into_iter().filter(|e| named(&e.path));
+    let (Some(entry), None) = (found.next(), found.next()) else {
+        return Err(format!("zip archive should hold exactly one {name}"));
+    };
+    let mut out = Vec::new();
+    let (decoder, _) = entry_reader(&mut reader, &entry)?;
+    decoder.take(max).read_to_end(&mut out).map_err(|e| format!("{name} could not be unpacked: {e}"))?;
+    Ok(out)
+}
+
 // Unpacks the single file of a downloaded zip to its destination in the install.
 pub(super) fn extract_member(
     zip: &Path,
@@ -566,12 +547,12 @@ pub(super) fn extract_member(
     install_dir: &Path,
     gate: &RunGate,
     ledger: &Ledger,
-) -> Result<(), String> {
-    let mut file = std::fs::File::open(zip)
-        .map_err(|e| crate::backend::system::fs_util::fmt_io(&format!("Could not read {}", zip.display()), &e))?;
+) -> Result<(), TransferError> {
+    let mut file =
+        std::fs::File::open(zip).map_err(|e| TransferError::io(&format!("Could not read {}", zip.display()), &e))?;
     let mut members = read_central_directory(&mut file)?;
     let (Some(mut entry), 0) = (members.pop(), members.len()) else {
-        return Err(format!("{} should hold exactly one file", zip.display()));
+        return Err(format!("{} should hold exactly one file", zip.display()).into());
     };
     entry.path = dest.to_string();
     extract_one(&mut file, &entry, install_dir, gate, &|_| {}, &|_| {}, Some(ledger)).map(|_| ())
@@ -583,9 +564,14 @@ pub(super) fn extract_member(
 
 pub(super) const MAX_EXTRACT_WORKERS: usize = 8;
 
+// Tells whether a game is being played.
+fn playing() -> bool {
+    crate::backend::system::http::shared_transfer().is_playing()
+}
+
 // Returns how many unpack workers to run, only two while a game is being played.
 fn extract_workers() -> usize {
-    if crate::backend::system::http::shared_transfer().is_playing() {
+    if playing() {
         return 2;
     }
     peebify_transfer::cores().clamp(2, MAX_EXTRACT_WORKERS)
@@ -594,51 +580,13 @@ const ENTRY_REQUEUES: u32 = 2;
 const ENTRY_RETRY_BASE_MS: u64 = 2000;
 
 // Tells whether a failed member is worth fetching again, given the error and the tries so far.
-fn entry_retry_allowed(message: &str, attempt: u32) -> bool {
-    use crate::backend::system::fs_util::FailureKind;
-
-    if attempt >= ENTRY_REQUEUES {
-        return false;
+fn entry_retry_allowed(error: &TransferError, attempt: u32) -> bool {
+    match error.kind {
+        _ if attempt >= ENTRY_REQUEUES => false,
+        FailureKind::Validation => attempt == 0,
+        FailureKind::Network => true,
+        _ => error.status.is_some_and(|code| (500..600).contains(&code)),
     }
-    let msg = message.to_lowercase();
-    let has = |needles: &[&str]| needles.iter().any(|n| msg.contains(n));
-    if has(&[
-        "http 403",
-        "http 404",
-        "http error: 403",
-        "http error: 404",
-        "http error: 410",
-        "ignored the range request",
-        "bad local header signature",
-        "unsupported compression",
-        "is encrypted",
-        "failed to finalize",
-        "failed to create",
-        "write error",
-    ]) {
-        return false;
-    }
-    let kind = crate::backend::system::fs_util::classify(message);
-    if matches!(
-        kind,
-        FailureKind::Cancelled
-            | FailureKind::DiskFull
-            | FailureKind::Locked
-            | FailureKind::AccessDenied
-    ) {
-        return false;
-    }
-    if has(&["checksum mismatch", "decompressed to"]) {
-        return attempt == 0;
-    }
-    matches!(kind, FailureKind::Network)
-        || has(&[
-            "http 5",
-            "http error: 5",
-            "short range response",
-            "range body error",
-            "range request failed",
-        ])
 }
 
 // Sleeps for the retry delay, waking early when the job is cancelled.
@@ -654,44 +602,29 @@ fn wait_before_retry(delay: Duration, gate: &RunGate) {
 }
 
 // Tells whether an error means the packages are no longer hosted.
-fn remote_is_gone(message: &str) -> bool {
-    message.contains("no pack URLs")
-        || [403u16, 404, 410].iter().any(|status| {
-            message.contains(&format!("HTTP {status} for "))
-                || message.contains(&format!("HTTP Error: {status} for "))
-        })
+fn remote_is_gone(error: &TransferError) -> bool {
+    error.kind == FailureKind::Gone || matches!(error.status, Some(403 | 404 | 410))
 }
 
 // Tells whether an error means the download server could not be reached.
-fn remote_unreachable(message: &str) -> bool {
-    let error_status = message.match_indices("HTTP ").any(|(at, _)| {
-        let rest = &message.as_bytes()[at + 5..];
-        rest.len() >= 8
-            && rest[..3].iter().all(u8::is_ascii_digit)
-            && rest[3..].starts_with(b" for ")
-    });
-    error_status
-        || message.contains("HTTP Error: ")
-        || message.contains("Request error")
-        || message.contains("Stream error")
-        || message.contains("stalled")
-        || message.contains("range request failed")
-        || message.contains("range body error")
-        || message.contains("cancelled")
+fn remote_unreachable(error: &TransferError) -> bool {
+    error.status.is_some() || matches!(error.kind, FailureKind::Network | FailureKind::Cancelled)
 }
 
 // Turns a package index failure into the message to show, by whether it is gone or unreachable.
-fn index_failure(error: &str) -> String {
-    if remote_is_gone(error) {
-        format!("The packages are no longer hosted ({error}). Update the game, then repair.")
-    } else if remote_unreachable(error) {
-        format!("The download server could not be reached ({error}). Check your connection and try again.")
+fn index_failure(error: TransferError) -> TransferError {
+    if remote_is_gone(&error) {
+        error.reworded(|e| format!("The packages are no longer hosted ({e}). Update the game, then repair."))
+    } else if remote_unreachable(&error) {
+        error.reworded(|e| {
+            format!("The download server could not be reached ({e}). Check your connection and try again.")
+        })
     } else {
-        format!("The download server returned an unusable package index ({error}). Try again later.")
+        error.reworded(|e| format!("The download server returned an unusable package index ({e}). Try again later."))
     }
 }
 
-// Tells whether an error comes from the archive's structure, so retrying the same file cannot help.
+// Tells from its wording whether an error comes from the archive's structure, for publishers that get it as text.
 pub(in crate::backend) fn is_structural_failure(message: &str) -> bool {
     let msg = message.to_lowercase();
     [
@@ -706,28 +639,33 @@ pub(in crate::backend) fn is_structural_failure(message: &str) -> bool {
     .any(|needle| msg.contains(needle))
 }
 
-// Tells whether unpacking failed on a zip's own bytes, so a fresh download of it can help.
+// Tells from its wording whether unpacking failed on a zip's own bytes, for publishers that get the error as text.
 pub(in crate::backend) fn is_damaged_zip(message: &str) -> bool {
-    ["checksum mismatch", "decompressed to", "stream error", "bad local header signature", "central directory parse failed"]
-        .iter()
-        .any(|needle| message.contains(needle))
+    [
+        "checksum mismatch",
+        "decompressed to",
+        "stream error",
+        "bad local header signature",
+        "central directory parse failed",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
-// Rewrites a disk full error into advice to free space in the install folder.
-fn disk_full_advice(install_dir: &Path, message: String) -> String {
-    if !crate::backend::system::fs_util::is_disk_full(&message) || message.starts_with("Not enough disk space") {
-        return message;
+// Rewrites a disk full error into advice to free space in the install folder, unless it already gives that advice.
+fn disk_full_advice(install_dir: &Path, error: TransferError) -> TransferError {
+    if error.kind != FailureKind::DiskFull || error.message.starts_with("Not enough disk space") {
+        return error;
     }
-    format!(
-        "Not enough disk space in {}. Free up space and try again. ({message})",
-        install_dir.display()
-    )
+    let dir = install_dir.display();
+    error.reworded(|e| format!("Not enough disk space in {dir}. Free up space and try again. ({e})"))
 }
 
 impl CdEntry {
     // Turns a central directory record into a manifest entry that already knows where it sits.
     fn member(self, packs: &Arc<[Pack]>) -> Entry {
-        let at = MemberLoc { csize: self.csize, header_start: self.header_start, method: self.method, flags: self.flags };
+        let at =
+            MemberLoc { csize: self.csize, header_start: self.header_start, method: self.method, flags: self.flags };
         Entry {
             path: self.path.into(),
             size: self.size,
@@ -789,20 +727,17 @@ fn rd_u64(buf: &[u8], off: usize) -> Option<u64> {
 }
 
 // Lists every file in a zip from its central directory, zip64 included, refusing a damaged index.
-fn read_central_directory<R: Read + Seek>(reader: &mut R) -> Result<Vec<CdEntry>, String> {
-    let err = |what: &str| format!("central directory parse failed: {what}");
-    let total = reader
-        .seek(SeekFrom::End(0))
-        .map_err(|e| err(&format!("seek to end: {e}")))?;
+fn read_central_directory<R: Read + Seek>(reader: &mut R) -> Result<Vec<CdEntry>, TransferError> {
+    let err = |what: &str| TransferError::from(format!("central directory parse failed: {what}"));
+    let io_err = |what: &str, e: io::Error| {
+        read_failure(&e, FailureKind::Other, |e| format!("central directory parse failed: {what}: {e}"))
+    };
+    let total = reader.seek(SeekFrom::End(0)).map_err(|e| io_err("seek to end", e))?;
 
     let window = total.min(22 + 65_535);
-    reader
-        .seek(SeekFrom::Start(total - window))
-        .map_err(|e| err(&format!("seek to tail: {e}")))?;
+    reader.seek(SeekFrom::Start(total - window)).map_err(|e| io_err("seek to tail", e))?;
     let mut tail = vec![0u8; window as usize];
-    reader
-        .read_exact(&mut tail)
-        .map_err(|e| err(&format!("read tail: {e}")))?;
+    reader.read_exact(&mut tail).map_err(|e| io_err("read tail", e))?;
 
     let mut eocd = None;
     for i in (0..tail.len().saturating_sub(21)).rev() {
@@ -823,20 +758,14 @@ fn read_central_directory<R: Read + Seek>(reader: &mut R) -> Result<Vec<CdEntry>
     let mut cd_offset = rd_u32(&tail, eocd + 16).ok_or_else(|| err("truncated EOCD"))?;
 
     if cd_count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
-        let loc = eocd
-            .checked_sub(20)
-            .ok_or_else(|| err("zip64 locator out of range"))?;
+        let loc = eocd.checked_sub(20).ok_or_else(|| err("zip64 locator out of range"))?;
         if rd_u32(&tail, loc) != Some(EOCD64_LOCATOR_SIG as u64) {
             return Err(err("zip64 locator signature missing"));
         }
         let eocd64_pos = rd_u64(&tail, loc + 8).ok_or_else(|| err("truncated zip64 locator"))?;
-        reader
-            .seek(SeekFrom::Start(eocd64_pos))
-            .map_err(|e| err(&format!("seek to zip64 EOCD: {e}")))?;
+        reader.seek(SeekFrom::Start(eocd64_pos)).map_err(|e| io_err("seek to zip64 EOCD", e))?;
         let mut rec = [0u8; 56];
-        reader
-            .read_exact(&mut rec)
-            .map_err(|e| err(&format!("read zip64 EOCD: {e}")))?;
+        reader.read_exact(&mut rec).map_err(|e| io_err("read zip64 EOCD", e))?;
         if rd_u32(&rec, 0) != Some(EOCD64_SIG as u64) {
             return Err(err("bad zip64 EOCD signature"));
         }
@@ -853,13 +782,9 @@ fn read_central_directory<R: Read + Seek>(reader: &mut R) -> Result<Vec<CdEntry>
     if cd_offset.checked_add(cd_size).map(|end| end > total) != Some(false) {
         return Err(err("central directory extends past the archive"));
     }
-    reader
-        .seek(SeekFrom::Start(cd_offset))
-        .map_err(|e| err(&format!("seek to CD: {e}")))?;
+    reader.seek(SeekFrom::Start(cd_offset)).map_err(|e| io_err("seek to CD", e))?;
     let mut cd = vec![0u8; cd_size as usize];
-    reader
-        .read_exact(&mut cd)
-        .map_err(|e| err(&format!("read CD: {e}")))?;
+    reader.read_exact(&mut cd).map_err(|e| io_err("read CD", e))?;
 
     let mut entries = Vec::with_capacity(cd_count.min(cd.len() as u64 / 46) as usize);
     let mut records = 0u64;
@@ -884,8 +809,7 @@ fn read_central_directory<R: Read + Seek>(reader: &mut R) -> Result<Vec<CdEntry>
         if record_end > cd.len() {
             return Err(err("entry record extends past the CD"));
         }
-        let path =
-            String::from_utf8_lossy(&cd[name_start..name_start + name_len]).replace('\\', "/");
+        let path = String::from_utf8_lossy(&cd[name_start..name_start + name_len]).replace('\\', "/");
 
         if size == 0xFFFF_FFFF || csize == 0xFFFF_FFFF || header_start == 0xFFFF_FFFF {
             let mut ep = name_start + name_len;
@@ -904,8 +828,7 @@ fn read_central_directory<R: Read + Seek>(reader: &mut R) -> Result<Vec<CdEntry>
                         fp += 8;
                     }
                     if header_start == 0xFFFF_FFFF {
-                        header_start =
-                            rd_u64(&cd, fp).ok_or_else(|| err("truncated zip64 extra"))?;
+                        header_start = rd_u64(&cd, fp).ok_or_else(|| err("truncated zip64 extra"))?;
                     }
                     break;
                 }
@@ -917,20 +840,10 @@ fn read_central_directory<R: Read + Seek>(reader: &mut R) -> Result<Vec<CdEntry>
         if path.ends_with('/') {
             continue;
         }
-        entries.push(CdEntry {
-            path,
-            size,
-            csize,
-            crc32,
-            method,
-            flags,
-            header_start,
-        });
+        entries.push(CdEntry { path, size, csize, crc32, method, flags, header_start });
     }
     if records != cd_count {
-        return Err(err(&format!(
-            "truncated, parsed {records} of {cd_count} records"
-        )));
+        return Err(err(&format!("truncated, parsed {records} of {cd_count} records")));
     }
     if entries.is_empty() {
         return Err(err("no file entries found"));
@@ -1023,7 +936,13 @@ pub(in crate::backend) fn unpack_local(
             return Err(format!("{} does not hold {}, which its list names", archive.display(), file.path));
         };
         if found.size != file.size {
-            return Err(format!("{} holds {} at {} bytes, not {}", archive.display(), file.path, found.size, file.size));
+            return Err(format!(
+                "{} holds {} at {} bytes, not {}",
+                archive.display(),
+                file.path,
+                found.size,
+                file.size
+            ));
         }
         jobs.push(CdEntry { path: file.path.to_string(), ..found.clone() });
     }
@@ -1050,8 +969,11 @@ pub(in crate::backend) fn unpack_local(
                     let Some(entry) = queue.lock().pop_front() else {
                         return;
                     };
-                    if let Err(e) = extract_one(&mut reader, &entry, install_dir, gate, progress, &|_| {}, None) {
-                        return fail(e);
+                    let extracted = peebify_transfer::beside_game(playing(), || {
+                        extract_one(&mut reader, &entry, install_dir, gate, progress, &|_| {}, None)
+                    });
+                    if let Err(e) = extracted {
+                        return fail(e.into());
                     }
                 }
             });
@@ -1064,7 +986,12 @@ pub(in crate::backend) fn unpack_local(
 }
 
 // Finds each wanted file in the packs, reading the index only when an entry does not know its place.
-fn locate(files: &[Entry], packs: &Arc<[Pack]>, job: &Arc<dyn JobHooks>, handle: &Handle) -> Result<Vec<CdEntry>, String> {
+fn locate(
+    files: &[Entry],
+    packs: &Arc<[Pack]>,
+    job: &Arc<dyn JobHooks>,
+    handle: &Handle,
+) -> Result<Vec<CdEntry>, TransferError> {
     let mut index: Option<HashMap<String, CdEntry>> = None;
     let mut wanted = Vec::with_capacity(files.len());
     for file in files {
@@ -1082,7 +1009,7 @@ fn locate(files: &[Entry], packs: &Arc<[Pack]>, job: &Arc<dyn JobHooks>, handle:
         }
         if index.is_none() {
             let mut reader = HttpRangeReader::open(Arc::clone(packs), Arc::clone(job), handle.clone())?;
-            let listed = read_central_directory(&mut reader).map_err(|e| index_failure(&e))?;
+            let listed = read_central_directory(&mut reader).map_err(index_failure)?;
             index = Some(listed.into_iter().map(|e| (manifest_key(&e.path), e)).collect());
         }
         let mut found = index
@@ -1096,13 +1023,23 @@ fn locate(files: &[Entry], packs: &Arc<[Pack]>, job: &Arc<dyn JobHooks>, handle:
     Ok(wanted)
 }
 
-// Fetches archive member entries into the install and seals what was written.
+// Fetches archive member entries like fetch, for publishers that pass errors on as text.
 pub(in crate::backend) async fn fetch_members(
     install_dir: &Path,
     files: &[Entry],
     job: Arc<dyn JobHooks>,
     before_write: BeforeWrite,
 ) -> Result<Sealed, String> {
+    fetch(install_dir, files, job, before_write).await.map_err(String::from)
+}
+
+// Fetches archive member entries into the install and seals what was written.
+pub(super) async fn fetch(
+    install_dir: &Path,
+    files: &[Entry],
+    job: Arc<dyn JobHooks>,
+    before_write: BeforeWrite,
+) -> Result<Sealed, TransferError> {
     let Some(Source::Member { packs, .. }) = files.first().map(|f| &f.source) else {
         return Ok(Sealed::nothing_written());
     };
@@ -1113,7 +1050,7 @@ pub(in crate::backend) async fn fetch_members(
         extract_entries_parallel(&packs, wanted, &dir, &job, before_write, &handle)
     })
     .await
-    .map_err(|e| format!("unpack task panicked: {e}"))?
+    .map_err(|e| TransferError::from(format!("unpack task panicked: {e}")))?
     .map_err(|e| disk_full_advice(&target, e))
 }
 
@@ -1125,7 +1062,7 @@ fn extract_entries_parallel(
     job: &Arc<dyn JobHooks>,
     before_write: BeforeWrite,
     handle: &Handle,
-) -> Result<Sealed, String> {
+) -> Result<Sealed, TransferError> {
     wanted.sort_by_key(|e| e.header_start);
     let (gate, tracker) = (job.gate(), job.tracker());
     let workers = extract_workers().min(wanted.len()).max(1);
@@ -1133,18 +1070,16 @@ fn extract_entries_parallel(
         parking_lot::Mutex::new(wanted.into_iter().map(|entry| (entry, 0)).collect());
     let written = AtomicU64::new(0);
     let downloaded = AtomicU64::new(0);
-    let first_error: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+    let first_error: parking_lot::Mutex<Option<TransferError>> = parking_lot::Mutex::new(None);
     let stop = std::sync::atomic::AtomicBool::new(false);
     let ledger = Ledger::new(before_write);
-    let checkpoints = handle.spawn(
-        Arc::clone(&ledger).run(crate::backend::system::http::shared_transfer().config.checkpoint_interval),
-    );
+    let checkpoints = ledger.start(handle, crate::backend::system::http::shared_transfer().config.checkpoint_interval);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
                 let open = || HttpRangeReader::open(Arc::clone(packs), Arc::clone(job), handle.clone());
-                let fail = |e: String| {
+                let fail = |e: TransferError| {
                     stop.store(true, Ordering::SeqCst);
                     let mut slot = first_error.lock();
                     if slot.is_none() {
@@ -1159,6 +1094,9 @@ fn extract_entries_parallel(
                     if stop.load(Ordering::SeqCst) {
                         return;
                     }
+                    if let Some(error) = ledger.failure() {
+                        return fail(error);
+                    }
                     let Some((entry, attempt)) = queue.lock().pop_front() else {
                         return;
                     };
@@ -1168,7 +1106,9 @@ fn extract_entries_parallel(
                     };
                     let wrote = |delta: u64| tracker.add_disk(delta);
                     let outcome = checkpoint(gate).and_then(|()| {
-                        extract_one(&mut reader, &entry, install_dir, gate, &progress, &wrote, Some(&ledger))
+                        peebify_transfer::beside_game(playing(), || {
+                            extract_one(&mut reader, &entry, install_dir, gate, &progress, &wrote, Some(&ledger))
+                        })
                     });
                     match outcome {
                         Ok(extracted) => {
@@ -1200,7 +1140,7 @@ fn extract_entries_parallel(
         }
     });
 
-    checkpoints.abort();
+    handle.block_on(checkpoints.finish())?;
     let sealed = handle.block_on(ledger.seal());
     if let Some(e) = first_error.into_inner() {
         return Err(e);
@@ -1210,7 +1150,7 @@ fn extract_entries_parallel(
         peebify_transfer::progress::gib(written.into_inner() as f64),
         peebify_transfer::progress::gib(downloaded.into_inner() as f64)
     );
-    sealed.map_err(|e| format!("failed to finalize the extracted files: {e}"))
+    sealed.map_err(|e| e.reworded(|e| format!("failed to finalize the extracted files: {e}")))
 }
 
 // ------------ Tests ------------
@@ -1398,15 +1338,12 @@ mod tests {
     #[test]
     fn central_directory_rejects_a_corrupt_record() {
         let mut zip = build_zip(&sample(), false, b"");
-        let cd_start = zip
-            .windows(4)
-            .position(|w| w == CD_ENTRY_SIG.to_le_bytes())
-            .unwrap();
+        let cd_start = zip.windows(4).position(|w| w == CD_ENTRY_SIG.to_le_bytes()).unwrap();
         let second = cd_start + 46 + "Data/".len();
         assert_eq!(&zip[second..second + 4], &CD_ENTRY_SIG.to_le_bytes());
         zip[second] = 0;
         let err = read_central_directory(&mut Cursor::new(zip)).unwrap_err();
-        assert!(err.contains("parsed 1 of 4 records"), "{err}");
+        assert!(err.message.contains("parsed 1 of 4 records"), "{err}");
     }
 
     #[test]
@@ -1415,42 +1352,10 @@ mod tests {
         let size_at = zip.len() - 22 + 12;
         zip[size_at..size_at + 4].copy_from_slice(&0x2000_0000u32.to_le_bytes());
         let err = read_central_directory(&mut Cursor::new(zip)).unwrap_err();
-        assert!(err.contains("over the"), "{err}");
+        assert!(err.message.contains("over the"), "{err}");
     }
 
-    struct LargestAllocation;
-
-    thread_local! {
-        static LARGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    fn note_size(size: usize) {
-        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(size)));
-    }
-
-    unsafe impl std::alloc::GlobalAlloc for LargestAllocation {
-        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-            note_size(layout.size());
-            std::alloc::System.alloc(layout)
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-            note_size(layout.size());
-            std::alloc::System.alloc_zeroed(layout)
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-            note_size(new_size);
-            std::alloc::System.realloc(ptr, layout, new_size)
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-            std::alloc::System.dealloc(ptr, layout)
-        }
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: LargestAllocation = LargestAllocation;
+    use crate::allocations::LARGEST;
 
     #[test]
     fn a_forged_record_count_reserves_no_more_than_the_directory_holds() {
@@ -1460,7 +1365,7 @@ mod tests {
         LARGEST.with(|largest| largest.set(0));
         let err = read_central_directory(&mut Cursor::new(zip)).unwrap_err();
         let reserved = LARGEST.with(std::cell::Cell::get);
-        assert!(err.contains("parsed 1 of"), "{err}");
+        assert!(err.message.contains("parsed 1 of"), "{err}");
         assert!(reserved < 1 << 20, "reserved {reserved} bytes");
     }
 
@@ -1501,6 +1406,11 @@ mod tests {
         assert_eq!(read_member(zip.clone(), "inner.bin", 4).unwrap(), b"payl", "unpacking stops at the limit");
         assert!(read_member(zip.clone(), "other.bin", 1 << 20).unwrap_err().contains("no other.bin"));
 
+        let nested = build_zip(&[("v1/Inner.BIN", b"nested"), ("readme.txt", b"hi")], false, b"");
+        assert_eq!(read_named_member(nested, "inner.bin", 1 << 20).unwrap(), b"nested");
+        let twice = build_zip(&[("a/inner.bin", b"one"), ("b/inner.bin", b"two")], false, b"");
+        assert!(read_named_member(twice, "inner.bin", 1 << 20).unwrap_err().contains("exactly one"));
+
         let path = temp.0.join("one.zip");
         std::fs::write(&path, &zip).unwrap();
         let (gate, ledger) = (peebify_transfer::control::RunGate::new(), peebify_transfer::Ledger::new(None));
@@ -1509,15 +1419,14 @@ mod tests {
         assert_eq!(std::fs::read(temp.0.join("Runtime").join("inner.dll")).unwrap(), b"payload payload");
 
         std::fs::write(&path, build_zip(&sample(), false, b"")).unwrap();
-        assert!(extract_member(&path, "x", &temp.0, &gate, &ledger).unwrap_err().contains("exactly one file"));
+        assert!(extract_member(&path, "x", &temp.0, &gate, &ledger).unwrap_err().message.contains("exactly one file"));
     }
 
     #[test]
     fn extract_one_reports_compressed_bytes_as_progress() {
         let temp = TempDir::new("deflate");
         let data = b"delta delta delta delta ".repeat(512);
-        let mut encoder =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
         io::Write::write_all(&mut encoder, &data).unwrap();
         let packed = encoder.finish().unwrap();
         let name = "packed.bin";
@@ -1559,13 +1468,7 @@ mod tests {
         .unwrap();
 
         assert!(packed.len() < data.len());
-        assert_eq!(
-            extracted,
-            Extracted {
-                written: data.len() as u64,
-                downloaded: packed.len() as u64
-            }
-        );
+        assert_eq!(extracted, Extracted { written: data.len() as u64, downloaded: packed.len() as u64 });
         assert_eq!(streamed.get(), packed.len() as u64);
         assert_eq!(on_disk.get(), data.len() as u64);
         assert_eq!(std::fs::read(temp.0.join(name)).unwrap(), data);
@@ -1593,8 +1496,7 @@ mod tests {
             let cut_once = Arc::new(AtomicBool::new(false));
             for conn in listener.incoming() {
                 let Ok(mut conn) = conn else { continue };
-                let (parts, log, cut_once) =
-                    (Arc::clone(&parts), Arc::clone(&served_log), Arc::clone(&cut_once));
+                let (parts, log, cut_once) = (Arc::clone(&parts), Arc::clone(&served_log), Arc::clone(&cut_once));
                 std::thread::spawn(move || {
                     let mut reader = BufReader::new(conn.try_clone().unwrap());
                     let mut line = String::new();
@@ -1640,21 +1542,74 @@ mod tests {
 
     #[test]
     fn failures_of_the_server_are_told_from_a_package_index_nobody_hosts_any_more() {
-        let gone = "central directory parse failed: read tail: HTTP Error: 404 for URL https://cdn/a.zip.001";
-        assert!(remote_is_gone(gone));
-        assert!(!entry_retry_allowed(&format!("stream error for 'a': {gone}"), 0));
-        let busy = "stream error for 'a': HTTP Error: 503 for URL https://cdn/a.zip.001";
-        assert!(!remote_is_gone(busy));
-        assert!(remote_unreachable(busy));
-        assert!(entry_retry_allowed(busy, 0));
+        let gone = TransferError::http(404, "HTTP Error: 404 for URL https://cdn/a.zip.001")
+            .reworded(|e| format!("central directory parse failed: read tail: {e}"));
+        assert!(remote_is_gone(&gone));
+        assert!(!entry_retry_allowed(&gone.reworded(|e| format!("stream error for 'a': {e}")), 0));
+        assert!(remote_is_gone(&TransferError::new(FailureKind::Gone, "no pack URLs to read from")));
+        let busy = TransferError::http(503, "stream error for 'a': HTTP Error: 503 for URL https://cdn/a.zip.001");
+        assert!(!remote_is_gone(&busy));
+        assert!(remote_unreachable(&busy));
+        assert!(entry_retry_allowed(&busy, 0));
         for lost in [
             "read tail: Request error: error sending request",
             "stream error for 'a': Stream error: connection reset",
             "Download stalled. The connection went idle.",
         ] {
-            assert!(remote_unreachable(lost), "{lost}");
-            assert!(entry_retry_allowed(lost, 0), "{lost}");
+            assert!(remote_unreachable(&TransferError::network(lost)), "{lost}");
+            assert!(entry_retry_allowed(&TransferError::network(lost), 0), "{lost}");
         }
+    }
+
+    struct Refusing(TransferError);
+
+    impl Read for Refusing {
+        fn read(&mut self, _out: &mut [u8]) -> io::Result<usize> {
+            Err(self.0.clone().into_io())
+        }
+    }
+
+    impl Seek for Refusing {
+        fn seek(&mut self, _from: SeekFrom) -> io::Result<u64> {
+            Ok(1000)
+        }
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_status_through_the_zip_reader() {
+        let refused = TransferError::http(404, "HTTP Error: 404 for URL https://cdn/a.zip.001");
+        let failed = read_central_directory(&mut Refusing(refused)).unwrap_err();
+        assert_eq!(failed.status, Some(404));
+        let read = "central directory parse failed: read tail: HTTP Error: 404 for URL https://cdn/a.zip.001";
+        assert_eq!(failed.message, read);
+        assert!(index_failure(failed).message.starts_with("The packages are no longer hosted ("));
+        let cut = TransferError::cancelled(RANGE_CANCELLED);
+        let stopped = read_central_directory(&mut Refusing(cut)).unwrap_err();
+        assert_eq!(stopped.kind, FailureKind::Cancelled);
+    }
+
+    #[test]
+    fn words_in_a_member_path_never_change_how_its_failure_is_handled() {
+        let path = "Cancelled/HTTP 503/Download aborted by user/stalled.pak";
+        let denied = TransferError::io(&format!("write error for '{path}'"), &io::Error::from_raw_os_error(50));
+        assert!(!entry_retry_allowed(&denied, 0));
+        assert!(!remote_unreachable(&denied) && !remote_is_gone(&denied));
+        let refused = TransferError::from(format!("refusing manifest path '{path}': contains '..'"));
+        assert!(!entry_retry_allowed(&refused, 0) && !remote_unreachable(&refused));
+        assert!(index_failure(refused).message.contains("unusable package index"));
+        let lost = TransferError::network(format!("stream error for '{path}': Stream error: connection reset"));
+        assert!(entry_retry_allowed(&lost, ENTRY_REQUEUES - 1));
+    }
+
+    #[test]
+    fn pack_sizes_that_overflow_are_refused() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let packs: Arc<[Pack]> = vec![
+            Pack { url: "https://cdn/a.zip.001".into(), size: u64::MAX },
+            Pack { url: "https://cdn/a.zip.002".into(), size: 1 },
+        ]
+        .into();
+        assert!(HttpRangeReader::open(packs, Detached::job(), runtime.handle().clone()).is_err());
     }
 
     #[test]
@@ -1663,11 +1618,7 @@ mod tests {
         let split = 3_000_000usize;
         let cut = 1_200_000usize;
         let (base, log) = range_server(vec![data[..split].to_vec(), data[split..].to_vec()], cut);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let packs: Arc<[Pack]> = vec![
             Pack { url: format!("{base}/0").into(), size: split as u64 },
             Pack { url: format!("{base}/1").into(), size: (data.len() - split) as u64 },
@@ -1690,40 +1641,27 @@ mod tests {
 
     #[test]
     fn entry_retry_only_covers_transient_failures() {
-        assert!(entry_retry_allowed(
-            "stream error for 'a': range request failed: connection reset",
-            0
-        ));
-        assert!(entry_retry_allowed(
-            "read local header of 'a': HTTP 503 for https://cdn/x",
-            1
-        ));
-        assert!(!entry_retry_allowed(
-            "read local header of 'a': HTTP 503 for https://cdn/x",
-            ENTRY_REQUEUES
-        ));
-        assert!(!entry_retry_allowed("stream error for 'a': HTTP 404 for u", 0));
-        assert!(!entry_retry_allowed(
-            "stream error for 'a': CDN ignored the Range request (returned 200)",
-            0
-        ));
-        assert!(!entry_retry_allowed("Operation cancelled by user.", 0));
-        assert!(entry_retry_allowed("checksum mismatch after fetching 'a'", 0));
-        assert!(!entry_retry_allowed("checksum mismatch after fetching 'a'", 1));
-        assert!(!entry_retry_allowed("failed to finalize C:/x: locked", 0));
+        let reset = TransferError::network("stream error for 'a': range request failed: connection reset");
+        assert!(entry_retry_allowed(&reset, 0));
+        let busy = TransferError::http(503, "read local header of 'a': HTTP 503 for https://cdn/x");
+        assert!(entry_retry_allowed(&busy, 1));
+        assert!(!entry_retry_allowed(&busy, ENTRY_REQUEUES));
+        assert!(!entry_retry_allowed(&TransferError::http(404, "stream error for 'a': HTTP 404 for u"), 0));
+        let ignored = TransferError::new(FailureKind::Unsupported, peebify_transfer::chunks::RANGE_IGNORED);
+        assert!(!entry_retry_allowed(&ignored.reworded(|e| format!("stream error for 'a': {e}")), 0));
+        assert!(!entry_retry_allowed(&TransferError::cancelled("Operation cancelled by user."), 0));
+        let mismatch = TransferError::new(FailureKind::Validation, "checksum mismatch after fetching 'a'");
+        assert!(entry_retry_allowed(&mismatch, 0));
+        assert!(!entry_retry_allowed(&mismatch, 1));
+        let locked = TransferError::replace("Could not replace C:/x", &io::Error::from_raw_os_error(32));
+        assert!(!entry_retry_allowed(&locked.reworded(|e| format!("failed to finalize C:/x: {e}")), 0));
     }
 
     #[test]
     fn structural_failures_are_recognised() {
-        assert!(is_structural_failure(
-            "central directory parse failed: truncated, parsed 1 of 4 records"
-        ));
-        assert!(is_structural_failure(
-            "stream error for 'a': CDN ignored the Range request (returned 200)"
-        ));
-        assert!(!is_structural_failure(
-            "stream error for 'a': range request failed: timed out"
-        ));
+        assert!(is_structural_failure("central directory parse failed: truncated, parsed 1 of 4 records"));
+        assert!(is_structural_failure("stream error for 'a': CDN ignored the Range request (returned 200)"));
+        assert!(!is_structural_failure("stream error for 'a': range request failed: timed out"));
         assert!(!is_structural_failure("HTTP 403 for https://cdn/x"));
     }
 
@@ -1731,30 +1669,32 @@ mod tests {
     fn a_full_disk_is_explained_once() {
         let dir = Path::new("C:/Games/Endfield");
         let raw = "write error for 'a': There is not enough space on the disk. (os error 112)";
-        let explained = disk_full_advice(dir, raw.to_string());
-        assert!(explained.starts_with("Not enough disk space in "), "{explained}");
-        assert!(explained.contains(raw));
-        assert_eq!(
-            crate::backend::system::fs_util::classify(&explained),
-            crate::backend::system::fs_util::FailureKind::DiskFull
-        );
+        let explained = disk_full_advice(dir, TransferError::io_worded(raw, &io::Error::from_raw_os_error(112)));
+        assert!(explained.message.starts_with("Not enough disk space in "), "{explained}");
+        assert!(explained.message.contains(raw));
+        assert_eq!(explained.kind, FailureKind::DiskFull);
         assert_eq!(disk_full_advice(dir, explained.clone()), explained);
-        let other = "range request failed: timed out".to_string();
+        let other = TransferError::network("range request failed: timed out");
         assert_eq!(disk_full_advice(dir, other.clone()), other);
+        let named = TransferError::from("write error for 'There is not enough space on the disk (os error 112)'");
+        assert_eq!(disk_full_advice(dir, named.clone()), named, "only the error code means a full disk");
     }
 
     #[test]
     fn a_read_that_fails_is_worded_by_what_it_means_to_the_user() {
-        for gone in ["404", "403", "410"] {
-            let said =
-                index_failure(&format!("central directory parse failed: read tail: HTTP {gone} for https://cdn/x"));
+        for gone in [404, 403, 410] {
+            let read = format!("central directory parse failed: read tail: HTTP {gone} for https://cdn/x");
+            let said = index_failure(TransferError::http(gone, read)).message;
             assert!(said.contains("no longer hosted") && said.contains("Update the game"), "{said}");
         }
-        for offline in ["read tail: range request failed: dns error", "read tail: HTTP 503 for https://cdn/x"] {
-            assert!(index_failure(offline).contains("could not be reached"), "{offline}");
+        for offline in [
+            TransferError::network("read tail: range request failed: dns error"),
+            TransferError::http(503, "read tail: HTTP 503 for https://cdn/x"),
+        ] {
+            assert!(index_failure(offline.clone()).message.contains("could not be reached"), "{offline}");
         }
-        let unusable = index_failure("central directory parse failed: no end-of-central-directory signature");
-        assert!(unusable.contains("unusable package index"), "{unusable}");
+        let unusable = index_failure("central directory parse failed: no end-of-central-directory signature".into());
+        assert!(unusable.message.contains("unusable package index"), "{unusable}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

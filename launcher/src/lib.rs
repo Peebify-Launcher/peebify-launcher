@@ -11,11 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Value};
 
-mod backend;
-pub mod views;
+#[cfg(test)]
+mod allocations;
 
-use backend::BackendState;
+mod backend;
+mod playtime;
+mod views;
+
 use backend::system::host::App;
+use backend::BackendState;
 
 struct ShellLogger;
 
@@ -78,10 +82,10 @@ fn startup_failure_text(detail: &str) -> String {
 // Shows the startup failure in a Windows message box and waits until the user closes it.
 fn show_startup_failure(text: String) {
     fn message_box(text: &str) {
+        use peebify_helpers::common::wide;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
         };
-        use peebify_helpers::common::wide;
         let body = wide(text);
         let title = wide("Peebify Launcher");
         unsafe {
@@ -94,10 +98,7 @@ fn show_startup_failure(text: String) {
         }
     }
     let fallback = text.clone();
-    match std::thread::Builder::new()
-        .name("startup-failure".to_string())
-        .spawn(move || message_box(&text))
-    {
+    match std::thread::Builder::new().name("startup-failure".to_string()).spawn(move || message_box(&text)) {
         Ok(handle) => {
             let _ = handle.join();
         }
@@ -141,6 +142,9 @@ fn install_panic_hook() {
         backend::system::remote_config::record_crash(&thread_name, &location, &message, &backtrace);
 
         let fatal = cfg!(panic = "abort") || thread_name == "main";
+        if fatal {
+            peebify_helpers::front_end::reveal_on_crash();
+        }
         if fatal && STARTUP_FAILURE_DIALOG.swap(false, Ordering::SeqCst) {
             show_startup_failure(startup_failure_text(&message));
         }
@@ -154,20 +158,16 @@ fn install_panic_hook() {
 
 // Boots the launcher, waits on the main thread until something asks it to end, and then runs the exit.
 pub fn run() {
+    if let Some(code) = backend::library::steam::overlay_start() {
+        std::process::exit(code as i32);
+    }
     backend::system::logger::mark_boot();
     if log::set_logger(&SHELL_LOGGER).is_ok() {
         log::set_max_level(log::LevelFilter::Debug);
     }
     install_panic_hook();
 
-    #[cfg(debug_assertions)]
-    if views::snapshot::wanted() {
-        views::snapshot::run();
-    }
-
-    if !backend::debug_quiet_run() {
-        claim_the_single_copy();
-    }
+    claim_the_single_copy();
 
     STARTUP_FAILURE_DIALOG.store(true, Ordering::SeqCst);
     let host = App::new();
@@ -181,7 +181,7 @@ pub fn run() {
     backend::system::platform::refresh_throttle();
     backend::system::platform::watch_suspend_resume();
 
-    let Some(user_data) = backend::system::host::user_data_dir(backend::system::host::roaming_app_data()) else {
+    let Some(user_data) = backend::system::host::user_data_dir() else {
         fail_to_start("could not resolve data dir");
     };
     host.set_backend(BackendState::init(&host, user_data));
@@ -202,7 +202,7 @@ pub fn run() {
     exit(&host, code);
 }
 
-// Exits when another copy runs, after passing it the start, when only asked to quit for an update, or to roll back.
+// Exits when another or an elevated copy takes this start, for a quit or to roll back, else prepares the data folders.
 fn claim_the_single_copy() {
     match backend::system::platform::claim() {
         backend::system::platform::Claim::Second => {
@@ -214,6 +214,13 @@ fn claim_the_single_copy() {
             std::process::exit(0);
         }
         backend::system::platform::Claim::First => {}
+    }
+    if backend::system::platform::hand_to_elevated() {
+        std::process::exit(0);
+    }
+    backend::system::platform::log_session_user();
+    if let Err(e) = backend::system::host::prepare_folders() {
+        fail_to_start(&format!("could not prepare the data folder: {e}"));
     }
     if hand_over_failed_update() {
         backend::system::process::release_bound_helpers();
@@ -231,11 +238,13 @@ fn start_background_jobs(host: &App, state: &BackendState) {
         });
         backend::mods::xxmi::boot(host);
         backend::system::host::spawn_blocking(backend::system::platform::register_launch_link);
+        backend::system::host::spawn_blocking(backend::system::host::tidy_move);
         state.game_updater.start();
         state.game.resume_open_sessions();
         let app = host.clone();
-        backend::system::host::spawn_blocking(move || backend::system::platform::heal_startup_registration(&app));
-        backend::system::remote_config::start(host);
+        backend::system::host::spawn_blocking(move || backend::system::platform::repair_tasks(&app));
+        let app = host.clone();
+        backend::system::host::spawn(async move { backend::library::steam::repoint_shortcuts(&app).await });
         backend::system::remote_config::start_check_ins(host);
         backend::system::remote_config::start_endpoints(host);
         backend::system::http::start_monitoring(host);
@@ -256,32 +265,28 @@ fn start_background_jobs(host: &App, state: &BackendState) {
                     .collect()
             };
             let paths_before = game_paths(&config);
-            let had_moves = backend::library::game_profiles::GAME_IDS.iter().any(|id| {
-                config.get(&format!("games.{id}.pendingMove")).is_object()
-            });
+            let had_moves = backend::library::game_profiles::GAME_IDS
+                .iter()
+                .any(|id| config.get(&format!("games.{id}.pendingMove")).is_object());
             let sanitizing = config.clone();
-            let sanitized = backend::system::host::spawn_blocking(move || {
-                sanitizing.sanitize_installed_paths_deferred()
-            })
-            .await
-            .unwrap_or(false);
-            let adopted =
-                backend::downloads::commands::adopt_default_location_installs(&app).await;
+            let sanitized =
+                backend::system::host::spawn_blocking(move || sanitizing.sanitize_installed_paths_deferred())
+                    .await
+                    .unwrap_or(false);
+            let adopted = backend::downloads::commands::adopt_default_location_installs(&app).await;
             let resanitized = had_moves && {
                 let sanitizing = config.clone();
-                backend::system::host::spawn_blocking(move || {
-                    sanitizing.sanitize_installed_paths_deferred()
-                })
-                .await
-                .unwrap_or(false)
+                backend::system::host::spawn_blocking(move || sanitizing.sanitize_installed_paths_deferred())
+                    .await
+                    .unwrap_or(false)
             };
-            let paths_changed =
-                sanitized || resanitized || game_paths(&config) != paths_before;
+            let paths_changed = sanitized || resanitized || game_paths(&config) != paths_before;
             if !adopted.is_empty() || paths_changed {
                 backend::system::window::wait_for_renderer(&app).await;
                 let _ = app.emit("games-detected", json!({ "gameIds": adopted }));
             }
             backend::downloads::commands::restore_saved_queue(&app).await;
+            backend::library::steam::take_over_linked(&app).await;
         });
     }
 
@@ -294,9 +299,7 @@ fn start_background_jobs(host: &App, state: &BackendState) {
                 return;
             }
             if let Err(e) = api_config.initialize().await {
-                log::warn!(
-                    "API config bootstrap failed (news and wallpaper slogans may be unavailable): {e}"
-                );
+                log::warn!("API config bootstrap failed (news and wallpaper slogans may be unavailable): {e}");
             }
         });
     }
@@ -323,8 +326,8 @@ fn exit(host: &App, code: i32) -> ! {
 }
 
 // ------------ Update On Trial ------------
-// Setup keeps .backup after an update until the new version has been up for a minute. Each start counts; after two
-// starts that never got there, the next one hands over to setup with --failed-update, which puts the old one back.
+// Setup keeps .backup after an update, or the per-user install it moved, until the new version has been up a minute.
+// Each start counts; after two that never got there, the next hands over to setup with --failed-update to go back.
 
 const AFTER_RECOVERY_FLAG: &str = "--after-recovery";
 const FAILED_UPDATE_FLAG: &str = "--failed-update";
@@ -356,11 +359,11 @@ enum TrialStep {
     RollBack,
 }
 
-// Picks what this start does about an update on trial: nothing, drop a stale trial, count the start or roll back.
-fn trial_step(trial: &UpdateTrial, version: &str, backup: bool, state_file: bool, after_recovery: bool) -> TrialStep {
+// Picks what this start does about an update on trial: nothing, drop it, count the start or go back to its fallback.
+fn trial_step(trial: &UpdateTrial, version: &str, fallback: bool, state_file: bool, after_recovery: bool) -> TrialStep {
     if state_file || after_recovery {
         TrialStep::Nothing
-    } else if trial.healthy || trial.to != version || !backup {
+    } else if trial.healthy || trial.to != version || !fallback {
         TrialStep::Drop
     } else if trial.starts >= TRIAL_STARTS {
         TrialStep::RollBack
@@ -402,11 +405,20 @@ fn read_trial(dir: &std::path::Path) -> Option<UpdateTrial> {
     trial
 }
 
-// Copies setup's stub from the install folder into a fresh temp run folder, so the rollback can replace the original.
+// Copies setup's stub into a fresh run folder, admin-only when elevated, so the rollback can replace the original.
 fn copy_recover_stub(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use backend::system::fs_util::{create_locked, Lock};
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |age| age.as_nanos());
-    let run_dir = std::env::temp_dir().join(format!("{RECOVER_RUN_PREFIX}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&run_dir)?;
+    let name = format!("{RECOVER_RUN_PREFIX}-{}-{nanos}", std::process::id());
+    let run_dir = if backend::system::platform::is_elevated() {
+        let run_dir = backend::system::host::windows_dir().join("Temp").join(name);
+        create_locked(&run_dir, &Lock::admins()).map_err(std::io::Error::other)?;
+        run_dir
+    } else {
+        let run_dir = std::env::temp_dir().join(name);
+        std::fs::create_dir(&run_dir)?;
+        run_dir
+    };
     let stub = run_dir.join(SETUP_STUB_NAME);
     if let Err(e) = std::fs::copy(dir.join(SETUP_STUB_NAME), &stub) {
         let _ = std::fs::remove_dir_all(&run_dir);
@@ -427,7 +439,9 @@ fn hand_over_failed_update() -> bool {
     let backup = dir.join(UPDATE_BACKUP_DIR);
     let after_recovery = std::env::args().any(|a| a == AFTER_RECOVERY_FLAG);
     let state_file = dir.join(UPDATE_STATE_NAME).is_file();
-    let step = trial_step(&trial, backend::system::host::VERSION, backup.is_dir(), state_file, after_recovery);
+    let version = backend::system::host::VERSION;
+    let fallback = backup.is_dir() || backend::system::host::move_on_trial(version);
+    let step = trial_step(&trial, version, fallback, state_file, after_recovery);
     if step == TrialStep::Drop {
         drop_trial(&dir);
         return false;
@@ -436,9 +450,10 @@ fn hand_over_failed_update() -> bool {
         return false;
     }
     trial.starts = trial.starts.saturating_add(1);
-    if let Err(e) = serde_json::to_vec(&trial).map_err(|e| e.to_string()).and_then(|bytes| {
-        backend::system::fs_util::write_atomic(&trial_path, &bytes)
-    }) {
+    if let Err(e) = serde_json::to_vec(&trial)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| backend::system::fs_util::write_atomic(&trial_path, &bytes))
+    {
         log::warn!("startup: could not count this start of v{} on trial: {e}", trial.to);
     }
     if step == TrialStep::Count {
@@ -482,9 +497,10 @@ fn hand_over_failed_update() -> bool {
     }
 }
 
-// Ends this version's update trial once the window or tray has been up for a minute.
+// Ends this version's update trial, or the move that brought it, once the window or tray has been up for a minute.
 fn watch_update_trial(host: &App) {
-    if !exe_dir().is_some_and(|dir| dir.join(UPDATE_TRIAL_NAME).is_file()) {
+    let on_trial = exe_dir().is_some_and(|dir| dir.join(UPDATE_TRIAL_NAME).is_file());
+    if !on_trial && !backend::system::host::move_waiting() {
         return;
     }
     let app = host.clone();
@@ -497,8 +513,9 @@ fn watch_update_trial(host: &App) {
     });
 }
 
-// Marks this version healthy, then deletes its trial record and the kept backup.
+// Marks this version healthy: finishes a move on trial and deletes its trial record and the kept backup.
 fn end_update_trial() {
+    backend::system::host::settle_move();
     let Some(dir) = exe_dir() else {
         return;
     };
@@ -527,12 +544,10 @@ fn drop_trial(dir: &std::path::Path) {
 }
 
 // ------------ Launcher Entry Tests ------------
-// The startup failure text, the folder the data lives under, and the DPI awareness.
+// The startup failure text, the DPI awareness and the update trial.
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     #[test]
@@ -547,15 +562,6 @@ mod tests {
         let long = startup_failure_text(&"x".repeat(2000));
         let detail = long.split("Details: ").nth(1).unwrap();
         assert_eq!(detail.chars().count(), MAX_DIALOG_DETAIL_CHARS);
-    }
-
-    #[test]
-    fn the_user_data_folder_is_where_it_was_before_setup() {
-        assert_eq!(
-            backend::system::host::user_data_dir(backend::system::host::roaming_app_data())
-                .map(PathBuf::into_os_string),
-            backend::user_data_dir_before_setup().map(PathBuf::into_os_string)
-        );
     }
 
     #[test]

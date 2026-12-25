@@ -13,10 +13,10 @@ use accesskit::{
     TreeUpdate,
 };
 use accesskit_windows::{QueuedEvents, SubclassingAdapter};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::UiaClientsAreListening;
 use windows::Win32::UI::WindowsAndMessaging::{GetPropW, GetWindowTextW, IsWindow, IsWindowVisible};
-use windows::core::{w, PCWSTR};
 
 use crate::event::{Access, Action, Event, Focus, Hit, Live, Role, Value};
 use crate::look::{Content, Display};

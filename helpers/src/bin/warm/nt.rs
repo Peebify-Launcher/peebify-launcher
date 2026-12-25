@@ -18,5 +18,8 @@ mod warm;
 // Runs the shader warm compiler on the NT heap and exits with its result code.
 fn main() {
     #[cfg(windows)]
-    std::process::exit(warm::run());
+    {
+        peebify_helpers::common::limit_dll_search();
+        std::process::exit(warm::run());
+    }
 }

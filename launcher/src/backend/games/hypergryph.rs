@@ -6,17 +6,17 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 
 use crate::backend::downloads::engine::{archive_space, JobKind};
 use crate::backend::downloads::install::Preview;
 use crate::backend::downloads::manifest::{
-    origin_of, Before, Container, Cx, Entry, Hash, Leftover, Leftovers, Manifest, Pack, Policy, Publisher,
+    json_u64, origin_of, Before, Container, Cx, Entry, Hash, Leftover, Leftovers, Manifest, Pack, Policy, Publisher,
 };
 use crate::backend::downloads::members;
-use crate::backend::downloads::validator::{self, Record, RecordEntry, Triage};
-use crate::backend::library::game_profiles::{self, required_endpoint, required_str};
+use crate::backend::downloads::validator::{Record, RecordEntry, Triage};
+use crate::backend::library::game_profiles::{self, required_endpoint, Endpoint, GameProfile, Install};
 use crate::backend::library::launch::local_game_version_at;
 use crate::backend::library::news;
 use crate::backend::system::fs_util::{manifest_key, safe_join, same_version};
@@ -34,30 +34,29 @@ struct HgApiConfig {
     sub_channel: String,
     seq: String,
     language: String,
+    launcher_appcode: String,
 }
 
-// Reads the Gryphline API settings from the profile, failing on the first one missing.
-fn api_config(profile: &Value) -> Result<HgApiConfig, String> {
-    let field = |key: &str| required_str(profile, key).map(str::to_string);
+// Reads the Gryphline API settings from the profile, failing when it is not a Gryphline game.
+fn api_config(profile: &GameProfile) -> Result<HgApiConfig, String> {
+    let Install::Hypergryph(hg) = profile.install else {
+        return Err(format!("{} has no Gryphline launcher settings.", game_profiles::display_name(profile)));
+    };
     Ok(HgApiConfig {
-        api_url: required_endpoint(profile, "hgApiUrl")?,
-        web_api_url: required_endpoint(profile, "hgWebApiUrl")?,
-        appcode: field("hgAppCode")?,
-        channel: field("hgChannel")?,
-        sub_channel: field("hgSubChannel")?,
-        seq: field("hgSeq")?,
-        language: field("hgLanguage")?,
+        api_url: required_endpoint(profile, Endpoint::HgApiUrl)?,
+        web_api_url: required_endpoint(profile, Endpoint::HgWebApiUrl)?,
+        appcode: hg.app_code.to_string(),
+        channel: hg.channel.to_string(),
+        sub_channel: hg.sub_channel.to_string(),
+        seq: hg.seq.to_string(),
+        language: hg.language.to_string(),
+        launcher_appcode: hg.launcher_app_code.to_string(),
     })
 }
 
 // Posts one batch proxy request and parses its JSON, failing on any status but 200.
 async fn post_batch_proxy_once(url: &str, body: &Value) -> Result<Value, String> {
-    let response = http::client()
-        .post(url)
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| format!("Request error: {e}"))?;
+    let response = http::client().post(url).json(body).send().await.map_err(|e| format!("Request error: {e}"))?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(format!("HTTP {status} for {url}"));
@@ -68,21 +67,12 @@ async fn post_batch_proxy_once(url: &str, body: &Value) -> Result<Value, String>
 
 // Posts a batch proxy request with up to three tries a second apart.
 async fn post_batch_proxy(url: &str, body: &Value) -> Result<Value, String> {
-    http::with_retry(
-        || post_batch_proxy_once(url, body),
-        3,
-        1000,
-        "Gryphline batch_proxy",
-    )
-    .await
+    http::with_retry(|| post_batch_proxy_once(url, body), 3, 1000, "Gryphline batch_proxy").await
 }
 
 // Finds the proxy response of the given kind in a batch reply.
 fn find_rsp<'a>(response: &'a Value, kind: &str) -> Option<&'a Value> {
-    response["proxy_rsps"]
-        .as_array()?
-        .iter()
-        .find(|r| r["kind"].as_str() == Some(kind))
+    response["proxy_rsps"].as_array()?.iter().find(|r| r["kind"].as_str() == Some(kind))
 }
 
 // Returns the first 300 characters of a response, for error messages.
@@ -90,33 +80,17 @@ fn response_snippet(response: &Value) -> String {
     response.to_string().chars().take(300).collect()
 }
 
-// Returns a pack's size whether it comes as a number or a string, or zero.
-fn pack_size(pack: &Value) -> u64 {
-    match pack.get("package_size") {
-        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
-        _ => 0,
-    }
-}
-
-// Returns a string field of a pack, or an empty string when missing.
-fn pack_str<'a>(pack: &'a Value, key: &str) -> &'a str {
-    pack.get(key).and_then(|v| v.as_str()).unwrap_or("")
-}
-
 // Checks every pack has a URL, an MD5 and a size, naming the first one that does not.
 fn validate_packs(packs: &[Value]) -> Result<(), String> {
     for (index, pack) in packs.iter().enumerate() {
-        if pack_str(pack, "url").trim().is_empty() {
+        if news::as_str(pack.get("url")).trim().is_empty() {
             return Err(format!("get_latest_game_rsp pack {index} has no url"));
         }
-        if pack_str(pack, "md5").trim().is_empty() {
+        if news::as_str(pack.get("md5")).trim().is_empty() {
             return Err(format!("get_latest_game_rsp pack {index} has no md5"));
         }
-        if pack_size(pack) == 0 {
-            return Err(format!(
-                "get_latest_game_rsp pack {index} has no valid package_size"
-            ));
+        if json_u64(pack.get("package_size")).unwrap_or(0) == 0 {
+            return Err(format!("get_latest_game_rsp pack {index} has no valid package_size"));
         }
     }
     Ok(())
@@ -124,41 +98,26 @@ fn validate_packs(packs: &[Value]) -> Result<(), String> {
 
 // Reads the latest version and its validated packs out of a batch reply.
 fn latest_game_from_response(response: &Value) -> Result<Value, String> {
-    let rsp = find_rsp(response, "get_latest_game")
-        .and_then(|r| r.get("get_latest_game_rsp"))
-        .ok_or_else(|| {
-            format!(
-                "batch_proxy response has no get_latest_game_rsp (response: {})",
-                response_snippet(response)
-            )
-        })?;
+    let rsp = find_rsp(response, "get_latest_game").and_then(|r| r.get("get_latest_game_rsp")).ok_or_else(|| {
+        format!("batch_proxy response has no get_latest_game_rsp (response: {})", response_snippet(response))
+    })?;
 
     let version = rsp
         .get("version")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "get_latest_game_rsp has no version (response: {})",
-                response_snippet(response)
-            )
-        })?;
+        .ok_or_else(|| format!("get_latest_game_rsp has no version (response: {})", response_snippet(response)))?;
     let packs = rsp["pkg"]["packs"]
         .as_array()
         .filter(|a| !a.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "get_latest_game_rsp has no pkg.packs (response: {})",
-                response_snippet(response)
-            )
-        })?;
+        .ok_or_else(|| format!("get_latest_game_rsp has no pkg.packs (response: {})", response_snippet(response)))?;
     validate_packs(packs)?;
 
     Ok(json!({ "version": version, "packs": packs }))
 }
 
 // Asks the Gryphline API for the latest game version and its download packs.
-pub async fn get_latest_game(profile: &Value) -> Result<Value, String> {
+pub async fn get_latest_game(profile: &GameProfile) -> Result<Value, String> {
     let cfg = api_config(profile)?;
     let body = json!({
         "seq": cfg.seq,
@@ -185,12 +144,13 @@ pub fn packs_as_entries(packs: &Value) -> Vec<Entry> {
         .unwrap_or(&empty)
         .iter()
         .map(|pack| {
-            let url = pack_str(pack, "url");
+            let url = news::as_str(pack.get("url"));
             let dest = std::path::Path::new(url.split('?').next().unwrap_or(url))
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            Entry::new(dest, pack_size(pack), Hash::parse(pack_str(pack, "md5")), url)
+            let size = json_u64(pack.get("package_size")).unwrap_or(0);
+            Entry::new(dest, size, Hash::parse(news::as_str(pack.get("md5"))), url)
         })
         .collect()
 }
@@ -217,13 +177,13 @@ fn news_from_response(response: &Value) -> Value {
         .unwrap_or(&empty)
         .iter()
         .filter_map(|banner| {
-            let url = pack_str(banner, "url");
+            let url = news::as_str(banner.get("url"));
             if url.is_empty() {
                 return None;
             }
             Some(json!({
                 "url": url,
-                "jumpUrl": pack_str(banner, "jump_url"),
+                "jumpUrl": news::as_str(banner.get("jump_url")),
             }))
         })
         .take(news::MAX_SLIDES)
@@ -231,28 +191,22 @@ fn news_from_response(response: &Value) -> Value {
 
     let mut notice: Vec<Value> = Vec::new();
     let mut news_items: Vec<Value> = Vec::new();
-    let tabs = announcement_rsp
-        .and_then(|r| r["get_announcement_rsp"]["tabs"].as_array())
-        .unwrap_or(&empty);
+    let tabs = announcement_rsp.and_then(|r| r["get_announcement_rsp"]["tabs"].as_array()).unwrap_or(&empty);
     for tab in tabs {
-        let tab_name = pack_str(tab, "tabName").to_lowercase();
+        let tab_name = news::as_str(tab.get("tabName")).to_lowercase();
         let items = tab["announcements"].as_array().unwrap_or(&empty);
-        let bucket = if tab_name.starts_with("news") {
-            &mut news_items
-        } else {
-            &mut notice
-        };
+        let bucket = if tab_name.starts_with("news") { &mut news_items } else { &mut notice };
         for item in items {
             if bucket.len() >= news::MAX_ITEMS {
                 break;
             }
-            let title = pack_str(item, "content");
+            let title = news::as_str(item.get("content"));
             if title.is_empty() {
                 continue;
             }
             bucket.push(news::article(
                 title,
-                pack_str(item, "jump_url"),
+                news::as_str(item.get("jump_url")),
                 format_notice_date(&item["start_ts"]),
             ));
         }
@@ -262,7 +216,7 @@ fn news_from_response(response: &Value) -> Value {
 }
 
 // Fetches banners and announcements in one batch and builds the news panel.
-pub async fn get_news(profile: &Value) -> Result<Value, String> {
+pub async fn get_news(profile: &GameProfile) -> Result<Value, String> {
     let cfg = api_config(profile)?;
     let common = json!({
         "appcode": cfg.appcode,
@@ -286,8 +240,7 @@ pub async fn get_news(profile: &Value) -> Result<Value, String> {
 
 // Fails when a news reply has neither banners nor announcements, such as an error envelope.
 fn check_news_response(response: &Value) -> Result<(), String> {
-    if find_rsp(response, "get_banner").is_none() && find_rsp(response, "get_announcement").is_none()
-    {
+    if find_rsp(response, "get_banner").is_none() && find_rsp(response, "get_announcement").is_none() {
         return Err(format!(
             "Gryphline news response has no banner or announcement data (response: {})",
             response_snippet(response)
@@ -301,7 +254,7 @@ fn check_news_response(response: &Value) -> Result<(), String> {
 // A recorded install uses the packs the record names, or the latest links when they are the same version.
 
 // Returns the latest version and its packs, failing when the API names no version.
-async fn latest_packs(profile: &Value) -> Result<(String, Vec<Entry>), String> {
+async fn latest_packs(profile: &GameProfile) -> Result<(String, Vec<Entry>), String> {
     let latest = get_latest_game(profile).await?;
     match latest["version"].as_str().filter(|v| !v.is_empty()) {
         Some(version) => Ok((version.to_string(), packs_as_entries(&latest["packs"]))),
@@ -355,7 +308,7 @@ impl Publisher for Hypergryph {
     fn manifest<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Manifest, String>> {
         Box::pin(async move {
             let name = game_profiles::display_name(cx.profile);
-            let record = validator::recorded(cx.dir).await;
+            let record = cx.install_record().await;
             if cx.purpose != JobKind::Install && !record.is_empty() {
                 return Ok(from_record(&record, latest_packs(cx.profile).await.ok()));
             }
@@ -397,17 +350,23 @@ impl Publisher for Hypergryph {
     }
 
     // Trusts the files the install record vouches for.
-    fn triage(&self, dir: &Path, files: &[Entry]) -> Triage {
-        Triage { trusted: Record::load(dir).vouches(dir, files), ..Triage::default() }
+    fn triage(&self, record: &Record, dir: &Path, files: &[Entry]) -> Triage {
+        Triage { trusted: record.vouches(dir, files), ..Triage::default() }
     }
 
     // Returns the latest game version from the API.
-    fn latest<'a>(&'a self, profile: &'a Value, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async move { Ok(json!({ "version": get_latest_game(profile).await?.get("version").cloned().unwrap_or(Value::Null) })) })
+    fn latest<'a>(&'a self, profile: &'a GameProfile, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            Ok(json!({ "version": get_latest_game(profile).await?.get("version").cloned().unwrap_or(Value::Null) }))
+        })
     }
 
-    // Sizes the Arknights download and install for the preview.
-    fn preview<'a>(&'a self, profile: &'a Value, _quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+    // Sizes the game's download and install for the preview.
+    fn preview<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        _quality: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Preview, String>> {
         Box::pin(preview(profile))
     }
 
@@ -423,7 +382,7 @@ impl Publisher for Hypergryph {
 
     // Checks checksums, keeps records and nested files, and wants the latest when nothing is recorded.
     fn policy(&self, dir: &Path) -> Policy {
-        Policy { latest: Record::load(dir).is_empty(), checksums: true, records: true, nested: true, ..Policy::default() }
+        Policy { latest: Record::summary_at(dir).files == 0, checksums: true, records: true, nested: true }
     }
 
     // Names recorded files the whole downloaded packs no longer hold, or nothing if their index fails.
@@ -450,7 +409,9 @@ impl Publisher for Hypergryph {
                     Leftovers { files, ..Leftovers::default() }
                 }
                 Err(e) => {
-                    log::warn!("{name}: could not read the downloaded packs' index ({e}), so no dropped file is removed.");
+                    log::warn!(
+                        "{name}: could not read the downloaded packs' index ({e}), so no dropped file is removed."
+                    );
                     Leftovers::default()
                 }
             }
@@ -464,7 +425,8 @@ impl Publisher for Hypergryph {
 
 // Reads the file names in the downloaded packs as one split zip.
 fn local_pack_names(dir: &Path, parts: &[Entry]) -> Result<Vec<String>, String> {
-    let pieces = parts.iter().map(|part| Ok((safe_join(dir, &part.path)?, part.size))).collect::<Result<Vec<_>, String>>()?;
+    let pieces =
+        parts.iter().map(|part| Ok((safe_join(dir, &part.path)?, part.size))).collect::<Result<Vec<_>, String>>()?;
     members::local_listing(&pieces)
 }
 
@@ -484,23 +446,21 @@ fn dropped_from_record(dir: &Path, recorded: &[RecordEntry], listed: &[String]) 
 // ------------ Install Preview ------------
 // The packs to download and, when their index can be read, what they unpack to.
 
-// Returns the download size and, when the index reads, the unpacked size and file count.
-pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
+// Returns the download size and, when the index reads, the unpacked size.
+pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
     let (version, parts) = latest_packs(profile).await?;
-    let (install_bytes, file_count, approximate) =
-        match members::listing(&archive_of(&parts), &members::Detached::job()).await {
-            Ok(files) if files.iter().any(|f| f.size > 0) => (files.iter().map(|f| f.size).sum(), files.len() as u64, false),
-            Ok(_) => (0, 0, true),
-            Err(e) => {
-                log::warn!("Endfield preview: could not read the package index: {e}");
-                (0, 0, true)
-            }
-        };
+    let (install_bytes, approximate) = match members::listing(&archive_of(&parts), &members::Detached::job()).await {
+        Ok(files) if files.iter().any(|f| f.size > 0) => (files.iter().map(|f| f.size).sum(), false),
+        Ok(_) => (0, true),
+        Err(e) => {
+            log::warn!("Endfield preview: could not read the package index: {e}");
+            (0, true)
+        }
+    };
     Ok(Preview {
         version,
         download_bytes: parts.iter().map(|r| r.size).sum(),
         install_bytes,
-        file_count,
         approximate,
         parts: Vec::new(),
     })
@@ -515,11 +475,12 @@ const LAUNCH_PARENT_RECHECK: std::time::Duration = std::time::Duration::from_sec
 
 // Reads the GRYPHLINK launcher package URL and size from a batch reply.
 fn launcher_package_from_response(response: &Value) -> Result<Pack, String> {
-    let rsp = find_rsp(response, "get_latest_launcher")
-        .and_then(|r| r.get("get_latest_launcher_rsp"))
-        .ok_or_else(|| format!("batch_proxy response has no get_latest_launcher_rsp (response: {})", response_snippet(response)))?;
-    let url = pack_str(rsp, "zip_package_url").trim();
-    let size = pack_size(rsp);
+    let rsp =
+        find_rsp(response, "get_latest_launcher").and_then(|r| r.get("get_latest_launcher_rsp")).ok_or_else(|| {
+            format!("batch_proxy response has no get_latest_launcher_rsp (response: {})", response_snippet(response))
+        })?;
+    let url = news::as_str(rsp.get("zip_package_url")).trim();
+    let size = json_u64(rsp.get("package_size")).unwrap_or(0);
     if url.is_empty() || size == 0 {
         return Err(format!("get_latest_launcher_rsp names no package (response: {})", response_snippet(response)));
     }
@@ -527,14 +488,14 @@ fn launcher_package_from_response(response: &Value) -> Result<Pack, String> {
 }
 
 // Asks the Gryphline API for the latest GRYPHLINK launcher package.
-async fn latest_launcher_package(profile: &Value) -> Result<Pack, String> {
+async fn latest_launcher_package(profile: &GameProfile) -> Result<Pack, String> {
     let cfg = api_config(profile)?;
     let body = json!({
         "seq": cfg.seq,
         "proxy_reqs": [{
             "kind": "get_latest_launcher",
             "get_latest_launcher_req": {
-                "appcode": required_str(profile, "hgLauncherAppCode")?,
+                "appcode": cfg.launcher_appcode,
                 "channel": cfg.channel,
                 "sub_channel": cfg.sub_channel,
                 "version": "",
@@ -548,7 +509,7 @@ async fn latest_launcher_package(profile: &Value) -> Result<Pack, String> {
 }
 
 // Returns the folder an entry keeps its launch parent in, a regional entry's apart from its base game's.
-fn launch_parent_dir(profile: &Value) -> String {
+fn launch_parent_dir(profile: &GameProfile) -> String {
     match (game_profiles::profile_id(profile), game_profiles::base_id(profile)) {
         (id, base) if id != base => format!("{LAUNCH_PARENT_DIR}-{id}"),
         _ => LAUNCH_PARENT_DIR.to_string(),
@@ -567,7 +528,7 @@ fn checked_recently(source: &Path) -> bool {
 // Returns the kept GRYPHLINK exe, fetching it when the package is new and keeping the old copy on failure.
 pub(in crate::backend) async fn launch_parent(
     user_data: &Path,
-    profile: &Value,
+    profile: &GameProfile,
     name: &str,
 ) -> Result<PathBuf, String> {
     let dir = user_data.join(launch_parent_dir(profile));
@@ -593,15 +554,13 @@ pub(in crate::backend) async fn launch_parent(
     let packs: Arc<[Pack]> = vec![pack].into();
     log::info!("Fetching {name} from the GRYPHLINK package {url}");
     let staging = dir.join(".download");
-    let _ = std::fs::remove_dir_all(&staging);
+    host::remove_dir(&staging).await;
     std::fs::create_dir_all(&staging).map_err(|e| format!("Could not create {}: {e}", staging.display()))?;
     let wanted = Entry::new(name, 0, Hash::None, "").member_of(&packs);
     let fetched = members::fetch_members(&staging, &[wanted], members::Detached::job(), None)
         .await
-        .and_then(|_| {
-            std::fs::rename(staging.join(name), &path).map_err(|e| format!("Could not keep {name}: {e}"))
-        });
-    let _ = std::fs::remove_dir_all(&staging);
+        .and_then(|_| std::fs::rename(staging.join(name), &path).map_err(|e| format!("Could not keep {name}: {e}")));
+    host::remove_dir(&staging).await;
     match fetched {
         Ok(()) => {
             let _ = std::fs::write(&source, &url);
@@ -738,14 +697,8 @@ mod tests {
         let slides = out["slideshow"].as_array().unwrap();
         assert_eq!(slides.len(), news::MAX_SLIDES);
         assert_eq!(slides[0]["url"], "https://img/1");
-        assert_eq!(
-            out["guidance"]["news"]["contents"].as_array().unwrap().len(),
-            news::MAX_ITEMS
-        );
-        assert_eq!(
-            out["guidance"]["notice"]["contents"].as_array().unwrap().len(),
-            news::MAX_ITEMS
-        );
+        assert_eq!(out["guidance"]["news"]["contents"].as_array().unwrap().len(), news::MAX_ITEMS);
+        assert_eq!(out["guidance"]["notice"]["contents"].as_array().unwrap().len(), news::MAX_ITEMS);
         assert!(out.get("social_media_list").is_none());
     }
 
@@ -777,7 +730,11 @@ mod tests {
         assert_eq!(urls(&same.entries[0]), ["https://new.example/g.zip.001", "https://new.example/g.zip.002"]);
         assert_eq!(same.mirrors, ["https://new.example"]);
         for other in [from_record(&record, Some(("1.1.0".to_string(), moved))), from_record(&record, None)] {
-            assert_eq!(urls(&other.entries[0]), ["https://old.example/g.zip.001"], "an older install keeps its own packs");
+            assert_eq!(
+                urls(&other.entries[0]),
+                ["https://old.example/g.zip.001"],
+                "an older install keeps its own packs"
+            );
             assert_eq!(other.version, "1.0.0");
         }
         let file = &same.entries[0];

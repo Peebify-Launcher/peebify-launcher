@@ -2,14 +2,10 @@
 // Progress pacing, the engine thread and the failure page shared by the setup windows.
 // Each phase stays on screen for a moment so fast ones do not flicker past.
 
-use eframe::egui::{self, RichText};
-
-use super::widgets::{
-    action_row, bullet_row, card, detail_box, footer, link, paragraph, percent_figure, progress_bar, secondary_button,
-    wide_secondary_button, Tone, BAR_STEADY,
-};
 use super::{
-    apply_theme, page_title, prewarm, text, tx, viewport, DANGER_TEXT, NOTICE, PAGE_TITLE_GAP, PAGE_TITLE_SIZE,
+    action_center, action_top, bullet_height, bullet_row, card, detail_box, line, link, link_size, page_title,
+    paragraph, percent_figure, percent_size, pill_button, pill_width, progress_bar, sans, secondary, text, tx,
+    wide_secondary, Col, Kit, Sense, Tone, Waker, BAR_STEADY, DANGER_TEXT, ITEM_GAP, NOTICE,
 };
 
 // Folds an engine phase into the step the progress screen names, or nothing for silent ones.
@@ -19,7 +15,7 @@ pub fn step_label(phase: &str) -> Option<&str> {
         "Closing Peebify Launcher…" => "Closing the launcher…",
         "Copying files…" | "Writing uninstaller…" | "Installing files…" => "Copying files…",
         "Registering with Windows…" | "Creating shortcuts…" => "Creating shortcuts…",
-        "Checking Visual C++ runtime…" | "Finishing up…" => "Finishing up…",
+        "Finishing up…" => "Finishing up…",
         "Removing files…" | "Removing shortcuts and registry entries…" => "Removing files…",
         "Removing installed games…" => "Removing game files…",
         "Removing settings and data…" => "Removing settings & mods…",
@@ -120,6 +116,14 @@ impl Pacer {
         }
     }
 
+    // Returns how long until the phase on screen may give way to a queued one, none when nothing waits.
+    pub fn next_turn(&self) -> Option<std::time::Duration> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        Some(if self.reported { self.dwell.saturating_sub(self.shown_at.elapsed()) } else { std::time::Duration::ZERO })
+    }
+
     // Returns the phase now on screen.
     pub fn phase(&self) -> &str {
         &self.phase
@@ -139,61 +143,55 @@ impl Pacer {
     pub fn settled(&self) -> bool {
         self.finished && self.caught_up()
     }
+
+    // Asks the window for a frame when the next queued phase or the end of the hold is due.
+    pub fn keep_time(&self, k: &mut Kit) {
+        if let Some(wait) = self.next_turn() {
+            k.wake_in(wait);
+        } else if self.finished && self.held() {
+            k.wake_in(self.dwell.saturating_sub(self.shown_at.elapsed()));
+        }
+    }
+}
+
+const BLOCK_ROW: f32 = 35.0;
+
+// Returns the height the phase, percent and bar take together.
+pub fn progress_block_height() -> f32 {
+    BLOCK_ROW + 12.0 + 6.0
 }
 
 // Draws the phase with a large percent on its right and the bar under them, leaving the percent out when unknown.
-pub fn progress_block(ui: &mut egui::Ui, id: &'static str, label: &str, percent: f32) {
-    let width = ui.available_width();
-    ui.allocate_ui_with_layout(egui::vec2(width, 35.0), egui::Layout::left_to_right(egui::Align::Max), |row| {
-        row.label(RichText::new(label).size(text::BASE).color(tx(0.85)));
-        if percent >= 0.0 {
-            row.with_layout(egui::Layout::right_to_left(egui::Align::Max), |row| percent_figure(row, percent));
-        }
-    });
-    ui.add_space(12.0);
-    progress_bar(ui, egui::Id::unique(id), bar_fraction(percent), BAR_STEADY);
+pub fn progress_block(k: &mut Kit, c: &mut Col, id: &'static str, label: &str, percent: f32) {
+    let look = line(label, sans(text::BASE), tx(0.85));
+    let (_, height) = k.measure(&look);
+    let bottom = c.y + BLOCK_ROW;
+    k.text((id, 0, 0), c.x, bottom - height, look, true);
+    if percent >= 0.0 {
+        let (width, _) = percent_size(k, percent);
+        percent_figure(k, (id, 1), c.x + c.w - width, bottom, percent);
+    }
+    c.space(BLOCK_ROW + 12.0);
+    progress_bar(k, c, (id, 2), bar_fraction(percent), BAR_STEADY);
 }
 
 // Draws the warnings in a notice card that scrolls past the given height.
-pub fn warnings_card(ui: &mut egui::Ui, warnings: &[String], max_height: f32) {
-    card(ui, Tone::Notice, 13, |card| {
-        egui::ScrollArea::vertical()
-            .max_height(max_height)
-            .auto_shrink([false, true])
-            .show(card, |list| {
-                for (i, warning) in warnings.iter().enumerate() {
-                    if i > 0 {
-                        list.add_space(10.0);
-                    }
-                    bullet_row(list, NOTICE, warning);
+pub fn warnings_card(k: &mut Kit, c: &mut Col, id: &'static str, warnings: &[String], max_height: f32) {
+    card(k, c, (id, 0), Tone::Notice, 13.0, 0.0, |k, card| {
+        let heights: Vec<f32> = warnings.iter().map(|warning| bullet_height(k, warning, card.w)).collect();
+        let content = heights.iter().sum::<f32>() + 10.0 * heights.len().saturating_sub(1) as f32;
+        let view = super::Rect { x: card.x, y: card.y, w: card.w, h: content.min(max_height) };
+        k.scroll((id, 0, 1), view, content, |k| {
+            let mut rows = Col { x: view.x, y: view.y, w: view.w, bottom: view.y + content };
+            for (i, warning) in warnings.iter().enumerate() {
+                if i > 0 {
+                    rows.space(10.0);
                 }
-            });
+                bullet_row(k, &mut rows, (id, i as u32 + 1), NOTICE, warning);
+            }
+        });
+        card.space(view.h);
     });
-}
-
-// Opens a setup window, runs it until it closes, and returns the exit code it set.
-pub fn run_window(
-    title: &str,
-    size: [f32; 2],
-    build: impl FnOnce(&egui::Context, std::rc::Rc<std::cell::Cell<i32>>) -> Box<dyn eframe::App> + 'static,
-) -> eframe::Result<i32> {
-    let options = eframe::NativeOptions {
-        viewport: viewport(size),
-        centered: true,
-        ..Default::default()
-    };
-    let outcome = std::rc::Rc::new(std::cell::Cell::new(crate::exit::OK));
-    let slot = outcome.clone();
-    prewarm();
-    eframe::run_native(
-        title,
-        options,
-        Box::new(move |cc| {
-            apply_theme(&cc.egui_ctx);
-            Ok(build(&cc.egui_ctx, slot))
-        }),
-    )?;
-    Ok(outcome.get())
 }
 
 // Runs install or uninstall work on its own thread, ending its events with the outcome.
@@ -211,6 +209,46 @@ pub fn spawn_engine(
         };
     });
     rx
+}
+
+const EVENT_GAP: std::time::Duration = std::time::Duration::from_millis(30);
+
+// Passes the engine's events on through a new channel, asking the window for a frame at most every 30 ms.
+pub fn forward(
+    rx: std::sync::mpsc::Receiver<crate::msg::EngineEvent>,
+    waker: Waker,
+) -> std::sync::mpsc::Receiver<crate::msg::EngineEvent> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (tx, out) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut woke: Option<std::time::Instant> = None;
+        let mut owed = false;
+        loop {
+            let next = if owed {
+                rx.recv_timeout(woke.map_or(std::time::Duration::ZERO, |at| EVENT_GAP.saturating_sub(at.elapsed())))
+            } else {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            };
+            match next {
+                Ok(event) => {
+                    if tx.send(event).is_err() {
+                        return;
+                    }
+                    owed = true;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if owed && woke.is_none_or(|at| at.elapsed() >= EVENT_GAP) {
+                owed = false;
+                woke = Some(std::time::Instant::now());
+                waker.wake();
+            }
+        }
+        drop(tx);
+        waker.wake();
+    });
+    out
 }
 
 // Feeds progress reports to the pacer and returns the next other event, dropping the channel at the end.
@@ -235,10 +273,7 @@ pub fn next_event(
 // Tells whether an error text carries exactly the given Windows error code.
 fn has_os_error(lower: &str, code: u32) -> bool {
     lower.match_indices("os error ").any(|(at, needle)| {
-        let digits: String = lower[at + needle.len()..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
+        let digits: String = lower[at + needle.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
         digits.parse::<u32>() == Ok(code)
     })
 }
@@ -273,10 +308,12 @@ pub fn bar_fraction(percent: f32) -> f32 {
     }
 }
 
-// Returns the launcher's logs folder, where the setup log lives.
+// Returns the folder this run's setup log went to.
 pub fn log_dir() -> Option<std::path::PathBuf> {
-    crate::consts::user_data_dir().map(|d| d.join("logs"))
+    crate::ilog::log_dir()
 }
+
+const COPIED_SHOWN: std::time::Duration = std::time::Duration::from_millis(1400);
 
 #[derive(Default)]
 pub struct Copied {
@@ -290,15 +327,20 @@ impl Copied {
     }
 
     // Returns Copied for a moment after copying, then Copy details again.
-    pub fn label(&self, ctx: &egui::Context) -> &'static str {
-        const SHOWN: std::time::Duration = std::time::Duration::from_millis(1400);
+    fn text(&self) -> (&'static str, Option<std::time::Duration>) {
         match self.at {
-            Some(at) if at.elapsed() < SHOWN => {
-                ctx.request_repaint_after(SHOWN - at.elapsed());
-                "Copied"
-            }
-            _ => "Copy details",
+            Some(at) if at.elapsed() < COPIED_SHOWN => ("Copied", Some(COPIED_SHOWN - at.elapsed())),
+            _ => ("Copy details", None),
         }
+    }
+
+    // Returns the copy button's label, asking for a frame when Copied should give way again.
+    pub fn label(&self, k: &mut Kit) -> &'static str {
+        let (label, left) = self.text();
+        if let Some(left) = left {
+            k.wake_in(left);
+        }
+        label
     }
 }
 
@@ -309,62 +351,53 @@ pub enum Failure {
 
 // Draws the failure page with details, advice and actions, returning the choice the user made.
 pub fn failure_page(
-    ui: &mut egui::Ui,
+    k: &mut Kit,
+    c: &mut Col,
     copied: &mut Copied,
     err: &str,
     title: &str,
     note: Option<&str>,
     retry: bool,
 ) -> Option<Failure> {
-    page_title(ui, PAGE_TITLE_GAP, title, PAGE_TITLE_SIZE);
+    page_title(k, c, title);
     let friendly = friendly_error(err);
-    ui.scope(|g| {
-        g.add_space(18.0);
-        detail_box(g, Tone::Danger, "Details", err, 170.0);
-        if !friendly.is_empty() {
-            g.add_space(10.0);
-            paragraph(g, friendly, 12.0, tx(0.62), 440.0);
-        }
-        if let Some(note) = note {
-            g.add_space(10.0);
-            paragraph(g, note, 12.0, DANGER_TEXT, 440.0);
-        }
-    });
-    failure_actions(ui, copied, err, retry)
+    let mut g = *c;
+    g.space(18.0);
+    detail_box(k, &mut g, ("failure-details", 0), Tone::Danger, "Details", err, 170.0);
+    if !friendly.is_empty() {
+        g.space(10.0);
+        paragraph(k, &mut g, ("failure-advice", 0), friendly, 12.0, tx(0.62), 440.0);
+    }
+    if let Some(note) = note {
+        g.space(10.0);
+        paragraph(k, &mut g, ("failure-note", 0), note, 12.0, DANGER_TEXT, 440.0);
+    }
+    failure_actions(k, c, copied, err, retry)
 }
 
 // Draws the copy, log, retry and close actions, returning retry or close when chosen.
-pub fn failure_actions(
-    ui: &mut egui::Ui,
-    copied: &mut Copied,
-    err: &str,
-    retry: bool,
-) -> Option<Failure> {
-    let ctx = ui.ctx().clone();
-    let copy_label = copied.label(&ctx);
-    let (mut copy, mut open_log, mut again, mut close) = (false, false, false, false);
-    footer(ui, |foot| {
-        foot.scope(|foot| {
-            action_row_split(
-                foot,
-                |left| {
-                    copy = wide_secondary_button(left, copy_label, 116.0).clicked();
-                    left.add_space(14.0);
-                    open_log = link(left, "Open log").clicked();
-                },
-                |right| {
-                    if retry {
-                        again = secondary_button(right, "Retry").clicked();
-                        right.add_space(10.0);
-                    }
-                    close = secondary_button(right, "Close").clicked();
-                },
-            );
-        });
-    });
+pub fn failure_actions(k: &mut Kit, c: &Col, copied: &mut Copied, err: &str, retry: bool) -> Option<Failure> {
+    let copy_label = copied.label(k);
+    let top = action_top(c);
+    let copy_pill = wide_secondary(116.0);
+    let copy_w = pill_width(k, copy_label, copy_pill);
+    let copy = pill_button(k, ("failure-copy", 0), (c.x, top), copy_label, copy_pill, Sense::Click).clicked;
+    let (_, link_h) = link_size(k, "Open log");
+    let link_x = c.x + copy_w + ITEM_GAP + 14.0;
+    let open_log = link(k, ("failure-log", 0), (link_x, action_center(c, link_h)), "Open log").clicked;
+    let mut right = c.x + c.w;
+    let mut again = false;
+    if retry {
+        let w = pill_width(k, "Retry", secondary());
+        again = pill_button(k, ("failure-retry", 0), (right - w, top), "Retry", secondary(), Sense::Click).clicked;
+        right -= w + ITEM_GAP + 10.0;
+    }
+    let w = pill_width(k, "Close", secondary());
+    let close = pill_button(k, ("failure-close", 0), (right - w, top), "Close", secondary(), Sense::Click).clicked;
     if copy {
-        ctx.copy_text(err.to_string());
+        k.copy_text(err);
         copied.mark();
+        k.wake_in(std::time::Duration::ZERO);
     } else if open_log {
         open_log_folder();
     } else if again {
@@ -373,18 +406,6 @@ pub fn failure_actions(
         return Some(Failure::Close);
     }
     None
-}
-
-// Lays out an action row with one group on the left and one on the right.
-pub fn action_row_split(
-    ui: &mut egui::Ui,
-    left: impl FnOnce(&mut egui::Ui),
-    right: impl FnOnce(&mut egui::Ui),
-) {
-    action_row(ui, false, |row| {
-        left(row);
-        row.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
-    });
 }
 
 // Opens the logs folder in Explorer.
@@ -396,7 +417,7 @@ pub fn open_log_folder() {
 
 #[cfg(test)]
 mod tests {
-    use super::{friendly_error, step_label, Pacer};
+    use super::{bar_fraction, friendly_error, progress_block_height, step_label, Copied, Pacer};
 
     #[test]
     fn access_denied_never_suggests_administrator() {
@@ -432,10 +453,7 @@ mod tests {
         let mut pacer = Pacer::new("Preparing…");
         pacer.push("Copying…".to_string(), 60.0);
         pacer.finish();
-        assert_eq!(
-            pacer.queue.back().map(|(p, pct)| (p.as_str(), *pct)),
-            Some(("Finishing up…", 100.0))
-        );
+        assert_eq!(pacer.queue.back().map(|(p, pct)| (p.as_str(), *pct)), Some(("Finishing up…", 100.0)));
     }
 
     #[test]
@@ -448,7 +466,6 @@ mod tests {
             ("Installing files…", 72.0),
             ("Registering with Windows…", 78.0),
             ("Creating shortcuts…", 82.0),
-            ("Checking Visual C++ runtime…", 92.0),
             ("Finishing up…", 98.0),
         ] {
             pacer.report(phase, pct);
@@ -461,10 +478,8 @@ mod tests {
 
     #[test]
     fn unknown_phases_pass_through_and_verification_is_silent() {
-        assert_eq!(
-            step_label("Downloading Visual C++ runtime…"),
-            Some("Downloading Visual C++ runtime…")
-        );        assert_eq!(step_label("Verifying installer…"), None);
+        assert_eq!(step_label("Downloading the update…"), Some("Downloading the update…"));
+        assert_eq!(step_label("Verifying installer…"), None);
         assert_eq!(step_label("Removing installed games…"), Some("Removing game files…"));
     }
 
@@ -494,9 +509,47 @@ mod tests {
             }
         }
         let labels: Vec<(&str, f32)> = shown.iter().map(|(phase, pct)| (phase.as_str(), *pct)).collect();
-        let expected =
-            [("Verifying update…", 10.0), ("Closing the launcher…", 40.0), ("Installing update…", 85.0), ("Done", 100.0)];
+        let expected = [
+            ("Verifying update…", 10.0),
+            ("Closing the launcher…", 40.0),
+            ("Installing update…", 85.0),
+            ("Done", 100.0),
+        ];
         assert_eq!(labels, expected);
         assert!(started.elapsed() >= dwell * 4);
+    }
+
+    #[test]
+    fn a_queued_phase_names_when_its_turn_comes() {
+        let mut pacer = Pacer::new("Copying files…");
+        assert_eq!(pacer.next_turn(), None);
+        pacer.report("Creating shortcuts…", 80.0);
+        let wait = pacer.next_turn().expect("a phase waits");
+        assert!(wait <= std::time::Duration::from_millis(200));
+        let fresh = Pacer::paced("Closing the launcher…", std::time::Duration::from_secs(5));
+        let mut fresh = fresh;
+        fresh.report("Installing update…", 50.0);
+        assert_eq!(fresh.next_turn(), Some(std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn progress_maps_percent_to_the_bar_and_keeps_unknown_negative() {
+        assert_eq!(bar_fraction(0.0), 0.0);
+        assert_eq!(bar_fraction(50.0), 0.5);
+        assert_eq!(bar_fraction(100.0), 1.0);
+        assert_eq!(bar_fraction(-1.0), -1.0);
+        assert_eq!(progress_block_height(), 53.0);
+    }
+
+    #[test]
+    fn the_copy_button_says_copied_for_a_moment() {
+        let mut copied = Copied::default();
+        assert_eq!(copied.text(), ("Copy details", None));
+        copied.mark();
+        let (label, left) = copied.text();
+        assert_eq!(label, "Copied");
+        assert!(left.is_some_and(|left| left <= std::time::Duration::from_millis(1400)));
+        copied.at = Some(std::time::Instant::now() - std::time::Duration::from_millis(1500));
+        assert_eq!(copied.text().0, "Copy details");
     }
 }

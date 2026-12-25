@@ -2,19 +2,18 @@
 // The in-game drawer: its window and the jobs the backend posts to it, the turn that boots its screens, and
 // its Capture, Mods and Settings sections.
 
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
 use peebify_helpers::overlay::shared::DRAWER_TITLE as TITLE;
-use peebify_ui::event::{Access, Cursor, Event, Focus, Hit, Input, Key, LayerId, Phase, Role};
-use peebify_ui::field::{self, FieldLook};
+use peebify_ui::event::{Access, Event, Focus, Hit, Input, Key, LayerId, Role};
+use peebify_ui::field;
 use peebify_ui::image::{Fit, ImageLook};
 use peebify_ui::layer::{self, Dismiss};
 use peebify_ui::look::{
-    Align, Border, BoxLook, Columns, Content, Corners, Dim, Direction, Display, Edges, Fill, Position, Shadow, Sides,
-    Style,
+    Align, Border, BoxLook, Columns, Content, Corners, Dim, Direction, Display, Edges, Fill, Shadow, Sides, Style,
 };
 use peebify_ui::motion::Timed;
 use peebify_ui::runs::{Run, Trim};
@@ -31,38 +30,36 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use crate::backend::overlay;
 use crate::views::app::{self, Cx, Screens};
 use crate::views::assets::{
-    tween, X, ALERT_TRIANGLE, CAMERA, CIRCLE_DOT, EASE_OUT_SOFT, GAUGE, HISTORY, MIC, ROTATE_CCW, SEARCH,
+    tween, ALERT_TRIANGLE, CAMERA, CIRCLE_DOT, EASE_OUT_SOFT, GAUGE, HISTORY, INFO, MIC, PLUS, REFRESH_CW, ROTATE_CCW,
+    X,
 };
 use crate::views::data::{game, GameId};
 use crate::views::events::{accelerator_of, capture_hint, spaced_accelerator, Keys, KeysProps, ShortcutCapture};
-use crate::views::gallery::{
-    self, fallback, AutoClear, MediaTile, MediaViewer, ScrollWatch, TileFacts, TileOut, ViewerOut,
-};
+use crate::views::gallery::{self, AutoClear, MediaTile, ScrollWatch, TileFacts, TileOut, ViewerOut, Viewing};
 use crate::views::ipc::{
-    close_overlay, delete_capture, delete_mod, get_capture_support, get_mods_status, get_overlay_status, hotkey_label,
-    set_loader_setting, set_mods_enabled_bulk, set_overlay_hotkey, toggled_audio_tracks, CaptureSupport,
-    LoaderSettingKind, MediaItem, MediaSlice, ModEntry, ModFailure, ModProfile, ModProgress, ModsStatus, OverlayStatus,
+    close_overlay, delete_capture, get_capture_support, get_overlay_status, hotkey_label, read_mods_status,
+    set_loader_setting, set_overlay_hotkey, toggled_audio_tracks, CaptureSupport, LoaderSettingKind, MediaItem,
+    MediaSlice, ModsStatus, OverlayStatus,
 };
 use crate::views::layout::ToastLayer;
-use crate::views::menus::{Hint, HintProps, IconButton, IconButtonProps, IconLook, Placement};
+use crate::views::menus::{IconButton, IconButtonProps, IconLook, Placement};
 use crate::views::mod_browser::{BrowseMods, BrowseProps};
 use crate::views::mods::{
-    by_name, commit_of, drag_input, fade_dragged, matches, profile_members, refresh_all, selected_profile, shared, tone,
-    Commit, DragOut, EditMode, Empty, ListKind, ModDrag, ModSection, RowBody, SectionProps, Tone,
+    add_button, create_new, delete_profile, pick_profile, press_row as press_mod_row, profile_button, shelf, work, Ask,
+    Dialogs, Facts, FpsRow, MenuPick, ModProgressRow, ModRows, ProfileMenu, SheetOut, UpdatesLine, Which,
 };
 use crate::views::store::{
-    self, active_install_for, progress_outlived, Changed, Notice, NotifType, RecordPhase, Stores, MOD_RISK_WARNING,
+    self, notif_icon_colors, progress_outlived, Changed, NotifType, RecordPhase, Stores, MOD_RISK_WARNING,
 };
 use crate::views::text::{fmt_duration, fmt_hm, now_ms, rich, t, tv, Arg, Piece};
 use crate::views::widgets::{
-    activated, flow, ink_to, label, lit, pad, plain_box, plant_icon, plate, pressable, pulse, ActionButton, BarSize,
-    BoxProps, ButtonProps, CardProps, GroupBox, GroupLabel, Icon, Ink, LabelProps, ProgressBar, ProgressProps,
-    SegmentProps, SegmentedControl, SettingCard, Size, Toggle, ToggleProps, Variant,
+    activated, filled, flow, ink_to, label, lit, pad, plant_icon, plate, pressable, pulse, ActionButton, BoxProps,
+    ButtonProps, CardProps, GroupBox, GroupLabel, Icon, Ink, LabelProps, SearchField, SearchOut, SearchProps,
+    SegmentProps, SegmentedControl, SettingCard, Size, Toggle, ToggleProps,
 };
 use crate::views::{
-    actions, assets, black, hairline, ipc, layout, text, white, AMBER, CLEAR, DANGER_SOFT, GLASS_BORDER, GLASS_STRONG,
-    JOB_CARD, LEADING_TIGHT, RADIUS_CARD, RADIUS_SMALL, RADIUS_TILE, RADIUS_TINY, RADIUS_UI, RED, WARNING, Z_TOAST,
-    Z_VIEWER,
+    actions, assets, hairline, ipc, layout, text, white, AMBER, CLEAR, DANGER_SOFT, GLASS_BORDER, GLASS_STRONG,
+    JOB_CARD, LEADING_TIGHT, RADIUS_CARD, RADIUS_SMALL, RADIUS_TILE, RADIUS_UI, RED, WARNING, Z_TOAST, Z_VIEWER,
 };
 
 // ------------ Overlay Views ------------
@@ -131,12 +128,11 @@ pub(crate) fn open(ui: &mut Ui, rect: Px) {
     }
 }
 
-// Loads the settings, customization, mods switch and overlay status, then plants the overlay.
+// Loads the settings, customization, mods switch and overlay config, then plants the overlay, which reads the status.
 fn boot(cx: &mut Cx, screens: &mut Screens) {
     store::hydrate_settings(cx);
     store::hydrate_customization(cx, |_, _| {});
     store::hydrate_master_enabled(cx);
-    store::reload_status(cx);
     store::reload_config(cx);
     *super::app::overlay_app(screens) = OverlayApp::plant(cx);
 }
@@ -238,7 +234,7 @@ fn on(ui: &mut Ui, window: WindowId, event: WindowEvent) {
         }),
         WindowEvent::Activated(on) => super::app::with(ui, window, |cx, screens| screens.activated(cx, on)),
         WindowEvent::Close => closed(),
-        WindowEvent::Maximized(_) | WindowEvent::Moved => {}
+        WindowEvent::Maximized(_) | WindowEvent::Moved | WindowEvent::Restore => {}
     }
 }
 
@@ -297,6 +293,7 @@ pub struct PanelProps {
     pub started_ms: Option<f64>,
     pub mods_usable: bool,
     pub mods: Option<ModsStatus>,
+    pub status_read: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -331,9 +328,9 @@ fn everyone(event: &Event) -> bool {
 }
 
 pub enum Panel {
-    Capture(OverlayCaptures),
-    Mods(OverlayMods, OverlayGallery),
-    Settings(OverlaySettings),
+    Capture(Box<OverlayCaptures>),
+    Mods(Box<OverlayMods>, Box<OverlayGallery>),
+    Settings(Box<OverlaySettings>),
 }
 
 impl Panel {
@@ -373,6 +370,13 @@ impl Panel {
         }
     }
 
+    // Tells the Capture section a recording kept running while the overlay was closed, ignored by the others.
+    fn reopened(&mut self, cx: &mut Cx) {
+        if let Panel::Capture(capture) = self {
+            capture.reopened(cx);
+        }
+    }
+
     // Tells the Settings section the window was activated or deactivated, ignored by the others.
     pub fn activated(&mut self, cx: &mut Cx, on: bool) {
         if let Panel::Settings(settings) = self {
@@ -396,11 +400,17 @@ impl Panel {
 // Builds a section in its two cards, or an error when the section could not be planted.
 pub fn panel_for(cx: &mut Cx, id: PanelId, room: Room, props: &PanelProps) -> Result<Panel, String> {
     match id {
-        PanelId::Capture => OverlayCaptures::plant(cx, room, props).map(Panel::Capture),
-        PanelId::Settings => OverlaySettings::plant(cx, room, props).map(Panel::Settings),
+        PanelId::Capture => OverlayCaptures::plant(cx, room, props).map(Box::new).map(Panel::Capture),
+        PanelId::Settings => OverlaySettings::plant(cx, room, props).map(Box::new).map(Panel::Settings),
         PanelId::Mods => {
-            let mods = OverlayMods::plant(cx, room.left.body, props, room.above)?;
-            Ok(Panel::Mods(mods, OverlayGallery::plant(cx, room, props)))
+            let gallery = OverlayGallery::plant(cx, room, props);
+            match OverlayMods::plant(cx, room, props) {
+                Ok(mods) => Ok(Panel::Mods(Box::new(mods), Box::new(gallery))),
+                Err(error) => {
+                    gallery.remove(cx);
+                    Err(error)
+                }
+            }
         }
     }
 }
@@ -510,9 +520,7 @@ impl OverlayGallery {
         if let Some((_, browse)) = self.browse {
             browse.remove(cx);
         }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -558,6 +566,8 @@ pub struct OverlayApp {
     started_ms: Option<f64>,
     mods: Option<ModsStatus>,
     token: u64,
+    status_read: bool,
+    reopen_seen: Option<Option<u64>>,
     master: (bool, String),
     opened: bool,
     visible: bool,
@@ -616,6 +626,8 @@ impl OverlayApp {
             started_ms: None,
             mods: None,
             token: 0,
+            status_read: false,
+            reopen_seen: None,
             master: master_of(cx),
             opened: false,
             visible: false,
@@ -724,7 +736,7 @@ impl OverlayApp {
     // A newer load drops an older answer, so only the latest game and mod status land.
     // Opening the overlay reads the settings, shortcuts and game again and puts the keyboard on the current section.
 
-    // On the overlay opening, focuses the section switch and reads the settings, config and game again.
+    // On the overlay opening, focuses the section switch and reads the settings, config and status for every section.
     fn follow_open(&mut self, cx: &mut Cx) {
         let shown = cx.stores.overlay.shown;
         if shown == self.opened {
@@ -738,6 +750,7 @@ impl OverlayApp {
         if let Some(scene) = cx.scene() {
             focus::focus(scene, current, true);
         }
+        self.reopen_seen = Some(cx.stores.overlay.status.as_ref().map(|status| status.recording_since_ms));
         store::hydrate_settings(cx);
         store::reload_config(cx);
         self.load_game(cx, true);
@@ -780,22 +793,30 @@ impl OverlayApp {
         });
     }
 
-    // Takes the running game and session start from the status, then reads its mod status.
+    // Takes the running game and session start from the status, tells of a recording begun meanwhile, then reads mods.
     fn status_read(&mut self, cx: &mut Cx, token: u64, refresh: bool, status: Option<OverlayStatus>) {
         if token != self.token {
             return;
         }
         let read = status.as_ref();
         self.game = read.and_then(|status| status.game_id.as_deref()).and_then(|id| id.parse::<GameId>().ok());
-        self.started_ms = read.and_then(|status| status.session_started_ms);
+        self.started_ms = read.and_then(|status| status.session_started_ms).map(|ms| ms as f64);
+        self.status_read = true;
+        let seen = self.reopen_seen.take();
+        let reopened = seen.is_some_and(|seen| {
+            read.is_some_and(|status| status.recording && Some(status.recording_since_ms) != seen)
+        });
         if status.is_some() {
             store::set_status(cx.stores, status);
+        }
+        if let Some(Body::Panel(panel)) = self.frame.as_mut().map(|frame| &mut frame.body).filter(|_| reopened) {
+            panel.reopened(cx);
         }
         let Some(id) = self.game else {
             self.mods = None;
             return self.dress(cx);
         };
-        get_mods_status(cx, id, move |cx, screens, next| {
+        read_mods_status(cx, id, move |cx, screens, next| {
             if let Some(overlay) = app::overlay_app(screens).as_mut() {
                 overlay.mods_read(cx, token, refresh, id, next);
             }
@@ -803,11 +824,14 @@ impl OverlayApp {
         self.dress(cx);
     }
 
-    // Takes the game's mod status, clearing stale progress and refreshing its mods when asked.
-    fn mods_read(&mut self, cx: &mut Cx, token: u64, refresh: bool, id: GameId, next: ModsStatus) {
+    // Takes the game's mod status, keeping the last one after a failed read, and refreshes its mods when asked.
+    fn mods_read(&mut self, cx: &mut Cx, token: u64, refresh: bool, id: GameId, next: Option<ModsStatus>) {
         if token != self.token {
             return;
         }
+        let Some(next) = next.or_else(|| self.mods.is_none().then(ModsStatus::default)) else {
+            return;
+        };
         let game = id.as_str();
         let store = &cx.stores.mods;
         if progress_outlived(store.progress.as_ref(), game, &store.installing, next.progress_running) {
@@ -826,9 +850,9 @@ impl OverlayApp {
 
     // Returns the props a section gets for the running game, or nothing when no game runs.
     fn props(&self) -> Option<PanelProps> {
-        let mods = self.mods.clone();
-        let started_ms = self.started_ms;
-        self.game.map(|game| PanelProps { game, started_ms, mods_usable: mods_usable(mods.as_ref()), mods })
+        let (mods, started_ms, status_read) = (self.mods.clone(), self.started_ms, self.status_read);
+        let mods_usable = mods_usable(mods.as_ref());
+        self.game.map(|game| PanelProps { game, started_ms, mods_usable, mods, status_read })
     }
 
     // ------------ Drawing ------------
@@ -1142,9 +1166,7 @@ fn drop_body(cx: &mut Cx, body: Body) {
 // Removes a section's body and its row of cards.
 fn frame_gone(cx: &mut Cx, frame: PanelFrame) {
     drop_body(cx, frame.body);
-    if let Some(scene) = cx.scene() {
-        scene.remove(frame.node);
-    }
+    cx.drop_node(frame.node);
 }
 
 // ------------ The Overlay In Its Screens ------------
@@ -1193,8 +1215,6 @@ const SCROLL: ScrollLook = ScrollLook { axis: Axis::Vertical, bar: Bar::Hover(6.
 
 pub const RELAXED: peebify_ui::text::LineHeight = peebify_ui::text::LineHeight::Times(1.625);
 pub const ACTION_PAD: Edges<f32> = Edges { top: 11.0, right: 14.0, bottom: 11.0, left: 12.0 };
-pub const FIELD_PAD: Edges<f32> = Edges { top: 11.0, right: 12.0, bottom: 11.0, left: 16.0 };
-pub const SWITCH_PAD: Edges<f32> = Edges { top: 14.0, right: 14.0, bottom: 14.0, left: 16.0 };
 
 // ------------ Looks ------------
 // The glass every card and the bar wear: the launcher's stronger glass fill with its hairline and the job card's
@@ -1221,11 +1241,6 @@ pub fn session(id: Option<GameId>, started_ms: Option<f64>, now_ms: f64) -> (Str
 // Returns the width of one digit at the given size, used to measure text widths.
 pub fn measure_of(cx: &mut Cx, size: f32) -> f32 {
     Stage::of(cx.ui).measure(&label("0", super::sans(size, 400), white(1.0)), 1.0).width.max(1.0)
-}
-
-// Returns a style that fills its parent from edge to edge.
-pub fn filled() -> Style {
-    Style { position: Position::Absolute, inset: Edges::all(Dim::Px(0.0)), ..Style::default() }
 }
 
 // Adds a text node that clicks pass through.
@@ -1294,7 +1309,8 @@ impl Card {
         let head = scene.add(node, Content::Group);
         let padding = Edges { top: 0.0, right: CARD_PAD, bottom: 0.0, left: CARD_PAD };
         let least = (Dim::Auto, Dim::Px(HEAD_LEAST));
-        let row = Style { align: Align::Center, justify: Align::Between, gap: (12.0, 0.0), padding, min: least, ..flow() };
+        let row =
+            Style { align: Align::Center, justify: Align::Between, gap: (12.0, 0.0), padding, min: least, ..flow() };
         scene.set_style(head, Style { shrink: 0.0, ..row });
         let scroll = scene.add(node, Content::Scroll(SCROLL));
         let margin = Edges { top: Dim::Px(CARD_GAP), ..Edges::all(Dim::Px(0.0)) };
@@ -1456,12 +1472,16 @@ impl Tree {
         scene.set_input(veil, Input { hit: Hit::Box, ..Input::default() });
         let inset = Edges { top: Dim::Px(BAR_TOP), ..Edges::all(Dim::Px(0.0)) };
         let padding = Edges { top: 0.0, right: SIDE, bottom: 0.0, left: SIDE };
-        let column = Style { direction: Direction::Column, align: Align::Center, gap: (0.0, BAR_GAP), padding, ..filled() };
+        let column =
+            Style { direction: Direction::Column, align: Align::Center, gap: (0.0, BAR_GAP), padding, ..filled() };
         let stage = group(scene, shell, Style { inset, ..column });
         let bar = scene.add(stage, Content::Box(card_look()));
         let padding = Edges { top: 8.0, right: 10.0, bottom: 8.0, left: 12.0 };
         let most = (Dim::Pct(100.0), Dim::Auto);
-        scene.set_style(bar, Style { align: Align::Center, gap: (14.0, 0.0), padding, max: most, shrink: 0.0, ..flow() });
+        scene.set_style(
+            bar,
+            Style { align: Align::Center, gap: (14.0, 0.0), padding, max: most, shrink: 0.0, ..flow() },
+        );
         scene.set_input(bar, Input { hit: Hit::Box, ..Input::default() });
         let logo = assets::source("/icons/app.png").map(|source| ImageLook {
             fit: Fit::Contain,
@@ -1519,7 +1539,8 @@ impl Crash {
         let width = window::client(cx.ui, cx.window).w * CRASH_ROOM;
         let scene = cx.scene()?;
         let padding = Edges { top: BAR_TOP, ..Edges::all(0.0) };
-        let node = group(scene, root, Style { direction: Direction::Column, align: Align::Center, padding, ..filled() });
+        let node =
+            group(scene, root, Style { direction: Direction::Column, align: Align::Center, padding, ..filled() });
         let card = scene.add(node, Content::Box(card_look()));
         let style = Style {
             direction: Direction::Column,
@@ -1544,9 +1565,7 @@ impl Crash {
     pub fn remove(self, cx: &mut Cx) {
         self.reload.remove(cx);
         self.close.remove(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 }
 
@@ -1631,7 +1650,7 @@ struct Inbox {
     support: Option<CaptureSupport>,
     shot: Option<Option<String>>,
     record: Option<String>,
-    reopened: bool,
+    replay: Option<String>,
 }
 
 type Shared = Rc<RefCell<Inbox>>;
@@ -1918,9 +1937,9 @@ impl OverlayCaptures {
         };
         let inbox = captures.inbox.clone();
         get_capture_support(cx, move |cx, _, support| post(cx, &inbox, |kept| kept.support = Some(support)));
-        store::load(cx);
-        store::reload_config(cx);
-        store::reload_status(cx);
+        if gallery::lists_on_entry(&cx.stores.media) {
+            store::load(cx);
+        }
         store::hydrate_customization(cx, |_, _| {});
         captures.dress(cx);
         Ok(captures)
@@ -1957,7 +1976,7 @@ impl OverlayCaptures {
     // A recording that began while the overlay was closed clears what the section was waiting for.
     // Each record event moves the record row and may leave a notice: audio warnings, a stop reason or a failure.
 
-    // Applies the replies kept in the inbox: support, screenshot and record results, a reopened recording.
+    // Applies the replies kept in the inbox: support, screenshot, record and replay results.
     fn drain(&mut self, cx: &mut Cx) {
         let inbox = match self.inbox.try_borrow_mut() {
             Ok(mut inbox) => std::mem::take(&mut *inbox),
@@ -1976,13 +1995,19 @@ impl OverlayCaptures {
             self.pending = None;
             self.tell(cx, Some(CaptureNotice { text, warning: false }));
         }
-        if inbox.reopened {
-            self.tell(cx, None);
-            self.pending = None;
+        if let Some(text) = inbox.replay {
+            self.tell(cx, Some(CaptureNotice { text, warning: false }));
         }
     }
 
-    // Reloads captures, config and icons when the overlay opens and checks for a recording begun meanwhile.
+    // Clears the notice and the wait when a recording kept running while the overlay was closed.
+    fn reopened(&mut self, cx: &mut Cx) {
+        self.tell(cx, None);
+        self.pending = None;
+        self.dress(cx);
+    }
+
+    // Reads the icons, and the captures when they were never listed, when the overlay opens.
     fn follow_open(&mut self, cx: &mut Cx) {
         let shown = cx.stores.overlay.shown;
         if shown == self.opened {
@@ -1992,18 +2017,10 @@ impl OverlayCaptures {
         if !shown {
             return;
         }
-        store::load(cx);
-        store::reload_config(cx);
+        if gallery::lists_on_entry(&cx.stores.media) {
+            store::load(cx);
+        }
         store::hydrate_customization(cx, |_, _| {});
-        let seen = cx.stores.overlay.status.as_ref().and_then(|status| status.recording_since_ms);
-        let inbox = self.inbox.clone();
-        get_overlay_status(cx, move |cx, _, status| {
-            let fresh = status.as_ref().is_some_and(|status| status.recording && status.recording_since_ms != seen);
-            store::set_status(cx.stores, status);
-            if fresh {
-                post(cx, &inbox, |kept| kept.reopened = true);
-            }
-        });
     }
 
     // Follows the record phase, leaving warnings or errors as a notice and reading the status again.
@@ -2034,7 +2051,7 @@ impl OverlayCaptures {
     fn recording(cx: &Cx) -> (bool, f64) {
         let status = cx.stores.overlay.status.as_ref();
         let recording = status.is_some_and(|status| status.recording);
-        (recording, status.and_then(|status| status.recording_since_ms).unwrap_or(0.0))
+        (recording, status.map_or(0.0, |status| status.recording_since_ms as f64))
     }
 
     // Starts or drops the waiting timeout and the clock's one second tick as the state needs.
@@ -2061,9 +2078,7 @@ impl OverlayCaptures {
         }
         if let Some((_, node, dismiss)) = self.notice.take() {
             dismiss.remove(cx);
-            if let Some(scene) = cx.scene() {
-                scene.remove(node);
-            }
+            cx.drop_node(node);
         }
         let planted =
             self.told.clone().and_then(|told| plant_notice(cx, self.notice_at, &told).map(|(node, x)| (told, node, x)));
@@ -2084,13 +2099,18 @@ impl OverlayCaptures {
         self.arm(cx, recording, since);
         let config = cx.stores.overlay.config.clone().unwrap_or_default();
         let accelerator = |id: &str| {
-            config.hotkeys.iter().find(|hotkey| hotkey.id == id).map_or_else(String::new, |hotkey| hotkey.accelerator.clone())
+            config
+                .hotkeys
+                .iter()
+                .find(|hotkey| hotkey.id == id)
+                .map_or_else(String::new, |hotkey| hotkey.accelerator.clone())
         };
         let (shot_keys, rec_keys, replay_keys) = (accelerator(SHOT_KEY), accelerator(REC_KEY), accelerator(REPLAY_KEY));
         let support = self.support.unwrap_or(CaptureSupport { supported: true, recording_supported: true });
         let unsupported = self.support.is_some_and(|support| !support.supported);
         let mic_on = selected_tracks(cx.stores).iter().any(|track| track == MIC_TRACK);
-        let mic_usable = config.audio_tracks.iter().find(|track| track.id == MIC_TRACK).is_none_or(|track| track.available);
+        let mic_usable =
+            config.audio_tracks.iter().find(|track| track.id == MIC_TRACK).is_none_or(|track| track.available);
         let mic_words = t("overlay.captures.micInClips");
         let aria = Some(mic_words.clone());
         self.mic.set(cx, ToggleProps { checked: mic_on, disabled: !mic_usable, aria, compact: false });
@@ -2108,7 +2128,8 @@ impl OverlayCaptures {
         let aria = Some(replay_words.clone());
         self.replay.set(cx, ToggleProps { checked: replay_on, disabled: !usable, aria, compact: false });
         self.save.dress(cx, &t("overlay.captures.saveReplay"), false, &replay_keys);
-        let shooting = if self.shooting { "overlay.captures.takingScreenshot" } else { "overlay.captures.takeScreenshot" };
+        let shooting =
+            if self.shooting { "overlay.captures.takingScreenshot" } else { "overlay.captures.takeScreenshot" };
         self.shot.dress(cx, &t(shooting), false, &shot_keys);
         let words = record_words(self.pending, recording, &elapsed(since, now_ms()));
         self.record.dress(cx, &words, recording, &rec_keys);
@@ -2157,11 +2178,11 @@ impl OverlayCaptures {
         }
         if self.mic.event(cx, event).is_some() {
             let next = toggled_audio_tracks(&selected_tracks(cx.stores), MIC_TRACK).join(",");
-            store::set(cx, "overlayAudioTracks", &next);
+            store::set(cx, "overlayAudioTracks", crate::views::ipc::SettingValue::Text(next));
             return true;
         }
         if let Some(quality) = self.quality.event(cx, event) {
-            store::set(cx, QUALITY_KEY, &quality);
+            store::set(cx, QUALITY_KEY, crate::views::ipc::SettingValue::Text(quality));
             return true;
         }
         if self.replay.event(cx, event).is_some() {
@@ -2169,7 +2190,12 @@ impl OverlayCaptures {
             return true;
         }
         if self.save.event(cx, event) {
-            ipc::call(cx, "overlay-save-replay", Vec::new(), |_, _, _| {});
+            let inbox = self.inbox.clone();
+            ipc::save_replay(cx, move |cx, _, error| {
+                if let Some(error) = error {
+                    post(cx, &inbox, |kept| kept.replay = Some(error));
+                }
+            });
             return true;
         }
         false
@@ -2200,13 +2226,12 @@ impl OverlayCaptures {
         self.tell(cx, None);
         self.dress(cx);
         let inbox = self.inbox.clone();
-        ipc::call(cx, "overlay-screenshot", Vec::new(), move |cx, _, reply| {
-            let failed = reply.failed().then(|| reply.error_or("overlay.captures.screenshotFailed"));
-            post(cx, &inbox, |kept| kept.shot = Some(failed));
+        ipc::take_screenshot(cx, move |cx, _, error| {
+            post(cx, &inbox, |kept| kept.shot = Some(error));
         });
     }
 
-    // Turns instant replay on or off for the game the overlay is attached to, showing the change at once.
+    // Turns instant replay on or off for the game the overlay is attached to, rereading the config if the save fails.
     fn toggle_replay(&mut self, cx: &mut Cx) {
         let Some(config) = cx.stores.overlay.config.as_mut() else {
             return;
@@ -2219,7 +2244,11 @@ impl OverlayCaptures {
         cx.stores.changed.insert(Changed::OVERLAY);
         self.dress(cx);
         let key = format!("games.{game}.instantReplay");
-        ipc::set_config_value(cx, &key, serde_json::json!(on), |cx, _, _| store::reload_config(cx));
+        ipc::set_config_value(cx, &key, serde_json::json!(on), |cx, _, saved| {
+            if !saved {
+                store::reload_config(cx);
+            }
+        });
     }
 
     // Starts or stops a recording through the backend, ignored while one is pending.
@@ -2231,10 +2260,9 @@ impl OverlayCaptures {
         self.pending = Some(if recording { Pending::Stopping } else { Pending::Starting });
         self.dress(cx);
         let inbox = self.inbox.clone();
-        ipc::call(cx, "overlay-record", Vec::new(), move |cx, _, reply| {
-            if reply.failed() {
-                let text = reply.error_or("overlay.captures.recordingStartFailed");
-                post(cx, &inbox, |kept| kept.record = Some(text));
+        ipc::toggle_recording(cx, move |cx, _, error| {
+            if let Some(error) = error {
+                post(cx, &inbox, |kept| kept.record = Some(error));
             }
         });
     }
@@ -2294,6 +2322,31 @@ pub fn after_delete(order: &[MediaItem], path: &str) -> Option<String> {
     near.or_else(|| order.iter().find(|item| item.path != path)).map(|item| item.path.clone())
 }
 
+// Keeps the tiles in step with the shown captures, reusing existing ones by path and putting them in order.
+fn sync(
+    cx: &mut Cx,
+    grid: NodeId,
+    tiles: &mut Vec<MediaTile>,
+    items: &[MediaItem],
+    icons: &HashMap<GameId, MediaSlice>,
+) {
+    let mut kept: HashMap<String, MediaTile> = tiles.drain(..).map(|tile| (tile.path.clone(), tile)).collect();
+    for item in items {
+        let found = kept.remove(item.path.as_str());
+        if let Some(tile) = found.or_else(|| MediaTile::plant(cx, grid, item, icons, true)) {
+            tiles.push(tile);
+        }
+    }
+    for gone in kept.into_values() {
+        gone.remove(cx);
+    }
+    if let Some(scene) = cx.scene() {
+        for (at, tile) in tiles.iter().enumerate() {
+            scene.reorder(tile.node(), at);
+        }
+    }
+}
+
 // Returns the tile grid's style, hidden when there is nothing to show.
 fn grid_style(shown: bool) -> Style {
     let display = if shown { Display::Grid } else { Display::None };
@@ -2321,9 +2374,8 @@ pub struct CaptureLibrary {
     started_ms: Option<f64>,
     limit: usize,
     shown: Vec<MediaItem>,
-    viewer: Option<MediaViewer>,
-    viewing: Option<String>,
-    viewed: usize,
+    stale: bool,
+    viewing: Viewing,
     armed: AutoClear<String>,
     watch: ScrollWatch,
     answers: Rc<RefCell<Answers>>,
@@ -2351,9 +2403,8 @@ impl CaptureLibrary {
             started_ms: props.started_ms,
             limit: PAGE,
             shown: Vec::new(),
-            viewer: None,
-            viewing: None,
-            viewed: 0,
+            stale: true,
+            viewing: Viewing::default(),
             armed: AutoClear::default(),
             watch: ScrollWatch::default(),
             answers: Rc::default(),
@@ -2367,7 +2418,7 @@ impl CaptureLibrary {
         if (props.game, props.started_ms) == (self.game, self.started_ms) {
             return;
         }
-        (self.game, self.started_ms, self.limit) = (props.game, props.started_ms, PAGE);
+        (self.game, self.started_ms, self.limit, self.stale) = (props.game, props.started_ms, PAGE, true);
         self.dress(cx);
     }
 
@@ -2379,6 +2430,7 @@ impl CaptureLibrary {
             failed = self.deleted_one(cx, path, error).or(failed);
         }
         if changed.meets(library_reads()) {
+            self.stale |= changed.meets(Changed::MEDIA);
             self.dress(cx);
         }
         failed
@@ -2387,7 +2439,7 @@ impl CaptureLibrary {
     // Stops the scroll watch and removes the viewer, the tiles and the scope switch.
     pub fn remove(mut self, cx: &mut Cx) {
         self.watch.stop(cx);
-        self.close_viewer(cx);
+        self.viewing.close(cx);
         for tile in self.tiles.drain(..) {
             tile.remove(cx);
         }
@@ -2397,21 +2449,20 @@ impl CaptureLibrary {
     // Handles a delete's answer, moving the viewer on or returning the error when no viewer can show it.
     fn deleted_one(&mut self, cx: &mut Cx, path: String, error: Option<String>) -> Option<String> {
         if let Some(error) = error {
-            if self.viewing.is_none() {
+            if self.viewing.path.is_none() {
                 return Some(error);
             }
-            if let Some(viewer) = self.viewer.as_mut() {
+            if let Some(viewer) = self.viewing.viewer.as_mut() {
                 viewer.tell(cx, Some(error));
             }
             return None;
         }
-        if self.viewing.as_deref() == Some(path.as_str()) {
-            self.viewing = after_delete(&self.shown, &path);
-            if self.viewing.is_none() {
-                self.close_viewer(cx);
+        if self.viewing.path.as_deref() == Some(path.as_str()) {
+            self.viewing.path = after_delete(&self.shown, &path);
+            if self.viewing.path.is_none() {
+                self.viewing.close(cx);
             }
         }
-        store::load(cx);
         None
     }
 
@@ -2419,12 +2470,14 @@ impl CaptureLibrary {
 
     // Redraws the switch, empty line and visible tiles from the captures in scope, then the viewer.
     fn dress(&mut self, cx: &mut Cx) {
-        self.shown = in_scope(&cx.stores.media.items, self.scope, self.game, self.started_ms);
-        if let Some(viewing) = self.viewing.as_deref() {
+        if std::mem::take(&mut self.stale) {
+            self.shown = in_scope(&cx.stores.media.items, self.scope, self.game, self.started_ms);
+        }
+        if let Some(viewing) = self.viewing.path.as_deref() {
             self.limit = limit_for(&self.shown, viewing, self.limit);
         }
-        let paged: Vec<MediaItem> = self.shown.iter().take(self.limit).cloned().collect();
-        let icons = cx.stores.customization.game_icons.clone();
+        let paged = &self.shown[..self.limit.min(self.shown.len())];
+        let icons = std::mem::take(&mut cx.stores.customization.game_icons);
         let options = SCOPES.iter().map(|(_, value, key)| (value.to_string(), t(key))).collect();
         let value = SCOPES.iter().find(|(scope, ..)| *scope == self.scope).map_or("", |(_, value, _)| value);
         let aria = Some(t("overlay.captures.which"));
@@ -2437,9 +2490,9 @@ impl CaptureLibrary {
             scene.set_style(self.empty, Style { display: if none { Display::Flex } else { Display::None }, ..flow() });
             scene.set_style(self.grid, grid_style(!none));
         }
-        self.sync(cx, &paged, &icons);
+        sync(cx, self.grid, &mut self.tiles, paged, &icons);
         let armed = self.armed.get().cloned();
-        for (tile, item) in self.tiles.iter_mut().zip(&paged) {
+        for (tile, item) in self.tiles.iter_mut().zip(paged) {
             let facts = TileFacts {
                 selecting: false,
                 selected: false,
@@ -2449,83 +2502,33 @@ impl CaptureLibrary {
             };
             tile.shade(cx, facts, &icons);
         }
+        cx.stores.customization.game_icons = icons;
         self.dress_viewer(cx);
         self.watch.wake(cx);
     }
 
-    // Keeps the tiles in step with the shown captures, reusing existing ones and putting them in order.
-    fn sync(&mut self, cx: &mut Cx, items: &[MediaItem], icons: &HashMap<GameId, MediaSlice>) {
-        let mut kept = std::mem::take(&mut self.tiles);
-        for item in items {
-            let found = kept.iter().position(|tile| tile.path == item.path).map(|at| kept.swap_remove(at));
-            if let Some(tile) = found.or_else(|| MediaTile::plant(cx, self.grid, item, icons, true)) {
-                self.tiles.push(tile);
-            }
-        }
-        for gone in kept {
-            gone.remove(cx);
-        }
-        if let Some(scene) = cx.scene() {
-            for (at, tile) in self.tiles.iter().enumerate() {
-                scene.reorder(tile.node(), at);
-            }
-        }
-    }
-
     // Points the open viewer at the viewed capture or its fallback, closing it when none is left.
     fn dress_viewer(&mut self, cx: &mut Cx) {
-        let Some(viewing) = self.viewing.clone() else {
-            return;
-        };
-        let (path, viewed) = fallback(&self.shown, &viewing, self.viewed);
-        self.viewed = viewed;
-        match path {
-            Some(path) => self.show(cx, path),
-            None => self.close_viewer(cx),
+        if let Some(out) = self.viewing.dress(cx, true, &self.shown) {
+            self.viewer_out(cx, out);
         }
     }
 
     // ------------ The Viewer ------------
 
-    // Shows a capture in the viewer, opening the viewer when it is not open yet.
-    fn show(&mut self, cx: &mut Cx, path: String) {
-        if let Some(at) = self.shown.iter().position(|item| item.path == path) {
-            self.viewed = at;
-        }
-        let out = match self.viewer.as_mut() {
-            Some(viewer) => viewer.set(cx, &self.shown, &path),
-            None => {
-                self.viewer = MediaViewer::open(cx, true, &self.shown, &path);
-                None
-            }
-        };
-        self.viewing = Some(path);
-        if let Some(out) = out {
-            self.viewer_out(cx, out);
-        }
-    }
-
     // Acts on what the viewer asked for: another capture, closing, or a delete.
     fn viewer_out(&mut self, cx: &mut Cx, out: ViewerOut) {
         match out {
             ViewerOut::Path(path) => self.open(cx, path),
-            ViewerOut::Close => self.close_viewer(cx),
+            ViewerOut::Close => self.viewing.close(cx),
             ViewerOut::Delete(path) => self.delete(cx, path),
         }
     }
 
     // Makes a capture the viewed one and redraws so the viewer shows it.
     fn open(&mut self, cx: &mut Cx, path: String) {
-        self.viewing = Some(path);
+        self.viewing.path = Some(path);
         self.dress(cx);
-    }
-
-    // Closes the viewer and forgets which capture was viewed.
-    fn close_viewer(&mut self, cx: &mut Cx) {
-        self.viewing = None;
-        if let Some(viewer) = self.viewer.take() {
-            viewer.remove(cx);
-        }
     }
 
     // Asks the backend to delete a capture, keeping the answer for the next update.
@@ -2557,7 +2560,7 @@ impl CaptureLibrary {
 
     // Handles the viewer, tile presses, the scope switch and scrolling, telling whether the event was taken.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        if let Some(out) = self.viewer.as_mut().and_then(|viewer| viewer.event(cx, event)) {
+        if let Some(out) = self.viewing.viewer.as_mut().and_then(|viewer| viewer.event(cx, event)) {
             self.viewer_out(cx, out);
             return true;
         }
@@ -2579,7 +2582,7 @@ impl CaptureLibrary {
         if let Some(value) = self.scopes.event(cx, event) {
             let picked = SCOPES.iter().find(|(_, known, _)| *known == value).map(|(scope, ..)| *scope);
             if let Some(scope) = picked.filter(|scope| *scope != self.scope) {
-                (self.scope, self.limit) = (scope, PAGE);
+                (self.scope, self.limit, self.stale) = (scope, PAGE, true);
                 self.dress(cx);
             }
             return true;
@@ -2616,256 +2619,39 @@ impl CaptureLibrary {
 }
 
 // ------------ Overlay Mods ------------
-// The left card of the overlay's Mods section: switch mods on and off, drag them into profiles, apply a profile and
-// remove mods without leaving the game, from the Mods page's row parts in their compact look.
+// The left card of the overlay's Mods section, laid out like the Mods page: Add mod beside the title, then the pending
+// note, the frame rate row, the Profile menu with the search and the updates line held still above the mods' rows.
 
 const DEFAULT_RELOAD_KEY: &str = "F10";
-const SELECTION: Color = Color { r: 0, g: 120, b: 215, a: 1.0 };
-
-// ------------ Work In Flight ------------
-// Replies cannot reach the panel, so what is running sits in a slot of the drawer's thread and marks the mods bit:
-// the busy hold, the mods being switched and a profile just created, which the panel then picks.
-
-#[derive(Clone, Default)]
-pub struct Work {
-    pub busy: bool,
-    pub toggling: HashSet<String>,
-    pub created: Option<String>,
-}
-
-// Changes the work in flight held on the drawer's thread and marks the mods as changed.
-pub fn edit_work(cx: &mut Cx, change: impl FnOnce(&mut Work)) {
-    change(cx.ui.slot::<Work>());
-    cx.stores.changed.insert(Changed::MODS);
-}
-
-// Posts one warning listing each mod that failed and why, or nothing when none failed.
-fn warn_failed(cx: &mut Cx, title: String, failed: &[ModFailure]) {
-    if failed.is_empty() {
-        return;
-    }
-    let text: Vec<String> = failed.iter().map(|f| format!("{}: {}", f.folder_name, f.error)).collect();
-    cx.stores.notifications.push(Notice::new(NotifType::Warning, title, text.join("; ")), now_ms());
-    cx.stores.changed.insert(Changed::NOTIFICATIONS);
-}
-
-// Switches one mod on or off right away and counts it as pending once the backend takes it.
-fn toggle_mod(cx: &mut Cx, id: GameId, entry: &ModEntry, on: bool) {
-    if cx.ui.slot::<Work>().toggling.contains(&entry.mod_id) {
-        return;
-    }
-    let (key, name) = (entry.mod_id.clone(), entry.name.clone());
-    edit_work(cx, |work| {
-        work.toggling.insert(key.clone());
-    });
-    let folder = entry.folder_name.clone();
-    store::edit(cx, |store| store.set_mods_enabled_local(std::slice::from_ref(&folder), on));
-    set_mods_enabled_bulk(cx, id, vec![folder], on, move |cx, _, result| {
-        edit_work(cx, |work| {
-            work.toggling.remove(&key);
-        });
-        let changed = result.as_ref().map_or(0, |result| result.changed.len());
-        if let Some(result) = result {
-            store::edit(cx, |store| store.add_pending(id.as_str(), changed as u32));
-            let title = if on { "overlay.mods.switchOnFailed" } else { "overlay.mods.switchOffFailed" };
-            warn_failed(cx, tv(title, &[("name", Arg::Text(name))]), &result.failed);
-        }
-        if changed == 0 {
-            store::refresh_if_current(cx, id.as_str());
-        }
-    });
-}
-
-// Adds a mod to a profile or takes it out, holding the tab busy until the reply comes.
-fn set_membership(cx: &mut Cx, id: GameId, profile_id: &str, mod_id: &str, joining: bool) {
-    edit_work(cx, |work| work.busy = true);
-    let listed = vec![mod_id.to_string()];
-    let (add, remove) = if joining { (listed, Vec::new()) } else { (Vec::new(), listed) };
-    store::set_profile_members(cx, id, profile_id, add, remove, |cx, _, _| {
-        edit_work(cx, |work| work.busy = false)
-    });
-}
-
-// Deletes a mod's folder, then reloads the mod lists.
-fn uninstall(cx: &mut Cx, id: GameId, entry: &ModEntry) {
-    edit_work(cx, |work| work.busy = true);
-    delete_mod(cx, id, &entry.folder_name, Some(&entry.mod_id), move |cx, _, _| {
-        edit_work(cx, |work| work.busy = false);
-        refresh_all(cx, id);
-    });
-}
-
-// Applies a profile unless one is already applying and warns about any mods it failed to switch.
-fn apply(cx: &mut Cx, id: GameId, profile: &ModProfile, can_apply: bool) {
-    if cx.stores.profiles.applying.is_some() {
-        return;
-    }
-    let name = profile.name.clone();
-    store::apply_profile(cx, id, &profile.id, move |cx, _, result| {
-        store::refresh_if_current(cx, id.as_str());
-        let Some(result) = result else {
-            return;
-        };
-        if can_apply {
-            let count = (result.enabled.len() + result.disabled.len()) as u32;
-            store::edit(cx, |store| store.add_pending(id.as_str(), count));
-        }
-        warn_failed(cx, tv("overlay.mods.profileSwitchFailed", &[("profile", Arg::Text(name))]), &result.failed);
-    });
-}
+const SEARCH_LEAST: f32 = 150.0;
 
 // ------------ Rules ------------
-// What the tab works out from the stores: whether it is held, the loader line, the mods a profile lists that are gone,
-// the search, what each row's switch does and what its menu offers.
+// The note on changes still to load and the line shown while mods are off, and what the card redraws on.
 
-// Tells whether the tab is held because work is running or either list is still loading.
-pub fn held(busy: bool, applying: bool, loaded: bool, profiles_loaded: bool) -> bool {
-    busy || applying || !loaded || !profiles_loaded
+// Returns the store changes the Mods card redraws on.
+fn mods_reads() -> Changed {
+    Changed::MODS | Changed::PROFILES | Changed::OVERLAY | Changed::LANGUAGE | Changed::FPS | Changed::GAMES
 }
 
-// Returns the loader line naming the loader and its version, or that it is not installed.
-pub fn loader_label(status: Option<&ModsStatus>) -> String {
-    let variant = status.and_then(|status| status.variant.clone());
-    match (status.filter(|status| status.toolchain_installed), variant) {
-        (Some(status), Some(variant)) => {
-            let version = status.versions.get(&variant).map(|v| format!(" {v}")).unwrap_or_default();
-            tv("overlay.mods.loaderLoaded", &[("loader", Arg::Text(format!("{}{version}", variant.to_uppercase())))])
-        }
-        (_, variant) => {
-            let loader = variant.unwrap_or_else(|| "xxmi".to_string()).to_uppercase();
-            tv("overlay.mods.loaderNotInstalled", &[("loader", Arg::Text(loader))])
-        }
+// Returns the pending note's key: the reload key in the game, or the next start for pak games or with no loader in it.
+fn pending_key(status: &ModsStatus) -> &'static str {
+    if status.takes_paks() || !status.loaded_in_game {
+        "overlay.mods.nextStart"
+    } else {
+        "overlay.mods.pending"
     }
 }
 
-// Returns how many mods a profile lists that are gone, never below zero.
-pub fn missing(profile: Option<&ModProfile>) -> usize {
-    profile.map_or(0.0, |p| p.mod_count - p.resolved_count).max(0.0) as usize
-}
-
-// Returns the filter text trimmed and lowercased for matching.
-pub fn query_of(search: &str) -> String {
-    search.trim().to_lowercase()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Switch {
-    Enable,
-    Include,
-}
-
-// Works out whether a row's switch turns the mod on or puts it in the shown profile, and its state.
-pub fn toggle_for(
-    entry: &ModEntry,
-    profile: Option<&ModProfile>,
-    active: &str,
-    locked: bool,
-    toggling: &HashSet<String>,
-    in_profile: &HashSet<String>,
-) -> (Switch, ToggleProps) {
-    match profile.filter(|profile| profile.id != active) {
-        None => {
-            let aria = tv("overlay.mods.useMod", &[("name", Arg::Text(entry.name.clone()))]);
-            let disabled = locked || toggling.contains(&entry.mod_id);
-            (Switch::Enable, ToggleProps { checked: entry.enabled, disabled, aria: Some(aria), compact: true })
-        }
-        Some(profile) => {
-            let vars = [("name", Arg::Text(entry.name.clone())), ("profile", Arg::Text(profile.name.clone()))];
-            let checked = in_profile.contains(&entry.mod_id);
-            let aria = Some(tv("mods.list.toggleInclude", &vars));
-            (Switch::Include, ToggleProps { checked, disabled: locked, aria, compact: true })
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Item {
-    Membership { member: bool, profile: String },
-    Uninstall,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ask {
-    Uninstall,
-}
-
-impl Item {
-    // Returns the menu item's label in the current language.
-    fn label(&self) -> String {
-        match self {
-            Item::Membership { member: true, .. } => t("mods.row.removeFromProfile"),
-            Item::Membership { profile, .. } => tv("mods.row.addTo", &[("profile", Arg::Text(profile.clone()))]),
-            Item::Uninstall => t("common.uninstall"),
-        }
-    }
-
-    // Returns the question an item asks before it runs, or none for profile moves.
-    fn ask(&self) -> Option<Ask> {
-        match self {
-            Item::Membership { .. } => None,
-            Item::Uninstall => Some(Ask::Uninstall),
-        }
-    }
-}
-
-// Returns the confirmation question shown before an uninstall.
-fn question(ask: Ask) -> String {
-    match ask {
-        Ask::Uninstall => t("overlay.mods.uninstallConfirm"),
-    }
-}
-
-// Returns a row's menu items: the profile move when a profile is shown, then Uninstall.
-pub fn items_for(entry: &ModEntry, profile: Option<&ModProfile>, in_profile: &HashSet<String>) -> Vec<Item> {
-    let membership = profile
-        .map(|profile| Item::Membership { member: in_profile.contains(&entry.mod_id), profile: profile.name.clone() });
-    membership.into_iter().chain([Item::Uninstall]).collect()
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RowMenu {
-    key: String,
-    ask: Option<Ask>,
-}
-
-// ------------ Small Parts ------------
-// The compact button, a plain line of text, the line shown while a list loads, the key-cap chip inside the pending
-// note, and a slot that shows only while it holds something.
-
-// Returns the props of a compact button with the given label and variant.
-fn compact(label: String, variant: Variant, disabled: bool) -> ButtonProps {
-    ButtonProps { label, variant, size: Size::Compact, disabled, ..ButtonProps::default() }
-}
-
-// Adds a text node that shrinks to fit and lets clicks pass through.
-fn words(scene: &mut Scene, parent: NodeId, look: TextLook) -> NodeId {
-    let node = scene.add(parent, Content::Text(look));
-    scene.set_style(node, Style { min: (Dim::Px(0.0), Dim::Auto), ..flow() });
-    scene.set_input(node, Input { hit: Hit::None, ..Input::default() });
-    node
-}
-
-// Adds the dimmed loading line shown while a list loads.
-pub fn loading_line(scene: &mut Scene, parent: NodeId) -> NodeId {
-    words(scene, parent, label(&t("common.loading"), super::sans(12.5, 400), white(0.45)))
-}
-
-// Returns a centred row style with the given gap that may wrap.
-fn line(gap: f32, wrap: bool) -> Style {
-    Style { align: Align::Center, gap: (gap, gap), wrap, ..flow() }
-}
-
-// Sets a node's style and shows or hides it.
-fn show_node(scene: &mut Scene, node: NodeId, style: Style, on: bool) {
-    scene.set_style(node, Style { display: if on { Display::Flex } else { Display::None }, ..style });
-}
-
-// Builds the amber pending note with the reload key drawn in a key-cap chip.
-fn pending_look(cx: &mut Cx, count: u32, key: &str) -> TextLook {
-    let vars = [("count", Arg::Number(f64::from(count))), ("key", Arg::Text(spaced_accelerator(key)))];
+// Builds the pending note's words, with the reload key drawn in a key-cap chip.
+fn pending_look(cx: &mut Cx, count: u32, status: &ModsStatus, key: &str, name: &str) -> TextLook {
+    let vars = [
+        ("count", Arg::Number(f64::from(count))),
+        ("key", Arg::Text(spaced_accelerator(key))),
+        ("game", Arg::Text(name.to_string())),
+    ];
     let mut text = String::new();
     let mut runs = Vec::new();
-    for piece in rich("overlay.mods.pending", &vars) {
+    for piece in rich(pending_key(status), &vars) {
         match piece {
             Piece::Text(part) => text.push_str(&part),
             Piece::Chip(part) => {
@@ -2875,82 +2661,33 @@ fn pending_look(cx: &mut Cx, count: u32, key: &str) -> TextLook {
                 let chip = Some((size.width + 12.0, size.height + 4.0));
                 let range = text.len()..text.len() + part.len();
                 text.push_str(&part);
-                runs.push(Run { range, chip, code: true, mono: true, color: Some(white(0.85)), ..Run::default() });
+                runs.push(Run { range, chip, code: true, mono: true, color: Some(white(1.0)), ..Run::default() });
             }
             _ => {}
         }
     }
-    let mut look = label(&text, super::sans(12.5, 400), WARNING);
-    (look.wrap, look.line_height, look.runs) = (Some(100_000.0), RELAXED, runs);
+    let mut look = label(&text, super::sans(13.0, 400), white(0.85));
+    (look.wrap, look.line_height, look.runs) = (Some(WRAPS), RELAXED, runs);
     look
 }
 
-// Builds the amber note saying the changes load at the next launch.
-fn next_launch_look(count: u32) -> TextLook {
-    let text = tv("overlay.mods.nextLaunch", &[("count", Arg::Number(f64::from(count)))]);
-    let mut look = label(&text, super::sans(12.5, 400), WARNING);
-    (look.wrap, look.line_height) = (Some(100_000.0), RELAXED);
+// Builds the wrapped line shown while mods are off for the game.
+fn off_look(name: &str) -> TextLook {
+    let text = tv("overlay.mods.off", &[("game", Arg::Text(name.to_string()))]);
+    let mut look = label(&text, super::sans(13.0, 400), white(0.85));
+    (look.wrap, look.line_height) = (Some(WRAPS), RELAXED);
     look
 }
 
-// Tells whether the mod loader is running inside the game.
-fn loaded_in_game(props: &PanelProps) -> bool {
-    props.mods.as_ref().is_some_and(|status| status.loaded_in_game)
-}
+// ------------ Small Parts ------------
+// A plain line of text, a slot that shows only while it is wanted, and the neutral note box with its tile.
 
-// Builds the dimmed wrapped line shown when mods are off for the game.
-fn off_look(key: &str, measure: f32) -> TextLook {
-    let mut look = label(&t(key), super::sans(13.0, 400), white(0.45));
-    (look.wrap, look.line_height) = (Some(measure), RELAXED);
-    look
-}
-
-// ------------ The Tab ------------
-// The profiles (their label and the loader, the chips, the actions and the missing note), the pending note, the
-// install progress, the filter and the two lists; with mods off for the game, one line instead.
-
-// Returns the store changes the overlay's Mods tab redraws for.
-pub fn mods_reads() -> Changed {
-    Changed::MODS | Changed::PROFILES | Changed::OVERLAY | Changed::LANGUAGE
-}
-
-struct Cards {
-    pending: NodeId,
-    pending_text: NodeId,
-    done: ActionButton,
-    progress: NodeId,
-    message: NodeId,
-    percent: NodeId,
-    bar: ProgressBar,
-    filter: NodeId,
-    field: NodeId,
-    placeholder: String,
-}
-
-pub struct OverlayMods {
-    node: NodeId,
-    off: NodeId,
-    off_in_game: bool,
-    measure: f32,
-    content: NodeId,
-    profiles: Profiles,
-    cards: Cards,
-    in_profile: ModList,
-    installed: ModList,
-    drag: ModDrag,
-    editor: Option<Editor>,
-    props: PanelProps,
-    selected: Option<String>,
-    confirm_delete: bool,
-    menu: Option<RowMenu>,
-    search: String,
-    following: bool,
-    dragged_for: Option<String>,
-}
-
-// Returns the error given when the drawer's window has gone away.
-fn gone() -> String {
-    "the drawer's window is gone".to_string()
+// Adds a text node that shrinks to fit and lets clicks pass through.
+fn words(scene: &mut Scene, parent: NodeId, look: TextLook) -> NodeId {
+    let node = scene.add(parent, Content::Text(look));
+    scene.set_style(node, Style { min: (Dim::Px(0.0), Dim::Auto), ..flow() });
+    scene.set_input(node, Input { hit: Hit::None, ..Input::default() });
+    node
 }
 
 // Returns a style that takes the spare width and may shrink to nothing.
@@ -2958,122 +2695,174 @@ fn grown() -> Style {
     Style { grow: 1.0, basis: Dim::Px(0.0), min: (Dim::Px(0.0), Dim::Auto), ..flow() }
 }
 
-// Returns the style of the pending note card.
-fn pending_style() -> Style {
-    Style { align: Align::Start, gap: (12.0, 0.0), padding: pad(17.0, 13.0), ..flow() }
+// Sets a node's style and shows or hides it.
+fn show_node(scene: &mut Scene, node: NodeId, style: Style, on: bool) {
+    scene.set_style(node, Style { display: if on { Display::Flex } else { Display::None }, ..style });
 }
 
-// Returns the style of the install progress card.
-fn progress_style() -> Style {
-    Style { padding: pad(17.0, 13.0), ..column(0.0) }
+// Returns the style of a note box: its tile, its words and what sits at the end.
+fn note_style() -> Style {
+    Style { align: Align::Center, gap: (12.0, 0.0), padding: Edges::all(8.0), ..flow() }
 }
 
-// Returns the style of the filter box.
-fn filter_style() -> Style {
-    Style { padding: pad(13.0, 9.0), ..line(9.0, false) }
+// Adds a neutral note box, hidden, with a 32 px tile holding the icon in the info colour.
+fn plant_note(scene: &mut Scene, parent: NodeId, shape: &'static [&'static str]) -> NodeId {
+    let node = scene.add(parent, Content::Box(plate(white(0.05), Some((white(0.08), false)), RADIUS_UI)));
+    show_node(scene, node, note_style(), false);
+    let tile = scene.add(node, Content::Box(plate(white(0.05), None, RADIUS_TILE)));
+    let square = (Dim::Px(32.0), Dim::Px(32.0));
+    scene.set_style(tile, Style { size: square, align: Align::Center, justify: Align::Center, shrink: 0.0, ..flow() });
+    plant_icon(scene, tile, Icon { shape, size: 16.0, spin: false }, notif_icon_colors(NotifType::Info).fg);
+    node
 }
 
-// Plants the pending note, the install progress and the filter, all hidden at first.
-fn plant_cards(cx: &mut Cx, parent: NodeId) -> Result<Cards, String> {
+// Returns the props of the pending note's dismiss cross.
+fn dismiss_note() -> IconButtonProps {
+    IconButtonProps {
+        label: t("common.dismiss"),
+        icon: Some(Icon { shape: X, size: 14.0, spin: false }),
+        ..IconButtonProps::default()
+    }
+}
+
+// Returns the props of the search over the profile's mods.
+fn search_props(query: &str) -> SearchProps {
+    let words = t("mods.library.search");
+    SearchProps { value: query.to_string(), placeholder: words.clone(), aria: words, min_width: SEARCH_LEAST }
+}
+
+// Returns the error given when the drawer's window has gone away.
+fn gone() -> String {
+    "the drawer's window is gone".to_string()
+}
+
+// ------------ The Card ------------
+// The still part sits between the card's head and its scrolling body, so the menus open from it are never clipped;
+// the body holds the missing note, the rows and the empty box. With mods off for the game, one line instead.
+
+struct Still {
+    node: NodeId,
+    off: NodeId,
+    off_text: NodeId,
+    pending: NodeId,
+    pending_text: NodeId,
+    dismiss: IconButton,
+    fps_slot: NodeId,
+    bar: NodeId,
+    profile: ActionButton,
+    search: SearchField,
+    updates: UpdatesLine,
+    progress: ModProgressRow,
+}
+
+struct Shelved {
+    node: NodeId,
+    missing: NodeId,
+    rows: ModRows,
+    empty: NodeId,
+    empty_title: NodeId,
+    add_slot: NodeId,
+    add: ActionButton,
+}
+
+pub struct OverlayMods {
+    props: PanelProps,
+    add_slot: NodeId,
+    add: ActionButton,
+    still: Still,
+    shelved: Shelved,
+    fps: Option<FpsRow>,
+    menu: Option<ProfileMenu>,
+    dialogs: Dialogs,
+    query: String,
+}
+
+// Returns the still part's style: the card's side padding under the head's gap.
+fn still_style(shown: bool) -> Style {
+    let margin = Edges { top: Dim::Px(CARD_GAP), ..Edges::all(Dim::Px(0.0)) };
+    let padding = Edges { top: 0.0, right: CARD_PAD, bottom: 0.0, left: CARD_PAD };
+    let display = if shown { Display::Flex } else { Display::None };
+    Style { display, direction: Direction::Column, gap: (0.0, 12.0), margin, padding, shrink: 0.0, ..flow() }
+}
+
+// Returns the bar's style: the Profile button and the search on one line.
+fn bar_style() -> Style {
+    Style { align: Align::Center, gap: (12.0, 0.0), ..flow() }
+}
+
+// Returns the empty box's style.
+fn empty_style() -> Style {
+    Style { direction: Direction::Column, align: Align::Center, gap: (0.0, 12.0), padding: pad(16.0, 28.0), ..flow() }
+}
+
+// Plants the still part between the card's head and its scrolling body, everything hidden at first.
+fn plant_still(cx: &mut Cx, card: NodeId, game: &str) -> Result<Still, String> {
     let scene = cx.scene().ok_or_else(gone)?;
-    let amber = |a: f32| Color { a, ..AMBER };
-    let pending = scene.add(parent, Content::Box(plate(amber(0.08), Some((amber(0.3), false)), 10.0)));
-    let pending_text = words(scene, pending, label("", super::sans(12.5, 400), WARNING));
+    let node = scene.add(card, Content::Group);
+    scene.reorder(node, 1);
+    scene.set_style(node, still_style(false));
+    let off = plant_note(scene, node, INFO);
+    let off_text = words(scene, off, label("", super::sans(13.0, 400), white(0.85)));
+    scene.set_style(off_text, grown());
+    let pending = plant_note(scene, node, REFRESH_CW);
+    let pending_text = words(scene, pending, label("", super::sans(13.0, 400), white(0.85)));
     scene.set_style(pending_text, grown());
-    let done = ActionButton::plant(cx, pending, compact(t("common.done"), Variant::Neutral, false));
+    let dismiss = IconButton::plant(cx, pending, dismiss_note());
     let scene = cx.scene().ok_or_else(gone)?;
-    let progress = scene.add(parent, Content::Box(plate(white(0.04), Some((white(0.08), false)), 10.0)));
-    let margin = Edges { bottom: Dim::Px(8.0), ..Edges::all(Dim::Px(0.0)) };
-    let top = group(scene, progress, Style { justify: Align::Between, margin, ..line(0.0, false) });
-    let message = words(scene, top, label("", super::sans(12.0, 400), white(0.6)));
-    scene.set_style(message, grown());
-    let percent = words(scene, top, label("", super::mono(12.0, 400), white(0.6)));
-    let left = Edges { left: Dim::Px(12.0), ..Edges::all(Dim::Px(0.0)) };
-    scene.set_style(percent, Style { margin: left, shrink: 0.0, ..flow() });
-    let bar_props = ProgressProps { value: 0.0, size: BarSize::Md, aria: None, compact: true };
-    let bar = ProgressBar::plant(cx, progress, bar_props);
+    let fps_slot = group(scene, node, Style { direction: Direction::Column, ..flow() });
+    let bar = group(scene, node, bar_style());
+    let resting = ButtonProps { size: Size::Sm, disabled: true, ..ButtonProps::default() };
+    let profile = ActionButton::plant(cx, bar, resting);
+    let search = SearchField::plant(cx, bar, search_props(""));
+    let updates = UpdatesLine::plant(cx, node);
+    let progress = ModProgressRow::plant(cx, node, game);
+    Ok(Still { node, off, off_text, pending, pending_text, dismiss, fps_slot, bar, profile, search, updates, progress })
+}
+
+// Plants the missing note, the rows and the empty box in the card's scrolling body.
+fn plant_shelved(cx: &mut Cx, body: NodeId) -> Result<Shelved, String> {
     let scene = cx.scene().ok_or_else(gone)?;
-    let filter = scene.add(parent, Content::Box(plate(black(0.28), Some((white(0.12), false)), RADIUS_UI)));
-    scene.set_input(filter, Input { hit: Hit::Box, cursor: Cursor::Text, ..Input::default() });
-    let icon = plant_icon(scene, filter, Icon { shape: SEARCH, size: 14.0, spin: false }, white(0.45));
-    scene.set_input(icon, Input { hit: Hit::None, ..Input::default() });
-    let field = scene.add(filter, Content::Field(filter_look(String::new())));
-    scene.set_input(field, field::INPUT);
-    let lift = Edges { top: Dim::Px(-1.0), bottom: Dim::Px(1.0), ..Edges::all(Dim::Px(0.0)) };
-    scene.set_style(field, Style { size: (Dim::Auto, Dim::Px(18.75)), margin: lift, ..grown() });
-    let cap =scene.add(filter, Content::Box(plate(white(0.08), None, RADIUS_TINY)));
-    let auto = Edges { left: Dim::Auto, ..Edges::all(Dim::Px(0.0)) };
-    scene.set_style(cap, Style { padding: pad(6.0, 2.0), margin: auto, shrink: 0.0, ..flow() });
-    words(scene, cap, label("/", super::mono(10.5, 400), white(0.55)));
-    for (node, style) in [(pending, pending_style()), (progress, progress_style()), (filter, filter_style())] {
-        show_node(scene, node, style, false);
+    let node = group(scene, body, column(12.0));
+    let missing = words(scene, node, label("", super::sans(12.5, 400), white(0.55)));
+    let rows = ModRows::plant(cx, node, true);
+    let scene = cx.scene().ok_or_else(gone)?;
+    let dashed = plate(CLEAR, Some((white(0.2), true)), RADIUS_UI);
+    let empty = scene.add(node, Content::Box(dashed));
+    show_node(scene, empty, empty_style(), false);
+    let empty_title = words(scene, empty, label("", super::sans(14.0, 500), white(1.0)));
+    let add_slot = group(scene, empty, flow());
+    let add = ActionButton::plant(cx, add_slot, add_props());
+    Ok(Shelved { node, missing, rows, empty, empty_title, add_slot, add })
+}
+
+// Returns the empty box's Add mod button.
+fn add_props() -> ButtonProps {
+    ButtonProps {
+        label: t("mods.library.addMod"),
+        size: Size::Sm,
+        icon: Some(Icon { shape: PLUS, size: 14.0, spin: false }),
+        ..ButtonProps::default()
     }
-    let placeholder = String::new();
-    Ok(Cards { pending, pending_text, done, progress, message, percent, bar, filter, field, placeholder })
-}
-
-// Returns the look of the filter field with the given placeholder.
-fn filter_look(placeholder: String) -> FieldLook {
-    FieldLook {
-        text: label("", super::sans(12.5, 400), white(1.0)),
-        placeholder,
-        placeholder_color: white(0.4),
-        caret: white(1.0),
-        selection: SELECTION,
-        mask: false,
-        max_len: None,
-        digits: false,
-        hidden: false,
-    }
-}
-
-// Tells whether the loader is installed and mods are on for the game, so changes count as pending.
-fn can_apply(props: &PanelProps) -> bool {
-    props.mods.as_ref().is_some_and(|status| status.toolchain_installed && status.game_enabled)
-}
-
-// Finds the listed mod with the given id, or none when it is gone.
-fn entry_of(cx: &Cx, key: &str) -> Option<ModEntry> {
-    cx.stores.mods.mods.iter().find(|entry| entry.mod_id == key).cloned()
-}
-
-// Returns the install progress as a percent kept between 0 and 100, or 0 with none.
-pub fn percent_of(progress: Option<&ModProgress>) -> f32 {
-    progress.map_or(0.0, |progress| progress.percentage.clamp(0.0, 100.0) as f32)
 }
 
 impl OverlayMods {
-    // Plants the Mods tab with its profiles, cards and lists, then loads the game's mods.
-    pub fn plant(cx: &mut Cx, parent: NodeId, props: &PanelProps, above: NodeId) -> Result<OverlayMods, String> {
-        let measure = measure_of(cx, 13.0) * 70.0;
+    // Plants the card's still controls, its rows and Add mod beside its title, then loads the game's mods.
+    pub fn plant(cx: &mut Cx, room: Room, props: &PanelProps) -> Result<OverlayMods, String> {
         let scene = cx.scene().ok_or_else(gone)?;
-        let node = group(scene, parent, column(0.0));
-        let off = words(scene, node, off_look("overlay.mods.modSupportOff", measure));
-        scene.set_style(off, Style { max: (Dim::Px(measure), Dim::Auto), ..flow() });
-        let content = group(scene, node, column(18.0));
-        let profiles = plant_profiles(cx, content)?;
-        let cards = plant_cards(cx, content)?;
-        let in_profile = ModList::plant(cx, content, ListKind::Profile, t("mods.list.inProfile.title"));
-        let installed = ModList::plant(cx, content, ListKind::Installed, t("mods.list.installed.title"));
+        let add_slot = group(scene, room.left.head, flow());
+        let add = ActionButton::plant(cx, add_slot, ButtonProps { size: Size::Sm, ..ButtonProps::default() });
+        let still = plant_still(cx, room.left.node, props.game.as_str())?;
+        let shelved = plant_shelved(cx, room.left.body)?;
         let mut panel = OverlayMods {
-            node,
-            off,
-            off_in_game: false,
-            measure,
-            content,
-            profiles,
-            cards,
-            in_profile,
-            installed,
-            drag: ModDrag::in_room(above),
-            editor: None,
             props: props.clone(),
-            selected: None,
-            confirm_delete: false,
+            add_slot,
+            add,
+            still,
+            shelved,
+            fps: None,
             menu: None,
-            search: String::new(),
-            following: false,
-            dragged_for: None,
+            dialogs: Dialogs::default(),
+            query: String::new(),
         };
         panel.reset(cx);
         panel.redraw(cx);
@@ -3093,1285 +2882,277 @@ impl OverlayMods {
         self.redraw(cx);
     }
 
-    // Redraws the tab for the turn's changes, reading profiles again once an install for the game ends.
+    // Redraws on the store changes the card reads.
     pub fn update(&mut self, cx: &mut Cx, changed: Changed) {
-        if !changed.meets(mods_reads()) {
-            return;
+        if changed.meets(mods_reads()) {
+            self.redraw(cx);
         }
-        let (id, usable) = (self.props.game, self.props.mods_usable);
-        let following = cx.stores.mods.progress.as_ref().is_some_and(|progress| progress.game_id == id.as_str());
-        if std::mem::replace(&mut self.following, following) && !following && usable {
-            store::refresh_profiles_if_current(cx, id.as_str());
-        }
-        self.redraw(cx);
     }
 
-    // Ends any drag and removes the profile chips, both lists and the tab from the scene.
+    // Removes the card's dialogs, menu, rows and controls.
     pub fn remove(mut self, cx: &mut Cx) {
-        self.drag.end(cx);
-        for chip in std::mem::take(&mut self.profiles.chips) {
-            chip.remove(cx);
+        self.dialogs.remove(cx);
+        if let Some(menu) = self.menu.take() {
+            menu.remove(cx);
         }
-        self.in_profile.remove(cx);
-        self.installed.remove(cx);
+        if let Some(fps) = self.fps.take() {
+            fps.remove(cx);
+        }
+        self.shelved.rows.remove(cx);
+        self.still.search.remove(cx);
+        self.still.dismiss.remove(cx);
+        self.still.progress.remove(cx);
         if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
+            for node in [self.add_slot, self.still.node, self.shelved.node] {
+                scene.remove(node);
+            }
         }
     }
 
-    // Clears the selection, menu, filter, editor and drag, then reloads the game's mods and profiles.
+    // Closes the dialog and menu, clears the search and the frame rate row, then reloads the game's mods and profiles.
     fn reset(&mut self, cx: &mut Cx) {
         let (id, usable) = (self.props.game, self.props.mods_usable);
-        (self.selected, self.confirm_delete, self.menu) = (None, false, None);
-        self.search.clear();
-        self.close_editor(cx);
-        self.drag.end(cx);
-        if let Some(scene) = cx.scene() {
-            field::set_value(scene, self.cards.field, "");
+        self.dialogs.close(cx);
+        if let Some(menu) = self.menu.take() {
+            menu.remove(cx);
         }
+        if let Some(fps) = self.fps.take() {
+            fps.remove(cx);
+        }
+        self.query.clear();
+        self.still.search.set(cx, search_props(""));
         if usable {
             store::refresh(cx, id.as_str());
             store::refresh_profiles(cx, id.as_str());
         }
     }
 
-    // Returns the selected profile, or the active one, once the game's profiles are loaded.
-    fn profile(&self, cx: &Cx) -> Option<ModProfile> {
-        let store = &cx.stores.profiles;
-        if store.loaded_game.as_deref() != Some(self.props.game.as_str()) {
-            return None;
-        }
-        selected_profile(&store.profiles, self.selected.as_deref(), &store.active_id).cloned()
+    // Counts one more change waiting for the game to load it.
+    fn bump(&self, cx: &mut Cx) {
+        let game = self.props.game;
+        store::edit(cx, |store| store.add_pending(game.as_str(), 1));
     }
 
     // ------------ Drawing ------------
     // Everything is worked out again from the stores and only what changed is drawn.
 
-    // Redraws the off note or the profiles, cards and lists from the stores and the props.
+    // Works everything out again from the stores and draws only what changed.
     fn redraw(&mut self, cx: &mut Cx) {
+        let id = self.props.game;
         let usable = self.props.mods_usable;
-        let in_game = loaded_in_game(&self.props);
-        let (off, measure) = (self.off, self.measure);
-        let reworded = !usable && std::mem::replace(&mut self.off_in_game, in_game) != in_game;
-        if let Some(scene) = cx.scene() {
-            if reworded {
-                let key = if in_game { "overlay.mods.offInGame" } else { "overlay.mods.modSupportOff" };
-                scene.set_content(off, Content::Text(off_look(key, measure)));
+        let facts = Facts::drawer(cx, id, &self.query).filter(|_| usable);
+        if let Some(out) = facts.as_ref().and_then(|facts| self.dialogs.set(cx, facts)) {
+            self.dialog_out(cx, out);
+        }
+        if facts.is_none() {
+            self.dialogs.close(cx);
+            if let Some(menu) = self.menu.as_mut() {
+                menu.close(cx);
             }
-            show_node(scene, off, flow(), !usable && self.props.mods.is_some());
-            show_node(scene, self.content, column(18.0), usable);
         }
-        if !usable {
-            return;
+        let off = !usable && self.props.mods.is_some();
+        let name = game(id).name;
+        let pending = cx.stores.mods.pending.get(id.as_str()).copied().unwrap_or(0);
+        let key = cx.stores.mods.reload_keys.get(id.as_str()).cloned();
+        let key = key.unwrap_or_else(|| DEFAULT_RELOAD_KEY.to_string());
+        let status = self.props.mods.clone().filter(|_| facts.is_some() && pending > 0);
+        let note = status.map(|status| pending_look(cx, pending, &status, &key, name));
+        self.dress_fps(cx, facts.is_some());
+        self.still.progress.update(cx, id.as_str());
+        let s = &mut self.still;
+        if let Some(facts) = facts.as_ref() {
+            s.profile.set(cx, profile_button(facts));
+            self.add.set(cx, add_button(facts));
+            s.search.set(cx, search_props(&self.query));
+            if let Some(menu) = self.menu.as_mut() {
+                menu.set(cx);
+            }
         }
-        if let Some(created) = cx.ui.slot::<Work>().created.take() {
-            self.selected = Some(created);
-        }
-        let work = cx.ui.slot::<Work>().clone();
-        let game = self.props.game.as_str();
-        let store = &cx.stores.mods;
-        let loaded = store.loaded_game.as_deref() == Some(game);
-        let listed = if loaded { store.mods.clone() } else { Vec::new() };
-        let progress = store.progress.clone().filter(|progress| progress.game_id == game);
-        let downloading = active_install_for(&store.installing, game);
-        let pending = store.pending.get(game).copied().unwrap_or(0);
-        let key = store.reload_keys.get(game).cloned().unwrap_or_else(|| DEFAULT_RELOAD_KEY.to_string());
-        let profiles_store = &cx.stores.profiles;
-        let profiles_loaded = profiles_store.loaded_game.as_deref() == Some(game);
-        let profiles = if profiles_loaded { profiles_store.profiles.clone() } else { Vec::new() };
-        let active = profiles_store.active_id.clone();
-        let applying = profiles_store.applying.is_some();
-        let locked = held(work.busy, applying, loaded, profiles_loaded);
-        let profile = self.profile(cx);
-        if self.dragged_for != profile.as_ref().map(|p| p.id.clone()) {
-            self.dragged_for = profile.as_ref().map(|p| p.id.clone());
-            self.drag.end(cx);
-        }
-        let shown = Shown { profiles: &profiles, loaded: profiles_loaded, active: &active, profile: profile.as_ref() };
-        self.dress_profiles(cx, &shown, locked, applying);
-        let (key, shown_progress) = (in_game.then_some(key), progress.as_ref().filter(|_| downloading.is_none()));
-        self.dress_cards(cx, pending, key.as_deref(), shown_progress, loaded, &listed);
-        let lists = Lists { listed: &listed, loaded, profiles_loaded, active: &active, profile: profile.as_ref() };
-        self.dress_lists(cx, &lists, locked, &work.toggling);
-    }
-}
-
-// ------------ The Cards ------------
-// The amber note on changes still to load, with the reload key in a chip, or the next launch when the loader isn't in
-// the game; the install progress while no download holds it, and the filter while there are mods.
-
-impl OverlayMods {
-    // Shows or hides the pending note, the install progress and the filter and fills them in.
-    fn dress_cards(
-        &mut self,
-        cx: &mut Cx,
-        pending: u32,
-        key: Option<&str>,
-        progress: Option<&ModProgress>,
-        loaded: bool,
-        listed: &[ModEntry],
-    ) {
-        let text = (pending > 0).then(|| match key {
-            Some(key) => pending_look(cx, pending, key),
-            None => next_launch_look(pending),
-        });
-        self.cards.done.set(cx, compact(t("common.done"), Variant::Neutral, false));
-        if let Some(progress) = progress {
-            self.cards.bar.set(
-                cx,
-                ProgressProps { value: percent_of(Some(progress)), size: BarSize::Md, aria: None, compact: true },
-            );
-        }
-        let placeholder = tv("overlay.mods.filter", &[("count", Arg::Number(listed.len() as f64))]);
         let Some(scene) = cx.scene() else {
             return;
         };
-        let c = &mut self.cards;
-        show_node(scene, c.pending, pending_style(), text.is_some());
-        if let Some(text) = text {
-            scene.set_content(c.pending_text, Content::Text(text));
+        scene.set_style(s.node, still_style(off || facts.is_some()));
+        show_node(scene, s.off, note_style(), off);
+        if off {
+            scene.set_content(s.off_text, Content::Text(off_look(name)));
         }
-        show_node(scene, c.progress, progress_style(), progress.is_some());
-        if let Some(progress) = progress {
-            let mut message = label(&progress.message, super::sans(12.0, 400), white(0.6));
-            message.trim = Trim::Ellipsis;
-            scene.set_content(c.message, Content::Text(message));
-            let mut figures =
-                label(&format!("{}%", percent_of(Some(progress)).round()), super::mono(12.0, 400), white(0.6));
-            figures.tabular = true;
-            scene.set_content(c.percent, Content::Text(figures));
+        show_node(scene, s.pending, note_style(), note.is_some());
+        if let Some(note) = note {
+            scene.set_content(s.pending_text, Content::Text(note));
         }
-        show_node(scene, c.filter, filter_style(), loaded && !listed.is_empty());
-        if placeholder != c.placeholder {
-            scene.set_content(c.field, Content::Field(filter_look(placeholder.clone())));
-            scene.set_access(c.field, Access::new(Role::TextInput, &placeholder));
-            c.placeholder = placeholder;
+        show_node(scene, s.bar, bar_style(), facts.is_some());
+        show_node(scene, self.add_slot, flow(), facts.is_some());
+        show_node(scene, self.shelved.node, column(12.0), facts.is_some());
+        let Some(facts) = facts else {
+            self.still.updates.set(cx, id, 0, false, true);
+            return;
+        };
+        self.dress_rows(cx, &facts);
+    }
+
+    // Plants the frame rate row for a game that has one while mods are usable, and keeps it current.
+    fn dress_fps(&mut self, cx: &mut Cx, usable: bool) {
+        let id = self.props.game;
+        let wanted = usable && game(id).fps_unlock;
+        match (wanted, self.fps.as_mut()) {
+            (true, Some(fps)) => fps.update(cx),
+            (true, None) => self.fps = Some(FpsRow::plant(cx, self.still.fps_slot, id, true)),
+            (false, _) => {
+                if let Some(fps) = self.fps.take() {
+                    fps.remove(cx);
+                }
+            }
         }
     }
 
-    // ------------ Input ------------
-    // Escape calls off a drag, gives up the name being typed or clears the filter, and "/" focuses the filter.
-    // Each part is offered an event in turn, and the ones every part must see go to all of them.
+    // Draws the updates line, the install progress, the missing note, the profile's rows and the empty box.
+    fn dress_rows(&mut self, cx: &mut Cx, facts: &Facts) {
+        let id = self.props.game;
+        let busy = work(cx, id).busy || cx.stores.profiles.applying.is_some() || !facts.current;
+        let shelf = shelf(cx, id, facts.profile.as_ref(), &self.query, facts.current);
+        let empty = shelf.views.is_empty() && facts.profile.is_some();
+        let views = if facts.current { shelf.views } else { Vec::new() };
+        self.shelved.rows.fill(cx, views);
+        self.still.updates.set(cx, id, shelf.waiting, self.query.trim().is_empty(), busy);
+        let name = facts.profile.as_ref().map(|profile| profile.name.clone()).unwrap_or_default();
+        let title = if !facts.current {
+            t("common.loading")
+        } else if shelf.members == 0 {
+            tv("mods.library.emptyTitle", &[("profile", Arg::Text(name))])
+        } else {
+            t("mods.library.noMatchTitle")
+        };
+        let count = [("count", Arg::Number(shelf.missing as f64))];
+        let missing = (shelf.missing > 0).then(|| tv("mods.profiles.missing", &count));
+        let Some(scene) = cx.scene() else {
+            return;
+        };
+        let b = &self.shelved;
+        let mut note = label(missing.as_deref().unwrap_or_default(), super::sans(12.5, 400), white(0.55));
+        (note.wrap, note.line_height) = (Some(WRAPS), RELAXED);
+        scene.set_content(b.missing, Content::Text(note));
+        show_node(scene, b.missing, flow(), missing.is_some() && facts.current);
+        show_node(scene, b.empty, empty_style(), empty || !facts.current);
+        scene.set_content(b.empty_title, Content::Text(label(&title, super::sans(14.0, 500), white(1.0))));
+        show_node(scene, b.add_slot, flow(), facts.current && shelf.members == 0);
+    }
 
-    // Handles drags, Escape and the filter key, then hands the event to each part in turn.
+    // ------------ Input ------------
+    // The dialogs come first, then the Profile menu; while a dialog is open the card only sees what every part must.
+
+    // Handles an event for the card, offering it to each part in turn, and tells whether it was taken.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        if !self.props.mods_usable {
-            return false;
-        }
-        if self.drag_event(cx, event) {
+        if let Some(out) = self.dialogs.event(cx, event) {
+            self.dialog_out(cx, out);
+            self.redraw(cx);
             return true;
         }
-        match event {
-            Event::Key(key) if key.vk == VK_ESCAPE && key.down => return self.escape(cx),
-            Event::Char('/') => return self.focus_filter(cx),
-            _ => {}
+        if self.menu_event(cx, event) {
+            self.redraw(cx);
+            return true;
         }
-        let everyone = shared(event);
-        let parts: [fn(&mut OverlayMods, &mut Cx, &Event) -> bool; 5] = [
-            OverlayMods::editor_event,
-            OverlayMods::filter_event,
-            OverlayMods::profiles_event,
-            OverlayMods::cards_event,
-            OverlayMods::lists_event,
-        ];
-        let mut took = false;
-        for part in parts {
-            took |= part(self, cx, event);
-            if took && !everyone {
-                return true;
-            }
+        if self.dialogs.showing() && !everyone(event) {
+            return false;
+        }
+        let took = self.controls_event(cx, event);
+        if took {
+            self.redraw(cx);
         }
         took
     }
 
-    // Closes the profile name editor or clears the focused filter, and tells whether Escape was used.
-    fn escape(&mut self, cx: &mut Cx) -> bool {
-        let Some(scene) = cx.scene() else {
-            return false;
-        };
-        let focused = focus::focused(scene);
-        if let Some(editor) = self.editor.as_ref().filter(|editor| focused == Some(editor.field)) {
-            if field::composing(scene, editor.field) {
-                return true;
-            }
-            self.close_editor(cx);
-            self.redraw(cx);
-            return true;
-        }
-        if focused != Some(self.cards.field) || self.search.is_empty() {
-            return false;
-        }
-        field::set_value(scene, self.cards.field, "");
-        self.search.clear();
-        self.redraw(cx);
-        true
-    }
-
-    // Focuses the filter when the game has mods listed, and tells whether it did.
-    fn focus_filter(&mut self, cx: &mut Cx) -> bool {
-        let listed =
-            cx.stores.mods.loaded_game.as_deref() == Some(self.props.game.as_str()) && !cx.stores.mods.mods.is_empty();
-        let field = self.cards.field;
-        match cx.scene().filter(|_| listed) {
-            Some(scene) => {
-                focus::focus(scene, Some(field), true);
-                true
-            }
-            None => false,
-        }
-    }
-
-    // Keeps the search in step with the filter field and focuses it when its box is clicked.
-    fn filter_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        let (field, frame) = (self.cards.field, self.cards.filter);
-        let Some(scene) = cx.scene() else {
-            return false;
-        };
-        match event {
-            Event::Edited { node } if *node == field => self.search = field::value(scene, field),
-            Event::Click { node, .. } if *node == frame => focus::focus(scene, Some(field), false),
-            _ => return false,
-        }
-        self.redraw(cx);
-        true
-    }
-
-    // Clears the pending count when Done on the pending note is pressed.
-    fn cards_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        if self.cards.bar.event(cx, event) {
-            return false;
-        }
-        if self.cards.done.event(cx, event).is_none() {
-            return false;
-        }
-        let game = self.props.game;
-        store::edit(cx, |store| store.clear_pending(game.as_str()));
-        true
-    }
-}
-
-// ------------ Overlay Mod Profiles ------------
-// The profiles block of the drawer's Mods tab: its label and the loader, a chip per profile, the inline name field,
-// Apply with New, Rename, Duplicate and Delete (asked about first), and the note on mods a profile lists that are gone.
-
-const NAME_LIMIT: usize = 60;
-
-// ------------ Profile Chips ------------
-// One compact chip per profile: a dot with its tooltip on the applied one, the name and its count of installed mods.
-// Picking one clears a delete question and any open row menu.
-
-#[derive(Clone, Debug, PartialEq)]
-struct ChipView {
-    name: String,
-    count: usize,
-    selected: bool,
-    applied: bool,
-    disabled: bool,
-    hidden: bool,
-}
-
-// Returns the name colour of a chip, full white when selected and brightening on hover otherwise.
-fn chip_ink(selected: bool) -> Ink {
-    if selected {
-        Ink::fixed(white(1.0))
-    } else {
-        Ink { rest: white(0.6), hover: white(0.85) }
-    }
-}
-
-struct ProfileChip {
-    key: String,
-    node: NodeId,
-    dot: Option<Hint>,
-    name: NodeId,
-    count: NodeId,
-    view: Option<ChipView>,
-    hovered: bool,
-}
-
-impl ProfileChip {
-    // Plants a profile chip with its name and count, or nothing when the window is gone.
-    fn plant(cx: &mut Cx, parent: NodeId, key: &str, view: ChipView) -> Option<ProfileChip> {
-        let scene = cx.scene()?;
-        let node = scene.add(parent, plain_box());
-        let name = words(scene, node, label("", super::sans(12.0, 500), white(1.0)));
-        let count = words(scene, node, label("", super::mono(10.0, 400), white(1.0)));
-        let key = key.to_string();
-        let mut chip = ProfileChip { key, node, dot: None, name, count, view: None, hovered: false };
-        chip.set(cx, view);
-        Some(chip)
-    }
-
-    // Redraws the chip for a new view, adding or dropping the applied dot, and skips an unchanged one.
-    fn set(&mut self, cx: &mut Cx, view: ChipView) {
-        if self.view.as_ref() == Some(&view) {
-            return;
-        }
-        match (view.applied, self.dot.is_some()) {
-            (true, false) => {
-                let tip = HintProps {
-                    tip: Some(t("overlay.mods.activeProfile")),
-                    placement: Placement::Bottom,
-                    wrap: None,
-                };
-                let hint = Hint::plant(cx, self.node, tip);
-                if let Some(scene) = cx.scene() {
-                    scene.set_style(hint.node, Style { shrink: 0.0, ..flow() });
-                    let dot = scene.add(hint.node, Content::Box(plate(white(1.0), None, 3.0)));
-                    scene.set_style(dot, Style { size: (Dim::Px(6.0), Dim::Px(6.0)), ..flow() });
-                    scene.reorder(hint.node, 0);
-                }
-                self.dot = Some(hint);
-            }
-            (false, true) => {
-                if let Some(hint) = self.dot.take() {
-                    hint.remove(cx);
-                }
-            }
-            _ => {}
-        }
-        if let Some(scene) = cx.scene() {
-            let (fill, border) = if view.selected { (white(0.1), white(0.22)) } else { (white(0.04), white(0.1)) };
-            let rest = plate(fill, Some((border, false)), RADIUS_TILE);
-            let display = if view.hidden { Display::None } else { Display::Flex };
-            let style = Style { display, align: Align::Center, gap: (7.0, 0.0), padding: pad(13.0, 8.0), ..flow() };
-            let access = Access { checked: Some(view.selected), ..Access::new(Role::Button, &view.name) };
-            scene.set_content(self.node, Content::Box(rest.clone()));
-            scene.set_style(self.node, style);
-            let input = pressable(Focus::Stop, view.disabled);
-            scene.set_input(self.node, Input { disabled: false, inert: view.disabled, ..input });
-            scene.set_states(self.node, lit(&rest, rest.clone(), None));
-            scene.set_access(self.node, access);
-            scene.set(self.node, Property::Opacity, if view.disabled { 0.3 } else { 1.0 });
-            self.view = Some(view);
-            self.shade(scene);
-        }
-    }
-
-    // Colours the chip's name and count for its selection and hover.
-    fn shade(&self, scene: &mut Scene) {
-        let Some(view) = self.view.as_ref() else {
-            return;
-        };
-        let ink = chip_ink(view.selected);
-        let color = ink.drawn(self.hovered);
-        scene.set_content(self.name, Content::Text(label(&view.name, super::sans(12.0, 500), color)));
-        let mut count = label(&view.count.to_string(), super::mono(10.0, 400), Color { a: color.a * 0.6, ..color });
-        count.tabular = true;
-        scene.set_content(self.count, Content::Text(count));
-        ink_to(scene, self.name, ink, self.hovered);
-        ink_to(scene, self.count, ink, self.hovered);
-    }
-
-    // Tracks hover and tells whether the chip or its dot was picked while enabled.
-    fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        if self.dot.as_mut().is_some_and(|hint| hint.event(cx, event)) {
-            return false;
-        }
-        if let Event::Hover { node, on } = event {
-            if *node == self.node {
-                self.hovered = *on;
-                if let Some(scene) = cx.scene() {
-                    self.shade(scene);
-                }
-            }
-            return false;
-        }
-        let on_dot =
-            matches!(event, Event::Click { node, .. } if self.dot.as_ref().is_some_and(|dot| dot.node == *node));
-        let enabled = self.view.as_ref().is_some_and(|view| !view.disabled);
-        enabled && (on_dot || activated(cx, self.node, event))
-    }
-
-    // Removes the chip and its dot tooltip.
-    fn remove(self, cx: &mut Cx) {
-        if let Some(hint) = self.dot {
-            hint.remove(cx);
-        }
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
-    }
-}
-
-// ------------ Name Field ------------
-// The 200 px field a new or renamed profile is typed into, focused with its text selected: Enter or leaving it saves,
-// Escape gives up. A new profile's field says what to type.
-
-struct Editor {
-    mode: EditMode,
-    frame: NodeId,
-    field: NodeId,
-    focused: bool,
-}
-
-// Plants the profile name field with the draft typed in, focused and fully selected.
-fn plant_editor(scene: &mut Scene, parent: NodeId, mode: EditMode, draft: &str) -> Editor {
-    let frame = scene.add(parent, Content::Box(plate(black(0.3), Some((white(0.28), false)), RADIUS_TILE)));
-    let size = (Dim::Px(200.0), Dim::Auto);
-    scene.set_style(frame, Style { size, padding: pad(13.0, 7.0), shrink: 0.0, ..flow() });
-    scene.set_input(frame, Input { hit: Hit::Box, cursor: Cursor::Text, ..Input::default() });
-    let placeholder = if mode == EditMode::New { t("overlay.mods.profileName") } else { String::new() };
-    let look = FieldLook {
-        text: label("", super::sans(12.0, 400), white(1.0)),
-        placeholder,
-        placeholder_color: white(0.3),
-        caret: white(1.0),
-        selection: SELECTION,
-        mask: false,
-        max_len: Some(NAME_LIMIT),
-        digits: false,
-        hidden: false,
-    };
-    let field = scene.add(frame, Content::Field(look));
-    scene.set_input(field, field::INPUT);
-    let size = (Dim::Auto, Dim::Px(18.0));
-    scene.set_style(field, Style { size, grow: 1.0, min: (Dim::Px(0.0), Dim::Auto), ..flow() });
-    scene.set_access(field, Access::new(Role::TextInput, &t("overlay.mods.profileName")));
-    field::set_value(scene, field, draft);
-    focus::focus(scene, Some(field), false);
-    field::select_all(scene, field);
-    Editor { mode, frame, field, focused: false }
-}
-
-// ------------ The Block ------------
-// Planted once; each redraw keeps a chip per profile, puts the field after the chip it renames or after them all, then
-// the line shown while loading or with no profiles, and swaps the tools for the delete question.
-
-struct Profiles {
-    label: GroupLabel,
-    dot: NodeId,
-    loader: NodeId,
-    chips_row: NodeId,
-    chips: Vec<ProfileChip>,
-    note: NodeId,
-    apply: ActionButton,
-    tools: NodeId,
-    new: ActionButton,
-    rename: ActionButton,
-    duplicate: ActionButton,
-    delete: ActionButton,
-    confirm: NodeId,
-    ask: NodeId,
-    yes: ActionButton,
-    no: ActionButton,
-    missing: NodeId,
-    order: Vec<NodeId>,
-}
-
-// Plants the profiles block with its label, loader pill, chip row, actions and missing note.
-fn plant_profiles(cx: &mut Cx, parent: NodeId) -> Result<Profiles, String> {
-    let scene = cx.scene().ok_or_else(gone)?;
-    let node = group(scene, parent, column(10.0));
-    let header = group(scene, node, Style { justify: Align::Between, ..line(12.0, false) });
-    let label_props = LabelProps { label: t("overlay.mods.profiles"), hint: None, compact: true };
-    let heading = GroupLabel::plant(cx, header, label_props);
-    let scene = cx.scene().ok_or_else(gone)?;
-    let pill = scene.add(header, Content::Box(plate(white(0.07), Some((white(0.15), false)), RADIUS_TILE)));
-    scene.set_style(pill, Style { padding: pad(12.0, 7.0), shrink: 0.0, ..line(8.0, false) });
-    let dot = scene.add(pill, plain_box());
-    scene.set_style(dot, Style { size: (Dim::Px(6.0), Dim::Px(6.0)), ..flow() });
-    let loader = words(scene, pill, label("", super::sans(11.5, 500), white(1.0)));
-    let chips_row = group(scene, node, line(8.0, true));
-    let note = words(scene, chips_row, label("", super::sans(12.0, 400), white(0.4)));
-    let actions = group(scene, node, line(8.0, true));
-    let off = |key: &str, variant| compact(t(key), variant, true);
-    let apply = ActionButton::plant(cx, actions, off("overlay.mods.apply", Variant::Neutral));
-    let scene = cx.scene().ok_or_else(gone)?;
-    let margin = Edges { left: Dim::Auto, ..Edges::all(Dim::Px(0.0)) };
-    let right = group(scene, actions, Style { margin, ..line(8.0, true) });
-    let tools = group(scene, right, line(8.0, true));
-    let confirm = group(scene, right, line(8.0, true));
-    let ask = words(scene, confirm, label("", super::sans(12.0, 400), white(0.7)));
-    let new = ActionButton::plant(cx, tools, off("overlay.mods.newProfile", Variant::Dashed));
-    let rename = ActionButton::plant(cx, tools, off("overlay.mods.rename", Variant::Neutral));
-    let duplicate = ActionButton::plant(cx, tools, off("overlay.mods.duplicate", Variant::Neutral));
-    let delete = ActionButton::plant(cx, tools, off("common.delete", Variant::Danger));
-    let yes = ActionButton::plant(cx, confirm, off("common.yes", Variant::Danger));
-    let no = ActionButton::plant(cx, confirm, off("common.no", Variant::Neutral));
-    let scene = cx.scene().ok_or_else(gone)?;
-    let missing = words(scene, node, label("", super::sans(12.0, 400), white(0.45)));
-    let (label, chips, order) = (heading, Vec::new(), Vec::new());
-    Ok(Profiles {
-        label,
-        dot,
-        loader,
-        chips_row,
-        chips,
-        note,
-        apply,
-        tools,
-        new,
-        rename,
-        duplicate,
-        delete,
-        confirm,
-        ask,
-        yes,
-        no,
-        missing,
-        order,
-    })
-}
-
-struct Shown<'a> {
-    profiles: &'a [ModProfile],
-    loaded: bool,
-    active: &'a str,
-    profile: Option<&'a ModProfile>,
-}
-
-impl OverlayMods {
-    // Keeps a chip per profile, sets the buttons and notes, and puts the name field in its place.
-    fn dress_profiles(&mut self, cx: &mut Cx, shown: &Shown, locked: bool, applying: bool) {
-        let label_props = LabelProps { label: t("overlay.mods.profiles"), hint: None, compact: true };
-        self.profiles.label.set(cx, label_props);
-        let editing = self.editor.as_ref().map(|editor| editor.mode);
-        let selected = shown.profile.map(|p| p.id.clone());
-        let mut old = std::mem::take(&mut self.profiles.chips);
-        let mut kept = Vec::with_capacity(shown.profiles.len());
-        for profile in shown.profiles {
-            let view = ChipView {
-                name: profile.name.clone(),
-                count: profile.resolved_count.max(0.0) as usize,
-                selected: selected.as_deref() == Some(profile.id.as_str()),
-                applied: profile.id == shown.active,
-                disabled: applying,
-                hidden: editing == Some(EditMode::Rename) && selected.as_deref() == Some(profile.id.as_str()),
-            };
-            match old.iter().position(|chip| chip.key == profile.id) {
-                Some(at) => {
-                    let mut chip = old.remove(at);
-                    chip.set(cx, view);
-                    kept.push(chip);
-                }
-                None => kept.extend(ProfileChip::plant(cx, self.profiles.chips_row, &profile.id, view)),
-            }
-        }
-        for chip in old {
-            chip.remove(cx);
-        }
-        self.profiles.chips = kept;
-        let note = match (shown.loaded, shown.profiles.is_empty() && editing != Some(EditMode::New)) {
-            (false, _) => Some(t("common.loading")),
-            (true, true) => Some(t("overlay.mods.noProfiles")),
-            (true, false) => None,
-        };
-        let apply_key = if applying { "overlay.mods.applying" } else { "overlay.mods.apply" };
-        let p = &mut self.profiles;
-        p.apply.set(cx, compact(t(apply_key), Variant::Neutral, locked || shown.profile.is_none()));
-        let none = locked || shown.profile.is_none();
-        p.new.set(cx, compact(t("overlay.mods.newProfile"), Variant::Dashed, locked || editing.is_some()));
-        p.rename.set(cx, compact(t("overlay.mods.rename"), Variant::Neutral, none || editing.is_some()));
-        p.duplicate.set(cx, compact(t("overlay.mods.duplicate"), Variant::Neutral, none));
-        p.delete.set(cx, compact(t("common.delete"), Variant::Danger, none || shown.profiles.len() <= 1));
-        p.yes.set(cx, compact(t("common.yes"), Variant::Danger, locked));
-        p.no.set(cx, compact(t("common.no"), Variant::Neutral, false));
-        let installed = self.props.mods.as_ref().is_some_and(|status| status.toolchain_installed);
-        let loader = loader_label(self.props.mods.as_ref());
-        let asking = shown
-            .profile
-            .filter(|_| self.confirm_delete)
-            .map(|profile| tv("overlay.mods.deleteProfileConfirm", &[("profile", Arg::Text(profile.name.clone()))]));
-        let gone_count = missing(shown.profile);
-        let order: Vec<NodeId> = {
-            let mut order = Vec::new();
-            for chip in &self.profiles.chips {
-                order.push(chip.node);
-                let renamed = editing == Some(EditMode::Rename) && selected.as_deref() == Some(chip.key.as_str());
-                order.extend(self.editor.as_ref().filter(|_| renamed).map(|editor| editor.frame));
-            }
-            order.extend(self.editor.as_ref().filter(|editor| editor.mode == EditMode::New).map(|e| e.frame));
-            order.push(self.profiles.note);
-            order
-        };
-        let Some(scene) = cx.scene() else {
-            return;
-        };
-        let p = &mut self.profiles;
-        scene.set_content(p.dot, Content::Box(plate(if installed { white(1.0) } else { white(0.35) }, None, 3.0)));
-        scene.set_content(p.loader, Content::Text(label(&loader, super::sans(11.5, 500), white(1.0))));
-        scene.set_content(
-            p.note,
-            Content::Text(label(note.as_deref().unwrap_or(""), super::sans(12.0, 400), white(0.4))),
-        );
-        show_node(scene, p.note, flow(), note.is_some());
-        show_node(scene, p.tools, line(8.0, true), asking.is_none());
-        show_node(scene, p.confirm, line(8.0, true), asking.is_some());
-        scene.set_content(
-            p.ask,
-            Content::Text(label(asking.as_deref().unwrap_or(""), super::sans(12.0, 400), white(0.7))),
-        );
-        let count = [("count", Arg::Number(gone_count as f64))];
-        let mut look = label(&tv("overlay.mods.missing", &count), super::sans(12.0, 400), white(0.45));
-        look.wrap = Some(100_000.0);
-        scene.set_content(p.missing, Content::Text(look));
-        show_node(scene, p.missing, flow(), gone_count > 0);
-        if order != p.order {
-            for (at, node) in order.iter().enumerate() {
-                scene.reorder(*node, at);
-            }
-            p.order = order;
-        }
-    }
-
-    // Saves the name on Enter or when focus leaves the field, and focuses it when its frame is clicked.
-    fn editor_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        let Some(editor) = self.editor.as_mut() else {
-            return false;
-        };
-        let (field, frame) = (editor.field, editor.frame);
-        match event {
-            Event::Submit { node } if *node == field => self.commit(cx),
-            Event::Focus { node, .. } if *node == Some(field) => {
-                editor.focused = true;
-                return false;
-            }
-            Event::Focus { .. } if editor.focused => self.commit(cx),
-            Event::Click { node, .. } if *node == frame => {
-                if let Some(scene) = cx.scene() {
-                    focus::focus(scene, Some(field), false);
-                }
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    // Opens the name field for a new or renamed profile, closing any open one first.
-    fn edit(&mut self, cx: &mut Cx, mode: EditMode, draft: &str) {
-        self.close_editor(cx);
-        let row = self.profiles.chips_row;
-        self.editor = cx.scene().map(|scene| plant_editor(scene, row, mode, draft));
-    }
-
-    // Removes the name field if one is open.
-    fn close_editor(&mut self, cx: &mut Cx) {
-        if let (Some(editor), Some(scene)) = (self.editor.take(), cx.scene()) {
-            scene.remove(editor.frame);
-        }
-    }
-
-    // Closes the name field and creates or renames the profile from what was typed.
-    fn commit(&mut self, cx: &mut Cx) {
-        let Some(editor) = self.editor.as_ref() else {
-            return;
-        };
-        let draft = cx.scene().map(|scene| field::value(scene, editor.field)).unwrap_or_default();
-        let mode = editor.mode;
-        self.close_editor(cx);
+    // Carries out what the Profile menu asked for, telling whether it took the event.
+    fn menu_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
         let id = self.props.game;
-        match commit_of(Some(mode), &draft, self.profile(cx).as_ref()) {
-            Commit::Nothing => {}
-            Commit::Create(name) => store::create_profile(cx, id, &name, |cx, _, created| {
-                if let Some(created) = created {
-                    edit_work(cx, |work| work.created = Some(created.id));
-                }
-            }),
-            Commit::Rename { profile_id, name } => store::rename_profile(cx, id, &profile_id, &name),
-        }
-        self.redraw(cx);
-    }
-
-    // Handles chip picks and the Apply, New, Rename, Duplicate and Delete buttons with its question.
-    fn profiles_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        let mut picked = None;
-        for chip in self.profiles.chips.iter_mut() {
-            if chip.event(cx, event) {
-                picked = Some(chip.key.clone());
-            }
-        }
-        if let Some(key) = picked {
-            (self.selected, self.confirm_delete, self.menu) = (Some(key), false, None);
-            self.redraw(cx);
-            return true;
-        }
-        let (id, profile) = (self.props.game, self.profile(cx));
-        let p = &mut self.profiles;
-        if p.apply.event(cx, event).is_some() {
-            if let Some(profile) = profile.as_ref() {
-                apply(cx, id, profile, can_apply(&self.props));
-            }
-        } else if p.new.event(cx, event).is_some() {
-            self.edit(cx, EditMode::New, "");
-        } else if p.rename.event(cx, event).is_some() {
-            if let Some(profile) = profile.as_ref() {
-                self.edit(cx, EditMode::Rename, &profile.name);
-            }
-        } else if p.duplicate.event(cx, event).is_some() {
-            if let Some(profile) = profile.as_ref() {
-                store::duplicate_profile(cx, id, &profile.id);
-            }
-        } else if p.delete.event(cx, event).is_some() {
-            self.confirm_delete = true;
-        } else if p.yes.event(cx, event).is_some() {
-            self.confirm_delete = false;
-            if let Some(profile) = profile.as_ref() {
-                store::remove_profile(cx, id, &profile.id);
-                self.selected = None;
-            }
-        } else if p.no.event(cx, event).is_some() {
-            self.confirm_delete = false;
-        } else {
-            return false;
-        }
-        self.redraw(cx);
-        true
-    }
-}
-
-// ------------ Overlay Mod Rows ------------
-// The two lists of the drawer's Mods tab, their rows and the drags between them.
-// A row's three-dot menu opens as a strip under it and asks before anything that cannot be undone.
-
-// ------------ Mod Rows ------------
-// A row in the profile's list has Remove and the switch; one in the installed list has the switch and a 26 px "···"
-// button. A row being carried fades.
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct StripView {
-    pub items: Vec<(String, bool, bool)>,
-    pub asking: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RowView {
-    pub entry: ModEntry,
-    pub toggle: ToggleProps,
-    pub locked: bool,
-    pub draggable: bool,
-    pub dragging: bool,
-    pub strip: Option<StripView>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowOut {
-    Toggle(bool),
-    Remove,
-    More,
-    Item(usize),
-    Close,
-    Yes,
-}
-
-struct Strip {
-    node: NodeId,
-    buttons: Vec<(ActionButton, RowOut)>,
-}
-
-struct ModRow {
-    key: String,
-    node: NodeId,
-    row: NodeId,
-    body: RowBody,
-    toggle: Toggle,
-    remove: Option<ActionButton>,
-    more: Option<(NodeId, NodeId)>,
-    strip: Option<Strip>,
-    view: Option<RowView>,
-    hovered: bool,
-}
-
-// Draws a row's three-dot menu button for its open, disabled and hovered state.
-fn more_look(scene: &mut Scene, (node, dots): (NodeId, NodeId), open: bool, disabled: bool, hovered: bool, name: &str) {
-    let (fill, border) = if open { (white(0.1), white(0.22)) } else { (white(0.04), white(0.1)) };
-    let look = plate(fill, Some((border, false)), 7.0);
-    let side = (Dim::Px(26.0), Dim::Px(26.0));
-    let style = Style { size: side, align: Align::Center, justify: Align::Center, shrink: 0.0, ..flow() };
-    let access = Access {
-        expanded: Some(open),
-        ..Access::new(Role::Button, &tv("mods.row.more", &[("name", Arg::Text(name.to_string()))]))
-    };
-    scene.set_content(node, Content::Box(look));
-    scene.set_style(node, style);
-    scene.set_input(node, Input { disabled: false, inert: disabled, ..pressable(Focus::Stop, disabled) });
-    scene.set_access(node, access);
-    scene.set(node, Property::Opacity, if disabled { 0.4 } else { 1.0 });
-    let ink = if open { Ink::fixed(white(1.0)) } else { Ink { rest: white(0.55), hover: white(0.85) } };
-    let mut text = label("\u{b7}\u{b7}\u{b7}", super::sans(14.0, 400), ink.drawn(hovered));
-    text.line_height = LineHeight::Times(1.0);
-    scene.set_content(dots, Content::Text(text));
-    ink_to(scene, dots, ink, hovered);
-}
-
-impl ModRow {
-    // Plants a mod row with its body, switch and either Remove or the menu button for its list.
-    fn plant(cx: &mut Cx, parent: NodeId, kind: ListKind, view: RowView) -> Option<ModRow> {
-        let (node, row) = {
-            let scene = cx.scene()?;
-            let node = group(scene, parent, Style { direction: Direction::Column, ..flow() });
-            let row = group(
-                scene,
-                node,
-                Style { align: Align::Center, gap: (12.0, 0.0), padding: pad(16.0, 10.0), ..flow() },
-            );
-            (node, row)
-        };
-        let body = RowBody::compact(cx, row, &view.entry);
-        let remove = (kind == ListKind::Profile)
-            .then(|| ActionButton::plant(cx, row, compact(t("common.remove"), Variant::Neutral, true)));
-        let toggle = Toggle::plant(cx, row, view.toggle.clone());
-        let more = match (kind, cx.scene()) {
-            (ListKind::Installed, Some(scene)) => {
-                let button = scene.add(row, plain_box());
-                Some((button, words(scene, button, label("", super::sans(14.0, 400), white(1.0)))))
-            }
-            _ => None,
-        };
-        let key = view.entry.mod_id.clone();
-        let mut made = ModRow { key, node, row, body, toggle, remove, more, strip: None, view: None, hovered: false };
-        made.set(cx, view);
-        Some(made)
-    }
-
-    // Redraws the row for a new view, refilling the strip and drag state only when they changed.
-    fn set(&mut self, cx: &mut Cx, view: RowView) {
-        self.body.set(cx, &view.entry);
-        if self.view.as_ref() == Some(&view) {
-            return;
-        }
-        let first = self.view.is_none();
-        let was = self.view.take();
-        self.toggle.set(cx, view.toggle.clone());
-        if let Some(remove) = self.remove.as_mut() {
-            remove.set(cx, compact(t("common.remove"), Variant::Neutral, view.locked));
-        }
-        if was.as_ref().map(|was| &was.strip) != Some(&view.strip) {
-            self.fill_strip(cx, view.strip.clone());
-        }
-        if let Some(scene) = cx.scene() {
-            if let Some(more) = self.more {
-                more_look(scene, more, view.strip.is_some(), view.locked, self.hovered, &view.entry.name);
-            }
-            if first || was.as_ref().is_some_and(|was| was.draggable != view.draggable) {
-                scene.set_input(self.row, drag_input(view.draggable));
-                scene.set_input(self.body.hint.node, drag_input(view.draggable));
-            }
-            if first || was.as_ref().is_some_and(|was| was.dragging != view.dragging) {
-                fade_dragged(scene, self.node, view.dragging);
-            }
-        }
-        self.view = Some(view);
-    }
-
-    // Replaces the row's menu strip with its actions, or with the question and Yes and No.
-    fn fill_strip(&mut self, cx: &mut Cx, wanted: Option<StripView>) {
-        if let Some(old) = self.strip.take() {
-            for (button, _) in old.buttons {
-                button.remove(cx);
-            }
-            if let Some(scene) = cx.scene() {
-                scene.remove(old.node);
-            }
-        }
-        let Some(view) = wanted else {
-            return;
-        };
-        let Some(node) = cx.scene().map(|scene| {
-            let node = scene.add(self.node, Content::Box(plate(black(0.2), None, 0.0)));
-            scene.set_style(node, Style { padding: pad(16.0, 8.0), ..line(8.0, true) });
-            node
-        }) else {
-            return;
-        };
-        let mut buttons = Vec::new();
-        let plain = |text: String, out: RowOut| (compact(text, Variant::Neutral, false), out);
-        let wanted: Vec<(ButtonProps, RowOut)> = match &view.asking {
-            Some(text) => {
-                if let Some(scene) = cx.scene() {
-                    let mut look = label(text, super::sans(12.0, 400), white(0.7));
-                    look.wrap = Some(100_000.0);
-                    let ask = words(scene, node, look);
-                    scene.set_style(
-                        ask,
-                        Style { grow: 1.0, basis: Dim::Px(0.0), min: (Dim::Px(0.0), Dim::Auto), ..flow() },
-                    );
-                }
-                vec![
-                    (compact(t("common.yes"), Variant::Danger, false), RowOut::Yes),
-                    plain(t("common.no"), RowOut::Close),
-                ]
-            }
-            None => {
-                let items = view.items.iter().enumerate().map(|(at, (text, danger, disabled))| {
-                    let variant = if *danger { Variant::Danger } else { Variant::Neutral };
-                    (compact(text.clone(), variant, *disabled), RowOut::Item(at))
-                });
-                items.collect()
-            }
-        };
-        for (props, out) in wanted {
-            buttons.push((ActionButton::plant(cx, node, props), out));
-        }
-        if view.asking.is_none() {
-            let holder = cx.scene().map_or(node, |scene| {
-                let margin = Edges { left: Dim::Auto, ..Edges::all(Dim::Px(0.0)) };
-                group(scene, node, Style { margin, ..flow() })
-            });
-            buttons.push((
-                ActionButton::plant(cx, holder, compact(t("common.close"), Variant::Neutral, false)),
-                RowOut::Close,
-            ));
-        }
-        self.strip = Some(Strip { node, buttons });
-    }
-
-    // Tells whether a node is the row or its name, the parts a drag may start from.
-    fn grabbed(&self, node: NodeId) -> bool {
-        node == self.row || node == self.body.hint.node
-    }
-
-    // Passes an event to the row's parts and returns what the user asked of the row, if anything.
-    fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<RowOut> {
-        self.body.event(cx, event);
-        if let Some(on) = self.toggle.event(cx, event) {
-            return Some(RowOut::Toggle(on));
-        }
-        if self.remove.as_mut().is_some_and(|button| button.event(cx, event).is_some()) {
-            return Some(RowOut::Remove);
-        }
-        if let Some(strip) = self.strip.as_mut() {
-            let picked = strip.buttons.iter_mut().find_map(|(button, out)| button.event(cx, event).map(|_| *out));
-            if picked.is_some() {
-                return picked;
-            }
-        }
-        let (button, dots) = self.more?;
-        if let Event::Hover { node, on } = event {
-            if *node == button {
-                self.hovered = *on;
-                if let (Some(view), Some(scene)) = (self.view.as_ref(), cx.scene()) {
-                    more_look(scene, (button, dots), view.strip.is_some(), view.locked, self.hovered, &view.entry.name);
-                }
-            }
-            return None;
-        }
-        let locked = self.view.as_ref().is_none_or(|view| view.locked);
-        (!locked && activated(cx, button, event)).then_some(RowOut::More)
-    }
-
-    // Removes the row with its strip and body.
-    fn remove(mut self, cx: &mut Cx) {
-        self.fill_strip(cx, None);
-        self.body.remove(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
-    }
-}
-
-// ------------ The Lists ------------
-// Each list shows a loading line, a dashed box when empty, or its rows kept by mod in the new order.
-// A press on a row's body or name starts a drag when the panel allows one.
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Shape {
-    Loading,
-    Empty(String),
-    Rows(Vec<RowView>),
-}
-
-enum ModsBody {
-    Loading(NodeId),
-    Empty(Empty, String),
-    Rows(GroupBox, Vec<ModRow>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ListOut {
-    Row(String, RowOut),
-    Grab(String, (f32, f32)),
-}
-
-pub struct ModList {
-    kind: ListKind,
-    pub section: ModSection,
-    body: Option<ModsBody>,
-}
-
-// Tells whether the list's current body already has the wanted shape and can be kept.
-fn same(body: &ModsBody, shape: &Shape) -> bool {
-    match (body, shape) {
-        (ModsBody::Loading(_), Shape::Loading) | (ModsBody::Rows(..), Shape::Rows(_)) => true,
-        (ModsBody::Empty(_, had), Shape::Empty(text)) => had == text,
-        _ => false,
-    }
-}
-
-impl ModList {
-    // Plants an empty compact list section with its title.
-    pub fn plant(cx: &mut Cx, parent: NodeId, kind: ListKind, title: String) -> ModList {
-        let props = SectionProps { title, count: None, tone: Some(Tone::Rest) };
-        ModList { kind, section: ModSection::compact(cx, parent, props), body: None }
-    }
-
-    // Sets the section and swaps its body when the shape changed, then fills in the rows.
-    pub fn update(&mut self, cx: &mut Cx, props: SectionProps, shape: Shape) {
-        self.section.set(cx, props);
-        if !self.body.as_ref().is_some_and(|body| same(body, &shape)) {
-            if let Some(body) = self.body.take() {
-                drop_mods_body(cx, body);
-            }
-            let parent = self.section.node;
-            self.body = match &shape {
-                Shape::Loading => cx.scene().map(|scene| ModsBody::Loading(loading_line(scene, parent))),
-                Shape::Empty(text) => Some(ModsBody::Empty(Empty::compact(cx, parent, text.clone()), text.clone())),
-                Shape::Rows(_) => {
-                    Some(ModsBody::Rows(GroupBox::plant(cx, parent, BoxProps { compact: true }), Vec::new()))
-                }
-            };
-        }
-        if let (Some(ModsBody::Rows(group, rows)), Shape::Rows(wanted)) = (self.body.as_mut(), shape) {
-            fill_rows(cx, group.node, self.kind, rows, wanted);
-        }
-    }
-
-    // Returns a drag start on a row or what a row asked for, or nothing outside the rows.
-    pub fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<ListOut> {
-        let Some(ModsBody::Rows(_, rows)) = self.body.as_mut() else {
-            return None;
-        };
-        if let Event::Drag { node, phase: Phase::Start, x, y } = event {
-            let row = rows.iter().find(|row| row.grabbed(*node))?;
-            return Some(ListOut::Grab(row.key.clone(), (*x, *y)));
-        }
-        let everyone = shared(event);
-        let mut picked = None;
-        for row in rows.iter_mut() {
-            if let Some(out) = row.event(cx, event) {
-                picked = Some(ListOut::Row(row.key.clone(), out));
-                if !everyone {
-                    break;
-                }
-            }
-        }
-        picked
-    }
-
-    // Removes the list with its body and section.
-    pub fn remove(mut self, cx: &mut Cx) {
-        if let Some(body) = self.body.take() {
-            drop_mods_body(cx, body);
-        }
-        self.section.remove(cx);
-    }
-}
-
-// Removes a list body with everything it holds.
-fn drop_mods_body(cx: &mut Cx, body: ModsBody) {
-    match body {
-        ModsBody::Loading(node) => {
-            if let Some(scene) = cx.scene() {
-                scene.remove(node);
-            }
-        }
-        ModsBody::Empty(empty, _) => empty.remove(cx),
-        ModsBody::Rows(group, rows) => {
-            for row in rows {
-                row.remove(cx);
-            }
-            group.remove(cx);
-        }
-    }
-}
-
-// Keeps the rows by mod, adds new ones, drops gone ones and reorders only when the order changed.
-fn fill_rows(cx: &mut Cx, group: NodeId, kind: ListKind, rows: &mut Vec<ModRow>, wanted: Vec<RowView>) {
-    let mut old = std::mem::take(rows);
-    let before: Vec<String> = old.iter().map(|row| row.key.clone()).collect();
-    let mut kept = Vec::with_capacity(wanted.len());
-    for view in wanted {
-        match old.iter().position(|row| row.key == view.entry.mod_id) {
-            Some(at) => {
-                let mut row = old.remove(at);
-                row.set(cx, view);
-                kept.push(row);
-            }
-            None => kept.extend(ModRow::plant(cx, group, kind, view)),
-        }
-    }
-    for row in old {
-        row.remove(cx);
-    }
-    let moved = !before.iter().map(String::as_str).eq(kept.iter().map(|row| row.key.as_str()));
-    if let (true, Some(scene)) = (moved, cx.scene()) {
-        for (at, row) in kept.iter().enumerate() {
-            scene.reorder(row.node, at);
-        }
-    }
-    *rows = kept;
-}
-
-// ------------ Filling The Lists ------------
-// The profile's mods and every installed one, by name and narrowed by the filter, with what each row's switch
-// does, whether it can be dragged, and the open menu's strip; then the drags between them and what a row asks for.
-
-struct Lists<'a> {
-    listed: &'a [ModEntry],
-    loaded: bool,
-    profiles_loaded: bool,
-    active: &'a str,
-    profile: Option<&'a ModProfile>,
-}
-
-impl OverlayMods {
-    // Fills both lists, filtered and by name, with each row's switch, drag state and open menu strip.
-    fn dress_lists(&mut self, cx: &mut Cx, lists: &Lists, locked: bool, toggling: &HashSet<String>) {
-        let query = query_of(&self.search);
-        let installed = by_name(lists.listed);
-        let members = profile_members(lists.listed, lists.profile, &query);
-        let visible: Vec<&ModEntry> = installed.iter().filter(|entry| matches(entry, &query)).collect();
-        let dragged = self.drag.dragging().map(|(key, from)| (key.to_string(), from));
-        let over = self.drag.over();
-        let tone_of = |armed: ListKind| tone(dragged.as_ref().is_some_and(|(_, from)| *from == armed), over);
-        let open = self.menu.clone();
-        let strip = match open.as_ref().and_then(|menu| installed.iter().find(|entry| entry.mod_id == menu.key)) {
-            Some(entry) => {
-                let items = items_for(entry, lists.profile, &members.in_profile);
-                let asking = open.as_ref().and_then(|menu| menu.ask).map(question);
-                let buttons = items.iter().map(|item| {
-                    let danger = item.ask().is_some();
-                    (item.label(), danger, !danger && locked)
-                });
-                Some(StripView { items: buttons.collect(), asking })
-            }
-            None => None,
-        };
-        let view = |entry: &ModEntry, kind: ListKind| {
-            let (_, toggle) = toggle_for(entry, lists.profile, lists.active, locked, toggling, &members.in_profile);
-            let joined = members.in_profile.contains(&entry.mod_id);
-            RowView {
-                entry: entry.clone(),
-                toggle,
-                locked,
-                draggable: lists.profile.is_some() && (kind == ListKind::Profile || !joined),
-                dragging: dragged.as_ref().is_some_and(|(key, _)| *key == entry.mod_id),
-                strip: strip.clone().filter(|_| {
-                    kind == ListKind::Installed && open.as_ref().is_some_and(|menu| menu.key == entry.mod_id)
-                }),
-            }
-        };
-        let ready = lists.loaded && lists.profiles_loaded;
-        let profile_shape = match lists.profile {
-            _ if !ready => Shape::Loading,
-            None => Shape::Empty(t("overlay.mods.pickProfile")),
-            Some(_) if members.members.is_empty() => Shape::Empty(t("overlay.mods.profileEmpty")),
-            Some(_) if members.shown.is_empty() => Shape::Empty(t("overlay.mods.noMatch")),
-            Some(_) => Shape::Rows(members.shown.iter().map(|entry| view(entry, ListKind::Profile)).collect()),
-        };
-        let profile_count = (lists.loaded && lists.profile.is_some()).then_some(members.members.len());
-        let title = t("mods.list.inProfile.title");
-        let props = SectionProps { title, count: profile_count, tone: Some(tone_of(ListKind::Installed)) };
-        self.in_profile.update(cx, props, profile_shape);
-        let installed_shape = if !lists.loaded {
-            Shape::Loading
-        } else if installed.is_empty() {
-            Shape::Empty(t("overlay.mods.noneInstalled"))
-        } else if visible.is_empty() {
-            Shape::Empty(t("overlay.mods.noMatch"))
-        } else {
-            Shape::Rows(visible.iter().map(|entry| view(entry, ListKind::Installed)).collect())
-        };
-        let count = lists.loaded.then_some(installed.len());
-        let props =
-            SectionProps { title: t("mods.list.installed.title"), count, tone: Some(tone_of(ListKind::Profile)) };
-        self.installed.update(cx, props, installed_shape);
-        let carried = dragged.and_then(|(key, _)| installed.into_iter().find(|entry| entry.mod_id == key));
-        self.drag.refresh(cx, carried.as_ref());
-    }
-
-    // Runs a row drag and moves the mod into or out of the profile when it is dropped.
-    fn drag_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        if self.drag.ghost_event(cx, event) {
-            return true;
-        }
-        if !matches!(event, Event::Drag { .. } | Event::Key(_)) {
-            return false;
-        }
-        let Some(key) = self.drag.pressed().map(str::to_string) else {
+        let Some(pick) = self.menu.as_mut().and_then(|menu| menu.event(cx, event)) else {
             return false;
         };
-        let (profile_node, installed_node) = (self.in_profile.section.node, self.installed.section.node);
-        let targets =
-            cx.scene().map_or((None, None), |scene| (scene.bounds(profile_node), scene.bounds(installed_node)));
-        let entry = entry_of(cx, &key);
-        let was = self.drag.dragging().is_some();
-        let Some(out) = self.drag.event(cx, event, targets, entry.as_ref()) else {
-            return matches!(event, Event::Drag { .. });
-        };
-        if !was && self.drag.dragging().is_some() {
-            self.menu = None;
+        match pick {
+            MenuPick::Took => {}
+            MenuPick::Gone => {
+                if let Some(menu) = self.menu.take() {
+                    menu.remove(cx);
+                }
+            }
+            MenuPick::Ask(Ask::PickProfile(profile_id)) => {
+                if cx.stores.profiles.active_id != profile_id {
+                    self.bump(cx);
+                }
+                pick_profile(cx, id, profile_id);
+            }
+            MenuPick::Ask(Ask::DeleteProfile(profile_id)) => {
+                if cx.stores.profiles.active_id == profile_id {
+                    self.bump(cx);
+                }
+                delete_profile(cx, id, profile_id);
+            }
+            MenuPick::Ask(Ask::Open(which)) => {
+                if let Some(facts) = Facts::drawer(cx, id, &self.query) {
+                    self.dialogs.open(cx, which, &facts);
+                }
+            }
+            MenuPick::Ask(_) => {}
         }
-        if let (DragOut::Dropped { from }, Some(entry), Some(profile)) = (out, entry, self.profile(cx)) {
-            set_membership(cx, self.props.game, &profile.id, &entry.mod_id, from == ListKind::Installed);
-        }
-        self.redraw(cx);
         true
     }
 
-    // Acts on what a row asked for: starting a drag, switching, removing, or a menu action.
-    fn lists_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        let from_profile = self.in_profile.event(cx, event).map(|out| (out, ListKind::Profile));
-        let from_installed = self.installed.event(cx, event).map(|out| (out, ListKind::Installed));
-        let Some((out, from)) = from_profile.or(from_installed) else {
-            return false;
-        };
-        let (id, profile) = (self.props.game, self.profile(cx));
-        let in_profile: HashSet<String> =
-            profile.as_ref().map(|p| p.mod_ids.iter().cloned().collect()).unwrap_or_default();
-        let locked = {
-            let busy = cx.ui.slot::<Work>().busy;
-            let loaded = cx.stores.mods.loaded_game.as_deref() == Some(id.as_str());
-            held(
-                busy,
-                cx.stores.profiles.applying.is_some(),
-                loaded,
-                cx.stores.profiles.loaded_game.as_deref() == Some(id.as_str()),
-            )
-        };
-        let (key, out) = match out {
-            ListOut::Grab(key, at) => {
-                if !locked && profile.is_some() && !(from == ListKind::Installed && in_profile.contains(&key)) {
-                    self.drag.start(&key, from, at);
-                }
+    // Handles the still controls, the rows and both Add mod buttons, telling whether one took the event.
+    fn controls_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        let id = self.props.game;
+        let mut took = self.fps.as_mut().is_some_and(|fps| fps.event(cx, event));
+        took |= self.still.progress.event(cx, event);
+        if took && !everyone(event) {
+            return true;
+        }
+        if self.still.dismiss.event(cx, event).is_some() {
+            store::edit(cx, |store| store.clear_pending(id.as_str()));
+            return true;
+        }
+        match self.still.search.event(cx, event) {
+            Some(SearchOut::Changed(query)) => {
+                self.query = query;
                 return true;
             }
-            ListOut::Row(key, out) => (key, out),
-        };
-        let Some(entry) = entry_of(cx, &key) else {
-            return true;
-        };
-        let profile_id = profile.as_ref().map(|p| p.id.clone()).unwrap_or_default();
-        let joined = in_profile.contains(&entry.mod_id);
-        match out {
-            RowOut::Toggle(on) => {
-                let active = cx.stores.profiles.active_id.clone();
-                let toggling = cx.ui.slot::<Work>().toggling.clone();
-                match toggle_for(&entry, profile.as_ref(), &active, locked, &toggling, &in_profile).0 {
-                    Switch::Enable => toggle_mod(cx, id, &entry, on),
-                    Switch::Include => set_membership(cx, id, &profile_id, &entry.mod_id, on),
-                }
+            Some(SearchOut::Cleared) => {
+                self.query.clear();
+                return true;
             }
-            RowOut::Remove => set_membership(cx, id, &profile_id, &entry.mod_id, false),
-            RowOut::More => {
-                let open = self.menu.as_ref().is_some_and(|menu| menu.key == key);
-                self.menu = (!open).then_some(RowMenu { key, ask: None });
-            }
-            RowOut::Item(at) => {
-                let item = items_for(&entry, profile.as_ref(), &in_profile).into_iter().nth(at);
-                self.menu = item.as_ref().and_then(Item::ask).map(|ask| RowMenu { key, ask: Some(ask) });
-                if item.as_ref().is_some_and(|item| matches!(item, Item::Membership { .. })) {
-                    set_membership(cx, id, &profile_id, &entry.mod_id, !joined);
-                }
-            }
-            RowOut::Close => self.menu = None,
-            RowOut::Yes => match self.menu.take().and_then(|menu| menu.ask) {
-                Some(Ask::Uninstall) => uninstall(cx, id, &entry),
-                None => {}
-            },
+            None => {}
         }
-        self.redraw(cx);
-        true
+        if self.still.updates.event(cx, id, event) {
+            self.bump(cx);
+            return true;
+        }
+        if self.add.event(cx, event).is_some() || self.shelved.add.event(cx, event).is_some() {
+            if let Some(facts) = Facts::drawer(cx, id, &self.query) {
+                self.dialogs.open(cx, Which::Add, &facts);
+            }
+            return true;
+        }
+        if self.still.profile.event(cx, event).is_some() {
+            if self.menu.is_none() {
+                self.menu = ProfileMenu::open(cx, self.still.profile.node);
+            }
+            return true;
+        }
+        if let Some((entry, press)) = self.shelved.rows.event(cx, event) {
+            press_mod_row(cx, id, entry, press);
+            self.bump(cx);
+            return true;
+        }
+        took
+    }
+
+    // Carries out what a dialog asked for: a new profile, or one more change to load after it added or removed mods.
+    fn dialog_out(&mut self, cx: &mut Cx, out: SheetOut) {
+        match out {
+            SheetOut::Create(name) => {
+                create_new(cx, self.props.game, name);
+                self.bump(cx);
+            }
+            SheetOut::Changed(_) => self.bump(cx),
+            SheetOut::Took | SheetOut::Close | SheetOut::Browse | SheetOut::Folder(_) => {}
+        }
     }
 }
 
@@ -4401,8 +3182,7 @@ pub fn helper_lines(status: Option<&OverlayStatus>) -> (Vec<String>, Option<Stri
     let Some(status) = status else {
         return (Vec::new(), None);
     };
-    let state = status.state.as_deref().unwrap_or("idle");
-    let note = HELPER_NOTES.iter().find(|(known, _)| *known == state).map(|(_, key)| t(key));
+    let note = HELPER_NOTES.iter().find(|(known, _)| *known == status.state).map(|(_, key)| t(key));
     let listed = |key: &str, keys: &[String]| {
         let joined = keys.iter().map(|key| spaced_accelerator(key)).collect::<Vec<_>>().join(", ");
         (!keys.is_empty()).then(|| tv(key, &[("count", Arg::Number(keys.len() as f64)), ("keys", Arg::Text(joined))]))
@@ -4412,7 +3192,7 @@ pub fn helper_lines(status: Option<&OverlayStatus>) -> (Vec<String>, Option<Stri
         listed("overlay.settings.blocked", &status.unregistered),
         listed("overlay.settings.invalid", &status.invalid),
     ];
-    let error = status.error.clone().filter(|error| !error.is_empty());
+    let error = Some(status.error.clone()).filter(|error| !error.is_empty());
     (lines.into_iter().flatten().collect(), error)
 }
 
@@ -4451,21 +3231,10 @@ fn watched(stores: &Stores) -> Vec<(String, String)> {
     kept
 }
 
-// Reads the helper's status again and marks the overlay changed the first time it arrives.
-fn reload_status(cx: &mut Cx, read: &Rc<Cell<bool>>) {
-    let read = read.clone();
-    get_overlay_status(cx, move |cx, _, status| {
-        store::set_status(cx.stores, status);
-        if !read.replace(true) {
-            cx.stores.changed.insert(Changed::OVERLAY);
-        }
-    });
-}
-
 // Reads the overlay config, the helper's status and the game's loader settings again.
-fn refresh(cx: &mut Cx, game: GameId, read: &Rc<Cell<bool>>) {
+fn refresh(cx: &mut Cx, game: GameId) {
     store::reload_config(cx);
-    reload_status(cx, read);
+    store::reload_status(cx);
     store::reload_loader(cx, game);
 }
 
@@ -4855,7 +3624,7 @@ pub struct OverlaySettings {
     launcher: TextButton,
     capture: ShortcutCapture,
     said: Rc<RefCell<Said>>,
-    status_read: Rc<Cell<bool>>,
+    status_read: bool,
     confirm_mods: bool,
     watched: Vec<(String, String)>,
     opened: bool,
@@ -4934,7 +3703,6 @@ impl OverlaySettings {
         let (rest, hover) = launcher_looks();
         let padding = Edges { top: 8.0, right: 14.0, bottom: 8.0, left: 14.0 };
         let launcher = TextButton::plant(scene, card, rest, hover, padding);
-        let status_read = Rc::new(Cell::new(false));
         let mut settings = OverlaySettings {
             nodes: (node, side),
             titles,
@@ -4962,14 +3730,14 @@ impl OverlaySettings {
             launcher,
             capture: ShortcutCapture::default(),
             said: Rc::default(),
-            status_read,
+            status_read: props.status_read,
             confirm_mods: false,
             watched: watched(cx.stores),
             opened: cx.stores.overlay.shown,
             drawn: None,
         };
         settings.words(cx);
-        refresh(cx, settings.game, &settings.status_read);
+        store::reload_loader(cx, settings.game);
         settings.dress(cx);
         Ok(settings)
     }
@@ -4980,7 +3748,7 @@ impl OverlaySettings {
             self.game = props.game;
             store::reload_loader(cx, self.game);
         }
-        self.usable = props.mods_usable;
+        (self.usable, self.status_read) = (props.mods_usable, props.status_read);
         self.dress(cx);
     }
 
@@ -4993,14 +3761,14 @@ impl OverlaySettings {
         if shown != self.opened {
             self.opened = shown;
             if shown {
-                refresh(cx, self.game, &self.status_read);
+                store::reload_loader(cx, self.game);
             }
         }
         if changed.meets(Changed::SETTINGS) {
             let now = watched(cx.stores);
             if now != self.watched {
                 self.watched = now;
-                refresh(cx, self.game, &self.status_read);
+                refresh(cx, self.game);
             }
         }
         if changed.meets(Changed::LANGUAGE) {
@@ -5058,7 +3826,7 @@ impl OverlaySettings {
 
     // Draws the switches, rows, helper status, mod support confirm and notices from the current state.
     fn dress(&mut self, cx: &mut Cx) {
-        let status = self.status_read.get().then(|| cx.stores.overlay.status.clone().unwrap_or_default());
+        let status = self.status_read.then(|| cx.stores.overlay.status.clone().unwrap_or_default());
         let wanted = SettingsDrawn {
             helper: helper_lines(status.as_ref()),
             said: self.said.try_borrow().map(|said| said.clone()).unwrap_or_default(),
@@ -5172,7 +3940,7 @@ impl OverlaySettings {
         if let Some(on) = self.mod_support.toggle.event(cx, event) {
             self.confirm_mods = on;
             if !on {
-                store::set(cx, "modsEnabled", "false");
+                store::set(cx, "modsEnabled", crate::views::ipc::SettingValue::Flag(false));
             }
             self.dress(cx);
             return true;
@@ -5182,7 +3950,7 @@ impl OverlaySettings {
             if confirm.cancel.event(cx, event) || enable {
                 self.confirm_mods = false;
                 if enable {
-                    store::set(cx, "modsEnabled", "true");
+                    store::set(cx, "modsEnabled", crate::views::ipc::SettingValue::Flag(true));
                 }
                 self.dress(cx);
                 return true;
@@ -5190,12 +3958,12 @@ impl OverlaySettings {
         }
         for switch in [&mut self.nsfw, &mut self.discord] {
             if let Some(on) = switch.toggle.event(cx, event) {
-                store::set(cx, switch.key, if on { "true" } else { "false" });
+                store::set(cx, switch.key, crate::views::ipc::SettingValue::Flag(on));
                 return true;
             }
         }
         if self.launcher.event(cx, event) {
-            ipc::action(cx, None, "overlay-open-launcher", Vec::new(), |_, _, _| {});
+            ipc::open_launcher(cx);
             return true;
         }
         self.row_event(cx, event)
@@ -5391,7 +4159,10 @@ mod tests {
     fn each_section_has_its_switch_value_label_and_left_card() {
         assert_eq!(entry(PanelId::Capture), (PanelId::Capture, "capture", "overlay.app.capture", 400.0));
         assert_eq!(entry(PanelId::Mods).3, 450.0);
-        assert_eq!((id_of("settings"), id_of("mods"), id_of("gallery")), (Some(PanelId::Settings), Some(PanelId::Mods), None));
+        assert_eq!(
+            (id_of("settings"), id_of("mods"), id_of("gallery")),
+            (Some(PanelId::Settings), Some(PanelId::Mods), None)
+        );
         assert!(everyone(&Event::Timer(3)) && !everyone(&Event::Char('1')));
     }
 
@@ -5453,90 +4224,19 @@ mod tests {
             ["0:00", "1:05", "0:00"]
         );
     }
-}
-
-#[cfg(test)]
-mod mods_tests {
-    use std::collections::HashMap;
-
-    use super::*;
 
     // ------------ Overlay Mods Tests ------------
-    // When the tab is held, the loader line, the gone count, the filter's query, what a row's switch does, what its
-    // menu offers and asks, and the install percent.
-
-    fn entry(id: &str, name: &str, enabled: bool) -> ModEntry {
-        ModEntry { mod_id: id.to_string(), name: name.to_string(), enabled, ..ModEntry::default() }
-    }
-
-    fn profile(id: &str, name: &str) -> ModProfile {
-        ModProfile { id: id.to_string(), name: name.to_string(), ..ModProfile::default() }
-    }
+    // The pending note names the reload key only while the loader runs in a game that takes it.
 
     #[test]
-    fn the_tab_is_held_while_busy_applying_or_either_list_is_loading() {
-        assert!(!held(false, false, true, true));
-        assert!(held(true, false, true, true) && held(false, true, true, true));
-        assert!(held(false, false, false, true) && held(false, false, true, false));
-    }
-
-    #[test]
-    fn the_loader_line_names_the_loader_its_version_and_whether_it_is_installed() {
-        let loader = |text: &str| [("loader", Arg::Text(text.to_string()))];
-        let versions = HashMap::from([("xxmi".to_string(), "1.4".to_string())]);
-        let mut status =
-            ModsStatus { toolchain_installed: true, variant: Some("xxmi".into()), versions, ..ModsStatus::default() };
-        assert_eq!(loader_label(Some(&status)), tv("overlay.mods.loaderLoaded", &loader("XXMI 1.4")));
-        status.versions.clear();
-        assert_eq!(loader_label(Some(&status)), tv("overlay.mods.loaderLoaded", &loader("XXMI")));
-        status.toolchain_installed = false;
-        status.variant = Some("gimi".into());
-        assert_eq!(loader_label(Some(&status)), tv("overlay.mods.loaderNotInstalled", &loader("GIMI")));
-        assert_eq!(loader_label(None), tv("overlay.mods.loaderNotInstalled", &loader("XXMI")));
-    }
-
-    #[test]
-    fn the_gone_count_and_the_query_never_go_wrong() {
-        let mut picked = profile("p", "Raid");
-        (picked.mod_count, picked.resolved_count) = (5.0, 3.0);
-        assert_eq!((missing(Some(&picked)), missing(None)), (2, 0));
-        (picked.mod_count, picked.resolved_count) = (1.0, 4.0);
-        assert_eq!(missing(Some(&picked)), 0);
-        assert_eq!(query_of("  HaT "), "hat");
-        assert_eq!(percent_of(None), 0.0);
-        let progress = |percentage: f64| ModProgress { percentage, ..ModProgress::default() };
-        assert_eq!((percent_of(Some(&progress(140.0))), percent_of(Some(&progress(-5.0)))), (100.0, 0.0));
-    }
-
-    #[test]
-    fn the_switch_turns_mods_on_unless_another_profile_is_shown() {
-        let hat = entry("a", "Hat", true);
-        let (none, busy) = (HashSet::new(), HashSet::from(["a".to_string()]));
-        let raid = profile("p2", "Raid");
-        let (switch, toggle) = toggle_for(&hat, None, "p1", false, &busy, &none);
-        assert_eq!((switch, toggle.checked, toggle.disabled, toggle.compact), (Switch::Enable, true, true, true));
-        assert_eq!(toggle.aria, Some(tv("overlay.mods.useMod", &[("name", Arg::Text("Hat".into()))])));
-        assert_eq!(toggle_for(&hat, Some(&raid), "p2", false, &none, &none).0, Switch::Enable);
-        let (switch, toggle) = toggle_for(&hat, Some(&raid), "p1", true, &none, &busy);
-        assert_eq!((switch, toggle.checked, toggle.disabled), (Switch::Include, true, true));
-        let vars = [("name", Arg::Text("Hat".into())), ("profile", Arg::Text("Raid".into()))];
-        assert_eq!(toggle.aria, Some(tv("mods.list.toggleInclude", &vars)));
-    }
-
-    #[test]
-    fn the_menu_offers_the_profile_move_and_uninstall_and_asks_first() {
-        let hat = entry("a", "Hat", true);
-        let raid = profile("p", "Raid");
-        let (none, member) = (HashSet::new(), HashSet::from(["a".to_string()]));
-        let joining = Item::Membership { member: false, profile: "Raid".into() };
-        assert_eq!(items_for(&hat, Some(&raid), &none), [joining.clone(), Item::Uninstall]);
-        let leaving = Item::Membership { member: true, profile: "Raid".into() };
-        assert_eq!(items_for(&hat, Some(&raid), &member), [leaving.clone(), Item::Uninstall]);
-        assert_eq!(items_for(&hat, None, &member), [Item::Uninstall]);
-        assert_eq!(joining.label(), tv("mods.row.addTo", &[("profile", Arg::Text("Raid".into()))]));
-        assert_eq!(leaving.label(), t("mods.row.removeFromProfile"));
-        assert_eq!((leaving.ask(), Item::Uninstall.ask()), (None, Some(Ask::Uninstall)));
-        assert_eq!(question(Ask::Uninstall), t("overlay.mods.uninstallConfirm"));
+    fn the_pending_note_asks_for_the_key_only_while_the_loader_runs_in_the_game() {
+        let mut status = ModsStatus { loaded_in_game: true, ..ModsStatus::default() };
+        assert_eq!(pending_key(&status), "overlay.mods.pending");
+        status.kind = "pak".into();
+        assert_eq!(pending_key(&status), "overlay.mods.nextStart");
+        let idle = ModsStatus { loaded_in_game: false, ..ModsStatus::default() };
+        assert_eq!(pending_key(&idle), "overlay.mods.nextStart");
+        assert_eq!(tv("overlay.mods.nextStart", &[("count", Arg::Number(1.0))]).split(' ').nth(1), Some("change"));
     }
 }
 
@@ -5548,12 +4248,12 @@ mod settings_tests {
     // The helper's lines for each state with the keys it names, each shortcut button's name and its looks, and when a
     // row offers its default back.
 
-    fn status(state: &str, unregistered: &[&str], invalid: &[&str], error: Option<&str>) -> OverlayStatus {
+    fn status(state: &'static str, unregistered: &[&str], invalid: &[&str], error: &str) -> OverlayStatus {
         OverlayStatus {
-            state: Some(state.to_string()),
+            state,
             unregistered: unregistered.iter().map(|key| key.to_string()).collect(),
             invalid: invalid.iter().map(|key| key.to_string()).collect(),
-            error: error.map(str::to_string),
+            error: error.to_string(),
             ..OverlayStatus::default()
         }
     }
@@ -5561,12 +4261,11 @@ mod settings_tests {
     #[test]
     fn the_helper_box_says_its_state_and_the_keys_it_could_not_take() {
         assert_eq!(helper_lines(None), (Vec::new(), None));
-        assert_eq!(helper_lines(Some(&status("running", &[], &[], Some("")))), (Vec::new(), None));
-        let (lines, _) = helper_lines(Some(&status("failed", &[], &[], None)));
+        assert_eq!(helper_lines(Some(&status("running", &[], &[], ""))), (Vec::new(), None));
+        let (lines, _) = helper_lines(Some(&status("failed", &[], &[], "")));
         assert_eq!(lines, vec![t("overlay.settings.helperFailed")]);
-        let unknown = OverlayStatus { state: None, ..OverlayStatus::default() };
-        assert_eq!(helper_lines(Some(&unknown)).0, vec![t("overlay.settings.helperIdle")]);
-        let (lines, error) = helper_lines(Some(&status("running", &["Alt+P", "Alt+S"], &["Alt+Nope"], Some("Lost."))));
+        assert_eq!(helper_lines(Some(&status("idle", &[], &[], ""))).0, vec![t("overlay.settings.helperIdle")]);
+        let (lines, error) = helper_lines(Some(&status("running", &["Alt+P", "Alt+S"], &["Alt+Nope"], "Lost.")));
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("Alt + P, Alt + S") && lines[0].contains("holds them"));
         assert!(lines[1].contains("Alt + Nope") && lines[1].contains("as a shortcut"));

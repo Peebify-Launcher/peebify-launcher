@@ -193,7 +193,8 @@ fn holds(range: &Range, binding: &Binding) -> bool {
     }
     let wanted = if binding.unbounded() { 1 } else { binding.count.max(1) };
     let single = !binding.unbounded() && wanted == 1 && binding.point == range.base;
-    let buffer = matches!(binding.kind, bind::STRUCTURED | bind::BYTEADDRESS | bind::UAV_STRUCTURED..=bind::UAV_BYTEADDRESS);
+    let buffer =
+        matches!(binding.kind, bind::STRUCTURED | bind::BYTEADDRESS | bind::UAV_STRUCTURED..=bind::UAV_BYTEADDRESS);
     match range.holder {
         Holder::Table => {
             let end = u64::from(range.base) + u64::from(range.count);
@@ -339,7 +340,8 @@ mod tests {
     #[test]
     fn the_base_ignores_only_how_the_samplers_filter() {
         let base = |filter: u32, anisotropy: u32, register: u32, space: u32, visibility: u32, parameter: u32| {
-            let samplers = [sampler(56, filter, anisotropy, register, space, visibility), sampler(56, 0x15, 1, 1, 0, 0)];
+            let samplers =
+                [sampler(56, filter, anisotropy, register, space, visibility), sampler(56, 0x15, 1, 1, 0, 0)];
             static_samplers(&signature(3, &[[parameter, 0, 0]], &samplers)).unwrap().base
         };
         let first = base(0x55, 16, 0, 0, 0, 0);

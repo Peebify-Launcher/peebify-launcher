@@ -5,16 +5,49 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
-use crate::backend::ok_with;
 use crate::backend::system::host::{self, App};
 
 pub const GAME_IDS: [&str; 38] = [
-    "wuwa", "zzz", "hsr", "nte", "endfield", "genshin", "hi3", "petitplanet", "pgr", "gf2", "gf1", "re1999", "bd2",
-    "arknights", "bluearchive", "dna", "taimanin", "silverpalace", "genshin-cn", "hsr-cn", "zzz-cn", "hi3-cn",
-    "hi3-sea", "hi3-jp", "hi3-kr", "hi3-tw", "petitplanet-cn", "wuwa-cn", "pgr-cn", "nte-cn", "endfield-cn",
-    "arknights-cn", "arknights-jp", "arknights-kr", "re1999-jp", "re1999-kr", "gf2-cn", "gf2-haoplay",
+    "wuwa",
+    "zzz",
+    "hsr",
+    "nte",
+    "endfield",
+    "genshin",
+    "hi3",
+    "petitplanet",
+    "pgr",
+    "gf2",
+    "gf1",
+    "re1999",
+    "bd2",
+    "arknights",
+    "bluearchive",
+    "dna",
+    "taimanin",
+    "silverpalace",
+    "genshin-cn",
+    "hsr-cn",
+    "zzz-cn",
+    "hi3-cn",
+    "hi3-sea",
+    "hi3-jp",
+    "hi3-kr",
+    "hi3-tw",
+    "petitplanet-cn",
+    "wuwa-cn",
+    "pgr-cn",
+    "nte-cn",
+    "endfield-cn",
+    "arknights-cn",
+    "arknights-jp",
+    "arknights-kr",
+    "re1999-jp",
+    "re1999-kr",
+    "gf2-cn",
+    "gf2-haoplay",
 ];
 pub const DEFAULT_GAME_ID: &str = "wuwa";
 pub const VOICE_LANGUAGES: [&str; 4] = ["en-us", "ja-jp", "ko-kr", "zh-cn"];
@@ -26,8 +59,7 @@ pub fn is_known_game_id(id: &str) -> bool {
 
 // Returns the shared map of each game's chosen voice pack language.
 fn voice_map() -> &'static parking_lot::Mutex<std::collections::HashMap<String, String>> {
-    static MAP: OnceLock<parking_lot::Mutex<std::collections::HashMap<String, String>>> =
-        OnceLock::new();
+    static MAP: OnceLock<parking_lot::Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
     MAP.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -63,16 +95,15 @@ fn saved_voice_language(app: &App, key: &str) -> Option<String> {
 
 // Finds which voice pack an install has on disk, fetching the build when none is given.
 async fn voice_language_on_disk(
-    profile: &Value,
+    profile: &GameProfile,
     dir: &std::path::Path,
     build: Option<&crate::backend::games::sophon::Build>,
 ) -> Option<String> {
     let probe = dir.to_path_buf();
-    let has_files = host::spawn_blocking(move || {
-        std::fs::read_dir(&probe).is_ok_and(|mut entries| entries.next().is_some())
-    })
-    .await
-    .unwrap_or(false);
+    let has_files =
+        host::spawn_blocking(move || std::fs::read_dir(&probe).is_ok_and(|mut entries| entries.next().is_some()))
+            .await
+            .unwrap_or(false);
     if !has_files {
         return None;
     }
@@ -91,10 +122,7 @@ async fn voice_language_on_disk(
                     &fetched
                 }
                 Err(e) => {
-                    log::warn!(
-                        "[voice] {}: could not read the build to find the voice pack: {e}",
-                        profile_id(profile)
-                    );
+                    log::warn!("[voice] {}: could not read the build to find the voice pack: {e}", profile_id(profile));
                     return None;
                 }
             }
@@ -103,10 +131,7 @@ async fn voice_language_on_disk(
     match crate::backend::games::sophon::detect_voice_language(dir, build, &VOICE_LANGUAGES).await {
         Ok(found) => found,
         Err(e) => {
-            log::warn!(
-                "[voice] {}: could not check the voice pack on disk: {e}",
-                profile_id(profile)
-            );
+            log::warn!("[voice] {}: could not check the voice pack on disk: {e}", profile_id(profile));
             None
         }
     }
@@ -115,12 +140,12 @@ async fn voice_language_on_disk(
 // Works out a game's voice pack from settings, its install record or disk, and saves what it finds.
 pub(crate) async fn resolve_audio_language(
     app: &App,
-    profile: &Value,
+    profile: &GameProfile,
     dir: &std::path::Path,
     build: Option<&crate::backend::games::sophon::Build>,
 ) -> String {
     let id = profile_id(profile);
-    if install_mode(profile) != Some("sophon") {
+    if InstallMode::of(profile) != InstallMode::Sophon {
         return audio_language(id);
     }
     let key = format!("games.{id}.voicePackLanguage");
@@ -140,10 +165,7 @@ pub(crate) async fn resolve_audio_language(
     .flatten();
     let (found, source) = match recorded {
         Some(lang) => (Some(lang), "Peebify's install record"),
-        None => (
-            voice_language_on_disk(profile, dir, build).await,
-            "the files on disk",
-        ),
+        None => (voice_language_on_disk(profile, dir, build).await, "the files on disk"),
     };
     let Some(lang) = found else {
         return audio_language(id);
@@ -156,7 +178,8 @@ pub(crate) async fn resolve_audio_language(
     crate::backend::system::config::set_config_value(app, &key, json!(lang));
     set_audio_language(id, &lang);
     crate::backend::downloads::install::invalidate_preview(id);
-    let _ = app.emit("settings-changed", json!({ "key": key, "value": lang }));
+    use crate::backend::system::config::{announce_setting, SettingValue};
+    announce_setting(app, Some(&key), Some(SettingValue::Text(lang.clone())));
     lang
 }
 
@@ -179,21 +202,50 @@ pub fn set_server_region(profile_id: &str, region: &str) {
 }
 
 // Lists the download servers a game offers, its default first, or none when it has no such choice.
-pub fn server_regions(profile: &Value) -> Vec<&str> {
-    profile.get("serverRegions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect()
+pub fn server_regions(profile: &GameProfile) -> &'static [&'static str] {
+    profile.server_regions
 }
 
 // Returns a game's chosen download server, else its default, or an empty string when it has no such choice.
-pub fn server_region(profile: &Value) -> String {
+pub fn server_region(profile: &GameProfile) -> String {
     let chosen = server_region_map().lock().get(profile_id(profile)).cloned();
     chosen.or_else(|| server_regions(profile).first().map(|region| region.to_string())).unwrap_or_default()
 }
 
+// Returns the shared list of games whose linked install is the Steam edition their publisher feeds apart.
+fn steam_editions() -> &'static parking_lot::Mutex<Vec<&'static str>> {
+    static LIST: parking_lot::Mutex<Vec<&'static str>> = parking_lot::Mutex::new(Vec::new());
+    &LIST
+}
+
+// Remembers whether a game's linked install is the Steam edition, for games whose publisher feeds that one apart.
+pub fn note_steam_edition(profile_id: &str, game_path: &str) {
+    let fed_apart = |profile: &&GameProfile| Endpoint::SteamGameConfigUrl.built_in(profile).is_some();
+    let Some(profile) = known_profile(profile_id).filter(fed_apart) else {
+        return;
+    };
+    let steam = !game_path.is_empty() && super::steam::detect(Path::new(game_path), profile).is_some();
+    let mut editions = steam_editions().lock();
+    if editions.contains(&profile.id) == steam {
+        return;
+    }
+    editions.retain(|id| *id != profile.id);
+    if steam {
+        editions.push(profile.id);
+    }
+    drop(editions);
+    log::info!("[steam] {} downloads from its {} channel", profile.id, if steam { "Steam" } else { "usual" });
+    crate::backend::downloads::install::invalidate_preview(profile.id);
+}
+
+// Tells whether a game's linked install is the Steam edition its publisher feeds apart.
+pub fn is_steam_edition(profile: &GameProfile) -> bool {
+    steam_editions().lock().contains(&profile.id)
+}
+
 // Returns the shared map of each game's chosen optional content packs.
-fn content_tag_map() -> &'static parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>
-{
-    static MAP: OnceLock<parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>> =
-        OnceLock::new();
+fn content_tag_map() -> &'static parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>> {
+    static MAP: OnceLock<parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>> = OnceLock::new();
     MAP.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -216,870 +268,1348 @@ pub fn content_tags(profile_id: &str) -> Option<Vec<String>> {
     content_tag_map().lock().get(profile_id).cloned()
 }
 
-// ------------ Profile Table ------------
-// The profile of every supported game, written out as one big JSON value that is built once on first use. Each profile gets its "id" from its key.
-
-// Builds the profile table once on first use, giving each profile its id.
-fn profiles() -> &'static Value {
-    static PROFILES: OnceLock<Value> = OnceLock::new();
-    PROFILES.get_or_init(|| {
-        let mut table = json!({
-            "wuwa": {
-                "wallpaperSlug": "wuthering-waves",
-                "displayName": "Wuthering Waves",
-
-                "supportsManagedInstall": true,
-                "gameConfigUrl": "https://prod-alicdn-gamestarter.kurogame.com/launcher/game/50004_P7xcUZnEr1AXIGON25E6KjpOgTlVrg6e/G153/official/index.json",
-                "extraMirrors": ["https://hw-pcdownload-aliyun.aki-game.net"],
-
-                "executableName": "Wuthering Waves.exe",
-                "clientProcessName": "Client-Win64-Shipping.exe",
-                "shaders": { "engine": "unreal", "admin": true, "cacheBytesPerItem": 46700 },                "fpsSetting": 120,
-
-                "steamAppId": "3513350",
-                "steamAppIdFiles": [["Client", "Binaries", "Win64", "steam_appid.txt"]],
-
-                "graphicsApiArgs": { "dx11": [], "dx12": ["-dx12"] },
-                "graphicsApiDefault": "dx12",
-
-                "resourceQualityArgs": { "sd": ["-krqlv=sd"], "hd": ["-krqlv=hd"], "uhd": ["-krqlv=uhd"] },
-                "resourceQualityDefault": "hd",
-                "resourceQualityDir": ["Client", "Content", "{QUALITY}"],
-
-                "mods": {
-                    "variant": "wwmi",
-                    "loaderMode": "inject",
-                    "forceDx11Args": ["-dx11"],
-                    "gameBananaId": 20357,
-                    "gameSettings": "wuwa",
-                    "unwantedTriggers": ["ib", "vb0"],
-                    "ibTriggerReplacement": "$\\WWMIv1\\enable_ib_callbacks = 1",
-                    "modIniDefaults": {
-                        "Rendering": { "texture_hash": 1, "track_texture_updates": 1, "track_region_hashes": 0, "allow_buffer_resize": 1 },
-                        "System": { "dll_initialization_delay": 500 },
-                        "Logging": { "show_warnings": 0 }
-                    }
-                },
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Wuthering Waves Official",
-                            "url": "https://wutheringwaves.kurogames.com/en/main"
-                        },
-                        {
-                            "name": "Wuthering Waves News",
-                            "url": "https://wutheringwaves.kurogames.com/en/main#news"
-                        }
-                    ],
-                    "community": [
-                        { "name": "Wuthering Waves Tracker", "url": "https://wuwatracker.com/" },
-                        { "name": "Wuthering Waves Map", "url": "https://wuthering-waves-map.appsample.com/" },
-                        { "name": "Wuthering Waves Builds", "url": "https://game8.co/games/Wuthering-Waves/archives/457465" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.gg/wutheringwaves",
-                    "youtube": "https://www.youtube.com/c/WutheringWaves",
-                    "x": "https://twitter.com/Wuthering_Waves",
-                    "lunite": "https://payment.kurogame-service.com/pay/wutheringwaves/"
-                }
-            },
-
-            "zzz": {
-                "wallpaperSlug": "zenless-zone-zero",
-                "displayName": "Zenless Zone Zero",
-
-                "supportsManagedInstall": true,
-                "installMode": "sophon",
-                "hoyoBiz": "nap_global",
-                "hoyoGameId": "U5hbdsT9W7",
-
-                "executableName": "ZenlessZoneZero.exe",
-                "clientProcessName": "ZenlessZoneZero.exe",
-                "shaders": { "engine": "unity", "admin": true },                "unitySettings": { "registry": "Software\\miHoYo\\ZenlessZoneZero", "screen": "fullscreenMode" },
-
-                "steamAppId": "4162040",
-                "steamAppIdFiles": [["steam_appid.txt"]],
-
-                "graphicsApiArgs": { "dx11": [], "dx12": ["-use-d3d12"] },
-                "graphicsApiDefault": "dx11",
-
-                "mods": {
-                    "variant": "zzmi",
-                    "loaderMode": "hook",
-                    "forceDx11Args": ["-use-d3d11"],
-                    "gameBananaId": 19567,
-                    "gameSettings": "zzz",
-                    "bundledLibraries": ["Core", "ZZMI", "Libraries"],
-                    "modIniDefaults": {
-                        "Rendering": { "texture_hash": 0, "track_texture_updates": 0, "track_region_hashes": 0, "allow_buffer_resize": 1 },
-                        "System": { "dll_initialization_delay": 0 },
-                        "Logging": { "show_warnings": 0 }
-                    }
-                },
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Zenless Zone Zero Official",
-                            "url": "https://zenless.hoyoverse.com/"
-                        },
-                        {
-                            "name": "Zenless Zone Zero News",
-                            "url": "https://zenless.hoyoverse.com/news"
-                        }
-                    ],
-                    "community": [
-                        { "name": "Zenless Zone Zero Builds", "url": "https://docs.google.com/spreadsheets/d/e/2PACX-1vTj2PaPq6Py_1B5fsOPj_Moc-tN_7mut7fICczI6lz1njyEIAInTnfB7lAraX4pYCRGNbaHGlIbFZ90/pubhtml" },
-                        { "name": "Interknot Network", "url": "https://interknot-network.com/" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.com/invite/zenlesszonezero",
-                    "youtube": "https://www.youtube.com/@ZZZ_Official",
-                    "x": "https://twitter.com/ZZZ_EN",
-                    "hoyolab": "https://www.hoyolab.com/accountCenter/postList?id=219270333"
-                }
-            },
-
-            "hsr": {
-                "wallpaperSlug": "honkai-star-rail",
-                "displayName": "Honkai: Star Rail",
-
-                "supportsManagedInstall": true,
-                "installMode": "sophon",
-                "hoyoBiz": "hkrpg_global",
-                "hoyoGameId": "4ziysqXOQ8",
-
-                "executableName": "StarRail.exe",
-                "clientProcessName": "StarRail.exe",
-                "shaders": { "engine": "unity", "api": "dx11", "admin": true },                "fpsSetting": 120,
-                "unitySettings": { "registry": "Software\\Cognosphere\\Star Rail", "fps": "graphicsModel" },
-
-                "mods": {
-                    "variant": "srmi",
-                    "loaderMode": "hook",
-                    "gameBananaId": 18366,
-                    "modIniDefaults": {
-                        "Rendering": { "texture_hash": 0, "track_texture_updates": 0, "track_region_hashes": 0, "track_implicit_index_buffers": 1, "allow_buffer_resize": 1 },
-                        "System": { "dll_initialization_delay": 0 },
-                        "Logging": { "show_warnings": 0 }
-                    }
-                },
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Honkai: Star Rail Official",
-                            "url": "https://hsr.hoyoverse.com/"
-                        },
-                        {
-                            "name": "Honkai: Star Rail News",
-                            "url": "https://hsr.hoyoverse.com/en/news"
-                        }
-                    ],
-                    "community": [
-                        { "name": "Honkai: Star Rail Builds", "url": "https://game8.co/games/Honkai-Star-Rail/archives/404256" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.gg/honkaistarrail",
-                    "youtube": "https://www.youtube.com/@HonkaiStarRail",
-                    "x": "https://twitter.com/HonkaiStarRail",
-                    "hoyolab": "https://www.hoyolab.com/accountCenter/postList?id=172534910"
-                }
-            },
-
-            "nte": {
-                "wallpaperSlug": "neverness-to-everness",
-                "displayName": "Neverness to Everness",
-
-                "supportsManagedInstall": true,
-                "installMode": "netease",
-
-                "nteResUrls": [
-                    "https://ntecdn1.perfectworld.com/clientRes",
-                    "https://ntecdn2.perfectworld.com/clientRes"
-                ],
-                "nteLauncherUrls": [
-                    "https://ntecdn1.perfectworld.com/hd/publish_PC/launcher",
-                    "https://ntecdn2.perfectworld.com/hd/publish_PC/launcher"
-                ],
-                "nteBranch": "publish_PC",
-                "nteAppId": "3000001",
-
-                "installRootMarker": ["Client", "WindowsNoEditor", "HT", "Binaries", "Win64", "HTGame.exe"],
-                "launchCandidates": [
-                    { "path": ["NTEGlobal", "NTEGlobalGame.exe"], "args": ["/launcher"] },
-                    { "path": ["Client", "WindowsNoEditor", "HT", "Binaries", "Win64", "HTGame.exe"] }
-                ],
-                "executableName": "NTEGlobalGame.exe",
-                "clientProcessName": "HTGame.exe",
-                "shaders": { "engine": "unreal", "api": "dx12", "admin": true, "recorder": false },
-                "exitCompanions": ["NTEGlobalGame.exe", "NTEGlobalBrowser.exe", "NTEGlobalWebBooster.exe"],
-                "frontEnd": {
-                    "readyLog": ["NTEGlobal", "UserData", "Log", "NTEGlobalGame.log"],
-                    "readyLine": "all ready, wait for start game",
-                    "button": "TextButton_"
-                },
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "NTE Official",
-                            "url": "https://nte.perfectworld.com/en/"
-                        },
-                        {
-                            "name": "NTE News",
-                            "url": "https://nte.perfectworld.com/en/article/news/gamenews/index.html"
-                        }
-                    ],
-                    "community": [
-                        { "name": "Neverness to Everness Builds", "url": "https://game8.co/games/Neverness-to-Everness/archives/596186" }
-                    ]
-                },
-
-                "socialUrls": {}
-            },
-
-            "endfield": {
-                "wallpaperSlug": "arknights-endfield",
-                "displayName": "Arknights: Endfield",
-
-                "supportsManagedInstall": true,
-                "installMode": "hypergryph",
-
-                "hgApiUrl": "https://launcher.gryphline.com/api/proxy/batch_proxy",
-                "hgWebApiUrl": "https://launcher.gryphline.com/api/proxy/web/batch_proxy",
-                "hgAppCode": "YDUTE5gscDZ229CW",
-                "hgChannel": "6",
-                "hgSubChannel": "6",
-                "hgSeq": "3",
-                "hgLanguage": "en-us",
-                "hgLauncherAppCode": "TiaytKBUIEdoEwRT",
-
-                "executableName": "Endfield.exe",
-                "clientProcessName": "Endfield.exe",
-                "launchParent": "Games.exe",
-
-                "steamAppId": "4732690",
-
-                "shaders": { "engine": "unity", "api": "vulkan", "admin": true },
-
-                "mods": {
-                    "variant": "efmi",
-                    "loaderMode": "inject",
-                    "forceDx11Args": ["-force-d3d11"],
-                    "gameBananaId": 21842,
-                    "unwantedTriggers": ["ib"],
-                    "unwantedModFiles": ["VSCheck.ini"],
-                    "modIniDefaults": {
-                        "Rendering": { "texture_hash": 0, "track_texture_updates": 0, "track_region_hashes": 1, "track_implicit_index_buffers": 1, "allow_buffer_resize": 0 },
-                        "System": { "dll_initialization_delay": 0 },
-                        "Logging": { "show_warnings": 0 }
-                    }
-                },
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Arknights: Endfield Official",
-                            "url": "https://endfield.gryphline.com/en-us#home"
-                        },
-                        {
-                            "name": "Arknights: Endfield News",
-                            "url": "https://endfield.gryphline.com/en-us#notice"
-                        }
-                    ],
-                    "community": []
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.com/invite/akendfield",
-                    "youtube": "https://youtube.com/@arknightsendfielden",
-                    "x": "https://x.com/AKEndfield"
-                }
-            },
-
-            "genshin": {
-                "wallpaperSlug": "genshin-impact",
-                "displayName": "Genshin Impact",
-
-                "supportsManagedInstall": true,
-                "installMode": "sophon",
-                "hoyoBiz": "hk4e_global",
-                "hoyoGameId": "gopR6Cufr3",
-
-                "executableName": "GenshinImpact.exe",
-                "clientProcessName": "GenshinImpact.exe",
-                "shaders": { "engine": "unity", "api": "dx11", "admin": true, "log": "output_log.txt" },
-
-                "fpsUnlock": true,                "unitySettings": { "registry": "Software\\miHoYo\\Genshin Impact", "screen": "isFullscreen" },
-
-                "mods": {
-                    "variant": "gimi",
-                    "loaderMode": "hook",
-                    "gameBananaId": 8552,
-                    "gameSettings": "genshin",
-                    "bundledLibraries": ["Core", "GIMI", "Libraries"],
-                    "modIniDefaults": {
-                        "Rendering": { "texture_hash": 0, "track_texture_updates": 0, "track_region_hashes": 0, "allow_buffer_resize": 1 },
-                        "System": { "dll_initialization_delay": 0 },
-                        "Logging": { "show_warnings": 0 }
-                    }
-                },
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Genshin Impact Official",
-                            "url": "https://genshin.hoyoverse.com/"
-                        },
-                        {
-                            "name": "Genshin Impact News",
-                            "url": "https://genshin.hoyoverse.com/en/news"
-                        }
-                    ],
-                    "community": [
-                        { "name": "Genshin Interactive Map", "url": "https://act.hoyolab.com/ys/app/interactive-map/index.html" },
-                        { "name": "Genshin Impact Builds", "url": "https://genshin-builds.com/" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.gg/genshinimpact",
-                    "youtube": "https://www.youtube.com/@GenshinImpact",
-                    "x": "https://twitter.com/GenshinImpact",
-                    "hoyolab": "https://www.hoyolab.com/accountCenter/postList?id=143134221"
-                }
-            },
-
-            "hi3": {
-                "wallpaperSlug": "honkai-impact-3rd",
-                "displayName": "Honkai Impact 3rd",
-
-                "supportsManagedInstall": true,
-                "installMode": "sophon",
-                "hoyoGameId": "5TIVvvcwtM",
-                "hoyoBiz": "bh3_global",
-
-                "executableName": "BH3.exe",
-                "clientProcessName": "BH3.exe",
-                "shaders": { "engine": "unity", "api": "dx11", "admin": true },
-                "unitySettings": { "registry": "Software\\miHoYo\\Honkai Impact 3rd", "screen": "isFullscreen" },
-
-                "mods": {
-                    "variant": "himi",
-                    "loaderMode": "hook",
-                    "gameBananaId": 10349,
-                    "experimental": true,
-                    "modIniDefaults": {
-                        "Rendering": { "texture_hash": 0, "track_texture_updates": 0, "track_region_hashes": 0, "allow_buffer_resize": 1 },
-                        "System": { "dll_initialization_delay": 0 },
-                        "Logging": { "show_warnings": 0 }
-                    }
-                },
-
-                "steamAppId": "1671200",
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Honkai Impact 3rd Official",
-                            "url": "https://honkaiimpact3.hoyoverse.com/"
-                        },
-                        {
-                            "name": "Honkai Impact 3rd News",
-                            "url": "https://honkaiimpact3.hoyoverse.com/news"
-                        }
-                    ],
-                    "community": [
-                        { "name": "Honkai Impact 3rd Builds", "url": "https://game8.co/games/Honkai-Impact-3rd" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.gg/honkaiimpact3",
-                    "youtube": "https://www.youtube.com/@HonkaiImpact3rd",
-                    "x": "https://twitter.com/HonkaiImpact3",
-                    "hoyolab": "https://www.hoyolab.com/accountCenter/postList?id=73565430"
-                }
-            },
-
-            "petitplanet": {
-                "wallpaperSlug": "petit-planet",
-                "displayName": "Petit Planet",
-
-                "supportsManagedInstall": true,
-                "installMode": "sophon",
-                "hoyoBiz": "hyg_global",
-                "hoyoGameId": "viiywh5G2H",
-
-                "executableName": "PetitPlanet.exe",
-                "clientProcessName": "PetitPlanet.exe",
-                "shaders": { "engine": "unity", "api": "dx11", "admin": true },
-                "unitySettings": { "registry": "Software\\miHoYo\\PetitPlanet", "screen": "fullscreenMode" },
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Petit Planet Official",
-                            "url": "https://planet.hoyoverse.com/"
-                        }
-                    ],
-                    "community": []
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.com/invite/petitplanetofficial",
-                    "youtube": "https://www.youtube.com/@PetitPlanetGame",
-                    "x": "https://x.com/PetitPlanetGame",
-                    "hoyolab": "https://www.hoyolab.com/circles/10"
-                }
-            },
-
-            "pgr": {
-                "wallpaperSlug": "punishing-gray-raven",
-                "displayName": "Punishing: Gray Raven",
-
-                "supportsManagedInstall": true,
-                "gameConfigUrl": "https://prod-alicdn-gamestarter.kurogame.com/launcher/game/G143/50015_LWdk9D2Ep9mpJmqBZZkcPBU2YNraEWBQ/index.json",
-                "extraMirrors": ["https://zspms-alicdn-gamestarter.kurogame.net"],
-                "newsSource": "pgr",
-
-                "executableName": "PGR.exe",
-                "clientProcessName": "PGR.exe",
-                "shaders": { "engine": "unity" },
-
-                "steamAppId": "4125930",
-
-                "graphicsApiArgs": { "dx11": ["-force-d3d11"], "dx12": ["-force-d3d12"] },
-                "graphicsApiDefault": "dx11",
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Punishing: Gray Raven Official",
-                            "url": "https://pgr.kurogame.net/"
-                        },
-                        {
-                            "name": "Punishing: Gray Raven News",
-                            "url": "https://pgr.kurogame.net/news"
-                        }
-                    ],
-                    "community": [
-                        { "name": "Punishing: Gray Raven Builds", "url": "https://grayravens.com/wiki/Guides" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.gg/pgr",
-                    "youtube": "https://www.youtube.com/@PunishingGrayRaven",
-                    "x": "https://twitter.com/PGR_Global"
-                }
-            },
-
-            "gf2": {
-                "wallpaperSlug": "girls-frontline-2",
-                "displayName": "Girls' Frontline 2: Exilium",
-
-                "supportsManagedInstall": true,
-                "installMode": "gf2",
-
-                "gf2ConfigUrl": "https://gf2-launcher-us.sunborngame.com/flexible_config?version=1.0.2",
-                "gf2ClientPackage": "GF2_Exilium_Origin.zip",
-
-                "executableName": "GF2_Exilium.exe",
-                "clientProcessName": "GF2_Exilium.exe",
-                "shaders": { "engine": "unity", "api": "dx11" },
-
-                "steamAppId": "3347400",
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Girls' Frontline 2 Official",
-                            "url": "https://gf2exilium.sunborngame.com/"
-                        },
-                        {
-                            "name": "Girls' Frontline 2 News",
-                            "url": "https://gf2exilium.sunborngame.com/main/noticeMore"
-                        }
-                    ],
-                    "community": [
-                        { "name": "IOP Wiki", "url": "https://iopwiki.com/wiki/Girls%27_Frontline_2:_Exilium" },
-                        { "name": "Girls' Frontline 2 Builds", "url": "https://game8.co/games/Girls-Frontline-2-Exilium" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.gg/gfl2",
-                    "youtube": "https://www.youtube.com/@GFL2EXILIUM",
-                    "x": "https://x.com/gfl2exilium_en"
-                }
-            },
-
-            "gf1": {
-                "wallpaperSlug": "girls-frontline",
-                "displayName": "Girls' Frontline",
-                "supportsManagedInstall": false,
-                "newsSource": "steam",
-
-                "executableName": "GirlsFrontLine.exe",
-                "clientProcessName": "GirlsFrontLine.exe",
-                "exitCompanions": ["ZFGameBrowser.exe"],
-
-                "steamAppId": "3887700",
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Girls' Frontline Official",
-                            "url": "https://gf.sunborngame.com/"
-                        },
-                        {
-                            "name": "Girls' Frontline News",
-                            "url": "https://store.steampowered.com/news/app/3887700"
-                        }
-                    ],
-                    "community": [
-                        { "name": "IOP Wiki", "url": "https://iopwiki.com/wiki/Girls%27_Frontline" },
-                        { "name": "Girls' Frontline Guides", "url": "https://iopwiki.com/wiki/Category:Guides" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "x": "https://x.com/GirlsFrontlineE"
-                }
-            },
-
-            "re1999": {
-                "wallpaperSlug": "reverse-1999",
-                "displayName": "Reverse: 1999",
-
-                "supportsManagedInstall": true,
-                "installMode": "bluepoch",
-
-                "maxPathTail": 200,
-
-                "bpHotUpdateUrls": [
-                    "https://hotupdate-hw.sl916.com",
-                    "https://hotupdate-bak-hw.sl916.com"
-                ],
-                "bpActivityUrls": [
-                    "https://launcher-hw.sl916.com",
-                    "https://launcher-bak-hw.sl916.com"
-                ],
-                "extraMirrors": ["https://download.bluepoch.com", "https://download-bak.bluepoch.com"],
-                "bpGameId": "60001",
-                "bpChannelId": 200,
-                "bpSubChannelId": "6001",
-                "bpOsType": 2,
-                "bpEnvType": 4,
-                "bpLang": "en",
-                "bpNewsUrl": "https://re1999.bluepoch.com/",
-
-                "executableName": "reverse1999.exe",
-                "clientProcessName": "reverse1999.exe",
-                "shaders": { "engine": "unity", "files": true, "api": "dx11", "admin": true },
-                "exitCompanions": ["ZFGameBrowser.exe", "UnityCrashHandler64.exe"],
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Reverse: 1999 Official",
-                            "url": "https://re1999.bluepoch.com/"
-                        },
-                        {
-                            "name": "Reverse: 1999 News",
-                            "url": "https://re1999.bluepoch.com/#news"
-                        }
-                    ],
-                    "community": [
-                        { "name": "Reverse: 1999 Wiki", "url": "https://reverse1999.fandom.com/wiki/Reverse:1999_Wiki" },
-                        { "name": "Reverse: 1999 Builds", "url": "https://game8.co/games/Reverse-1999" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.gg/reverse1999",
-                    "youtube": "https://www.youtube.com/@Reverse1999",
-                    "x": "https://twitter.com/Reverse1999_GL"
-                }
-            },
-
-            "bd2": {
-                "wallpaperSlug": "brown-dust-2",
-                "displayName": "Brown Dust II",
-
-                "supportsManagedInstall": true,
-                "installMode": "bd2",
-
-                "bdStarterConfigUrl": "https://pc.bd2.pmang.cloud/browndust2starter/starter/config/launcher_g.json",
-                "bdGameKey": "10000002",
-                "bdNewsApiUrl": "https://webapi.browndust2.com/api",
-                "bdNewsUrl": "https://www.browndust2.com",
-                "bdNewsLocale": "en-us",
-
-                "executableName": "BrownDust II.exe",
-                "clientProcessName": "BrownDust II.exe",
-                "shaders": { "engine": "unity", "files": true, "api": "dx11" },
-                "exitCompanions": ["UnityCrashHandler64.exe"],
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Brown Dust II Official",
-                            "url": "https://www.browndust2.com/en-us/"
-                        },
-                        {
-                            "name": "Brown Dust II News",
-                            "url": "https://www.browndust2.com/en-us/news?page=0&type=all"
-                        }
-                    ],
-                    "community": [
-                        { "name": "Brown Dust 2 Database", "url": "https://dotgg.gg/brown-dust-2/" },
-                        { "name": "Brown Dust 2 Tier Lists", "url": "https://dotgg.gg/brown-dust-2/tier-lists/" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.com/invite/qMbpbvWwja",
-                    "youtube": "https://www.youtube.com/channel/UCmnj4VhKgycXSq3-GrQhhgQ"
-                }
-            },
-
-            "arknights": {
-                "wallpaperSlug": "arknights",
-                "displayName": "Arknights",
-
-                "supportsManagedInstall": true,
-                "installMode": "yostar",
-
-                "ysApiUrl": "https://api-launcher-en.yo-star.com",
-                "ysGameTag": "Arknights_EN",
-                "ysLauncherVersion": "1.8.1",
-                "ysSignKey": "DE7108E9B2842FD460F4777702727869",
-                "ysNewsUrl": "https://www.arknights.global/news",
-                "ysNewsApi": "https://www.arknights.global/api/resource/news",
-
-                "executableName": "Arknights.exe",
-                "clientProcessName": "Arknights.exe",
-                "shaders": { "engine": "unity", "files": true, "admin": true },
-                "exitCompanions": ["UnityCrashHandler64.exe"],
-
-                "graphicsApiArgs": { "dx11": ["-force-d3d11"], "dx12": ["-force-d3d12"] },
-                "graphicsApiDefault": "dx11",
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Arknights Official",
-                            "url": "https://www.arknights.global/"
-                        },
-                        {
-                            "name": "Arknights News",
-                            "url": "https://www.arknights.global/news"
-                        }
-                    ],
-                    "community": [
-                        { "name": "Arknights Terra Wiki", "url": "https://arknights.wiki.gg/" },
-                        { "name": "Penguin Statistics", "url": "https://penguin-stats.io/" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.com/invite/arknights",
-                    "youtube": "https://www.youtube.com/channel/UCR0J2NYGuC8epsa1O4DMmXQ",
-                    "x": "https://x.com/ArknightsEN"
-                }
-            },
-            "bluearchive": {
-                "wallpaperSlug": "blue-archive",
-                "displayName": "Blue Archive",
-                "supportsManagedInstall": false,
-                "newsSource": "nexon",
-
-                "nexonForumUrl": "https://forum.nexon.com",
-                "nexonForumAlias": "bluearchive-en",
-                "nexonCountryCode": "US",
-                "nexonNoticeBoards": ["3028", "3219"],
-                "nexonNewsBoards": ["3217", "3218"],
-
-                "executableName": "BlueArchive.exe",
-                "clientProcessName": "BlueArchive.exe",
-
-                "steamAppId": "3557620",
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Blue Archive Official",
-                            "url": "https://bluearchive.nexon.com/home"
-                        },
-                        {
-                            "name": "Blue Archive News",
-                            "url": "https://forum.nexon.com/bluearchive-en/board_list?board=3028"
-                        }
-                    ],
-                    "community": [
-                        { "name": "SchaleDB", "url": "https://schaledb.com/" },
-                        { "name": "Blue Archive Wiki", "url": "https://bluearchive.wiki/" }
-                    ]
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.gg/bluearchiveglobal",
-                    "x": "https://x.com/en_BlueArchive"
-                }
-            },
-            "dna": {
-                "wallpaperSlug": "duet-night-abyss",
-                "displayName": "Duet Night Abyss",
-
-                "supportsManagedInstall": true,
-                "installMode": "dna",
-
-                "dnaCdns": [
-                    "https://pan01-cdn-ali-jp.dna-panstudio.com",
-                    "https://pan01-cdn-eo-jp.dna-panstudio.com",
-                    "https://pan01-cdn-aws-jp.dna-panstudio.com",
-                    "https://pan01-cdn-hs-jp.dna-panstudio.com"
-                ],
-                "dnaPackagePath": "Packages/Global/WindowsNoEditor/PC_OBT_Global_Pub",
-                "dnaSiteUrl": "https://duetnightabyss.dna-panstudio.com",
-                "dnaNewsCategory": "860",
-                "dnaNewsLanguage": "EN",
-
-                "executableName": "EM.exe",
-                "clientProcessName": "EM-Win64-Shipping.exe",
-                "shaders": { "engine": "unreal", "admin": true },
-
-                "graphicsApiArgs": { "dx11": ["-dx11"], "dx12": [] },
-                "graphicsApiDefault": "dx12",
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Duet Night Abyss Official",
-                            "url": "https://duetnightabyss.dna-panstudio.com/#/home"
-                        },
-                        {
-                            "name": "Duet Night Abyss News",
-                            "url": "https://duetnightabyss.dna-panstudio.com/#/news"
-                        }
-                    ],
-                    "community": []
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.com/invite/CuYCcPhKfA",
-                    "youtube": "https://www.youtube.com/@DuetNightAbyss_Official",
-                    "x": "https://x.com/DNAbyss_EN"
-                }
-            },
-            "taimanin": {
-                "wallpaperSlug": "action-taimanin",
-                "displayName": "Action Taimanin",
-                "supportsManagedInstall": false,
-                "newsSource": "steam",
-
-                "executableName": "ActionTaimanin.exe",
-                "clientProcessName": "ActionTaimanin.exe",
-
-                "steamAppId": "1335200",
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Action Taimanin Official",
-                            "url": "https://www.actiontaimanin.net/"
-                        },
-                        {
-                            "name": "Action Taimanin News",
-                            "url": "https://www.actiontaimanin.net/news"
-                        }
-                    ],
-                    "community": []
-                },
-
-                "socialUrls": {
-                    "youtube": "https://www.youtube.com/c/officialactiontaimanin",
-                    "x": "https://x.com/Action_Taimanin"
-                }
-            },
-            "silverpalace": {
-                "wallpaperSlug": "silver-palace",
-                "displayName": "Silver Palace",
-
-                "supportsManagedInstall": true,
-                "installMode": "silverpalace",
-                "spSiteUrl": "https://silverpalace.elementagames.com",
-
-                "spApiUrls": [
-                    "https://launch-server-ob.silverpalacegame.com",
-                    "https://launch-server-ob.elementagames.com"
-                ],
-                "spAppId": "silver",
-                "spPlatform": "official",
-
-                "installRootMarker": ["SilverPalace", "Binaries", "Win64", "SilverPalaceClient-Win64-Shipping.exe"],
-                "launchCandidates": [
-                    { "path": ["SilverPalaceClient.exe"] }
-                ],
-                "executableName": "SilverPalaceClient-Win64-Shipping.exe",
-                "clientProcessName": "SilverPalaceClient-Win64-Shipping.exe",
-                "shaders": { "engine": "unreal", "api": "dx12", "admin": true },
-
-                "communityTools": {
-                    "official": [
-                        {
-                            "name": "Silver Palace Official",
-                            "url": "https://silverpalace.elementagames.com/en-us/"
-                        }
-                    ],
-                    "community": []
-                },
-
-                "socialUrls": {
-                    "discord": "https://discord.gg/silverpalace",
-                    "youtube": "https://www.youtube.com/@SilverPalace-Official",
-                    "x": "https://x.com/SilverPalace_EN"
-                }
-            }
-        });
-        add_regions(&mut table);
-        for (id, profile) in table.as_object_mut().expect("the table is an object") {
-            profile["id"] = json!(id);
-        }
-        table
-    })
+// ------------ Profile Types ------------
+// The shape of a game's profile: plain values fixed at build time, with each publisher's own settings in its variant.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GameProfile {
+    pub id: &'static str,
+    pub base_game: Option<&'static str>,
+    pub region: &'static str,
+    pub region_needs: &'static [Endpoint],
+    pub server_regions: &'static [&'static str],
+    pub wallpaper_slug: &'static str,
+    pub display_name: &'static str,
+    pub managed: bool,
+    pub install: Install,
+    pub extra_mirrors: &'static [&'static str],
+    pub executable_name: &'static str,
+    pub client_process_name: &'static str,
+    pub launch_parent: Option<&'static str>,
+    pub install_root_marker: &'static [&'static str],
+    pub launch_candidates: &'static [LaunchCandidate],
+    pub exit_companions: &'static [&'static str],
+    pub front_end: Option<FrontEnd>,
+    pub max_path_tail: usize,
+    pub shaders: Option<ShaderProfile>,
+    pub fps_setting: Option<u32>,
+    pub fps_unlock: bool,
+    pub unity_settings: Option<UnitySettings>,
+    pub steam_app_id: Option<&'static str>,
+    pub steam_app_id_files: &'static [&'static [&'static str]],
+    pub steam_launch_args: &'static [&'static str],
+    pub steam_takeover: bool,
+    pub graphics_api: Option<Choices>,
+    pub resource_quality: Option<Choices>,
+    pub resource_quality_dir: &'static [&'static str],
+    pub mods: Option<ModDefinition>,
+    pub news_source: Option<NewsSource>,
+    pub news_from_base: bool,
+    pub official_tools: &'static [Link],
+    pub community_tools: &'static [Link],
+    pub social_urls: &'static [(&'static str, &'static str)],
 }
 
+impl GameProfile {
+    pub const BLANK: GameProfile = GameProfile {
+        id: "",
+        base_game: None,
+        region: "",
+        region_needs: &[],
+        server_regions: &[],
+        wallpaper_slug: "",
+        display_name: "",
+        managed: false,
+        install: Install::Unmanaged,
+        extra_mirrors: &[],
+        executable_name: "",
+        client_process_name: "",
+        launch_parent: None,
+        install_root_marker: &[],
+        launch_candidates: &[],
+        exit_companions: &[],
+        front_end: None,
+        max_path_tail: DEFAULT_MAX_PATH_TAIL,
+        shaders: None,
+        fps_setting: None,
+        fps_unlock: false,
+        unity_settings: None,
+        steam_app_id: None,
+        steam_app_id_files: &[],
+        steam_launch_args: &[],
+        steam_takeover: false,
+        graphics_api: None,
+        resource_quality: None,
+        resource_quality_dir: &[],
+        mods: None,
+        news_source: None,
+        news_from_base: false,
+        official_tools: &[],
+        community_tools: &[],
+        social_urls: &[],
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Install {
+    Unmanaged,
+    Kuro(KuroFeed),
+    Sophon(HoyoPlay),
+    Netease(NteFeed),
+    Hypergryph(Gryphline),
+    Gf2(Gf2Feed),
+    Bluepoch(BluepochApi),
+    Bd2(Bd2Feed),
+    Dna(DnaFeed),
+    Yostar(YostarApi),
+    SilverPalace(SilverPalaceApi),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KuroFeed {
+    pub game_config_url: &'static str,
+    pub steam_game_config_url: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoyoPlay {
+    pub biz: &'static str,
+    pub game_id: &'static str,
+    pub override_family: Option<&'static str>,
+    pub api_url: Option<&'static str>,
+    pub launcher_id: Option<&'static str>,
+    pub build_url: Option<&'static str>,
+    pub patch_build_url: Option<&'static str>,
+    pub language: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NteFeed {
+    pub res_urls: &'static [&'static str],
+    pub launcher_urls: &'static [&'static str],
+    pub branch: &'static str,
+    pub app_id: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gryphline {
+    pub api_url: &'static str,
+    pub web_api_url: &'static str,
+    pub app_code: &'static str,
+    pub channel: &'static str,
+    pub sub_channel: &'static str,
+    pub seq: &'static str,
+    pub language: &'static str,
+    pub launcher_app_code: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gf2Feed {
+    pub config_url: &'static str,
+    pub client_package: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BluepochApi {
+    pub hot_update_urls: &'static [&'static str],
+    pub activity_urls: &'static [&'static str],
+    pub game_id: &'static str,
+    pub channel_id: i64,
+    pub sub_channel_id: &'static str,
+    pub os_type: i64,
+    pub env_type: i64,
+    pub lang: &'static str,
+    pub news_url: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bd2Feed {
+    pub starter_config_url: &'static str,
+    pub game_key: &'static str,
+    pub news_api_url: &'static str,
+    pub news_url: &'static str,
+    pub news_locale: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnaFeed {
+    pub cdns: &'static [&'static str],
+    pub package_path: &'static str,
+    pub site_url: &'static str,
+    pub news_category: &'static str,
+    pub news_language: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YostarApi {
+    pub api_url: &'static str,
+    pub game_tag: &'static str,
+    pub launcher_version: &'static str,
+    pub sign_key: &'static str,
+    pub news_url: &'static str,
+    pub news_api: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SilverPalaceApi {
+    pub site_url: &'static str,
+    pub api_urls: &'static [&'static str],
+    pub app_id: &'static str,
+    pub platform: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewsSource {
+    Pgr,
+    Steam,
+    Nexon(NexonForum),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NexonForum {
+    pub forum_url: &'static str,
+    pub forum_alias: &'static str,
+    pub country_code: &'static str,
+    pub notice_boards: &'static [&'static str],
+    pub news_boards: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link {
+    pub name: &'static str,
+    pub url: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choices {
+    pub args: &'static [(&'static str, &'static [&'static str])],
+    pub default: &'static str,
+}
+
+impl Choices {
+    // Returns the launch arguments of one choice, or nothing when the game does not offer it.
+    pub fn args_of(&self, choice: &str) -> Option<&'static [&'static str]> {
+        self.args.iter().find(|(name, _)| *name == choice).map(|(_, args)| *args)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitySettings {
+    pub registry: &'static str,
+    pub fps: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchCandidate {
+    pub parts: &'static [&'static str],
+    pub args: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrontEnd {
+    pub ready_log: &'static [&'static str],
+    pub ready_line: &'static str,
+    pub button: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModDefinition {
+    pub kind: ModKind,
+    pub variant: &'static str,
+    pub disabled: bool,
+    pub loader_mode: Option<&'static str>,
+    pub force_dx11_args: &'static [&'static str],
+    pub game_banana_id: Option<u64>,
+    pub rabbitfx_page: Option<u64>,
+    pub game_settings: Option<&'static str>,
+    pub unwanted_triggers: &'static [&'static str],
+    pub ib_trigger_replacement: Option<&'static str>,
+    pub ini_defaults: &'static [(&'static str, &'static str, &'static str)],
+    pub bundled_libraries: &'static [&'static str],
+    pub pak_dir: &'static [&'static str],
+    pub experimental: bool,
+    pub staging_only: bool,
+    pub unwanted_mod_files: &'static [&'static str],
+}
+
+impl ModDefinition {
+    pub const BLANK: ModDefinition = ModDefinition {
+        kind: ModKind::Xxmi,
+        variant: "",
+        disabled: false,
+        loader_mode: None,
+        force_dx11_args: &[],
+        game_banana_id: None,
+        rabbitfx_page: None,
+        game_settings: None,
+        unwanted_triggers: &[],
+        ib_trigger_replacement: None,
+        ini_defaults: &[],
+        bundled_libraries: &[],
+        pak_dir: &[],
+        experimental: false,
+        staging_only: false,
+        unwanted_mod_files: &[],
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endpoint {
+    HypApiUrl,
+    HypLauncherId,
+    BuildUrl,
+    PatchBuildUrl,
+    HypLanguage,
+    HoyoBiz,
+    HoyoGameId,
+    GameConfigUrl,
+    SteamGameConfigUrl,
+    HgApiUrl,
+    HgWebApiUrl,
+    HgAppCode,
+    YsApiUrl,
+    YsGameTag,
+    Gf2ConfigUrl,
+    BdStarterConfigUrl,
+    BpGameId,
+    NteBranch,
+    NteAppId,
+}
+
+impl Endpoint {
+    // Returns the name the signed endpoint list uses for the field.
+    pub fn key(self) -> &'static str {
+        match self {
+            Endpoint::HypApiUrl => "hypApiUrl",
+            Endpoint::HypLauncherId => "hypLauncherId",
+            Endpoint::BuildUrl => "buildUrl",
+            Endpoint::PatchBuildUrl => "patchBuildUrl",
+            Endpoint::HypLanguage => "hypLanguage",
+            Endpoint::HoyoBiz => "hoyoBiz",
+            Endpoint::HoyoGameId => "hoyoGameId",
+            Endpoint::GameConfigUrl => "gameConfigUrl",
+            Endpoint::SteamGameConfigUrl => "steamGameConfigUrl",
+            Endpoint::HgApiUrl => "hgApiUrl",
+            Endpoint::HgWebApiUrl => "hgWebApiUrl",
+            Endpoint::HgAppCode => "hgAppCode",
+            Endpoint::YsApiUrl => "ysApiUrl",
+            Endpoint::YsGameTag => "ysGameTag",
+            Endpoint::Gf2ConfigUrl => "gf2ConfigUrl",
+            Endpoint::BdStarterConfigUrl => "bdStarterConfigUrl",
+            Endpoint::BpGameId => "bpGameId",
+            Endpoint::NteBranch => "nteBranch",
+            Endpoint::NteAppId => "nteAppId",
+        }
+    }
+
+    // Returns the profile's built-in value for the field, or nothing when its publisher has no such field.
+    pub fn built_in(self, profile: &GameProfile) -> Option<&'static str> {
+        match (self, profile.install) {
+            (Endpoint::HypApiUrl, Install::Sophon(hoyo)) => hoyo.api_url,
+            (Endpoint::HypLauncherId, Install::Sophon(hoyo)) => hoyo.launcher_id,
+            (Endpoint::BuildUrl, Install::Sophon(hoyo)) => hoyo.build_url,
+            (Endpoint::PatchBuildUrl, Install::Sophon(hoyo)) => hoyo.patch_build_url,
+            (Endpoint::HypLanguage, Install::Sophon(hoyo)) => hoyo.language,
+            (Endpoint::HoyoBiz, Install::Sophon(hoyo)) => Some(hoyo.biz),
+            (Endpoint::HoyoGameId, Install::Sophon(hoyo)) => Some(hoyo.game_id),
+            (Endpoint::GameConfigUrl, Install::Kuro(kuro)) => Some(kuro.game_config_url),
+            (Endpoint::SteamGameConfigUrl, Install::Kuro(kuro)) => kuro.steam_game_config_url,
+            (Endpoint::HgApiUrl, Install::Hypergryph(hg)) => Some(hg.api_url),
+            (Endpoint::HgWebApiUrl, Install::Hypergryph(hg)) => Some(hg.web_api_url),
+            (Endpoint::HgAppCode, Install::Hypergryph(hg)) => Some(hg.app_code),
+            (Endpoint::YsApiUrl, Install::Yostar(ys)) => Some(ys.api_url),
+            (Endpoint::YsGameTag, Install::Yostar(ys)) => Some(ys.game_tag),
+            (Endpoint::Gf2ConfigUrl, Install::Gf2(gf2)) => Some(gf2.config_url),
+            (Endpoint::BdStarterConfigUrl, Install::Bd2(bd2)) => Some(bd2.starter_config_url),
+            (Endpoint::BpGameId, Install::Bluepoch(bp)) => Some(bp.game_id),
+            (Endpoint::NteBranch, Install::Netease(nte)) => Some(nte.branch),
+            (Endpoint::NteAppId, Install::Netease(nte)) => Some(nte.app_id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointList {
+    BpHotUpdateUrls,
+    BpActivityUrls,
+    NteResUrls,
+    NteLauncherUrls,
+    DnaCdns,
+    SpApiUrls,
+}
+
+impl EndpointList {
+    // Returns the name the signed endpoint list uses for the field.
+    pub fn key(self) -> &'static str {
+        match self {
+            EndpointList::BpHotUpdateUrls => "bpHotUpdateUrls",
+            EndpointList::BpActivityUrls => "bpActivityUrls",
+            EndpointList::NteResUrls => "nteResUrls",
+            EndpointList::NteLauncherUrls => "nteLauncherUrls",
+            EndpointList::DnaCdns => "dnaCdns",
+            EndpointList::SpApiUrls => "spApiUrls",
+        }
+    }
+
+    // Returns the profile's built-in list for the field, empty when its publisher has no such field.
+    pub fn built_in(self, profile: &GameProfile) -> &'static [&'static str] {
+        match (self, profile.install) {
+            (EndpointList::BpHotUpdateUrls, Install::Bluepoch(bp)) => bp.hot_update_urls,
+            (EndpointList::BpActivityUrls, Install::Bluepoch(bp)) => bp.activity_urls,
+            (EndpointList::NteResUrls, Install::Netease(nte)) => nte.res_urls,
+            (EndpointList::NteLauncherUrls, Install::Netease(nte)) => nte.launcher_urls,
+            (EndpointList::DnaCdns, Install::Dna(dna)) => dna.cdns,
+            (EndpointList::SpApiUrls, Install::SilverPalace(sp)) => sp.api_urls,
+            _ => &[],
+        }
+    }
+}
+
+// ------------ Profile Table ------------
+// The profile of every supported game, in the order of GAME_IDS. A regional entry is its base game's profile with the
+// region's own values on top.
+
+const HOOK_INI: &[(&str, &str, &str)] = &[
+    ("Rendering", "texture_hash", "0"),
+    ("Rendering", "track_texture_updates", "0"),
+    ("Rendering", "track_region_hashes", "0"),
+    ("Rendering", "allow_buffer_resize", "1"),
+    ("System", "dll_initialization_delay", "0"),
+    ("Logging", "show_warnings", "0"),
+];
+
+const WUWA: GameProfile = GameProfile {
+    id: "wuwa",
+    wallpaper_slug: "wuthering-waves",
+    display_name: "Wuthering Waves",
+    managed: true,
+    install: Install::Kuro(KuroFeed {
+        game_config_url: "https://prod-alicdn-gamestarter.kurogame.com/launcher/game/50004_P7xcUZnEr1AXIGON25E6KjpOgTlVrg6e/G153/official/index.json",
+        steam_game_config_url: Some("https://prod-alicdn-gamestarter.kurogame.com/launcher/game/50019_OvWd4dYrxkUbVcxfVb3QztlYCOc2xNuc/G153/steam/index.json"),
+    }),
+    extra_mirrors: &["https://hw-pcdownload-aliyun.aki-game.net"],
+    executable_name: "Wuthering Waves.exe",
+    client_process_name: "Client-Win64-Shipping.exe",
+    shaders: Some(ShaderProfile { admin: true, cache_bytes_per_item: Some(46700), ..ShaderProfile::UNREAL }),
+    fps_setting: Some(120),
+    steam_app_id: Some("3513350"),
+    steam_app_id_files: &[&["Client", "Binaries", "Win64", "steam_appid.txt"]],
+    steam_takeover: true,
+    graphics_api: Some(Choices { args: &[("dx11", &[]), ("dx12", &["-dx12"])], default: "dx12" }),
+    resource_quality: Some(Choices {
+        args: &[("sd", &["-krqlv=sd"]), ("hd", &["-krqlv=hd"]), ("uhd", &["-krqlv=uhd"])],
+        default: "hd",
+    }),
+    resource_quality_dir: &["Client", "Content", "{QUALITY}"],
+    mods: Some(ModDefinition {
+        variant: "wwmi",
+        loader_mode: Some("inject"),
+        force_dx11_args: &["-dx11"],
+        game_banana_id: Some(20357),
+        rabbitfx_page: Some(527815),
+        game_settings: Some("wuwa"),
+        unwanted_triggers: &["ib", "vb0"],
+        ib_trigger_replacement: Some("$\\WWMIv1\\enable_ib_callbacks = 1"),
+        ini_defaults: &[
+            ("Rendering", "texture_hash", "1"),
+            ("Rendering", "track_texture_updates", "1"),
+            ("Rendering", "track_region_hashes", "0"),
+            ("Rendering", "allow_buffer_resize", "1"),
+            ("System", "dll_initialization_delay", "500"),
+            ("Logging", "show_warnings", "0"),
+        ],
+        ..ModDefinition::BLANK
+    }),
+    official_tools: &[
+        Link { name: "Wuthering Waves Official", url: "https://wutheringwaves.kurogames.com/en/main" },
+        Link { name: "Wuthering Waves News", url: "https://wutheringwaves.kurogames.com/en/main#news" },
+    ],
+    community_tools: &[
+        Link { name: "Wuthering Waves Tracker", url: "https://wuwatracker.com/" },
+        Link { name: "Wuthering Waves Map", url: "https://wuthering-waves-map.appsample.com/" },
+        Link { name: "Wuthering Waves Builds", url: "https://game8.co/games/Wuthering-Waves/archives/457465" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.gg/wutheringwaves"),
+        ("youtube", "https://www.youtube.com/c/WutheringWaves"),
+        ("x", "https://twitter.com/Wuthering_Waves"),
+        ("lunite", "https://payment.kurogame-service.com/pay/wutheringwaves/"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const ZZZ: GameProfile = GameProfile {
+    id: "zzz",
+    wallpaper_slug: "zenless-zone-zero",
+    display_name: "Zenless Zone Zero",
+    managed: true,
+    install: Install::Sophon(HoyoPlay { biz: "nap_global", game_id: "U5hbdsT9W7", ..HoyoPlay::GLOBAL }),
+    executable_name: "ZenlessZoneZero.exe",
+    client_process_name: "ZenlessZoneZero.exe",
+    shaders: Some(ShaderProfile { admin: true, ..ShaderProfile::UNITY }),
+    unity_settings: Some(UnitySettings { registry: "Software\\miHoYo\\ZenlessZoneZero", fps: None }),
+    steam_app_id: Some("4162040"),
+    steam_app_id_files: &[&["steam_appid.txt"]],
+    steam_takeover: true,
+    graphics_api: Some(Choices { args: &[("dx11", &[]), ("dx12", &["-use-d3d12"])], default: "dx11" }),
+    mods: Some(ModDefinition {
+        variant: "zzmi",
+        loader_mode: Some("hook"),
+        force_dx11_args: &["-use-d3d11"],
+        game_banana_id: Some(19567),
+        rabbitfx_page: Some(531649),
+        game_settings: Some("zzz"),
+        bundled_libraries: &["Core", "ZZMI", "Libraries"],
+        ini_defaults: HOOK_INI,
+        ..ModDefinition::BLANK
+    }),
+    official_tools: &[
+        Link { name: "Zenless Zone Zero Official", url: "https://zenless.hoyoverse.com/" },
+        Link { name: "Zenless Zone Zero News", url: "https://zenless.hoyoverse.com/news" },
+    ],
+    community_tools: &[
+        Link {
+            name: "Zenless Zone Zero Builds",
+            url: "https://docs.google.com/spreadsheets/d/e/2PACX-1vTj2PaPq6Py_1B5fsOPj_Moc-tN_7mut7fICczI6lz1njyEIAInTnfB7lAraX4pYCRGNbaHGlIbFZ90/pubhtml",
+        },
+        Link { name: "Interknot Network", url: "https://interknot-network.com/" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.com/invite/zenlesszonezero"),
+        ("youtube", "https://www.youtube.com/@ZZZ_Official"),
+        ("x", "https://twitter.com/ZZZ_EN"),
+        ("hoyolab", "https://www.hoyolab.com/accountCenter/postList?id=219270333"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const HSR: GameProfile = GameProfile {
+    id: "hsr",
+    wallpaper_slug: "honkai-star-rail",
+    display_name: "Honkai: Star Rail",
+    managed: true,
+    install: Install::Sophon(HoyoPlay { biz: "hkrpg_global", game_id: "4ziysqXOQ8", ..HoyoPlay::GLOBAL }),
+    executable_name: "StarRail.exe",
+    client_process_name: "StarRail.exe",
+    shaders: Some(ShaderProfile { api: Some("dx11"), admin: true, ..ShaderProfile::UNITY }),
+    fps_setting: Some(120),
+    unity_settings: Some(UnitySettings { registry: "Software\\Cognosphere\\Star Rail", fps: Some("graphicsModel") }),
+    mods: Some(ModDefinition {
+        variant: "srmi",
+        loader_mode: Some("hook"),
+        game_banana_id: Some(18366),
+        rabbitfx_page: Some(608041),
+        ini_defaults: &[
+            ("Rendering", "texture_hash", "0"),
+            ("Rendering", "track_texture_updates", "0"),
+            ("Rendering", "track_region_hashes", "0"),
+            ("Rendering", "track_implicit_index_buffers", "1"),
+            ("Rendering", "allow_buffer_resize", "1"),
+            ("System", "dll_initialization_delay", "0"),
+            ("Logging", "show_warnings", "0"),
+        ],
+        ..ModDefinition::BLANK
+    }),
+    official_tools: &[
+        Link { name: "Honkai: Star Rail Official", url: "https://hsr.hoyoverse.com/" },
+        Link { name: "Honkai: Star Rail News", url: "https://hsr.hoyoverse.com/en/news" },
+    ],
+    community_tools: &[Link {
+        name: "Honkai: Star Rail Builds",
+        url: "https://game8.co/games/Honkai-Star-Rail/archives/404256",
+    }],
+    social_urls: &[
+        ("discord", "https://discord.gg/honkaistarrail"),
+        ("youtube", "https://www.youtube.com/@HonkaiStarRail"),
+        ("x", "https://twitter.com/HonkaiStarRail"),
+        ("hoyolab", "https://www.hoyolab.com/accountCenter/postList?id=172534910"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const NTE_GAME_EXE: &[&str] = &["Client", "WindowsNoEditor", "HT", "Binaries", "Win64", "HTGame.exe"];
+
+const NTE: GameProfile = GameProfile {
+    id: "nte",
+    wallpaper_slug: "neverness-to-everness",
+    display_name: "Neverness to Everness",
+    managed: true,
+    install: Install::Netease(NteFeed {
+        res_urls: &["https://ntecdn1.perfectworld.com/clientRes", "https://ntecdn2.perfectworld.com/clientRes"],
+        launcher_urls: &[
+            "https://ntecdn1.perfectworld.com/hd/publish_PC/launcher",
+            "https://ntecdn2.perfectworld.com/hd/publish_PC/launcher",
+        ],
+        branch: "publish_PC",
+        app_id: "3000001",
+    }),
+    install_root_marker: NTE_GAME_EXE,
+    launch_candidates: &[
+        LaunchCandidate { parts: &["NTEGlobal", "NTEGlobalGame.exe"], args: &["/launcher"] },
+        LaunchCandidate { parts: NTE_GAME_EXE, args: &[] },
+    ],
+    executable_name: "NTEGlobalGame.exe",
+    client_process_name: "HTGame.exe",
+    exit_companions: &["NTEGlobalGame.exe", "NTEGlobalBrowser.exe", "NTEGlobalWebBooster.exe"],
+    mods: Some(ModDefinition {
+        kind: ModKind::Pak,
+        variant: "ntepak",
+        disabled: true,
+        pak_dir: &["Client", "WindowsNoEditor", "HT", "Content", "Paks", "~mods"],
+        game_banana_id: Some(23012),
+        experimental: true,
+        ..ModDefinition::BLANK
+    }),
+    front_end: Some(FrontEnd {
+        ready_log: &["NTEGlobal", "UserData", "Log", "NTEGlobalGame.log"],
+        ready_line: "all ready, wait for start game",
+        button: "TextButton_",
+    }),
+    official_tools: &[
+        Link { name: "NTE Official", url: "https://nte.perfectworld.com/en/" },
+        Link { name: "NTE News", url: "https://nte.perfectworld.com/en/article/news/gamenews/index.html" },
+    ],
+    community_tools: &[Link {
+        name: "Neverness to Everness Builds",
+        url: "https://game8.co/games/Neverness-to-Everness/archives/596186",
+    }],
+    ..GameProfile::BLANK
+};
+
+const ENDFIELD: GameProfile = GameProfile {
+    id: "endfield",
+    wallpaper_slug: "arknights-endfield",
+    display_name: "Arknights: Endfield",
+    managed: true,
+    install: Install::Hypergryph(Gryphline {
+        api_url: "https://launcher.gryphline.com/api/proxy/batch_proxy",
+        web_api_url: "https://launcher.gryphline.com/api/proxy/web/batch_proxy",
+        app_code: "YDUTE5gscDZ229CW",
+        channel: "6",
+        sub_channel: "6",
+        seq: "3",
+        language: "en-us",
+        launcher_app_code: "TiaytKBUIEdoEwRT",
+    }),
+    executable_name: "Endfield.exe",
+    client_process_name: "Endfield.exe",
+    launch_parent: Some("Games.exe"),
+    steam_app_id: Some("4732690"),
+    shaders: Some(ShaderProfile { api: Some("vulkan"), admin: true, ..ShaderProfile::UNITY }),
+    mods: Some(ModDefinition {
+        variant: "efmi",
+        loader_mode: Some("inject"),
+        force_dx11_args: &["-force-d3d11"],
+        game_banana_id: Some(21842),
+        rabbitfx_page: Some(651557),
+        unwanted_triggers: &["ib"],
+        unwanted_mod_files: &["VSCheck.ini"],
+        ini_defaults: &[
+            ("Rendering", "texture_hash", "0"),
+            ("Rendering", "track_texture_updates", "0"),
+            ("Rendering", "track_region_hashes", "1"),
+            ("Rendering", "track_implicit_index_buffers", "1"),
+            ("Rendering", "allow_buffer_resize", "0"),
+            ("System", "dll_initialization_delay", "0"),
+            ("Logging", "show_warnings", "0"),
+        ],
+        ..ModDefinition::BLANK
+    }),
+    official_tools: &[
+        Link { name: "Arknights: Endfield Official", url: "https://endfield.gryphline.com/en-us#home" },
+        Link { name: "Arknights: Endfield News", url: "https://endfield.gryphline.com/en-us#notice" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.com/invite/akendfield"),
+        ("youtube", "https://youtube.com/@arknightsendfielden"),
+        ("x", "https://x.com/AKEndfield"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const GENSHIN: GameProfile = GameProfile {
+    id: "genshin",
+    wallpaper_slug: "genshin-impact",
+    display_name: "Genshin Impact",
+    managed: true,
+    install: Install::Sophon(HoyoPlay { biz: "hk4e_global", game_id: "gopR6Cufr3", ..HoyoPlay::GLOBAL }),
+    executable_name: "GenshinImpact.exe",
+    client_process_name: "GenshinImpact.exe",
+    shaders: Some(ShaderProfile {
+        api: Some("dx11"),
+        admin: true,
+        log: Some("output_log.txt"),
+        ..ShaderProfile::UNITY
+    }),
+    fps_unlock: true,
+    unity_settings: Some(UnitySettings { registry: "Software\\miHoYo\\Genshin Impact", fps: None }),
+    mods: Some(ModDefinition {
+        variant: "gimi",
+        loader_mode: Some("hook"),
+        game_banana_id: Some(8552),
+        game_settings: Some("genshin"),
+        bundled_libraries: &["Core", "GIMI", "Libraries"],
+        ini_defaults: HOOK_INI,
+        ..ModDefinition::BLANK
+    }),
+    official_tools: &[
+        Link { name: "Genshin Impact Official", url: "https://genshin.hoyoverse.com/" },
+        Link { name: "Genshin Impact News", url: "https://genshin.hoyoverse.com/en/news" },
+    ],
+    community_tools: &[
+        Link { name: "Genshin Interactive Map", url: "https://act.hoyolab.com/ys/app/interactive-map/index.html" },
+        Link { name: "Genshin Impact Builds", url: "https://genshin-builds.com/" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.gg/genshinimpact"),
+        ("youtube", "https://www.youtube.com/@GenshinImpact"),
+        ("x", "https://twitter.com/GenshinImpact"),
+        ("hoyolab", "https://www.hoyolab.com/accountCenter/postList?id=143134221"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const HI3_HOYOPLAY: HoyoPlay = HoyoPlay { biz: "bh3_global", game_id: "5TIVvvcwtM", ..HoyoPlay::GLOBAL };
+
+const HI3: GameProfile = GameProfile {
+    id: "hi3",
+    wallpaper_slug: "honkai-impact-3rd",
+    display_name: "Honkai Impact 3rd",
+    managed: true,
+    install: Install::Sophon(HI3_HOYOPLAY),
+    executable_name: "BH3.exe",
+    client_process_name: "BH3.exe",
+    shaders: Some(ShaderProfile { api: Some("dx11"), admin: true, ..ShaderProfile::UNITY }),
+    unity_settings: Some(UnitySettings { registry: "Software\\miHoYo\\Honkai Impact 3rd", fps: None }),
+    mods: Some(ModDefinition {
+        variant: "himi",
+        loader_mode: Some("hook"),
+        game_banana_id: Some(10349),
+        experimental: true,
+        ini_defaults: HOOK_INI,
+        ..ModDefinition::BLANK
+    }),
+    steam_app_id: Some("1671200"),
+    official_tools: &[
+        Link { name: "Honkai Impact 3rd Official", url: "https://honkaiimpact3.hoyoverse.com/" },
+        Link { name: "Honkai Impact 3rd News", url: "https://honkaiimpact3.hoyoverse.com/news" },
+    ],
+    community_tools: &[Link { name: "Honkai Impact 3rd Builds", url: "https://game8.co/games/Honkai-Impact-3rd" }],
+    social_urls: &[
+        ("discord", "https://discord.gg/honkaiimpact3"),
+        ("youtube", "https://www.youtube.com/@HonkaiImpact3rd"),
+        ("x", "https://twitter.com/HonkaiImpact3"),
+        ("hoyolab", "https://www.hoyolab.com/accountCenter/postList?id=73565430"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const PETITPLANET: GameProfile = GameProfile {
+    id: "petitplanet",
+    wallpaper_slug: "petit-planet",
+    display_name: "Petit Planet",
+    managed: true,
+    install: Install::Sophon(HoyoPlay { biz: "hyg_global", game_id: "viiywh5G2H", ..HoyoPlay::GLOBAL }),
+    executable_name: "PetitPlanet.exe",
+    client_process_name: "PetitPlanet.exe",
+    shaders: Some(ShaderProfile { api: Some("dx11"), admin: true, ..ShaderProfile::UNITY }),
+    unity_settings: Some(UnitySettings { registry: "Software\\miHoYo\\PetitPlanet", fps: None }),
+    official_tools: &[Link { name: "Petit Planet Official", url: "https://planet.hoyoverse.com/" }],
+    social_urls: &[
+        ("discord", "https://discord.com/invite/petitplanetofficial"),
+        ("youtube", "https://www.youtube.com/@PetitPlanetGame"),
+        ("x", "https://x.com/PetitPlanetGame"),
+        ("hoyolab", "https://www.hoyolab.com/circles/10"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const PGR: GameProfile = GameProfile {
+    id: "pgr",
+    wallpaper_slug: "punishing-gray-raven",
+    display_name: "Punishing: Gray Raven",
+    managed: true,
+    install: Install::Kuro(KuroFeed {
+        game_config_url: "https://prod-alicdn-gamestarter.kurogame.com/launcher/game/G143/50015_LWdk9D2Ep9mpJmqBZZkcPBU2YNraEWBQ/index.json",
+        steam_game_config_url: None,
+    }),
+    extra_mirrors: &["https://zspms-alicdn-gamestarter.kurogame.net"],
+    news_source: Some(NewsSource::Pgr),
+    executable_name: "PGR.exe",
+    client_process_name: "PGR.exe",
+    shaders: Some(ShaderProfile::UNITY),
+    steam_app_id: Some("4125930"),
+    graphics_api: Some(Choices { args: &[("dx11", &["-force-d3d11"]), ("dx12", &["-force-d3d12"])], default: "dx11" }),
+    official_tools: &[
+        Link { name: "Punishing: Gray Raven Official", url: "https://pgr.kurogame.net/" },
+        Link { name: "Punishing: Gray Raven News", url: "https://pgr.kurogame.net/news" },
+    ],
+    community_tools: &[Link { name: "Punishing: Gray Raven Builds", url: "https://grayravens.com/wiki/Guides" }],
+    social_urls: &[
+        ("discord", "https://discord.gg/pgr"),
+        ("youtube", "https://www.youtube.com/@PunishingGrayRaven"),
+        ("x", "https://twitter.com/PGR_Global"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const GF2_FEED: Gf2Feed = Gf2Feed {
+    config_url: "https://gf2-launcher-us.sunborngame.com/flexible_config?version=1.0.2",
+    client_package: "GF2_Exilium_Origin.zip",
+};
+
+const GF2: GameProfile = GameProfile {
+    id: "gf2",
+    wallpaper_slug: "girls-frontline-2",
+    display_name: "Girls' Frontline 2: Exilium",
+    managed: true,
+    install: Install::Gf2(GF2_FEED),
+    executable_name: "GF2_Exilium.exe",
+    client_process_name: "GF2_Exilium.exe",
+    shaders: Some(ShaderProfile { api: Some("dx11"), ..ShaderProfile::UNITY }),
+    steam_app_id: Some("3347400"),
+    official_tools: &[
+        Link { name: "Girls' Frontline 2 Official", url: "https://gf2exilium.sunborngame.com/" },
+        Link { name: "Girls' Frontline 2 News", url: "https://gf2exilium.sunborngame.com/main/noticeMore" },
+    ],
+    community_tools: &[
+        Link { name: "IOP Wiki", url: "https://iopwiki.com/wiki/Girls%27_Frontline_2:_Exilium" },
+        Link { name: "Girls' Frontline 2 Builds", url: "https://game8.co/games/Girls-Frontline-2-Exilium" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.gg/gfl2"),
+        ("youtube", "https://www.youtube.com/@GFL2EXILIUM"),
+        ("x", "https://x.com/gfl2exilium_en"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const GF1: GameProfile = GameProfile {
+    id: "gf1",
+    wallpaper_slug: "girls-frontline",
+    display_name: "Girls' Frontline",
+    news_source: Some(NewsSource::Steam),
+    executable_name: "GirlsFrontLine.exe",
+    client_process_name: "GirlsFrontLine.exe",
+    exit_companions: &["ZFGameBrowser.exe"],
+    steam_app_id: Some("3887700"),
+    official_tools: &[
+        Link { name: "Girls' Frontline Official", url: "https://gf.sunborngame.com/" },
+        Link { name: "Girls' Frontline News", url: "https://store.steampowered.com/news/app/3887700" },
+    ],
+    community_tools: &[
+        Link { name: "IOP Wiki", url: "https://iopwiki.com/wiki/Girls%27_Frontline" },
+        Link { name: "Girls' Frontline Guides", url: "https://iopwiki.com/wiki/Category:Guides" },
+    ],
+    social_urls: &[("x", "https://x.com/GirlsFrontlineE")],
+    ..GameProfile::BLANK
+};
+
+const RE1999_API: BluepochApi = BluepochApi {
+    hot_update_urls: &["https://hotupdate-hw.sl916.com", "https://hotupdate-bak-hw.sl916.com"],
+    activity_urls: &["https://launcher-hw.sl916.com", "https://launcher-bak-hw.sl916.com"],
+    game_id: "60001",
+    channel_id: 200,
+    sub_channel_id: "6001",
+    os_type: 2,
+    env_type: 4,
+    lang: "en",
+    news_url: "https://re1999.bluepoch.com/",
+};
+
+const RE1999: GameProfile = GameProfile {
+    id: "re1999",
+    wallpaper_slug: "reverse-1999",
+    display_name: "Reverse: 1999",
+    managed: true,
+    install: Install::Bluepoch(RE1999_API),
+    max_path_tail: 200,
+    extra_mirrors: &["https://download.bluepoch.com", "https://download-bak.bluepoch.com"],
+    executable_name: "reverse1999.exe",
+    client_process_name: "reverse1999.exe",
+    shaders: Some(ShaderProfile { files: true, api: Some("dx11"), admin: true, ..ShaderProfile::UNITY }),
+    exit_companions: &["ZFGameBrowser.exe", "UnityCrashHandler64.exe"],
+    official_tools: &[
+        Link { name: "Reverse: 1999 Official", url: "https://re1999.bluepoch.com/" },
+        Link { name: "Reverse: 1999 News", url: "https://re1999.bluepoch.com/#news" },
+    ],
+    community_tools: &[
+        Link { name: "Reverse: 1999 Wiki", url: "https://reverse1999.fandom.com/wiki/Reverse:1999_Wiki" },
+        Link { name: "Reverse: 1999 Builds", url: "https://game8.co/games/Reverse-1999" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.gg/reverse1999"),
+        ("youtube", "https://www.youtube.com/@Reverse1999"),
+        ("x", "https://twitter.com/Reverse1999_GL"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const BD2: GameProfile = GameProfile {
+    id: "bd2",
+    wallpaper_slug: "brown-dust-2",
+    display_name: "Brown Dust II",
+    managed: true,
+    install: Install::Bd2(Bd2Feed {
+        starter_config_url: "https://pc.bd2.pmang.cloud/browndust2starter/starter/config/launcher_g.json",
+        game_key: "10000002",
+        news_api_url: "https://webapi.browndust2.com/api",
+        news_url: "https://www.browndust2.com",
+        news_locale: "en-us",
+    }),
+    executable_name: "BrownDust II.exe",
+    client_process_name: "BrownDust II.exe",
+    shaders: Some(ShaderProfile { files: true, api: Some("dx11"), ..ShaderProfile::UNITY }),
+    exit_companions: &["UnityCrashHandler64.exe"],
+    official_tools: &[
+        Link { name: "Brown Dust II Official", url: "https://www.browndust2.com/en-us/" },
+        Link { name: "Brown Dust II News", url: "https://www.browndust2.com/en-us/news?page=0&type=all" },
+    ],
+    community_tools: &[
+        Link { name: "Brown Dust 2 Database", url: "https://dotgg.gg/brown-dust-2/" },
+        Link { name: "Brown Dust 2 Tier Lists", url: "https://dotgg.gg/brown-dust-2/tier-lists/" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.com/invite/qMbpbvWwja"),
+        ("youtube", "https://www.youtube.com/channel/UCmnj4VhKgycXSq3-GrQhhgQ"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const ARKNIGHTS_API: YostarApi = YostarApi {
+    api_url: "https://api-launcher-en.yo-star.com",
+    game_tag: "Arknights_EN",
+    launcher_version: "1.8.1",
+    sign_key: "DE7108E9B2842FD460F4777702727869",
+    news_url: "https://www.arknights.global/news",
+    news_api: "https://www.arknights.global/api/resource/news",
+};
+
+const ARKNIGHTS: GameProfile = GameProfile {
+    id: "arknights",
+    wallpaper_slug: "arknights",
+    display_name: "Arknights",
+    managed: true,
+    install: Install::Yostar(ARKNIGHTS_API),
+    executable_name: "Arknights.exe",
+    client_process_name: "Arknights.exe",
+    shaders: Some(ShaderProfile { files: true, admin: true, ..ShaderProfile::UNITY }),
+    exit_companions: &["UnityCrashHandler64.exe"],
+    graphics_api: Some(Choices { args: &[("dx11", &["-force-d3d11"]), ("dx12", &["-force-d3d12"])], default: "dx11" }),
+    official_tools: &[
+        Link { name: "Arknights Official", url: "https://www.arknights.global/" },
+        Link { name: "Arknights News", url: "https://www.arknights.global/news" },
+    ],
+    community_tools: &[
+        Link { name: "Arknights Terra Wiki", url: "https://arknights.wiki.gg/" },
+        Link { name: "Penguin Statistics", url: "https://penguin-stats.io/" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.com/invite/arknights"),
+        ("youtube", "https://www.youtube.com/channel/UCR0J2NYGuC8epsa1O4DMmXQ"),
+        ("x", "https://x.com/ArknightsEN"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const BLUEARCHIVE: GameProfile = GameProfile {
+    id: "bluearchive",
+    wallpaper_slug: "blue-archive",
+    display_name: "Blue Archive",
+    news_source: Some(NewsSource::Nexon(NexonForum {
+        forum_url: "https://forum.nexon.com",
+        forum_alias: "bluearchive-en",
+        country_code: "US",
+        notice_boards: &["3028", "3219"],
+        news_boards: &["3217", "3218"],
+    })),
+    executable_name: "BlueArchive.exe",
+    client_process_name: "BlueArchive.exe",
+    steam_app_id: Some("3557620"),
+    official_tools: &[
+        Link { name: "Blue Archive Official", url: "https://bluearchive.nexon.com/home" },
+        Link { name: "Blue Archive News", url: "https://forum.nexon.com/bluearchive-en/board_list?board=3028" },
+    ],
+    community_tools: &[
+        Link { name: "SchaleDB", url: "https://schaledb.com/" },
+        Link { name: "Blue Archive Wiki", url: "https://bluearchive.wiki/" },
+    ],
+    social_urls: &[("discord", "https://discord.gg/bluearchiveglobal"), ("x", "https://x.com/en_BlueArchive")],
+    ..GameProfile::BLANK
+};
+
+const DNA: GameProfile = GameProfile {
+    id: "dna",
+    wallpaper_slug: "duet-night-abyss",
+    display_name: "Duet Night Abyss",
+    managed: true,
+    install: Install::Dna(DnaFeed {
+        cdns: &[
+            "https://pan01-cdn-ali-jp.dna-panstudio.com",
+            "https://pan01-cdn-eo-jp.dna-panstudio.com",
+            "https://pan01-cdn-aws-jp.dna-panstudio.com",
+            "https://pan01-cdn-hs-jp.dna-panstudio.com",
+        ],
+        package_path: "Packages/Global/WindowsNoEditor/PC_OBT_Global_Pub",
+        site_url: "https://duetnightabyss.dna-panstudio.com",
+        news_category: "860",
+        news_language: "EN",
+    }),
+    executable_name: "EM.exe",
+    client_process_name: "EM-Win64-Shipping.exe",
+    shaders: Some(ShaderProfile { admin: true, ..ShaderProfile::UNREAL }),
+    graphics_api: Some(Choices { args: &[("dx11", &["-dx11"]), ("dx12", &[])], default: "dx12" }),
+    official_tools: &[
+        Link { name: "Duet Night Abyss Official", url: "https://duetnightabyss.dna-panstudio.com/#/home" },
+        Link { name: "Duet Night Abyss News", url: "https://duetnightabyss.dna-panstudio.com/#/news" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.com/invite/CuYCcPhKfA"),
+        ("youtube", "https://www.youtube.com/@DuetNightAbyss_Official"),
+        ("x", "https://x.com/DNAbyss_EN"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const TAIMANIN: GameProfile = GameProfile {
+    id: "taimanin",
+    wallpaper_slug: "action-taimanin",
+    display_name: "Action Taimanin",
+    news_source: Some(NewsSource::Steam),
+    executable_name: "ActionTaimanin.exe",
+    client_process_name: "ActionTaimanin.exe",
+    steam_app_id: Some("1335200"),
+    official_tools: &[
+        Link { name: "Action Taimanin Official", url: "https://www.actiontaimanin.net/" },
+        Link { name: "Action Taimanin News", url: "https://www.actiontaimanin.net/news" },
+    ],
+    social_urls: &[
+        ("youtube", "https://www.youtube.com/c/officialactiontaimanin"),
+        ("x", "https://x.com/Action_Taimanin"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const SILVERPALACE: GameProfile = GameProfile {
+    id: "silverpalace",
+    wallpaper_slug: "silver-palace",
+    display_name: "Silver Palace",
+    managed: true,
+    install: Install::SilverPalace(SilverPalaceApi {
+        site_url: "https://silverpalace.elementagames.com",
+        api_urls: &["https://launch-server-ob.silverpalacegame.com", "https://launch-server-ob.elementagames.com"],
+        app_id: "silver",
+        platform: "official",
+    }),
+    install_root_marker: &["SilverPalace", "Binaries", "Win64", "SilverPalaceClient-Win64-Shipping.exe"],
+    launch_candidates: &[LaunchCandidate { parts: &["SilverPalaceClient.exe"], args: &[] }],
+    executable_name: "SilverPalaceClient-Win64-Shipping.exe",
+    client_process_name: "SilverPalaceClient-Win64-Shipping.exe",
+    mods: Some(ModDefinition {
+        kind: ModKind::Pak,
+        variant: "sppak",
+        disabled: true,
+        staging_only: true,
+        pak_dir: &["SilverPalace", "Content", "Paks", "~mods"],
+        game_banana_id: Some(24145),
+        experimental: true,
+        ..ModDefinition::BLANK
+    }),
+    official_tools: &[Link { name: "Silver Palace Official", url: "https://silverpalace.elementagames.com/en-us/" }],
+    social_urls: &[
+        ("discord", "https://discord.gg/silverpalace"),
+        ("youtube", "https://www.youtube.com/@SilverPalace-Official"),
+        ("x", "https://x.com/SilverPalace_EN"),
+    ],
+    ..GameProfile::BLANK
+};
+
+impl HoyoPlay {
+    pub const GLOBAL: HoyoPlay = HoyoPlay {
+        biz: "",
+        game_id: "",
+        override_family: None,
+        api_url: None,
+        launcher_id: None,
+        build_url: None,
+        patch_build_url: None,
+        language: None,
+    };
+}
+
+// ------------ Regional Profiles ------------
+// Each regional entry starts from its base game with its name and region, no Steam copy, and what it needs to be
+// offered; the publisher helpers below then add the region's own launcher, game and feed values.
+
+const HYP_CN_API_URL: &str = "https://hyp-api.mihoyo.com/hyp/hyp-connect/api";
+const HYP_CN_LAUNCHER_ID: &str = "jGHBHlcOq1";
+const CN_BUILD_URL: &str = "https://downloader-api.mihoyo.com/downloader/sophon_chunk/api/getBuild";
+const CN_PATCH_BUILD_URL: &str = "https://downloader-api.mihoyo.com/downloader/sophon_chunk/api/getPatchBuild";
+const HG_CN_LAUNCHER_APP_CODE: &str = "abYeZZ16BPluCFyT";
+
+// Returns a regional entry made from its base game: its own id, name and region, no Steam copy, and what it needs.
+const fn regional(
+    base: GameProfile,
+    id: &'static str,
+    name: &'static str,
+    region: &'static str,
+    needs: &'static [Endpoint],
+) -> GameProfile {
+    GameProfile {
+        id,
+        base_game: Some(base.id),
+        display_name: name,
+        region,
+        region_needs: needs,
+        steam_app_id: None,
+        steam_app_id_files: &[],
+        steam_takeover: false,
+        ..base
+    }
+}
+
+// Returns a HoYoverse China entry: the China HoYoPlay launcher, its own game, executable and settings key.
+const fn hoyo_cn(
+    base: GameProfile,
+    id: &'static str,
+    name: &'static str,
+    biz: &'static str,
+    game_id: &'static str,
+    exe: &'static str,
+    unity: UnitySettings,
+) -> GameProfile {
+    GameProfile {
+        install: Install::Sophon(HoyoPlay {
+            biz,
+            game_id,
+            override_family: Some("hoyoplay-cn"),
+            api_url: Some(HYP_CN_API_URL),
+            launcher_id: Some(HYP_CN_LAUNCHER_ID),
+            build_url: Some(CN_BUILD_URL),
+            patch_build_url: Some(CN_PATCH_BUILD_URL),
+            language: Some("zh-cn"),
+        }),
+        executable_name: exe,
+        client_process_name: exe,
+        unity_settings: Some(unity),
+        ..regional(base, id, name, "cn", &[Endpoint::HoyoBiz, Endpoint::HypLauncherId, Endpoint::BuildUrl])
+    }
+}
+
+// Returns a Honkai Impact 3rd entry on the global HoYoPlay launcher: its own game id and settings key.
+const fn hi3_global_api(
+    id: &'static str,
+    name: &'static str,
+    region: &'static str,
+    game_id: &'static str,
+    registry: &'static str,
+) -> GameProfile {
+    GameProfile {
+        install: Install::Sophon(HoyoPlay { game_id, ..HI3_HOYOPLAY }),
+        unity_settings: Some(UnitySettings { registry, fps: None }),
+        ..regional(HI3, id, name, region, &[Endpoint::HoyoBiz, Endpoint::HoyoGameId])
+    }
+}
+
+// Returns a Kuro Games China entry: its own launcher index, which lists its own CDNs.
+const fn kuro_cn(
+    base: GameProfile,
+    id: &'static str,
+    name: &'static str,
+    game_config_url: &'static str,
+) -> GameProfile {
+    GameProfile {
+        install: Install::Kuro(KuroFeed { game_config_url, steam_game_config_url: None }),
+        extra_mirrors: &[],
+        ..regional(base, id, name, "cn", &[Endpoint::GameConfigUrl])
+    }
+}
+
+// Returns a Hypergryph China entry: the China launcher API with the official channel, and news from its base game.
+const fn hypergryph_cn(base: GameProfile, id: &'static str, name: &'static str, app_code: &'static str) -> GameProfile {
+    GameProfile {
+        install: Install::Hypergryph(Gryphline {
+            api_url: "https://launcher.hypergryph.com/api/proxy/batch_proxy",
+            web_api_url: "https://launcher.hypergryph.com/api/proxy/web/batch_proxy",
+            app_code,
+            channel: "1",
+            sub_channel: "1",
+            seq: "3",
+            language: "zh-cn",
+            launcher_app_code: HG_CN_LAUNCHER_APP_CODE,
+        }),
+        news_from_base: true,
+        ..regional(base, id, name, "cn", &[Endpoint::HgApiUrl, Endpoint::HgAppCode])
+    }
+}
+
+// Returns an Arknights entry on Yostar's launcher API: its own API host and tag, and news from the global game.
+const fn yostar_region(
+    id: &'static str,
+    name: &'static str,
+    region: &'static str,
+    api_url: &'static str,
+    tag: &'static str,
+) -> GameProfile {
+    GameProfile {
+        install: Install::Yostar(YostarApi { api_url, game_tag: tag, ..ARKNIGHTS_API }),
+        news_from_base: true,
+        ..regional(ARKNIGHTS, id, name, region, &[Endpoint::YsApiUrl, Endpoint::YsGameTag])
+    }
+}
+
+// Returns a Reverse: 1999 entry: its own game, channel and sub-channel ids, and news from the global game.
+const fn bluepoch_region(
+    id: &'static str,
+    name: &'static str,
+    region: &'static str,
+    (game_id, channel_id, sub_channel_id): (&'static str, i64, &'static str),
+) -> GameProfile {
+    GameProfile {
+        install: Install::Bluepoch(BluepochApi { game_id, channel_id, sub_channel_id, ..RE1999_API }),
+        news_from_base: true,
+        ..regional(RE1999, id, name, region, &[Endpoint::BpGameId])
+    }
+}
+
+pub static PROFILES: [GameProfile; 38] = [
+    WUWA,
+    ZZZ,
+    HSR,
+    NTE,
+    ENDFIELD,
+    GENSHIN,
+    HI3,
+    PETITPLANET,
+    PGR,
+    GF2,
+    GF1,
+    RE1999,
+    BD2,
+    ARKNIGHTS,
+    BLUEARCHIVE,
+    DNA,
+    TAIMANIN,
+    SILVERPALACE,
+    hoyo_cn(
+        GENSHIN,
+        "genshin-cn",
+        "Genshin Impact CN",
+        "hk4e_cn",
+        "1Z8W5NHUQb",
+        "YuanShen.exe",
+        UnitySettings { registry: "Software\\miHoYo\\原神", fps: None },
+    ),
+    hoyo_cn(
+        HSR,
+        "hsr-cn",
+        "Honkai: Star Rail CN",
+        "hkrpg_cn",
+        "64kMb5iAWu",
+        "StarRail.exe",
+        UnitySettings { registry: "Software\\miHoYo\\崩坏：星穹铁道", fps: Some("graphicsModel") },
+    ),
+    hoyo_cn(
+        ZZZ,
+        "zzz-cn",
+        "Zenless Zone Zero CN",
+        "nap_cn",
+        "x6znKlJ0xK",
+        "ZenlessZoneZero.exe",
+        UnitySettings { registry: "Software\\miHoYo\\绝区零", fps: None },
+    ),
+    hoyo_cn(
+        HI3,
+        "hi3-cn",
+        "Honkai Impact 3rd CN",
+        "bh3_cn",
+        "osvnlOc0S8",
+        "BH3.exe",
+        UnitySettings { registry: "Software\\miHoYo\\崩坏3", fps: None },
+    ),
+    hi3_global_api("hi3-sea", "Honkai Impact 3rd SEA", "sea", "bxPTXSET5t", "Software\\miHoYo\\Honkai Impact 3"),
+    hi3_global_api("hi3-jp", "Honkai Impact 3rd JP", "jp", "g0mMIvshDb", "Software\\miHoYo\\崩壊3rd"),
+    hi3_global_api("hi3-kr", "Honkai Impact 3rd KR", "kr", "uxB4MC7nzC", "Software\\miHoYo\\붕괴3rd"),
+    hi3_global_api("hi3-tw", "Honkai Impact 3rd TW", "tw", "wkE5P5WsIf", "Software\\miHoYo\\崩壊3rd"),
+    hoyo_cn(
+        PETITPLANET,
+        "petitplanet-cn",
+        "Petit Planet CN",
+        "hyg_cn",
+        "ERYDdvf0w8",
+        "PetitPlanet.exe",
+        UnitySettings { registry: "Software\\miHoYo\\星布谷地", fps: None },
+    ),
+    kuro_cn(
+        WUWA,
+        "wuwa-cn",
+        "Wuthering Waves CN",
+        "https://prod-cn-alicdn-gamestarter.kurogame.com/launcher/game/10003_oLNgHF1CESo51DGHN2odtp40e3oI1HfZ/G152/official/index.json",
+    ),
+    kuro_cn(
+        PGR,
+        "pgr-cn",
+        "Punishing: Gray Raven CN",
+        "https://prod-cn-alicdn-gamestarter.kurogame.com/launcher/game/G148/10012_RnIUKs3r59Csliu3N0rl5uRWWBOFDaJL/index.json",
+    ),
+    GameProfile {
+        install: Install::Netease(NteFeed {
+            res_urls: &["https://yhcdn1.wmupd.com/clientRes", "https://yhcdn2.wmupd.com/clientRes"],
+            launcher_urls: &[],
+            app_id: "1289",
+            branch: "publish_PC",
+        }),
+        launch_candidates: &[LaunchCandidate { parts: NTE_GAME_EXE, args: &[] }],
+        executable_name: "HTGame.exe",
+        exit_companions: &[],
+        front_end: None,
+        ..regional(NTE, "nte-cn", "Neverness to Everness CN", "cn", &[Endpoint::NteAppId])
+    },
+    hypergryph_cn(ENDFIELD, "endfield-cn", "Arknights: Endfield CN", "6LL0KJuqHBVz33WK"),
+    hypergryph_cn(ARKNIGHTS, "arknights-cn", "Arknights CN", "GzD1CpaWgmSq1wew"),
+    yostar_region("arknights-jp", "Arknights JP", "jp", "https://api-launcher-jp.yo-star.com", "Arknights_JP"),
+    yostar_region("arknights-kr", "Arknights KR", "kr", "https://api-launcher-kr.yo-star.com", "Arknights_KR"),
+    bluepoch_region("re1999-jp", "Reverse: 1999 JP", "jp", ("70001", 300, "6002")),
+    GameProfile {
+        extra_mirrors: &[],
+        ..bluepoch_region("re1999-kr", "Reverse: 1999 KR", "kr", ("90001", 202, "6004"))
+    },
+    GameProfile {
+        install: Install::Gf2(Gf2Feed {
+            config_url: "https://gf2-zoneinfo.sunborngame.com/flexible_config?version=1.0.2",
+            ..GF2_FEED
+        }),
+        ..regional(GF2, "gf2-cn", "Girls' Frontline 2: Exilium CN", "cn", &[Endpoint::Gf2ConfigUrl])
+    },
+    GameProfile {
+        install: Install::Gf2(Gf2Feed {
+            config_url: "https://gf2-launcher-{region}.haoplay.com/flexible_config?version=1.0.2",
+            ..GF2_FEED
+        }),
+        server_regions: &["asia", "jp", "kr"],
+        ..regional(GF2, "gf2-haoplay", "Girls' Frontline 2: Exilium Haoplay", "haoplay", &[Endpoint::Gf2ConfigUrl])
+    },
+];
+
 // ------------ Profile Lookups ------------
-// Small getters that read one field out of a profile, so callers do not poke at the raw JSON. Endpoint fields are the
-// built-in values only, with the chosen download server filled in.
+// Small getters that read one field out of a profile. Endpoint fields are the built-in values unless the signed
+// endpoint list moves them, with the chosen download server filled in.
 
 const REGION_SLOT: &str = "{region}";
 
 // Returns the profile for an id, or nothing when the id is unknown.
-pub fn known_profile(id: &str) -> Option<&'static Value> {
-    profiles().get(id)
+pub fn known_profile(id: &str) -> Option<&'static GameProfile> {
+    PROFILES.iter().find(|profile| profile.id == id)
 }
 
 // Returns the profile for an id, falling back to Wuthering Waves with a warning when unknown.
-pub fn profile(id: &str) -> &'static Value {
+pub fn profile(id: &str) -> &'static GameProfile {
     match known_profile(id) {
         Some(p) => p,
         None => {
             log::warn!("game_profiles: unknown game id \"{id}\", falling back to WUWA.");
-            profiles()
-                .get(DEFAULT_GAME_ID)
-                .expect("WUWA profile must exist")
+            known_profile(DEFAULT_GAME_ID).expect("WUWA profile must exist")
         }
     }
 }
@@ -1091,14 +1621,6 @@ pub enum Engine {
 }
 
 impl Engine {
-    // Returns the engine's name as the profiles spell it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Engine::Unity => "unity",
-            Engine::Unreal => "unreal",
-        }
-    }
-
     // Returns the window class name the engine's game windows use.
     pub fn window_class(self) -> &'static str {
         match self {
@@ -1109,54 +1631,42 @@ impl Engine {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ShaderProfile<'a> {
+pub struct ShaderProfile {
     pub engine: Engine,
-    pub api: Option<&'a str>,
+    pub api: Option<&'static str>,
     pub admin: bool,
     pub files: bool,
     pub cache_bytes_per_item: Option<u64>,
-    pub log: Option<&'a str>,
+    pub log: Option<&'static str>,
     pub recorder: bool,
 }
 
-// Reads a game's shader settings, or nothing when the game has no known shader engine.
-pub fn shader_profile(profile: &Value) -> Option<ShaderProfile<'_>> {
-    let shaders = profile.get("shaders")?;
-    let engine = match shaders.get("engine").and_then(Value::as_str)? {
-        "unity" => Engine::Unity,
-        "unreal" => Engine::Unreal,
-        _ => return None,
+impl ShaderProfile {
+    pub const UNITY: ShaderProfile = ShaderProfile {
+        engine: Engine::Unity,
+        api: None,
+        admin: false,
+        files: false,
+        cache_bytes_per_item: None,
+        log: None,
+        recorder: true,
     };
-    Some(ShaderProfile {
-        engine,
-        api: shaders.get("api").and_then(Value::as_str),
-        admin: shaders.get("admin") == Some(&Value::Bool(true)),
-        files: shaders.get("files") == Some(&Value::Bool(true)),
-        cache_bytes_per_item: shaders.get("cacheBytesPerItem").and_then(Value::as_u64).filter(|bytes| *bytes > 0),
-        log: shaders.get("log").and_then(Value::as_str).filter(|name| !name.is_empty() && !name.contains(['/', '\\'])),
-        recorder: shaders.get("recorder") != Some(&Value::Bool(false)),
-    })
+    pub const UNREAL: ShaderProfile = ShaderProfile { engine: Engine::Unreal, ..ShaderProfile::UNITY };
+}
+
+// Reads a game's shader settings, or nothing when the game has no known shader engine.
+pub fn shader_profile(profile: &GameProfile) -> Option<ShaderProfile> {
+    profile.shaders
 }
 
 // Lists the ids of every game that supports shader pre-compilation.
 pub fn shader_game_ids() -> impl Iterator<Item = &'static str> {
-    GAME_IDS
-        .iter()
-        .copied()
-        .filter(|id| known_profile(id).and_then(shader_profile).is_some())
+    GAME_IDS.iter().copied().filter(|id| known_profile(id).and_then(shader_profile).is_some())
 }
 
 // Tells whether Peebify can install and update the game itself.
-pub fn is_managed(profile: &Value) -> bool {
-    profile
-        .get("supportsManagedInstall")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-// Returns the profile's install mode name, or nothing for the default downloader.
-pub fn install_mode(profile: &Value) -> Option<&str> {
-    profile.get("installMode").and_then(Value::as_str)
+pub fn is_managed(profile: &GameProfile) -> bool {
+    profile.managed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1171,43 +1681,44 @@ pub enum InstallMode {
     Dna,
     Yostar,
     SilverPalace,
-    Unknown,
 }
 
 impl InstallMode {
-    // Maps a profile's install mode name to its install mode, with Unknown for unrecognised names.
-    pub fn of(profile: &Value) -> Self {
-        match install_mode(profile) {
-            None => Self::Default,
-            Some("sophon") => Self::Sophon,
-            Some("netease") => Self::Netease,
-            Some("hypergryph") => Self::Hypergryph,
-            Some("gf2") => Self::Gf2,
-            Some("bluepoch") => Self::Bluepoch,
-            Some("bd2") => Self::Bd2,
-            Some("dna") => Self::Dna,
-            Some("yostar") => Self::Yostar,
-            Some("silverpalace") => Self::SilverPalace,
-            Some(_) => Self::Unknown,
+    // Returns the install mode a profile downloads with.
+    pub fn of(profile: &GameProfile) -> Self {
+        match profile.install {
+            Install::Unmanaged | Install::Kuro(_) => Self::Default,
+            Install::Sophon(_) => Self::Sophon,
+            Install::Netease(_) => Self::Netease,
+            Install::Hypergryph(_) => Self::Hypergryph,
+            Install::Gf2(_) => Self::Gf2,
+            Install::Bluepoch(_) => Self::Bluepoch,
+            Install::Bd2(_) => Self::Bd2,
+            Install::Dna(_) => Self::Dna,
+            Install::Yostar(_) => Self::Yostar,
+            Install::SilverPalace(_) => Self::SilverPalace,
+        }
+    }
+
+    // Returns the install mode's name for logs, or nothing for the default downloader.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Sophon => Some("sophon"),
+            Self::Netease => Some("netease"),
+            Self::Hypergryph => Some("hypergryph"),
+            Self::Gf2 => Some("gf2"),
+            Self::Bluepoch => Some("bluepoch"),
+            Self::Bd2 => Some("bd2"),
+            Self::Dna => Some("dna"),
+            Self::Yostar => Some("yostar"),
+            Self::SilverPalace => Some("silverpalace"),
         }
     }
 }
 
-// Returns a trimmed text field of the profile, or an empty string when it is missing.
-pub fn profile_str<'a>(profile: &'a Value, key: &str) -> &'a str {
-    profile.get(key).and_then(Value::as_str).unwrap_or("").trim()
-}
-
-// Returns a text field of the profile, or an error naming the game when it is missing.
-pub fn required_str<'a>(profile: &'a Value, key: &str) -> Result<&'a str, String> {
-    match profile_str(profile, key) {
-        "" => Err(format!("{} is missing its {key} setting.", display_name(profile))),
-        value => Ok(value),
-    }
-}
-
 // Fills the chosen download server into an endpoint that names one.
-fn with_region(profile: &Value, value: String) -> String {
+fn with_region(profile: &GameProfile, value: String) -> String {
     match value.contains(REGION_SLOT) {
         true => value.replace(REGION_SLOT, &server_region(profile)),
         false => value,
@@ -1215,12 +1726,12 @@ fn with_region(profile: &Value, value: String) -> String {
 }
 
 // Returns the value the signed endpoint list sets for the game's field, or nothing when it sets none.
-fn signed_endpoint(profile: &Value, key: &str) -> Option<Value> {
+fn signed_endpoint(profile: &GameProfile, key: &str) -> Option<Value> {
     crate::backend::system::remote_config::signed_endpoint(profile_id(profile), key)
 }
 
 // Fills in the download server of a signed text value and keeps it only when it is allowed for the field.
-fn signed_text(profile: &Value, key: &str, signed: Option<&Value>) -> Option<String> {
+fn signed_text(profile: &GameProfile, key: &str, signed: Option<&Value>) -> Option<String> {
     let value = with_region(profile, signed?.as_str()?.trim().to_string());
     if value.is_empty() || !crate::backend::system::remote_config::endpoint_allowed(key, &value) {
         crate::backend::system::remote_config::note_refused_endpoint(profile_id(profile), key);
@@ -1230,12 +1741,10 @@ fn signed_text(profile: &Value, key: &str, signed: Option<&Value>) -> Option<Str
 }
 
 // Fills in the download server of a signed list and keeps it only when every entry is allowed for the field.
-fn signed_list(profile: &Value, key: &str, signed: Option<&Value>) -> Option<Vec<String>> {
+fn signed_list(profile: &GameProfile, key: &str, signed: Option<&Value>) -> Option<Vec<String>> {
     let items = signed?.as_array()?;
-    let filled: Option<Vec<String>> = items
-        .iter()
-        .map(|item| Some(with_region(profile, item.as_str()?.trim().to_string())))
-        .collect();
+    let filled: Option<Vec<String>> =
+        items.iter().map(|item| Some(with_region(profile, item.as_str()?.trim().to_string()))).collect();
     let allowed = |values: &Vec<String>| {
         !values.is_empty()
             && values.iter().all(|value| crate::backend::system::remote_config::endpoint_allowed(key, value))
@@ -1247,29 +1756,28 @@ fn signed_list(profile: &Value, key: &str, signed: Option<&Value>) -> Option<Vec
     kept
 }
 
-// Returns a text field of the profile with the chosen download server filled in, or nothing when it is empty.
-pub fn endpoint(profile: &Value, key: &str) -> Option<String> {
-    if let Some(value) = signed_text(profile, key, signed_endpoint(profile, key).as_ref()) {
+// Returns an endpoint field of the profile with the chosen download server filled in, or nothing when it is empty.
+pub fn endpoint(profile: &GameProfile, field: Endpoint) -> Option<String> {
+    if let Some(value) = signed_text(profile, field.key(), signed_endpoint(profile, field.key()).as_ref()) {
         return Some(value);
     }
-    Some(profile_str(profile, key)).filter(|value| !value.is_empty()).map(|value| with_region(profile, value.into()))
+    let built_in = field.built_in(profile).map(str::trim).filter(|value| !value.is_empty());
+    built_in.map(|value| with_region(profile, value.into()))
 }
 
-// Returns a text field of the profile with the download server filled in, or an error naming the game when missing.
-pub fn required_endpoint(profile: &Value, key: &str) -> Result<String, String> {
-    endpoint(profile, key).ok_or_else(|| format!("{} is missing its {key} setting.", display_name(profile)))
+// Returns an endpoint field with the download server filled in, or an error naming the game when it is missing.
+pub fn required_endpoint(profile: &GameProfile, field: Endpoint) -> Result<String, String> {
+    endpoint(profile, field).ok_or_else(|| format!("{} is missing its {} setting.", display_name(profile), field.key()))
 }
 
-// Returns a list field of the profile with the download server filled in, without empty entries.
-pub fn endpoint_list(profile: &Value, key: &str) -> Vec<String> {
-    if let Some(values) = signed_list(profile, key, signed_endpoint(profile, key).as_ref()) {
+// Returns an endpoint list of the profile with the download server filled in, without empty entries.
+pub fn endpoint_list(profile: &GameProfile, field: EndpointList) -> Vec<String> {
+    if let Some(values) = signed_list(profile, field.key(), signed_endpoint(profile, field.key()).as_ref()) {
         return values;
     }
-    profile
-        .get(key)
-        .and_then(string_array)
-        .unwrap_or_default()
-        .into_iter()
+    field
+        .built_in(profile)
+        .iter()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .map(|value| with_region(profile, value))
@@ -1277,18 +1785,18 @@ pub fn endpoint_list(profile: &Value, key: &str) -> Vec<String> {
 }
 
 // Returns the game's display name, or an empty string when it has none.
-pub fn display_name(profile: &Value) -> &str {
-    profile["displayName"].as_str().unwrap_or("")
+pub fn display_name(profile: &GameProfile) -> &'static str {
+    profile.display_name
 }
 
-// Returns the profile's id, falling back to the default game id.
-pub fn profile_id(profile: &Value) -> &str {
-    profile["id"].as_str().unwrap_or(DEFAULT_GAME_ID)
+// Returns the profile's id.
+pub fn profile_id(profile: &GameProfile) -> &'static str {
+    profile.id
 }
 
 // Returns the file name of the game's main executable.
-pub fn executable_name(profile: &Value) -> &str {
-    profile["executableName"].as_str().unwrap_or("")
+pub fn executable_name(profile: &GameProfile) -> &'static str {
+    profile.executable_name
 }
 
 // Returns the Unity data folder that sits beside the executable.
@@ -1297,13 +1805,9 @@ pub fn data_dir(install_path: &Path, executable_name: &str) -> PathBuf {
 }
 
 // Returns a folder name safe for Windows, made from the game's display name or id.
-pub fn install_folder_name(profile: &Value) -> String {
+pub fn install_folder_name(profile: &GameProfile) -> String {
     let name = display_name(profile);
-    let name = if name.is_empty() {
-        profile_id(profile)
-    } else {
-        name
-    };
+    let name = if name.is_empty() { profile_id(profile) } else { name };
     name.chars()
         .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
         .collect::<String>()
@@ -1314,186 +1818,120 @@ pub fn install_folder_name(profile: &Value) -> String {
 
 pub const DEFAULT_MAX_PATH_TAIL: usize = 160;
 
-// Returns how many path characters the game needs below its folder, with a default.
-pub fn max_path_tail(profile: &Value) -> usize {
-    profile
-        .get("maxPathTail")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(DEFAULT_MAX_PATH_TAIL)
+// Returns how many path characters the game needs below its folder.
+pub fn max_path_tail(profile: &GameProfile) -> usize {
+    profile.max_path_tail
 }
 
 // Returns the name of the game's real client process, falling back to its executable.
-pub fn client_process_name(profile: &Value) -> &str {
-    profile
-        .get("clientProcessName")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| executable_name(profile))
+pub fn client_process_name(profile: &GameProfile) -> &'static str {
+    Some(profile.client_process_name).filter(|s| !s.is_empty()).unwrap_or(profile.executable_name)
 }
 
 // Returns the default resource quality, only for games that offer quality choices.
-pub fn resource_quality_default(profile: &Value) -> Option<&str> {
-    profile.get("resourceQualityArgs")?;
-    profile.get("resourceQualityDefault").and_then(Value::as_str)
+pub fn resource_quality_default(profile: &GameProfile) -> Option<&'static str> {
+    profile.resource_quality.map(|choices| choices.default)
+}
+
+// Tells whether the game offers the resource quality.
+pub fn offers_quality(profile: &GameProfile, quality: &str) -> bool {
+    profile.resource_quality.is_some_and(|choices| choices.args_of(quality).is_some())
 }
 
 // Returns the path parts of the file that marks a game's install root, if it has one.
-pub fn install_root_marker(profile: &Value) -> Option<Vec<String>> {
-    string_array(profile.get("installRootMarker")?)
+pub fn install_root_marker(profile: &GameProfile) -> Option<&'static [&'static str]> {
+    Some(profile.install_root_marker).filter(|parts| !parts.is_empty())
 }
 
 // Returns the helper processes that should close together with the game.
-pub fn exit_companions(profile: &Value) -> Vec<String> {
-    profile
-        .get("exitCompanions")
-        .and_then(string_array)
-        .unwrap_or_default()
+pub fn exit_companions(profile: &GameProfile) -> &'static [&'static str] {
+    profile.exit_companions
 }
 
 // Returns the name of the process the game must be launched from, if any.
-pub fn launch_parent(profile: &Value) -> Option<&str> {
-    profile.get("launchParent")?.as_str().filter(|name| !name.is_empty())
-}
-
-pub struct FrontEnd {
-    pub ready_log: Vec<String>,
-    pub ready_line: String,
-    pub button: String,
+pub fn launch_parent(profile: &GameProfile) -> Option<&'static str> {
+    profile.launch_parent.filter(|name| !name.is_empty())
 }
 
 // Returns the game's front end settings when the given executable is its own front end.
-pub fn front_end(profile: &Value, executable: &std::path::Path) -> Option<FrontEnd> {
-    let spec = profile.get("frontEnd")?;
+pub fn front_end(profile: &GameProfile, executable: &std::path::Path) -> Option<FrontEnd> {
+    let spec = profile.front_end?;
     let file_name = executable.file_name()?.to_str()?;
-    if !file_name.eq_ignore_ascii_case(executable_name(profile)) {
-        return None;
-    }
-    let text = |key: &str| {
-        spec.get(key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    Some(FrontEnd {
-        ready_log: spec.get("readyLog").and_then(string_array)?,
-        ready_line: text("readyLine")?,
-        button: text("button")?,
-    })
+    file_name.eq_ignore_ascii_case(executable_name(profile)).then_some(spec)
 }
 
-pub struct LaunchCandidate {
-    pub parts: Vec<String>,
-    pub args: Vec<String>,
+// Keeps suspended games' definitions available for preserving profiles and clearing previously staged files.
+pub(crate) fn mod_definition(profile: &GameProfile) -> Option<&ModDefinition> {
+    profile.mods.as_ref()
 }
 
-// Lists the executables to try at launch, with the main executable as the fallback.
-pub fn launch_candidates(profile: &Value) -> Vec<LaunchCandidate> {
-    if let Some(list) = profile.get("launchCandidates").and_then(Value::as_array) {
-        let candidates: Vec<LaunchCandidate> = list
-            .iter()
-            .filter_map(|entry| {
-                Some(LaunchCandidate {
-                    parts: string_array(entry.get("path")?)?,
-                    args: entry.get("args").and_then(string_array).unwrap_or_default(),
-                })
-            })
-            .collect();
-        if !candidates.is_empty() {
-            return candidates;
-        }
-    }
-
-    vec![LaunchCandidate {
-        parts: vec![executable_name(profile).to_string()],
-        args: Vec::new(),
-    }]
+// Returns only mod settings that are available to the player and the game launcher.
+pub fn mod_config(profile: &GameProfile) -> Option<&ModDefinition> {
+    mod_definition(profile).filter(|mods| !mods.disabled)
 }
 
-// Returns the game's mod settings, or nothing when it has no mod support.
-pub fn mod_config(profile: &Value) -> Option<&Value> {
-    profile.get("mods").filter(|v| v.is_object())
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModKind {
+    Xxmi,
+    Pak,
+}
+
+// Returns how the game's mods work: XXMI's loader, or Unreal pak files placed in the game; nothing without mods.
+pub fn mod_kind(profile: &GameProfile) -> Option<ModKind> {
+    mod_config(profile).map(|mods| mods.kind)
+}
+
+// Returns the game's pak folder even when it only needs cleanup, rejecting paths outside the install.
+pub fn mod_pak_dir(profile: &GameProfile) -> Option<&'static [&'static str]> {
+    let mods = mod_definition(profile).filter(|mods| mods.kind == ModKind::Pak)?;
+    let safe = |part: &&str| !part.is_empty() && *part != "." && *part != ".." && !part.contains(['/', '\\', ':']);
+    (!mods.pak_dir.is_empty() && mods.pak_dir.iter().all(safe)).then_some(mods.pak_dir)
 }
 
 // Returns the mod loader variant the game uses, if any.
-pub fn mod_variant(profile: &Value) -> Option<&str> {
-    mod_config(profile)?.get("variant")?.as_str()
+pub fn mod_variant(profile: &GameProfile) -> Option<&'static str> {
+    mod_config(profile).map(|mods| mods.variant)
 }
 
 // Returns how the mod loader attaches to the game, defaulting to hook.
-pub fn mod_loader_mode(profile: &Value) -> &str {
-    mod_config(profile)
-        .and_then(|m| m.get("loaderMode"))
-        .and_then(Value::as_str)
-        .unwrap_or("hook")
+pub fn mod_loader_mode(profile: &GameProfile) -> &'static str {
+    mod_config(profile).and_then(|mods| mods.loader_mode).unwrap_or("hook")
 }
 
 // Returns the launch arguments that force DX11 when mods are on.
-pub fn mod_force_dx11_args(profile: &Value) -> Vec<String> {
-    mod_config(profile)
-        .and_then(|m| m.get("forceDx11Args"))
-        .and_then(string_array)
-        .unwrap_or_default()
+pub fn mod_force_dx11_args(profile: &GameProfile) -> Vec<String> {
+    mod_config(profile).map_or(&[][..], |mods| mods.force_dx11_args).iter().map(|arg| arg.to_string()).collect()
 }
 
 // Returns the game's GameBanana id, if it has one.
-pub fn mod_gamebanana_id(profile: &Value) -> Option<u64> {
-    mod_config(profile)?.get("gameBananaId")?.as_u64()
+pub fn mod_gamebanana_id(profile: &GameProfile) -> Option<u64> {
+    mod_config(profile)?.game_banana_id
+}
+
+// Returns the GameBanana page of the game's RabbitFX, a helper many of its mods call, if it has one.
+pub fn mod_rabbitfx_page(profile: &GameProfile) -> Option<u64> {
+    mod_config(profile)?.rabbitfx_page
 }
 
 // Lists the mod loader ini values the game needs, as section, key and value text.
-pub fn mod_ini_defaults(profile: &Value) -> Vec<(String, String, String)> {
-    let Some(Value::Object(sections)) = mod_config(profile).and_then(|m| m.get("modIniDefaults"))
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (section, keys) in sections {
-        let Value::Object(keys) = keys else {
-            continue;
-        };
-        for (key, value) in keys {
-            let text = match value {
-                Value::String(s) => s.clone(),
-                Value::Bool(b) => u8::from(*b).to_string(),
-                Value::Number(n) => n.to_string(),
-                _ => continue,
-            };
-            out.push((section.clone(), key.clone(), text));
-        }
-    }
-    out
+pub fn mod_ini_defaults(profile: &GameProfile) -> Vec<(String, String, String)> {
+    let defaults = mod_config(profile).map_or(&[][..], |mods| mods.ini_defaults);
+    defaults.iter().map(|(section, key, value)| (section.to_string(), key.to_string(), value.to_string())).collect()
+}
+
+// Tells whether Peebify can stage mod files for the game without providing an in-game loader.
+pub fn mod_staging_only(profile: &GameProfile) -> bool {
+    mod_config(profile).is_some_and(|mods| mods.staging_only)
 }
 
 // Tells whether the game's mod support is marked experimental.
-pub fn mod_is_experimental(profile: &Value) -> bool {
-    mod_config(profile)
-        .and_then(|m| m.get("experimental"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-// Tells whether the game runs on Unity, which takes the window size and mode as launch arguments.
-pub fn is_unity(profile: &Value) -> bool {
-    shader_profile(profile).is_some_and(|shaders| shaders.engine == Engine::Unity)
+pub fn mod_is_experimental(profile: &GameProfile) -> bool {
+    mod_config(profile).is_some_and(|mods| mods.experimental)
 }
 
 // Returns the frame rate the game's own settings can be raised to, or nothing when it has no such option.
-pub fn frame_rate_setting(profile: &Value) -> Option<u32> {
-    profile.get("fpsSetting").and_then(Value::as_u64).and_then(|fps| u32::try_from(fps).ok())
-}
-
-// Reads a JSON array of strings, treating an empty array as missing.
-fn string_array(v: &Value) -> Option<Vec<String>> {
-    let arr = v.as_array()?;
-    if arr.is_empty() {
-        return None;
-    }
-    Some(
-        arr.iter()
-            .filter_map(|s| s.as_str().map(str::to_string))
-            .collect(),
-    )
+pub fn frame_rate_setting(profile: &GameProfile) -> Option<u32> {
+    profile.fps_setting
 }
 
 // ------------ Game Paths ------------
@@ -1513,11 +1951,7 @@ pub struct Validation {
 impl Validation {
     // Builds a failed check carrying the given error.
     fn invalid(error: impl Into<String>) -> Self {
-        Self {
-            is_valid: false,
-            error: Some(error.into()),
-            resolved_path: None,
-        }
+        Self { is_valid: false, error: Some(error.into()), resolved_path: None }
     }
 }
 
@@ -1538,14 +1972,10 @@ fn is_volume_root(path: &Path) -> bool {
 fn skipped_dir(entry: &std::fs::DirEntry) -> bool {
     use std::os::windows::fs::MetadataExt;
     const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
-    if entry
-        .metadata()
-        .is_ok_and(|m| m.file_attributes() & HIDDEN_OR_SYSTEM != 0)
-    {
+    if entry.metadata().is_ok_and(|m| m.file_attributes() & HIDDEN_OR_SYSTEM != 0) {
         return true;
     }
-    std::env::var_os("SystemRoot")
-        .is_some_and(|root| entry.path().as_os_str().eq_ignore_ascii_case(&root))
+    std::env::var_os("SystemRoot").is_some_and(|root| entry.path().as_os_str().eq_ignore_ascii_case(&root))
 }
 
 // Lists a folder's searchable subfolders, or nothing once the shared search budget runs out.
@@ -1565,11 +1995,7 @@ fn subdirs(dir: &Path, budget: &mut usize) -> Option<Vec<PathBuf>> {
 }
 
 // Finds the folder holding the executable, searching the picked folder and a few levels below it.
-pub fn find_game_install_root(
-    game_path: &Path,
-    executable_name: &str,
-    max_depth: u32,
-) -> Option<PathBuf> {
+pub fn find_game_install_root(game_path: &Path, executable_name: &str, max_depth: u32) -> Option<PathBuf> {
     if executable_name.is_empty() {
         return None;
     }
@@ -1580,13 +2006,7 @@ pub fn find_game_install_root(
         return None;
     }
 
-    fn walk(
-        dir: &Path,
-        exe: &str,
-        depth: u32,
-        max_depth: u32,
-        budget: &mut usize,
-    ) -> Option<PathBuf> {
+    fn walk(dir: &Path, exe: &str, depth: u32, max_depth: u32, budget: &mut usize) -> Option<PathBuf> {
         if depth > max_depth {
             return None;
         }
@@ -1610,11 +2030,7 @@ pub fn find_game_install_root(
 }
 
 // Finds the install root by its marker file, looking up through the parents and then down.
-pub fn find_install_root_by_marker(
-    game_path: &Path,
-    marker_parts: &[String],
-    max_depth: u32,
-) -> Option<PathBuf> {
+pub fn find_install_root_by_marker(game_path: &Path, marker_parts: &[&str], max_depth: u32) -> Option<PathBuf> {
     if marker_parts.is_empty() {
         return None;
     }
@@ -1670,57 +2086,46 @@ pub fn find_install_root_by_marker(
     walk(&resolve(game_path), 0, max_depth, &marker_exists, &mut budget)
 }
 
-// Returns the first launch executable that exists and its arguments, else the first candidate.
-pub fn resolve_launch(install_root: &Path, profile: &Value) -> (PathBuf, Vec<String>) {
-    let candidates = launch_candidates(profile);
-    let joined = |candidate: &LaunchCandidate| {
-        candidate
-            .parts
-            .iter()
-            .fold(install_root.to_path_buf(), |p, part| p.join(part))
-    };
-    for candidate in &candidates {
-        let path = joined(candidate);
+// Returns the first launch executable that exists and its arguments, else the first candidate or the main executable.
+pub fn resolve_launch(install_root: &Path, profile: &GameProfile) -> (PathBuf, Vec<String>) {
+    let joined = |parts: &[&str]| parts.iter().fold(install_root.to_path_buf(), |p, part| p.join(part));
+    let args = |candidate: &LaunchCandidate| candidate.args.iter().map(|arg| arg.to_string()).collect();
+    for candidate in profile.launch_candidates {
+        let path = joined(candidate.parts);
         if path.exists() {
-            return (path, candidate.args.clone());
+            return (path, args(candidate));
         }
     }
-    match candidates.first() {
-        Some(first) => (joined(first), first.args.clone()),
-        None => (
-            install_root.join(executable_name(profile)),
-            Vec::new(),
-        ),
+    match profile.launch_candidates.first() {
+        Some(first) => (joined(first.parts), args(first)),
+        None => (install_root.join(executable_name(profile)), Vec::new()),
     }
 }
 
 // Returns the path of the executable a launch would start.
-pub fn launch_executable_path(install_root: &Path, profile: &Value) -> PathBuf {
+pub fn launch_executable_path(install_root: &Path, profile: &GameProfile) -> PathBuf {
     resolve_launch(install_root, profile).0
 }
 
 pub const WINDOWS_MAX_PATH: usize = 259;
 
 // Returns the longest install folder path the game can use under the Windows limit.
-pub fn max_install_root_len(profile: &Value) -> usize {
+pub fn max_install_root_len(profile: &GameProfile) -> usize {
     WINDOWS_MAX_PATH.saturating_sub(max_path_tail(profile))
 }
 
 // Tells whether the folder is short enough for the game's path budget.
-pub fn fits_path_budget(root: &Path, profile: &Value) -> bool {
+pub fn fits_path_budget(root: &Path, profile: &GameProfile) -> bool {
     root_len(root) <= max_install_root_len(profile)
 }
 
 // Returns a folder path's length in UTF-16 characters, ignoring trailing slashes.
 pub(crate) fn root_len(root: &Path) -> usize {
-    root.to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .encode_utf16()
-        .count()
+    root.to_string_lossy().trim_end_matches(['\\', '/']).encode_utf16().count()
 }
 
 // Explains how far a folder is over the game's path budget, or nothing when it fits.
-pub fn path_budget_error(root: &Path, profile: &Value) -> Option<String> {
+pub fn path_budget_error(root: &Path, profile: &GameProfile) -> Option<String> {
     let limit = max_install_root_len(profile);
     let len = root_len(root);
     if len <= limit {
@@ -1737,14 +2142,14 @@ pub fn path_budget_error(root: &Path, profile: &Value) -> Option<String> {
 }
 
 // Checks a picked folder for the game and gives back the real install root when it differs.
-pub fn validate_game_path_for_profile(game_path: &str, profile: &Value) -> Validation {
+pub fn validate_game_path_for_profile(game_path: &str, profile: &GameProfile) -> Validation {
     if game_path.is_empty() {
         return Validation::invalid("No path provided.");
     }
     let picked = Path::new(game_path);
 
     if let Some(marker) = install_root_marker(profile) {
-        let Some(install_root) = find_install_root_by_marker(picked, &marker, 4) else {
+        let Some(install_root) = find_install_root_by_marker(picked, marker, 4) else {
             return Validation::invalid(if is_volume_root(picked) {
                 WHOLE_DRIVE.to_string()
             } else {
@@ -1753,21 +2158,15 @@ pub fn validate_game_path_for_profile(game_path: &str, profile: &Value) -> Valid
         };
         let launch_exe = launch_executable_path(&install_root, profile);
         if !launch_exe.exists() {
-            let base = launch_exe
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            return Validation::invalid(format!(
-                "\"{base}\" not found under the detected install folder."
-            ));
+            let base = launch_exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            return Validation::invalid(format!("\"{base}\" not found under the detected install folder."));
         }
         let selected = resolve(picked);
         let resolved = resolve(&install_root);
         return Validation {
             is_valid: true,
             error: None,
-            resolved_path: (resolved != selected)
-                .then(|| install_root.to_string_lossy().to_string()),
+            resolved_path: (resolved != selected).then(|| install_root.to_string_lossy().to_string()),
         };
     }
 
@@ -1780,11 +2179,7 @@ pub fn validate_game_path_for_profile(game_path: &str, profile: &Value) -> Valid
         });
     };
     let resolved_str = resolved.to_string_lossy().to_string();
-    Validation {
-        is_valid: true,
-        error: None,
-        resolved_path: (resolved_str != game_path).then_some(resolved_str),
-    }
+    Validation { is_valid: true, error: None, resolved_path: (resolved_str != game_path).then_some(resolved_str) }
 }
 
 // ------------ Default Install Folders ------------
@@ -1794,55 +2189,58 @@ pub(crate) const GAMES_DIR_NAME: &str = "games";
 // Returns the launcher's own folder, or the project folder in debug builds.
 pub(crate) fn launcher_dir() -> PathBuf {
     if cfg!(debug_assertions) {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default()
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().map(|p| p.to_path_buf()).unwrap_or_default()
     } else {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-            .unwrap_or_default()
+        crate::backend::system::host::exe_dir().unwrap_or_default()
     }
 }
 
-// Tells whether a folder is inside Program Files or the Windows folder.
-pub(crate) fn is_protected_root(dir: &Path) -> bool {
-    let protected_roots: Vec<String> = [
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramW6432",
-        "SystemRoot",
-        "windir",
-    ]
-    .iter()
-    .filter_map(|var| std::env::var(var).ok())
-    .filter(|v| !v.is_empty())
-    .map(|v| v.to_lowercase())
-    .collect();
+pub(crate) const WINDOWS_FOLDER_REFUSAL: &str = "Windows protects that folder. Pick one outside the Windows folder.";
+
+// Tells whether a folder is inside the Windows folder, the one place games and mods may never go.
+pub(crate) fn is_windows_folder(dir: &Path) -> bool {
+    let named = crate::backend::system::host::windows_dir().to_string_lossy().into_owned();
+    is_under_any(dir, &["SystemRoot", "windir"]) || is_under_roots(dir, [named])
+}
+
+// Tells whether a folder is inside one of the folders the environment variables name.
+fn is_under_any(dir: &Path, vars: &[&str]) -> bool {
+    is_under_roots(dir, vars.iter().filter_map(|var| std::env::var(var).ok()))
+}
+
+// Tells whether a folder is one of these roots or inside one, ignoring case.
+fn is_under_roots(dir: &Path, roots: impl IntoIterator<Item = String>) -> bool {
     let dir_lower = dir.to_string_lossy().to_lowercase();
-    protected_roots
-        .iter()
-        .any(|root| dir_lower == *root || dir_lower.starts_with(&format!("{root}\\")))
+    roots
+        .into_iter()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.trim_end_matches('\\').to_lowercase())
+        .any(|root| dir_lower == root || dir_lower.starts_with(&format!("{root}\\")))
+}
+
+// Returns where games go by the launcher: in its own folder, or beside one setup locked, as games write to theirs.
+fn launcher_games_root(launcher: &Path, locked: bool) -> PathBuf {
+    match launcher.parent().filter(|_| locked) {
+        Some(drive) => drive.join(DRIVE_GAMES_DIR),
+        None => launcher.join(GAMES_DIR_NAME),
+    }
 }
 
 // Lists the folders Peebify offers for a new install, those that fit the path budget first.
-pub(crate) fn default_install_dirs(profile: &Value) -> Vec<(&'static str, PathBuf)> {
+pub(crate) fn default_install_dirs(profile: &GameProfile) -> Vec<(&'static str, PathBuf)> {
     let folder_name = install_folder_name(profile);
 
     let mut candidates: Vec<(&'static str, PathBuf)> = Vec::with_capacity(3);
 
     let dir = launcher_dir();
-    if !is_protected_root(&dir) {
-        candidates.push(("launcher", dir.join(GAMES_DIR_NAME).join(&folder_name)));
+    let system_folders = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot", "windir"];
+    if !is_under_any(&dir, &system_folders) {
+        let locked = crate::backend::system::fs_util::locked_home(&dir);
+        candidates.push(("launcher", launcher_games_root(&dir, locked).join(&folder_name)));
     }
 
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    if !home.is_empty() {
-        candidates.push((
-            "user-home",
-            Path::new(&home).join("Peebify Games").join(&folder_name),
-        ));
+    if let Some(home) = crate::backend::system::host::profile_dir() {
+        candidates.push(("user-home", home.join("Peebify Games").join(&folder_name)));
     }
 
     candidates.push(("system-drive", system_drive_games_root().join(&folder_name)));
@@ -1851,34 +2249,32 @@ pub(crate) fn default_install_dirs(profile: &Value) -> Vec<(&'static str, PathBu
     candidates
 }
 
+pub(crate) const DRIVE_GAMES_DIR: &str = "Peebify Games";
+
 // Returns the Peebify Games folder at the root of the system drive.
 pub(crate) fn system_drive_games_root() -> PathBuf {
     let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-    Path::new(&format!("{system_drive}\\")).join("Peebify Games")
+    Path::new(&format!("{system_drive}\\")).join(DRIVE_GAMES_DIR)
 }
 
 // Finds a valid install of the game in one of the default folders, skipping unfinished fresh installs.
-pub(crate) fn install_in_default_dirs(profile: &'static Value) -> Option<String> {
-    default_install_dirs(profile)
-        .into_iter()
-        .find_map(|(_, dir)| {
-            if !dir.is_dir() {
-                return None;
-            }
-            let picked = dir.to_string_lossy().to_string();
-            let validation = validate_game_path_for_profile(&picked, profile);
-            if !validation.is_valid {
-                return None;
-            }
-            let resolved = validation.resolved_path.unwrap_or(picked);
-            if is_unfinished_fresh_install(&dir, Path::new(&resolved)) {
-                log::info!(
-                    "Startup scan: skipped {resolved} because a fresh install there never finished."
-                );
-                return None;
-            }
-            Some(resolved)
-        })
+pub(crate) fn install_in_default_dirs(profile: &'static GameProfile) -> Option<String> {
+    default_install_dirs(profile).into_iter().find_map(|(_, dir)| {
+        if !dir.is_dir() {
+            return None;
+        }
+        let picked = dir.to_string_lossy().to_string();
+        let validation = validate_game_path_for_profile(&picked, profile);
+        if !validation.is_valid {
+            return None;
+        }
+        let resolved = validation.resolved_path.unwrap_or(picked);
+        if is_unfinished_fresh_install(&dir, Path::new(&resolved)) {
+            log::info!("Startup scan: skipped {resolved} because a fresh install there never finished.");
+            return None;
+        }
+        Some(resolved)
+    })
 }
 
 // Tells whether a fresh install that never finished owns the folder or its install root.
@@ -1914,278 +2310,9 @@ pub const REGIONAL_IDS: [&str; 20] = [
     "gf2-haoplay",
 ];
 
-const HYP_CN_API_URL: &str = "https://hyp-api.mihoyo.com/hyp/hyp-connect/api";
-const HYP_CN_LAUNCHER_ID: &str = "jGHBHlcOq1";
-const CN_BUILD_URL: &str = "https://downloader-api.mihoyo.com/downloader/sophon_chunk/api/getBuild";
-const CN_PATCH_BUILD_URL: &str = "https://downloader-api.mihoyo.com/downloader/sophon_chunk/api/getPatchBuild";
-const KURO_CN_INDEX: &str = "https://prod-cn-alicdn-gamestarter.kurogame.com/launcher/game";
-const HG_CN_API: &str = "https://launcher.hypergryph.com/api/proxy";
-const HG_CN_LAUNCHER_APP_CODE: &str = "abYeZZ16BPluCFyT";
-const NTE_GAME_EXE: [&str; 6] = ["Client", "WindowsNoEditor", "HT", "Binaries", "Win64", "HTGame.exe"];
-
-// Returns what a HoYoverse China region sets over its base game: the China HoYoPlay launcher and its own game.
-fn hoyo_cn(name: &str, (biz, game_id): (&str, &str), exe: &str, settings: Value) -> Value {
-    json!({
-        "displayName": name,
-        "region": "cn",
-        "overrideFamily": "hoyoplay-cn",
-        "hypApiUrl": HYP_CN_API_URL,
-        "hypLauncherId": HYP_CN_LAUNCHER_ID,
-        "buildUrl": CN_BUILD_URL,
-        "patchBuildUrl": CN_PATCH_BUILD_URL,
-        "hypLanguage": "zh-cn",
-        "hoyoBiz": biz,
-        "hoyoGameId": game_id,
-        "executableName": exe,
-        "clientProcessName": exe,
-        "unitySettings": settings,
-        "steamAppId": null,
-        "steamAppIdFiles": null,
-        "regionNeeds": ["hoyoBiz", "hypLauncherId", "buildUrl"]
-    })
-}
-
-// Returns what a Honkai Impact 3rd region on the global HoYoPlay launcher sets over the global game: its own game id.
-fn hi3_global_api(name: &str, region: &str, game_id: &str, registry: &str) -> Value {
-    json!({
-        "displayName": name,
-        "region": region,
-        "hoyoGameId": game_id,
-        "unitySettings": { "registry": registry, "screen": "isFullscreen" },
-        "steamAppId": null,
-        "regionNeeds": ["hoyoBiz", "hoyoGameId"]
-    })
-}
-
-// Returns what any other region sets over its base game: its name and region, no Steam copy, and its own values.
-fn regional(name: &str, region: &str, needs: &[&str], own: Value) -> Value {
-    let patch = json!({
-        "displayName": name,
-        "region": region,
-        "steamAppId": null,
-        "steamAppIdFiles": null,
-        "regionNeeds": needs
-    });
-    with_own(patch, own)
-}
-
-// Adds a region's own values to a patch, keeping each null so that it still removes the base game's field.
-fn with_own(mut patch: Value, own: Value) -> Value {
-    if let (Some(fields), Value::Object(own)) = (patch.as_object_mut(), own) {
-        fields.extend(own);
-    }
-    patch
-}
-
-// Returns what a Kuro Games China region sets over its base game: its own launcher index, which lists its own CDNs.
-fn kuro_cn(name: &str, index: &str) -> Value {
-    let own = json!({ "gameConfigUrl": format!("{KURO_CN_INDEX}/{index}/index.json"), "extraMirrors": null });
-    regional(name, "cn", &["gameConfigUrl"], own)
-}
-
-// Returns what a Hypergryph China entry sets over its base game: the China launcher API with the official channel.
-fn hypergryph_cn(name: &str, app_code: &str, own: Value) -> Value {
-    let patch = json!({
-        "installMode": "hypergryph",
-        "hgApiUrl": format!("{HG_CN_API}/batch_proxy"),
-        "hgWebApiUrl": format!("{HG_CN_API}/web/batch_proxy"),
-        "hgAppCode": app_code,
-        "hgChannel": "1",
-        "hgSubChannel": "1",
-        "hgSeq": "3",
-        "hgLanguage": "zh-cn",
-        "hgLauncherAppCode": HG_CN_LAUNCHER_APP_CODE,
-        "newsFromBase": true
-    });
-    regional(name, "cn", &["hgApiUrl", "hgAppCode"], with_own(patch, own))
-}
-
-// Returns what an Arknights region on Yostar's launcher API sets over the global game: its own API host and tag.
-fn yostar_region(name: &str, region: &str, tag: &str) -> Value {
-    let own = json!({
-        "ysApiUrl": format!("https://api-launcher-{region}.yo-star.com"),
-        "ysGameTag": tag,
-        "newsFromBase": true
-    });
-    regional(name, region, &["ysApiUrl", "ysGameTag"], own)
-}
-
-// Returns what a Reverse: 1999 region sets over the global game: its own game, channel and sub-channel ids.
-fn bluepoch_region(name: &str, region: &str, (game_id, channel, sub_channel): (&str, u32, &str), own: Value) -> Value {
-    let patch = json!({
-        "bpGameId": game_id,
-        "bpChannelId": channel,
-        "bpSubChannelId": sub_channel,
-        "newsFromBase": true
-    });
-    regional(name, region, &["bpGameId"], with_own(patch, own))
-}
-
-// Returns each regional entry's id, base game and the values it sets over the base game's profile.
-fn region_table() -> [(&'static str, &'static str, Value); 20] {
-    [
-        (
-            "genshin-cn",
-            "genshin",
-            hoyo_cn(
-                "Genshin Impact CN",
-                ("hk4e_cn", "1Z8W5NHUQb"),
-                "YuanShen.exe",
-                json!({ "registry": "Software\\miHoYo\\原神", "screen": "isFullscreen" }),
-            ),
-        ),
-        (
-            "hsr-cn",
-            "hsr",
-            hoyo_cn(
-                "Honkai: Star Rail CN",
-                ("hkrpg_cn", "64kMb5iAWu"),
-                "StarRail.exe",
-                json!({ "registry": "Software\\miHoYo\\崩坏：星穹铁道", "fps": "graphicsModel" }),
-            ),
-        ),
-        (
-            "zzz-cn",
-            "zzz",
-            hoyo_cn(
-                "Zenless Zone Zero CN",
-                ("nap_cn", "x6znKlJ0xK"),
-                "ZenlessZoneZero.exe",
-                json!({ "registry": "Software\\miHoYo\\绝区零", "screen": "fullscreenMode" }),
-            ),
-        ),
-        (
-            "hi3-cn",
-            "hi3",
-            hoyo_cn(
-                "Honkai Impact 3rd CN",
-                ("bh3_cn", "osvnlOc0S8"),
-                "BH3.exe",
-                json!({ "registry": "Software\\miHoYo\\崩坏3", "screen": "isFullscreen" }),
-            ),
-        ),
-        (
-            "hi3-sea",
-            "hi3",
-            hi3_global_api("Honkai Impact 3rd SEA", "sea", "bxPTXSET5t", "Software\\miHoYo\\Honkai Impact 3"),
-        ),
-        ("hi3-jp", "hi3", hi3_global_api("Honkai Impact 3rd JP", "jp", "g0mMIvshDb", "Software\\miHoYo\\崩壊3rd")),
-        ("hi3-kr", "hi3", hi3_global_api("Honkai Impact 3rd KR", "kr", "uxB4MC7nzC", "Software\\miHoYo\\붕괴3rd")),
-        ("hi3-tw", "hi3", hi3_global_api("Honkai Impact 3rd TW", "tw", "wkE5P5WsIf", "Software\\miHoYo\\崩壊3rd")),
-        (
-            "petitplanet-cn",
-            "petitplanet",
-            hoyo_cn(
-                "Petit Planet CN",
-                ("hyg_cn", "ERYDdvf0w8"),
-                "PetitPlanet.exe",
-                json!({ "registry": "Software\\miHoYo\\星布谷地", "screen": "fullscreenMode" }),
-            ),
-        ),
-        ("wuwa-cn", "wuwa", kuro_cn("Wuthering Waves CN", "10003_oLNgHF1CESo51DGHN2odtp40e3oI1HfZ/G152/official")),
-        ("pgr-cn", "pgr", kuro_cn("Punishing: Gray Raven CN", "G148/10012_RnIUKs3r59Csliu3N0rl5uRWWBOFDaJL")),
-        (
-            "nte-cn",
-            "nte",
-            regional(
-                "Neverness to Everness CN",
-                "cn",
-                &["nteAppId"],
-                json!({
-                    "nteResUrls": ["https://yhcdn1.wmupd.com/clientRes", "https://yhcdn2.wmupd.com/clientRes"],
-                    "nteLauncherUrls": null,
-                    "nteAppId": "1289",
-                    "launchCandidates": [{ "path": NTE_GAME_EXE }],
-                    "executableName": "HTGame.exe",
-                    "exitCompanions": null,
-                    "frontEnd": null
-                }),
-            ),
-        ),
-        ("endfield-cn", "endfield", hypergryph_cn("Arknights: Endfield CN", "6LL0KJuqHBVz33WK", json!({}))),
-        (
-            "arknights-cn",
-            "arknights",
-            hypergryph_cn(
-                "Arknights CN",
-                "GzD1CpaWgmSq1wew",
-                json!({
-                    "ysApiUrl": null,
-                    "ysGameTag": null,
-                    "ysLauncherVersion": null,
-                    "ysSignKey": null,
-                    "ysNewsUrl": null,
-                    "ysNewsApi": null
-                }),
-            ),
-        ),
-        ("arknights-jp", "arknights", yostar_region("Arknights JP", "jp", "Arknights_JP")),
-        ("arknights-kr", "arknights", yostar_region("Arknights KR", "kr", "Arknights_KR")),
-        ("re1999-jp", "re1999", bluepoch_region("Reverse: 1999 JP", "jp", ("70001", 300, "6002"), json!({}))),
-        (
-            "re1999-kr",
-            "re1999",
-            bluepoch_region("Reverse: 1999 KR", "kr", ("90001", 202, "6004"), json!({ "extraMirrors": null })),
-        ),
-        (
-            "gf2-cn",
-            "gf2",
-            regional(
-                "Girls' Frontline 2: Exilium CN",
-                "cn",
-                &["gf2ConfigUrl"],
-                json!({ "gf2ConfigUrl": "https://gf2-zoneinfo.sunborngame.com/flexible_config?version=1.0.2" }),
-            ),
-        ),
-        (
-            "gf2-haoplay",
-            "gf2",
-            regional(
-                "Girls' Frontline 2: Exilium Haoplay",
-                "haoplay",
-                &["gf2ConfigUrl"],
-                json!({
-                    "gf2ConfigUrl": "https://gf2-launcher-{region}.haoplay.com/flexible_config?version=1.0.2",
-                    "serverRegions": ["asia", "jp", "kr"]
-                }),
-            ),
-        ),
-    ]
-}
-
-// Lays the patch over the profile: a null removes a field, an object merges into an object, anything else replaces.
-fn merge(target: &mut Map<String, Value>, patch: &Value) {
-    for (key, value) in patch.as_object().into_iter().flatten() {
-        match (value, target.get_mut(key)) {
-            (Value::Null, _) => {
-                target.remove(key);
-            }
-            (Value::Object(_), Some(Value::Object(inner))) => merge(inner, value),
-            _ => {
-                target.insert(key.clone(), value.clone());
-            }
-        }
-    }
-}
-
-// Adds every regional entry to the profile table, each a copy of its base game's profile with its own values on top.
-fn add_regions(table: &mut Value) {
-    for (id, base, patch) in region_table() {
-        let Some(Value::Object(mut profile)) = table.get(base).cloned() else {
-            continue;
-        };
-        merge(&mut profile, &patch);
-        profile.insert("baseGame".to_string(), json!(base));
-        table[id] = Value::Object(profile);
-    }
-}
-
 // Returns the game a regional entry was made from, or the game's own id when it is not a regional entry.
-pub fn base_id(profile: &Value) -> &str {
-    match profile_str(profile, "baseGame") {
-        "" => profile_id(profile),
-        base => base,
-    }
+pub fn base_id(profile: &GameProfile) -> &'static str {
+    profile.base_game.unwrap_or(profile.id)
 }
 
 // Tells whether a game belongs in lists of games: a main game always, a regional entry once it is in the library.
@@ -2194,24 +2321,13 @@ pub fn listed(id: &str, visible: &Value) -> bool {
 }
 
 // Tells whether every endpoint a regional entry needs is known, so it can be offered.
-pub fn region_ready(profile: &Value) -> bool {
-    profile
-        .get("regionNeeds")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .all(|key| endpoint(profile, key).is_some())
+pub fn region_ready(profile: &GameProfile) -> bool {
+    profile.region_needs.iter().all(|field| endpoint(profile, *field).is_some())
 }
 
 // Lists the regional entries that can be chosen now.
 pub fn ready_regions() -> Vec<&'static str> {
     REGIONAL_IDS.iter().copied().filter(|id| known_profile(id).is_some_and(region_ready)).collect()
-}
-
-// Answers get-game-regions with the regional entries whose endpoints are known.
-pub(crate) async fn get_game_regions(_app: &App, _args: &[Value]) -> Result<Value, String> {
-    Ok(ok_with(json!({ "ready": ready_regions() })))
 }
 
 // ------------ Tests ------------
@@ -2220,27 +2336,216 @@ pub(crate) async fn get_game_regions(_app: &App, _args: &[Value]) -> Result<Valu
 mod tests {
     use super::{executable_name, profile, profile_id, GAME_IDS, *};
 
+    // ------------ Profile Table Tests ------------
+
+    fn hoyoplay(id: &str) -> HoyoPlay {
+        match profile(id).install {
+            Install::Sophon(hoyo) => hoyo,
+            other => panic!("{id} is not a HoYoPlay game: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_table_follows_the_game_ids_once_each() {
+        let ids: Vec<&str> = PROFILES.iter().map(|profile| profile.id).collect();
+        assert_eq!(ids, GAME_IDS);
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len());
+        assert_eq!(PROFILES.iter().filter(|profile| profile.base_game.is_some()).count(), REGIONAL_IDS.len());
+    }
+
+    #[test]
+    fn an_unknown_id_falls_back_to_wuthering_waves_only_where_asked() {
+        assert_eq!(profile_id(profile("not-a-game")), DEFAULT_GAME_ID);
+        assert_eq!(profile_id(profile("")), DEFAULT_GAME_ID);
+        assert!(known_profile("not-a-game").is_none());
+        assert_eq!(known_profile("hsr").map(profile_id), Some("hsr"));
+    }
+
+    #[test]
+    fn every_profile_carries_its_mandatory_settings() {
+        let text = |id: &str, name: &str, value: &str| assert!(!value.trim().is_empty(), "{id} has no {name}");
+        let list = |id: &str, name: &str, values: &[&str]| {
+            assert!(!values.is_empty(), "{id} has no {name}");
+            assert!(values.iter().all(|value| !value.trim().is_empty()), "{id} has an empty {name}");
+        };
+        for profile in &PROFILES {
+            let id = profile.id;
+            for (name, value) in [
+                ("wallpaper slug", profile.wallpaper_slug),
+                ("display name", profile.display_name),
+                ("executable", profile.executable_name),
+                ("client process", profile.client_process_name),
+            ] {
+                text(id, name, value);
+            }
+            assert!(!profile.official_tools.is_empty(), "{id} has no official site");
+            for link in profile.official_tools.iter().chain(profile.community_tools) {
+                text(id, "link name", link.name);
+                assert!(link.url.starts_with("https://"), "{id} {}", link.url);
+            }
+            for (platform, url) in profile.social_urls {
+                text(id, "social platform", platform);
+                assert!(url.starts_with("https://"), "{id} {url}");
+            }
+            match profile.install {
+                Install::Unmanaged => assert!(!profile.managed, "{id} is managed without a download source"),
+                Install::Kuro(kuro) => text(id, "gameConfigUrl", kuro.game_config_url),
+                Install::Sophon(hoyo) => {
+                    text(id, "hoyoBiz", hoyo.biz);
+                    text(id, "hoyoGameId", hoyo.game_id);
+                }
+                Install::Netease(nte) => {
+                    list(id, "nteResUrls", nte.res_urls);
+                    text(id, "nteBranch", nte.branch);
+                    text(id, "nteAppId", nte.app_id);
+                }
+                Install::Hypergryph(hg) => {
+                    for value in [hg.api_url, hg.web_api_url, hg.app_code, hg.channel, hg.sub_channel, hg.seq] {
+                        text(id, "Gryphline setting", value);
+                    }
+                    text(id, "hgLanguage", hg.language);
+                    text(id, "hgLauncherAppCode", hg.launcher_app_code);
+                }
+                Install::Gf2(gf2) => {
+                    text(id, "gf2ConfigUrl", gf2.config_url);
+                    text(id, "gf2ClientPackage", gf2.client_package);
+                }
+                Install::Bluepoch(bp) => {
+                    list(id, "bpHotUpdateUrls", bp.hot_update_urls);
+                    list(id, "bpActivityUrls", bp.activity_urls);
+                    for value in [bp.game_id, bp.sub_channel_id, bp.lang, bp.news_url] {
+                        text(id, "Bluepoch setting", value);
+                    }
+                }
+                Install::Bd2(bd2) => {
+                    let feed = [bd2.starter_config_url, bd2.game_key, bd2.news_api_url];
+                    for value in feed.into_iter().chain([bd2.news_url, bd2.news_locale]) {
+                        text(id, "Brown Dust II setting", value);
+                    }
+                }
+                Install::Dna(dna) => {
+                    list(id, "dnaCdns", dna.cdns);
+                    for value in [dna.package_path, dna.site_url, dna.news_category, dna.news_language] {
+                        text(id, "Duet Night Abyss setting", value);
+                    }
+                }
+                Install::Yostar(ys) => {
+                    for value in [ys.api_url, ys.game_tag, ys.launcher_version, ys.sign_key, ys.news_url, ys.news_api] {
+                        text(id, "Yostar setting", value);
+                    }
+                }
+                Install::SilverPalace(sp) => {
+                    list(id, "spApiUrls", sp.api_urls);
+                    for value in [sp.site_url, sp.app_id, sp.platform] {
+                        text(id, "Silver Palace setting", value);
+                    }
+                }
+            }
+            if let Some(NewsSource::Nexon(forum)) = profile.news_source {
+                text(id, "nexonForumUrl", forum.forum_url);
+                text(id, "nexonForumAlias", forum.forum_alias);
+                list(id, "nexonNoticeBoards", forum.notice_boards);
+            }
+            for choices in [profile.graphics_api, profile.resource_quality].into_iter().flatten() {
+                assert!(choices.args_of(choices.default).is_some(), "{id} defaults to a choice it does not offer");
+            }
+            if let Some(mods) = profile.mods {
+                text(id, "mod variant", mods.variant);
+            }
+            for candidate in profile.launch_candidates {
+                list(id, "launch candidate", candidate.parts);
+            }
+            if let Some(front) = profile.front_end {
+                list(id, "front end log", front.ready_log);
+                text(id, "front end line", front.ready_line);
+                text(id, "front end button", front.button);
+            }
+        }
+    }
+
+    #[test]
+    fn the_table_keeps_the_values_the_json_table_had() {
+        let wuwa = profile("wuwa");
+        assert_eq!(
+            endpoint(wuwa, Endpoint::GameConfigUrl).as_deref(),
+            Some("https://prod-alicdn-gamestarter.kurogame.com/launcher/game/50004_P7xcUZnEr1AXIGON25E6KjpOgTlVrg6e/G153/official/index.json")
+        );
+        assert_eq!(wuwa.extra_mirrors, ["https://hw-pcdownload-aliyun.aki-game.net"]);
+        assert_eq!(wuwa.graphics_api.map(|api| api.default), Some("dx12"));
+        assert_eq!(wuwa.graphics_api.and_then(|api| api.args_of("dx11")), Some(&[][..]));
+        assert_eq!(wuwa.resource_quality.and_then(|quality| quality.args_of("uhd")), Some(&["-krqlv=uhd"][..]));
+        assert_eq!(resource_quality_default(wuwa), Some("hd"));
+        assert_eq!(wuwa.steam_app_id_files, [&["Client", "Binaries", "Win64", "steam_appid.txt"][..]]);
+        assert_eq!(
+            mod_ini_defaults(wuwa).first(),
+            Some(&("Rendering".to_string(), "texture_hash".to_string(), "1".to_string()))
+        );
+        assert_eq!(mod_ini_defaults(wuwa).len(), 6);
+        assert_eq!(mod_loader_mode(wuwa), "inject");
+        assert_eq!(wuwa.social_urls.first(), Some(&("discord", "https://discord.gg/wutheringwaves")));
+        assert_eq!(client_process_name(wuwa), "Client-Win64-Shipping.exe");
+        assert_eq!(frame_rate_setting(wuwa), Some(120));
+        assert_eq!(profile("hsr").unity_settings.and_then(|unity| unity.fps), Some("graphicsModel"));
+        assert_eq!(max_path_tail(profile("re1999")), 200);
+        assert_eq!(max_path_tail(wuwa), DEFAULT_MAX_PATH_TAIL);
+        let Install::Bluepoch(bp) = profile("re1999").install else { panic!("Reverse: 1999 is a Bluepoch game") };
+        assert_eq!((bp.channel_id, bp.sub_channel_id, bp.os_type, bp.env_type, bp.lang), (200, "6001", 2, 4, "en"));
+        let Install::Netease(nte) = profile("nte").install else { panic!("NTE is a NetEase game") };
+        assert_eq!((nte.branch, nte.app_id, nte.launcher_urls.len()), ("publish_PC", "3000001", 2));
+        let Install::Hypergryph(hg) = profile("endfield").install else { panic!("Endfield is a Gryphline game") };
+        assert_eq!((hg.channel, hg.sub_channel, hg.seq, hg.language), ("6", "6", "3", "en-us"));
+        assert_eq!(launch_parent(profile("endfield")), Some("Games.exe"));
+        assert_eq!(profile("genshin").shaders.and_then(|shaders| shaders.log), Some("output_log.txt"));
+        assert!(profile("genshin").fps_unlock && profile("genshin-cn").steam_app_id.is_none());
+        assert_eq!(profile("gf1").news_source, Some(NewsSource::Steam));
+        assert_eq!(exit_companions(profile("re1999")), ["ZFGameBrowser.exe", "UnityCrashHandler64.exe"]);
+        let Some(NewsSource::Nexon(forum)) = profile("bluearchive").news_source else { panic!("a Nexon forum") };
+        assert_eq!((forum.notice_boards, forum.news_boards), (&["3028", "3219"][..], &["3217", "3218"][..]));
+        let marker = install_root_marker(profile("silverpalace")).and_then(|parts| parts.last()).copied();
+        assert_eq!(marker, Some("SilverPalaceClient-Win64-Shipping.exe"));
+        assert_eq!(install_root_marker(wuwa), None);
+    }
+
+    #[test]
+    fn a_game_taken_over_from_steam_can_be_marked_and_only_its_steam_edition_uses_the_steam_channel() {
+        for id in GAME_IDS {
+            let profile = profile(id);
+            let marked = profile.steam_app_id.is_some() && !profile.steam_app_id_files.is_empty() && profile.managed;
+            assert!(!profile.steam_takeover || marked, "{id}");
+        }
+        let wuwa = profile("wuwa");
+        let steam = endpoint(wuwa, Endpoint::SteamGameConfigUrl).unwrap();
+        assert!(steam.contains("/50019_") && steam.ends_with("/steam/index.json"));
+        assert_eq!(endpoint(profile("pgr"), Endpoint::SteamGameConfigUrl), None);
+    }
+
     // ------------ Game Regions Tests ------------
 
     #[test]
     fn every_regional_entry_is_a_known_game_built_from_its_base() {
-        for (id, base, _) in region_table() {
+        for id in REGIONAL_IDS {
             assert!(GAME_IDS.contains(&id), "{id}");
             let regional = profile(id);
+            let base = regional.base_game.expect("a regional entry names its base game");
+            assert!(!REGIONAL_IDS.contains(&base), "{id}");
             assert_eq!(profile_id(regional), id);
             assert_eq!(base_id(regional), base);
-            assert_eq!(regional["wallpaperSlug"], profile(base)["wallpaperSlug"], "{id} shares its base's art");
+            assert_eq!(regional.wallpaper_slug, profile(base).wallpaper_slug, "{id} shares its base's art");
             if id != "arknights-cn" {
-                assert_eq!(regional["installMode"], profile(base)["installMode"], "{id} keeps its base's publisher");
+                let publisher = InstallMode::of(profile(base));
+                assert_eq!(InstallMode::of(regional), publisher, "{id} keeps its base's publisher");
             }
-            assert!(!profile_str(regional, "region").is_empty(), "{id}");
-            assert!(regional.get("steamAppId").is_none(), "{id} has no Steam copy");
-            assert_ne!(regional["displayName"], profile(base)["displayName"], "{id} installs to its own folder");
+            assert!(!regional.region.is_empty(), "{id}");
+            assert!(regional.steam_app_id.is_none(), "{id} has no Steam copy");
+            assert_ne!(regional.display_name, profile(base).display_name, "{id} installs to its own folder");
         }
         assert_eq!(base_id(profile("genshin")), "genshin");
-        assert_eq!(profile_str(profile("genshin"), "region"), "");
+        assert_eq!(profile("genshin").region, "");
         assert_eq!(executable_name(profile("genshin-cn")), "YuanShen.exe");
-        assert_eq!(profile("hi3-sea")["mods"], profile("hi3")["mods"]);
+        assert_eq!(profile("hi3-sea").mods, profile("hi3").mods);
     }
 
     #[test]
@@ -2248,60 +2553,70 @@ mod tests {
         for id in REGIONAL_IDS {
             assert!(region_ready(profile(id)), "{id} is built in");
         }
-        assert!(!region_ready(&json!({ "regionNeeds": ["hoyoBiz"], "hoyoBiz": "" })));
+        let unfilled = GameProfile {
+            region_needs: &[Endpoint::HoyoBiz],
+            install: Install::Sophon(HoyoPlay { biz: "", ..HoyoPlay::GLOBAL }),
+            ..GameProfile::BLANK
+        };
+        assert!(!region_ready(&unfilled));
         assert!(region_ready(profile("genshin")), "a main entry needs nothing");
         assert!(ready_regions().iter().all(|id| REGIONAL_IDS.contains(id)));
     }
 
     #[test]
     fn the_built_in_regions_carry_their_own_launcher_game_and_settings_key() {
-        let china = profile("hsr-cn");
-        assert_eq!(profile_str(china, "hypLauncherId"), "jGHBHlcOq1");
-        assert_eq!(profile_str(china, "hoyoBiz"), "hkrpg_cn");
-        assert_eq!(profile_str(china, "hoyoGameId"), "64kMb5iAWu");
-        assert!(profile_str(china, "buildUrl").starts_with("https://downloader-api.mihoyo.com/"));
-        assert_eq!(china["unitySettings"]["registry"], "Software\\miHoYo\\崩坏：星穹铁道");
-        assert_eq!(china["unitySettings"]["fps"], "graphicsModel", "the base game's frame-rate setting is kept");
+        let china = hoyoplay("hsr-cn");
+        assert_eq!(china.launcher_id, Some("jGHBHlcOq1"));
+        assert_eq!(china.biz, "hkrpg_cn");
+        assert_eq!(china.game_id, "64kMb5iAWu");
+        assert!(china.build_url.is_some_and(|url| url.starts_with("https://downloader-api.mihoyo.com/")));
+        let settings = profile("hsr-cn").unity_settings.expect("a settings key");
+        assert_eq!(settings.registry, "Software\\miHoYo\\崩坏：星穹铁道");
+        assert_eq!(settings.fps, Some("graphicsModel"), "the base game's frame-rate setting is kept");
         assert_eq!(executable_name(profile("genshin-cn")), "YuanShen.exe");
-        let japan = profile("hi3-jp");
-        assert_eq!(profile_str(japan, "hoyoBiz"), "bh3_global");
-        assert_eq!(profile_str(japan, "hoyoGameId"), "g0mMIvshDb");
-        assert!(japan.get("hypLauncherId").is_none(), "HI3's regions use the global launcher");
-        assert_eq!(profile("hi3-tw")["unitySettings"]["registry"], "Software\\miHoYo\\崩壊3rd");
-        let planet = profile("petitplanet-cn");
-        assert_eq!((profile_str(planet, "hoyoBiz"), profile_str(planet, "hoyoGameId")), ("hyg_cn", "ERYDdvf0w8"));
-        assert_eq!(profile_str(planet, "hypLauncherId"), "jGHBHlcOq1");
-        assert_eq!(planet["unitySettings"]["registry"], "Software\\miHoYo\\星布谷地");
-        assert_eq!(planet["unitySettings"]["screen"], "fullscreenMode");
-        assert_eq!(profile_str(profile("petitplanet"), "hoyoBiz"), "hyg_global");
-        assert_eq!(profile("petitplanet")["unitySettings"]["registry"], "Software\\miHoYo\\PetitPlanet");
+        let japan = hoyoplay("hi3-jp");
+        assert_eq!(japan.biz, "bh3_global");
+        assert_eq!(japan.game_id, "g0mMIvshDb");
+        assert!(japan.launcher_id.is_none(), "HI3's regions use the global launcher");
+        assert_eq!(profile("hi3-tw").unity_settings.map(|unity| unity.registry), Some("Software\\miHoYo\\崩壊3rd"));
+        let planet = hoyoplay("petitplanet-cn");
+        assert_eq!((planet.biz, planet.game_id), ("hyg_cn", "ERYDdvf0w8"));
+        assert_eq!(planet.launcher_id, Some("jGHBHlcOq1"));
+        let registry = |id| profile(id).unity_settings.map(|unity| unity.registry);
+        assert_eq!(registry("petitplanet-cn"), Some("Software\\miHoYo\\星布谷地"));
+        assert_eq!(hoyoplay("petitplanet").biz, "hyg_global");
+        assert_eq!(registry("petitplanet"), Some("Software\\miHoYo\\PetitPlanet"));
     }
 
     #[test]
     fn the_other_publishers_regions_carry_their_own_feeds() {
-        assert!(profile_str(profile("wuwa-cn"), "gameConfigUrl").contains("/10003_oLNgHF1CESo51DGHN2odtp40e3oI1HfZ/"));
-        assert!(profile("wuwa-cn").get("extraMirrors").is_none(), "the China index lists its own CDNs");
+        let china = endpoint(profile("wuwa-cn"), Endpoint::GameConfigUrl).unwrap();
+        assert!(china.contains("/10003_oLNgHF1CESo51DGHN2odtp40e3oI1HfZ/"));
+        assert!(profile("wuwa-cn").extra_mirrors.is_empty(), "the China index lists its own CDNs");
         let nte = profile("nte-cn");
-        assert_eq!((profile_str(nte, "nteAppId"), executable_name(nte)), ("1289", "HTGame.exe"));
-        assert!(nte.get("nteLauncherUrls").is_none() && nte.get("frontEnd").is_none());
+        let Install::Netease(feed) = nte.install else { panic!("NTE China is a NetEase game") };
+        assert_eq!((feed.app_id, executable_name(nte)), ("1289", "HTGame.exe"));
+        assert!(feed.launcher_urls.is_empty() && nte.front_end.is_none());
         let arknights = profile("arknights-cn");
-        assert_eq!(profile_str(arknights, "installMode"), "hypergryph");
-        assert_eq!(profile_str(arknights, "hgAppCode"), "GzD1CpaWgmSq1wew");
-        assert!(arknights.get("ysApiUrl").is_none(), "the China build does not use Yostar's API");
+        assert_eq!(InstallMode::of(arknights), InstallMode::Hypergryph);
+        assert_eq!(endpoint(arknights, Endpoint::HgAppCode).as_deref(), Some("GzD1CpaWgmSq1wew"));
+        assert_eq!(endpoint(arknights, Endpoint::YsApiUrl), None, "the China build does not use Yostar's API");
         assert_eq!(executable_name(arknights), "Arknights.exe");
-        assert_eq!(profile_str(profile("endfield-cn"), "launchParent"), "Games.exe");
-        assert_eq!(profile_str(profile("arknights-kr"), "ysApiUrl"), "https://api-launcher-kr.yo-star.com");
-        assert_eq!(profile("re1999-kr")["bpChannelId"], 202);
-        assert!(profile("re1999-kr").get("extraMirrors").is_none());
-        assert_eq!(profile("re1999-jp")["extraMirrors"], profile("re1999")["extraMirrors"]);
-        assert!(profile("gf2-haoplay").get("steamAppId").is_none());
+        assert_eq!(launch_parent(profile("endfield-cn")), Some("Games.exe"));
+        let korea = endpoint(profile("arknights-kr"), Endpoint::YsApiUrl);
+        assert_eq!(korea.as_deref(), Some("https://api-launcher-kr.yo-star.com"));
+        let Install::Bluepoch(bp) = profile("re1999-kr").install else { panic!("Reverse: 1999 is a Bluepoch game") };
+        assert_eq!(bp.channel_id, 202);
+        assert!(profile("re1999-kr").extra_mirrors.is_empty());
+        assert_eq!(profile("re1999-jp").extra_mirrors, profile("re1999").extra_mirrors);
+        assert!(profile("gf2-haoplay").steam_app_id.is_none());
     }
 
     #[test]
     fn a_haoplay_entry_downloads_from_the_server_it_was_set_to() {
         let haoplay = profile("gf2-haoplay");
         assert_eq!(super::server_regions(haoplay), ["asia", "jp", "kr"]);
-        let url = |profile| endpoint(profile, "gf2ConfigUrl").unwrap();
+        let url = |profile| endpoint(profile, Endpoint::Gf2ConfigUrl).unwrap();
         assert_eq!(url(haoplay), "https://gf2-launcher-asia.haoplay.com/flexible_config?version=1.0.2");
         super::set_server_region("gf2-haoplay", "kr");
         assert_eq!(url(haoplay), "https://gf2-launcher-kr.haoplay.com/flexible_config?version=1.0.2");
@@ -2318,7 +2633,7 @@ mod tests {
         assert_eq!(taken.as_deref(), moved.as_str());
         assert_eq!(super::signed_text(wuwa, "gameConfigUrl", Some(&json!("https://evil.example/index.json"))), None);
         assert_eq!(super::signed_text(wuwa, "gameConfigUrl", None), None);
-        assert!(endpoint(wuwa, "gameConfigUrl").unwrap().contains("prod-alicdn-gamestarter.kurogame.com"));
+        assert!(endpoint(wuwa, Endpoint::GameConfigUrl).unwrap().contains("prod-alicdn-gamestarter.kurogame.com"));
 
         let haoplay = profile("gf2-haoplay");
         let filled = super::signed_text(haoplay, "gf2ConfigUrl", Some(&json!("https://gf2-{region}.haoplay.com/c")));
@@ -2328,6 +2643,7 @@ mod tests {
         assert_eq!(super::signed_list(dna, "dnaCdns", Some(&mixed)), None);
         let list = super::signed_list(dna, "dnaCdns", Some(&json!(["https://pan02-cdn.dna-panstudio.com"])));
         assert_eq!(list, Some(vec!["https://pan02-cdn.dna-panstudio.com".to_string()]));
+        assert_eq!(endpoint_list(dna, EndpointList::DnaCdns).len(), 4);
     }
 
     #[test]
@@ -2335,13 +2651,6 @@ mod tests {
         assert!(listed("genshin", &Value::Null));
         assert!(!listed("genshin-cn", &json!(["genshin"])));
         assert!(listed("genshin-cn", &json!(["genshin", "genshin-cn"])));
-    }
-
-    #[test]
-    fn a_patch_removes_merges_and_replaces() {
-        let mut target = json!({ "a": 1, "b": { "x": 1, "y": 2 }, "c": [1] }).as_object().cloned().unwrap();
-        merge(&mut target, &json!({ "a": null, "b": { "y": 3 }, "c": [2], "d": "" }));
-        assert_eq!(Value::Object(target), json!({ "b": { "x": 1, "y": 3 }, "c": [2], "d": "" }));
     }
 }
 
@@ -2356,12 +2665,97 @@ mod game_profiles_tests {
     // games folder the installer spares, and the Windows path length budget.
 
     #[test]
-    fn every_profile_names_a_known_install_mode() {
-        for id in GAME_IDS {
-            assert_ne!(InstallMode::of(profile(id)), InstallMode::Unknown, "{id}");
+    fn silver_palace_mods_are_disabled_but_their_definition_can_be_reactivated() {
+        let disabled = profile("silverpalace");
+        assert_eq!(mod_config(disabled), None);
+        assert_eq!((mod_kind(disabled), mod_variant(disabled), mod_gamebanana_id(disabled)), (None, None, None));
+        assert!(!mod_staging_only(disabled));
+        let mods = disabled.mods.map(|mods| ModDefinition { disabled: false, ..mods });
+        let restored = GameProfile { mods, ..*disabled };
+        let sp = &restored;
+        assert!(mod_staging_only(sp));
+        assert_eq!(mod_kind(sp), Some(ModKind::Pak));
+        assert_eq!(mod_pak_dir(sp), Some(&["SilverPalace", "Content", "Paks", "~mods"][..]));
+        assert_eq!(
+            (mod_variant(sp), mod_gamebanana_id(sp), mod_is_experimental(sp)),
+            (Some("sppak"), Some(24145), true)
+        );
+    }
+
+    #[test]
+    fn games_with_a_rabbitfx_of_their_own_name_its_page() {
+        let page = |id: &str| mod_rabbitfx_page(profile(id));
+        assert_eq!((page("endfield"), page("hsr")), (Some(651557), Some(608041)));
+        assert_eq!((page("wuwa"), page("zzz")), (Some(527815), Some(531649)));
+        assert_eq!((page("genshin"), page("hi3")), (None, None));
+    }
+
+    #[test]
+    fn nte_mods_are_suspended_in_both_regions_with_the_mirror_available_for_cleanup() {
+        for id in ["nte", "nte-cn"] {
+            let disabled = profile(id);
+            assert_eq!(mod_config(disabled), None);
+            assert_eq!((mod_kind(disabled), mod_variant(disabled), mod_gamebanana_id(disabled)), (None, None, None));
+            let expected = ["Client", "WindowsNoEditor", "HT", "Content", "Paks", "~mods"];
+            assert_eq!(mod_pak_dir(disabled), Some(&expected[..]));
         }
-        assert_eq!(InstallMode::of(&json!({})), InstallMode::Default);
-        assert_eq!(InstallMode::of(&json!({ "installMode": "hoyoplay" })), InstallMode::Unknown);
+        let suspended = profile("nte");
+        let mods = suspended.mods.map(|mods| ModDefinition { disabled: false, ..mods });
+        let restored = GameProfile { mods, ..*suspended };
+        let nte = &restored;
+        assert!(!mod_staging_only(nte));
+        assert_eq!(mod_kind(nte), Some(ModKind::Pak));
+        assert_eq!(mod_pak_dir(nte), Some(&["Client", "WindowsNoEditor", "HT", "Content", "Paks", "~mods"][..]));
+        assert_eq!(
+            (mod_variant(nte), mod_gamebanana_id(nte), mod_is_experimental(nte)),
+            (Some("ntepak"), Some(23012), true)
+        );
+    }
+
+    #[test]
+    fn nte_china_inherits_the_suspended_mod_definition() {
+        assert_eq!(mod_definition(profile("nte-cn")), mod_definition(profile("nte")));
+    }
+
+    #[test]
+    fn the_xxmi_games_stay_xxmi() {
+        assert_eq!(mod_kind(profile("wuwa")), Some(ModKind::Xxmi));
+        assert_eq!(mod_pak_dir(profile("wuwa")), None);
+        assert_eq!(mod_kind(profile("bd2")), None);
+    }
+
+    #[test]
+    fn a_pak_dir_that_climbs_out_is_refused() {
+        let paks = |pak_dir| GameProfile {
+            mods: Some(ModDefinition { kind: ModKind::Pak, variant: "x", pak_dir, ..ModDefinition::BLANK }),
+            ..GameProfile::BLANK
+        };
+        let (climbs, slashed, empty) = (paks(&["..", "x"]), paks(&["a/b"]), paks(&[]));
+        assert_eq!((mod_pak_dir(&climbs), mod_pak_dir(&slashed), mod_pak_dir(&empty)), (None, None, None));
+    }
+
+    #[test]
+    fn every_profile_keeps_the_install_mode_it_had() {
+        let named = |id| InstallMode::of(profile(id)).name();
+        let expected = [
+            ("wuwa", None),
+            ("gf1", None),
+            ("zzz", Some("sophon")),
+            ("hi3-jp", Some("sophon")),
+            ("nte", Some("netease")),
+            ("endfield", Some("hypergryph")),
+            ("arknights-cn", Some("hypergryph")),
+            ("gf2-haoplay", Some("gf2")),
+            ("re1999", Some("bluepoch")),
+            ("bd2", Some("bd2")),
+            ("dna", Some("dna")),
+            ("arknights", Some("yostar")),
+            ("silverpalace", Some("silverpalace")),
+        ];
+        for (id, mode) in expected {
+            assert_eq!(named(id), mode, "{id}");
+        }
+        assert_eq!(InstallMode::of(&GameProfile::BLANK), InstallMode::Default);
     }
 
     #[test]
@@ -2369,28 +2763,22 @@ mod game_profiles_tests {
         let mut games = 0;
         for id in GAME_IDS {
             let profile = profile(id);
-            let Some(raw) = profile.get("shaders") else {
+            let Some(shaders) = shader_profile(profile) else {
                 continue;
             };
             games += 1;
-            let shaders = shader_profile(profile).unwrap_or_else(|| panic!("{id}'s shaders entry doesn't parse"));
-            assert!(matches!(shaders.engine, Engine::Unity | Engine::Unreal), "{id}");
-            assert_eq!(raw.get("api").is_some(), shaders.api.is_some(), "{id}'s shaders api is text");
-            assert_eq!(raw.get("log").is_some(), shaders.log.is_some(), "{id}'s shaders log is a file name");
+            let log_is_a_file_name = |name: &str| !name.is_empty() && !name.contains(['/', '\\']);
+            assert!(shaders.log.is_none_or(log_is_a_file_name), "{id}'s shaders log is a file name");
             assert!(
-                !(shaders.api.is_some() && profile.get("graphicsApiArgs").is_some()),
+                !(shaders.api.is_some() && profile.graphics_api.is_some()),
                 "{id} sets both shaders.api and graphicsApiArgs, so shaders.api is never read"
             );
             assert!(
                 shaders.api.is_some_and(|api| matches!(api, "dx11" | "dx12" | "vulkan"))
-                    || profile.get("graphicsApiArgs").is_some(),
+                    || profile.graphics_api.is_some(),
                 "{id} names no graphics API, so it would be taken for DirectX 11"
             );
-            assert_eq!(
-                raw.get("cacheBytesPerItem").is_some(),
-                shaders.cache_bytes_per_item.is_some(),
-                "{id}'s cacheBytesPerItem is a whole number of bytes"
-            );
+            assert_ne!(shaders.cache_bytes_per_item, Some(0), "{id}'s cacheBytesPerItem is a whole number of bytes");
         }
         assert_eq!(shader_game_ids().count(), games);
         let wuwa = shader_profile(profile("wuwa")).and_then(|shaders| shaders.cache_bytes_per_item);
@@ -2399,12 +2787,12 @@ mod game_profiles_tests {
             "WuWa's raster pipelines measured on NVIDIA"
         );
         let recordable = |id| shader_profile(profile(id)).is_some_and(|shaders| shaders.recorder);
-        assert!(!recordable("nte") && !recordable("nte-cn"), "NTE's protection keeps the recorder's hook out");
         assert!(recordable("wuwa") && recordable("gf2") && recordable("petitplanet"), "opt-in, as its siblings");
-        assert!(recordable("silverpalace"), "ACE, opt-in with the ban-risk warning as WuWa");
-        assert!(shader_profile(&json!({ "shaders": { "engine": "godot" } })).is_none());
-        assert!(shader_profile(&json!({ "shaders": {} })).is_none());
-        assert!(shader_profile(&json!({})).is_none());
+        for id in ["nte", "nte-cn", "silverpalace"] {
+            assert!(shader_profile(profile(id)).is_none(), "{id} has no shader support");
+            assert!(!shader_game_ids().any(|listed| listed == id), "{id} never shows in the shader section");
+        }
+        assert!(shader_profile(&GameProfile::BLANK).is_none());
     }
 
     #[test]
@@ -2412,7 +2800,7 @@ mod game_profiles_tests {
         let nte = profile("nte");
         let driven = front_end(nte, std::path::Path::new(r"D:\Games\NTE\NTEGlobal\ntegloBALgame.EXE"))
             .expect("NTE's launcher is driven");
-        assert_eq!(driven.ready_log.last().map(String::as_str), Some("NTEGlobalGame.log"));
+        assert_eq!(driven.ready_log.last().copied(), Some("NTEGlobalGame.log"));
         assert!(!driven.ready_line.is_empty() && !driven.button.is_empty());
         assert!(front_end(
             nte,
@@ -2423,9 +2811,7 @@ mod game_profiles_tests {
     }
 
     fn dir_for<'a>(dirs: &'a [(&'static str, PathBuf)], kind: &str) -> Option<&'a std::path::Path> {
-        dirs.iter()
-            .find(|(k, _)| *k == kind)
-            .map(|(_, dir)| dir.as_path())
+        dirs.iter().find(|(k, _)| *k == kind).map(|(_, dir)| dir.as_path())
     }
 
     #[test]
@@ -2442,6 +2828,23 @@ mod game_profiles_tests {
         assert!(dir_for(&dirs, "system-drive")
             .expect("a drive-root folder")
             .ends_with(Path::new("Peebify Games").join("Wuthering Waves")));
+    }
+
+    #[test]
+    fn games_go_beside_a_launcher_folder_only_administrators_can_change() {
+        let launcher = Path::new(r"D:\Peebify Launcher");
+        assert_eq!(launcher_games_root(launcher, false), launcher.join("games"));
+        assert_eq!(launcher_games_root(launcher, true), Path::new(r"D:\Peebify Games"));
+    }
+
+    #[test]
+    fn only_the_windows_folder_is_refused_for_games_and_mods() {
+        let windows = PathBuf::from(std::env::var("SystemRoot").expect("Windows names its folder"));
+        assert!(is_windows_folder(&windows));
+        assert!(is_windows_folder(&windows.join("System32").join("Games")));
+        let program_files = PathBuf::from(std::env::var("ProgramFiles").expect("Windows names Program Files"));
+        assert!(!is_windows_folder(&program_files.join("HoYoPlay").join("games")));
+        assert!(!is_windows_folder(&PathBuf::from(format!("{}Games", windows.display()))));
     }
 
     #[test]
@@ -2463,12 +2866,7 @@ mod game_profiles_tests {
 
         let launcher = dir_for(&dirs, "launcher").expect("a launcher folder");
         if !fits_path_budget(launcher, profile) {
-            assert_ne!(
-                dirs[0].0,
-                "launcher",
-                "offered a folder the game cannot write from: {}",
-                launcher.display()
-            );
+            assert_ne!(dirs[0].0, "launcher", "offered a folder the game cannot write from: {}", launcher.display());
         }
         assert!(
             fits_path_budget(dirs[0].1.as_path(), profile),
@@ -2490,10 +2888,7 @@ mod game_profiles_tests {
         ));
         std::fs::create_dir_all(&empty).unwrap();
 
-        let validation = validate_game_path_for_profile(
-            &empty.to_string_lossy(),
-            profile("wuwa"),
-        );
+        let validation = validate_game_path_for_profile(&empty.to_string_lossy(), profile("wuwa"));
 
         let _ = std::fs::remove_dir_all(&empty);
         assert!(!validation.is_valid);
@@ -2517,7 +2912,6 @@ mod game_profiles_tests {
         std::fs::remove_file(dir.join(".peebify-install")).unwrap();
         std::fs::write(nested.join(".peebify-install"), r#"{"ownedDir": true}"#).unwrap();
         assert!(is_unfinished_fresh_install(&dir, &nested));
-
     }
 
     #[test]
@@ -2553,9 +2947,7 @@ mod game_profiles_tests {
     #[test]
     fn the_folder_that_broke_the_game_is_refused() {
         let profile = profile("re1999");
-        let too_deep = Path::new(
-            r"C:\Users\Alice\AppData\Local\Programs\Peebify Launcher\games\Reverse 1999",
-        );
+        let too_deep = Path::new(r"C:\Users\Alice\AppData\Local\Programs\Peebify Launcher\games\Reverse 1999");
 
         assert!(!fits_path_budget(too_deep, profile));
         let message = path_budget_error(too_deep, profile).expect("a reason");
@@ -2572,13 +2964,7 @@ mod game_profiles_tests {
 
         assert!(fits_path_budget(fine, profile));
         assert!(path_budget_error(fine, profile).is_none());
-        assert!(
-            fine.join(RE1999_WORST_TAIL)
-                .to_string_lossy()
-                .chars()
-                .count()
-                <= WINDOWS_MAX_PATH
-        );
+        assert!(fine.join(RE1999_WORST_TAIL).to_string_lossy().chars().count() <= WINDOWS_MAX_PATH);
     }
 
     #[test]
@@ -2615,8 +3001,7 @@ mod game_profiles_tests {
         assert!(!is_volume_root(Path::new(r"D:\Games\Wuthering Waves")));
 
         assert_eq!(find_game_install_root(Path::new(r"C:\"), "no-such-game.exe", 4), None);
-        let validation =
-            validate_game_path_for_profile(r"C:\", profile("re1999"));
+        let validation = validate_game_path_for_profile(r"C:\", profile("re1999"));
         assert!(!validation.is_valid);
         assert_eq!(validation.error.as_deref(), Some(WHOLE_DRIVE));
     }

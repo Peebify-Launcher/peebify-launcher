@@ -2,6 +2,10 @@
 // The download core every game shares: connections, retries, disk writes, verification and durability.
 // A crate of its own so release builds compile it for speed while the rest of the launcher is built for size.
 
+#[cfg(all(test, feature = "bench-alloc"))]
+#[path = "../allocations.rs"]
+mod allocations;
+
 pub mod chunks;
 pub mod control;
 pub mod files;
@@ -16,14 +20,14 @@ pub mod runtime;
 mod testing;
 
 pub use crate::chunks::{
-    download_stream, download_stream_resuming, fetch_chunks, ChunkError, ChunkReport, ChunkSink, ChunkSpec, RangeBody,
-    RangeReader,
+    download_split, download_stream, download_stream_resuming, fetch_chunks, ChunkError, ChunkReport, ChunkSink,
+    ChunkSpec, RangeBody, RangeReader,
 };
 pub use crate::control::{check_cancel, wait_while_paused, Control, FileEvent, FileHooks, RunGate, GAMING_HOLD};
 pub use crate::files::{download_files, FileSpec, JobHooks, TransferReport};
 pub use crate::ledger::{Ledger, Sealed};
 pub use crate::progress::{FileCounter, ProgressTracker, Publisher};
-pub use crate::runtime::{cores, RuntimeConfig, Settings, TransferRuntime, WhileGaming};
+pub use crate::runtime::{beside_game, cores, RuntimeConfig, Settings, TransferRuntime, WhileGaming};
 
 // ------------ Tests ------------
 
@@ -31,15 +35,15 @@ pub use crate::runtime::{cores, RuntimeConfig, Settings, TransferRuntime, WhileG
 mod tests {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use futures_util::future::BoxFuture;
     use parking_lot::Mutex;
 
     use crate::files::{download_files, FileSpec, JobHooks};
-    use crate::fsx::{md5_hex, ContentHasher};
+    use crate::fsx::{md5_hex, ContentHasher, FailureKind, TransferError};
     use crate::ledger::Ledger;
     use crate::progress::ProgressTracker;
     use crate::runtime::{RuntimeConfig, Settings, TransferRuntime};
@@ -65,7 +69,7 @@ mod tests {
     impl Hooks {
         fn new(dir: &Path) -> Arc<Self> {
             Arc::new(Self {
-                gate: RunGate::sharing(Arc::default(), false),
+                gate: RunGate::sharing(Arc::default()),
                 tracker: ProgressTracker::new(),
                 dir: dir.to_path_buf(),
                 verified: Mutex::new(HashSet::new()),
@@ -131,17 +135,10 @@ mod tests {
 
     fn runtime_with(config: RuntimeConfig, connections: usize) -> Arc<TransferRuntime> {
         install_crypto();
-        let bulk = crate::net::bulk_client(reqwest::Client::builder(), "peebify-test")
-            .build()
-            .unwrap();
-        let multiplexed = crate::net::multiplexed_client(reqwest::Client::builder(), "peebify-test")
-            .build()
-            .unwrap();
+        let bulk = crate::net::bulk_client(reqwest::Client::builder(), "peebify-test").build().unwrap();
+        let multiplexed = crate::net::multiplexed_client(reqwest::Client::builder(), "peebify-test").build().unwrap();
         let rt = TransferRuntime::new(bulk, multiplexed, config);
-        rt.apply_settings(Settings {
-            connections,
-            ..Settings::default()
-        });
+        rt.apply_settings(Settings { connections, ..Settings::default() });
         rt
     }
 
@@ -164,7 +161,7 @@ mod tests {
         rt: &Arc<TransferRuntime>,
         hooks: &Arc<Hooks>,
         files: Vec<FileSpec>,
-    ) -> Result<crate::TransferReport, String> {
+    ) -> Result<crate::TransferReport, TransferError> {
         run_on(rt, hooks, &Ledger::new(None), files).await
     }
 
@@ -173,7 +170,7 @@ mod tests {
         hooks: &Arc<Hooks>,
         ledger: &Arc<Ledger>,
         files: Vec<FileSpec>,
-    ) -> Result<crate::TransferReport, String> {
+    ) -> Result<crate::TransferReport, TransferError> {
         let total: u64 = files.iter().map(|f| f.size).sum();
         hooks.tracker.begin(
             "downloading",
@@ -182,12 +179,9 @@ mod tests {
             Some(files.iter().map(|f| (f.id.clone(), f.size as f64)).collect()),
         );
         let hooks_dyn: Arc<dyn JobHooks> = Arc::clone(hooks) as Arc<dyn JobHooks>;
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            download_files(rt, hooks_dyn, ledger, files),
-        )
-        .await
-        .map_err(|_| "the transfer hung".to_string())?
+        tokio::time::timeout(Duration::from_secs(60), download_files(rt, hooks_dyn, ledger, files))
+            .await
+            .map_err(|_| TransferError::from("the transfer hung"))?
     }
 
     fn leftovers(dir: &Path) -> Vec<String> {
@@ -257,18 +251,10 @@ mod tests {
         let server = TestServer::start();
         let dir = scratch_dir("cut");
         let body = pattern(3 << 20, 4);
-        let url = server.add(
-            "/cut.bin",
-            body.clone(),
-            Behavior {
-                cut_after: Some((1, 1 << 20)),
-                ..Behavior::default()
-            },
-        );
+        let url =
+            server.add("/cut.bin", body.clone(), Behavior { cut_after: Some((1, 1 << 20)), ..Behavior::default() });
         let hooks = Hooks::new(&dir);
-        run(&runtime(1), &hooks, vec![spec(&dir, "cut.bin", &url, &body, None)])
-            .await
-            .unwrap();
+        run(&runtime(1), &hooks, vec![spec(&dir, "cut.bin", &url, &body, None)]).await.unwrap();
 
         assert_eq!(std::fs::read(dir.join("cut.bin")).unwrap(), body);
         assert_eq!(server.requests("/cut.bin"), 2);
@@ -284,16 +270,10 @@ mod tests {
         let url = server.add(
             "/ignore.bin",
             body.clone(),
-            Behavior {
-                cut_after: Some((1, 1 << 20)),
-                ignore_range: true,
-                ..Behavior::default()
-            },
+            Behavior { cut_after: Some((1, 1 << 20)), ignore_range: true, ..Behavior::default() },
         );
         let hooks = Hooks::new(&dir);
-        run(&runtime(2), &hooks, vec![spec(&dir, "ignore.bin", &url, &body, None)])
-            .await
-            .unwrap();
+        run(&runtime(2), &hooks, vec![spec(&dir, "ignore.bin", &url, &body, None)]).await.unwrap();
         assert_eq!(std::fs::read(dir.join("ignore.bin")).unwrap(), body);
         assert!(hooks.verified.lock().contains("ignore.bin"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -307,16 +287,10 @@ mod tests {
         let url = server.add(
             "/w.bin",
             body.clone(),
-            Behavior {
-                cut_after: Some((1, 300_000)),
-                wrong_range_once: true,
-                ..Behavior::default()
-            },
+            Behavior { cut_after: Some((1, 300_000)), wrong_range_once: true, ..Behavior::default() },
         );
         let hooks = Hooks::new(&dir);
-        run(&runtime(1), &hooks, vec![spec(&dir, "w.bin", &url, &body, None)])
-            .await
-            .unwrap();
+        run(&runtime(1), &hooks, vec![spec(&dir, "w.bin", &url, &body, None)]).await.unwrap();
         assert_eq!(std::fs::read(dir.join("w.bin")).unwrap(), body);
         assert!(server.requests("/w.bin") >= 3, "cut, refused range, fresh start");
         let _ = std::fs::remove_dir_all(&dir);
@@ -330,16 +304,11 @@ mod tests {
         let url = server.add(
             "/s.bin",
             body.clone(),
-            Behavior {
-                stall: Some((256 << 10, Duration::from_secs(3))),
-                ..Behavior::default()
-            },
+            Behavior { stall: Some((256 << 10, Duration::from_secs(3))), ..Behavior::default() },
         );
         let hooks = Hooks::new(&dir);
         let started = Instant::now();
-        run(&runtime(1), &hooks, vec![spec(&dir, "s.bin", &url, &body, None)])
-            .await
-            .unwrap();
+        run(&runtime(1), &hooks, vec![spec(&dir, "s.bin", &url, &body, None)]).await.unwrap();
         assert_eq!(std::fs::read(dir.join("s.bin")).unwrap(), body);
         assert!(started.elapsed() < Duration::from_secs(3), "the stall was cut short");
         assert_eq!(server.requests("/s.bin"), 2);
@@ -351,26 +320,14 @@ mod tests {
         let server = TestServer::start();
         let dir = scratch_dir("split");
         let body = pattern(24 << 20, 8);
-        let url = server.add(
-            "/big.bin",
-            body.clone(),
-            Behavior {
-                drip: Some(24 << 20),
-                ..Behavior::default()
-            },
-        );
+        let url = server.add("/big.bin", body.clone(), Behavior { drip: Some(24 << 20), ..Behavior::default() });
         let hooks = Hooks::new(&dir);
-        let report = run(&runtime(6), &hooks, vec![spec(&dir, "big.bin", &url, &body, None)])
-            .await
-            .unwrap();
+        let report = run(&runtime(6), &hooks, vec![spec(&dir, "big.bin", &url, &body, None)]).await.unwrap();
 
         assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), body);
         assert!(report.splits >= 2, "{report:?}");
         assert!(server.peak_requests("/big.bin") >= 3);
-        assert!(
-            report.read_back < body.len() as u64,
-            "the first range is hashed as it streams: {report:?}"
-        );
+        assert!(report.read_back < body.len() as u64, "the first range is hashed as it streams: {report:?}");
         assert!(hooks.verified.lock().contains("big.bin"));
         assert_eq!(hooks.tracker.read_back_left(), 0);
         assert_eq!(leftovers(&dir), Vec::<String>::new());
@@ -382,19 +339,10 @@ mod tests {
         let server = TestServer::start();
         let dir = scratch_dir("nosplit");
         let body = pattern(12 << 20, 9);
-        let url = server.add(
-            "/n.bin",
-            body.clone(),
-            Behavior {
-                no_etag: true,
-                drip: Some(24 << 20),
-                ..Behavior::default()
-            },
-        );
+        let url =
+            server.add("/n.bin", body.clone(), Behavior { no_etag: true, drip: Some(24 << 20), ..Behavior::default() });
         let hooks = Hooks::new(&dir);
-        let report = run(&runtime(6), &hooks, vec![spec(&dir, "n.bin", &url, &body, Some(""))])
-            .await
-            .unwrap();
+        let report = run(&runtime(6), &hooks, vec![spec(&dir, "n.bin", &url, &body, Some(""))]).await.unwrap();
         assert_eq!(std::fs::read(dir.join("n.bin")).unwrap(), body);
         assert_eq!(report.splits, 0);
         assert_eq!(server.requests("/n.bin"), 1);
@@ -409,14 +357,7 @@ mod tests {
         for i in 0..30u8 {
             let body = pattern(200_000, i);
             let path = format!("/f{i}.bin");
-            let url = server.add(
-                &path,
-                body.clone(),
-                Behavior {
-                    drip: Some(4 << 20),
-                    ..Behavior::default()
-                },
-            );
+            let url = server.add(&path, body.clone(), Behavior { drip: Some(4 << 20), ..Behavior::default() });
             files.push(spec(&dir, &format!("f{i}.bin"), &url, &body, None));
         }
         let hooks = Hooks::new(&dir);
@@ -439,11 +380,7 @@ mod tests {
             let url = server.add(
                 &path,
                 body.clone(),
-                Behavior {
-                    status: Some((1, 503)),
-                    drip: Some(8 << 20),
-                    ..Behavior::default()
-                },
+                Behavior { status: Some((1, 503)), drip: Some(8 << 20), ..Behavior::default() },
             );
             files.push(spec(&dir, &format!("p{i}.bin"), &url, &body, None));
         }
@@ -462,16 +399,10 @@ mod tests {
         let body = pattern(3 << 20, 10);
         let url = server.add("/l.bin", body.clone(), Behavior::default());
         let rt = runtime(4);
-        rt.apply_settings(Settings {
-            speed_limit: 2 << 20,
-            connections: 4,
-            ..Settings::default()
-        });
+        rt.apply_settings(Settings { speed_limit: 2 << 20, connections: 4, ..Settings::default() });
         let hooks = Hooks::new(&dir);
         let started = Instant::now();
-        run(&rt, &hooks, vec![spec(&dir, "l.bin", &url, &body, None)])
-            .await
-            .unwrap();
+        run(&rt, &hooks, vec![spec(&dir, "l.bin", &url, &body, None)]).await.unwrap();
         let took = started.elapsed();
         assert_eq!(std::fs::read(dir.join("l.bin")).unwrap(), body);
         assert!(took >= Duration::from_millis(1200), "3 MiB at 2 MiB/s took {took:?}");
@@ -488,10 +419,7 @@ mod tests {
         let url = server.add("/h.bin", body.clone(), Behavior::default());
         let rt = runtime(2);
         crate::GAMING_HOLD.set(true);
-        let hooks = Arc::new(Hooks {
-            gate: RunGate::new(),
-            ..Arc::try_unwrap(Hooks::new(&dir)).ok().unwrap()
-        });
+        let hooks = Arc::new(Hooks { gate: RunGate::new(), ..Arc::try_unwrap(Hooks::new(&dir)).ok().unwrap() });
         let files = vec![spec(&dir, "h.bin", &url, &body, None)];
         let job = {
             let rt = Arc::clone(&rt);
@@ -516,22 +444,9 @@ mod tests {
             let server = TestServer::start();
             let dir = scratch_dir("crash");
             let body = pattern(20 << 20, 12);
-            let url = server.add(
-                "/c.bin",
-                body.clone(),
-                Behavior {
-                    drip: Some(16 << 20),
-                    ..Behavior::default()
-                },
-            );
+            let url = server.add("/c.bin", body.clone(), Behavior { drip: Some(16 << 20), ..Behavior::default() });
             let md5 = if with_checksum { None } else { Some("") };
-            let first = runtime_with(
-                RuntimeConfig {
-                    skip_final_checkpoint: true,
-                    ..config()
-                },
-                2,
-            );
+            let first = runtime_with(RuntimeConfig { skip_final_checkpoint: true, ..config() }, 2);
             let hooks = Hooks::new(&dir);
             let ledger = Ledger::new(None);
             let job = {
@@ -547,9 +462,8 @@ mod tests {
 
             let file_path = dir.join("c.bin");
             let part = crate::part::part_path_for(&file_path);
-            let durable = crate::part::load_sidecar(&file_path, body.len() as u64)
-                .map(|s| s.durable)
-                .unwrap_or_default();
+            let durable =
+                crate::part::load_sidecar(&file_path, body.len() as u64).map(|s| s.durable).unwrap_or_default();
             if part.exists() {
                 let mut bytes = std::fs::read(&part).unwrap();
                 for (i, b) in bytes.iter_mut().enumerate() {
@@ -563,9 +477,7 @@ mod tests {
             assert!(!file_path.exists());
 
             let again = Hooks::new(&dir);
-            run(&runtime(2), &again, vec![spec(&dir, "c.bin", &url, &body, md5)])
-                .await
-                .unwrap();
+            run(&runtime(2), &again, vec![spec(&dir, "c.bin", &url, &body, md5)]).await.unwrap();
             assert_eq!(std::fs::read(&file_path).unwrap(), body, "checksum: {with_checksum}");
             assert_eq!(leftovers(&dir), Vec::<String>::new());
             let _ = std::fs::remove_dir_all(&dir);
@@ -586,7 +498,8 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.contains("does not match its checksum"), "{error}");
+        assert!(error.message.contains("does not match its checksum"), "{error}");
+        assert_eq!(error.kind, FailureKind::Validation);
         assert_eq!(server.requests("/bad.bin"), 3);
         assert!(!dir.join("bad.bin").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -600,9 +513,7 @@ mod tests {
         let url = server.add("/r.bin", body.clone(), Behavior::default());
         std::fs::write(crate::part::part_path_for(&dir.join("r.bin")), &body).unwrap();
         let hooks = Hooks::new(&dir);
-        let report = run(&runtime(2), &hooks, vec![spec(&dir, "r.bin", &url, &body, None)])
-            .await
-            .unwrap();
+        let report = run(&runtime(2), &hooks, vec![spec(&dir, "r.bin", &url, &body, None)]).await.unwrap();
         assert_eq!(std::fs::read(dir.join("r.bin")).unwrap(), body);
         assert_eq!(server.requests("/r.bin"), 0);
         assert_eq!(report.read_back, body.len() as u64);
@@ -642,7 +553,7 @@ mod tests {
         let cancelled = Instant::now();
         hooks.gate.cancel();
         let error = job.await.unwrap().unwrap_err();
-        assert_eq!(error, crate::files::CANCELLED);
+        assert_eq!(error, TransferError::cancelled(crate::files::CANCELLED));
         assert!(cancelled.elapsed() < Duration::from_secs(2), "{:?}", cancelled.elapsed());
         assert!(part.exists() && !file.exists(), "the part stays for a resume");
         assert!(hooks.verified.lock().is_empty());
@@ -663,22 +574,14 @@ mod tests {
         let second = TestServer::start();
         let dir = scratch_dir("mirror");
         let body = pattern(400_000, 15);
-        let url = first.add(
-            "/m.bin",
-            body.clone(),
-            Behavior {
-                status: Some((usize::MAX, 404)),
-                ..Behavior::default()
-            },
-        );
+        let url =
+            first.add("/m.bin", body.clone(), Behavior { status: Some((usize::MAX, 404)), ..Behavior::default() });
         second.add("/m.bin", body.clone(), Behavior::default());
         let hooks = Arc::new(Hooks {
             mirrors: Some((first.base.clone(), second.base.clone())),
             ..Arc::try_unwrap(Hooks::new(&dir)).ok().unwrap()
         });
-        run(&runtime(2), &hooks, vec![spec(&dir, "m.bin", &url, &body, None)])
-            .await
-            .unwrap();
+        run(&runtime(2), &hooks, vec![spec(&dir, "m.bin", &url, &body, None)]).await.unwrap();
         assert_eq!(std::fs::read(dir.join("m.bin")).unwrap(), body);
         assert_eq!(hooks.refused.load(Ordering::SeqCst), 1);
         assert_eq!(second.requests("/m.bin"), 1);
@@ -690,14 +593,7 @@ mod tests {
         let server = TestServer::start();
         let dir = scratch_dir("in-place");
         let object = pattern(12 << 20, 30);
-        let url = server.add(
-            "/object",
-            object.clone(),
-            Behavior {
-                drip: Some(24 << 20),
-                ..Behavior::default()
-            },
-        );
+        let url = server.add("/object", object.clone(), Behavior { drip: Some(24 << 20), ..Behavior::default() });
         let a_size = (8 << 20) + (1 << 20);
         let b_size = 3 << 20;
         let marker = dir.join("a.bin.pending");
@@ -761,14 +657,7 @@ mod tests {
         let server = TestServer::start();
         let dir = scratch_dir("ranges");
         let object = pattern(3 << 20, 40);
-        let url = server.add(
-            "/r",
-            object.clone(),
-            Behavior {
-                cut_after: Some((1, 1 << 20)),
-                ..Behavior::default()
-            },
-        );
+        let url = server.add("/r", object.clone(), Behavior { cut_after: Some((1, 1 << 20)), ..Behavior::default() });
         let rt = runtime(4);
         let hooks = Hooks::new(&dir);
         let reader = crate::RangeReader::new(Arc::clone(&rt));
@@ -782,7 +671,8 @@ mod tests {
                 Err(e) => break e,
             }
         };
-        assert!(error.starts_with("Stream error"), "{error}");
+        assert!(error.message.starts_with("Stream error"), "{error}");
+        assert_eq!(error.kind, FailureKind::Network);
         let resumed_at = 100 + got.len() as u64;
         assert_eq!(body.left(), (3 << 20) - resumed_at);
         let mut rest = reader.open(hooks.as_ref(), &url, resumed_at, 3 << 20).await.unwrap();
@@ -796,7 +686,7 @@ mod tests {
 
         let plain = server.add("/p", object.clone(), Behavior { ignore_range: true, ..Behavior::default() });
         let refused = reader.open(hooks.as_ref(), &plain, 10, 20).await.err().unwrap();
-        assert_eq!(refused, crate::chunks::RANGE_IGNORED);
+        assert_eq!(refused, TransferError::new(FailureKind::Unsupported, crate::chunks::RANGE_IGNORED));
         assert_eq!(server.requests("/p"), 1, "a server without ranges is not asked again");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -812,27 +702,14 @@ mod tests {
         let server = TestServer::start();
         let dir = scratch_dir("stream");
         let body = pattern(3 << 20, 50);
-        let url = server.add(
-            "/tools.zip",
-            body.clone(),
-            Behavior {
-                cut_after: Some((1, 1 << 20)),
-                ..Behavior::default()
-            },
-        );
+        let url =
+            server.add("/tools.zip", body.clone(), Behavior { cut_after: Some((1, 1 << 20)), ..Behavior::default() });
         let hooks = mod_hooks(&dir);
         let dest = dir.join("tools.zip");
         let mut seen = 0u64;
         crate::GAMING_HOLD.set(true);
-        let written = crate::download_stream(
-            &runtime(2),
-            &hooks,
-            &url,
-            &dest,
-            &|_, _| None,
-            &mut |done, _| seen = done,
-        )
-        .await;
+        let written =
+            crate::download_stream(&runtime(2), &hooks, &url, &dest, &|_, _| None, &mut |done, _| seen = done).await;
         crate::GAMING_HOLD.set(false);
 
         assert_eq!(written.unwrap(), body.len() as u64);
@@ -872,9 +749,8 @@ mod tests {
         let limit = |received: u64, announced: u64| {
             (announced > 1 << 20 || received > 1 << 20).then(|| "too big for a mod".to_string())
         };
-        let refused = crate::download_stream(&rt, &hooks, &big, &dir.join("big.zip"), &limit, &mut |_, _| {})
-            .await
-            .unwrap_err();
+        let refused =
+            crate::download_stream(&rt, &hooks, &big, &dir.join("big.zip"), &limit, &mut |_, _| {}).await.unwrap_err();
         assert_eq!(refused, "too big for a mod");
         assert_eq!(server.requests("/big.zip"), 1);
         let missing = crate::download_stream(&rt, &hooks, &gone, &dir.join("gone.zip"), &|_, _| None, &mut |_, _| {})
@@ -882,6 +758,97 @@ mod tests {
             .unwrap_err();
         assert!(missing.starts_with("HTTP Error: 404"), "{missing}");
         assert_eq!(server.requests("/gone.zip"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_split_package_uses_several_slow_connections_and_arrives_whole() {
+        let server = TestServer::start();
+        let dir = scratch_dir("split");
+        let body = pattern((17 << 20) + 5, 53);
+        let url = server.add("/mod.zip", body.clone(), Behavior { drip: Some(8 << 20), ..Behavior::default() });
+        let hooks = mod_hooks(&dir);
+        let dest = dir.join("mod.zip");
+        let mut seen = Vec::new();
+        let written = crate::download_split(&runtime(8), &hooks, &url, &dest, &|_, _| None, &mut |done, total| {
+            seen.push((done, total))
+        })
+        .await;
+        assert_eq!(written.unwrap(), body.len() as u64);
+        assert!(std::fs::read(&dest).unwrap() == body, "every piece lands in its own place");
+        assert!(server.peak_requests("/mod.zip") >= 4, "only {} at once", server.peak_requests("/mod.zip"));
+        assert!(seen.windows(2).all(|pair| pair[0].0 < pair[1].0), "progress only goes up");
+        assert_eq!(seen.last(), Some(&(body.len() as u64, body.len() as u64)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_split_package_picks_up_a_cut_piece_where_it_stopped() {
+        let server = TestServer::start();
+        let dir = scratch_dir("split-cut");
+        let body = pattern(12 << 20, 54);
+        let cut = Behavior { cut_after: Some((4, 1 << 20)), ..Behavior::default() };
+        let url = server.add("/mod.zip", body.clone(), cut);
+        let hooks = mod_hooks(&dir);
+        let dest = dir.join("mod.zip");
+        let mut seen = 0u64;
+        let written =
+            crate::download_split(&runtime(4), &hooks, &url, &dest, &|_, _| None, &mut |done, _| seen = done).await;
+        assert_eq!(written.unwrap(), body.len() as u64);
+        assert_eq!(seen, body.len() as u64, "no byte is counted twice");
+        assert!(std::fs::read(&dest).unwrap() == body);
+        assert!(server.requests("/mod.zip") >= 1 + 3 + 3, "a size check, three pieces and the three that were cut");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_split_package_falls_back_to_one_connection_without_ranges() {
+        let server = TestServer::start();
+        let dir = scratch_dir("split-plain");
+        let body = pattern(5 << 20, 55);
+        let url = server.add("/mod.zip", body.clone(), Behavior { ignore_range: true, ..Behavior::default() });
+        let hooks = mod_hooks(&dir);
+        let dest = dir.join("mod.zip");
+        let written = crate::download_split(&runtime(8), &hooks, &url, &dest, &|_, _| None, &mut |_, _| {}).await;
+        assert_eq!(written.unwrap(), body.len() as u64);
+        assert!(std::fs::read(&dest).unwrap() == body);
+        assert_eq!(server.requests("/mod.zip"), 2, "the size check and the whole file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_split_package_stops_when_refused_or_cancelled() {
+        let server = TestServer::start();
+        let dir = scratch_dir("split-stop");
+        let body = pattern(9 << 20, 56);
+        let url = server.add("/mod.zip", body, Behavior { drip: Some(4 << 20), ..Behavior::default() });
+        let dest = dir.join("mod.zip");
+        let rt = runtime(4);
+        let hooks = mod_hooks(&dir);
+        let limit = |_: u64, announced: u64| (announced > 1 << 20).then(|| "too big for a mod".to_string());
+        let refused = crate::download_split(&rt, &hooks, &url, &dest, &limit, &mut |_, _| {}).await.unwrap_err();
+        assert_eq!(refused, "too big for a mod");
+        assert_eq!(server.requests("/mod.zip"), 1, "nothing past the size check is asked for");
+        let stopped =
+            crate::download_split(&rt, &hooks, &url, &dest, &|_, _| None, &mut |_, _| hooks.gate.cancel()).await;
+        assert_eq!(stopped.unwrap_err(), crate::files::CANCELLED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_split_package_does_not_wait_for_one_slow_connection() {
+        let server = TestServer::start();
+        let dir = scratch_dir("split-slow");
+        let body = pattern(16 << 20, 57);
+        let slow = Behavior { drip: Some(256 << 10), drip_only: Some(1), ..Behavior::default() };
+        let url = server.add("/mod.zip", body.clone(), slow);
+        let hooks = mod_hooks(&dir);
+        let dest = dir.join("mod.zip");
+        let started = Instant::now();
+        let written = crate::download_split(&runtime(8), &hooks, &url, &dest, &|_, _| None, &mut |_, _| {}).await;
+        assert_eq!(written.unwrap(), body.len() as u64);
+        assert!(std::fs::read(&dest).unwrap() == body, "halves taken over land in their own place");
+        assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -925,11 +892,7 @@ mod tests {
         for i in 0..count {
             let body = pattern(64 << 10, i.wrapping_add(100));
             let url = server.add(&format!("/chunk/{i}"), body.clone(), behavior.clone());
-            specs.push(crate::ChunkSpec {
-                id: format!("chunk-{i}").into(),
-                url,
-                size_hint: body.len() as u64,
-            });
+            specs.push(crate::ChunkSpec { id: format!("chunk-{i}").into(), url, size_hint: body.len() as u64 });
             bodies.push(body);
         }
         (specs, bodies)
@@ -940,7 +903,7 @@ mod tests {
         hooks: &Arc<Hooks>,
         specs: Vec<crate::ChunkSpec>,
         sink: Arc<RecordingSink>,
-    ) -> Result<crate::ChunkReport, String> {
+    ) -> Result<crate::ChunkReport, TransferError> {
         let ledger = Ledger::new(None);
         let hooks_dyn: Arc<dyn JobHooks> = Arc::clone(hooks) as Arc<dyn JobHooks>;
         tokio::time::timeout(
@@ -948,7 +911,7 @@ mod tests {
             crate::fetch_chunks(rt, hooks_dyn, &ledger, specs, sink, 32 << 20),
         )
         .await
-        .map_err(|_| "the chunk transfer hung".to_string())?
+        .map_err(|_| TransferError::from("the chunk transfer hung"))?
         .map(|(report, _sealed)| report)
     }
 
@@ -977,17 +940,91 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "run with cargo xtask benchmark"]
+    async fn benchmark_loopback_files() {
+        for workers in [1, 4] {
+            let server = TestServer::start();
+            let dir = scratch_dir("benchmark-files");
+            let body = pattern(32 << 20, 7);
+            let url = server.add("/file.bin", body.clone(), Behavior::default());
+            let file = spec(&dir, "file.bin", &url, &body, None);
+            let rt = runtime(workers);
+            let hooks = Hooks::new(&dir);
+            #[cfg(feature = "bench-alloc")]
+            let sample = crate::allocations::Sample::start();
+            let start = std::time::Instant::now();
+            let report = run(&rt, &hooks, vec![file]).await.unwrap();
+            let elapsed = start.elapsed();
+            #[cfg(feature = "bench-alloc")]
+            sample.finish("file transfer");
+            let rate = 32.0 / elapsed.as_secs_f64();
+            println!("32 MiB to disk, {workers} workers: {rate:.2} MiB/s, read back {} bytes", report.read_back);
+            assert_eq!(std::fs::read(dir.join("file.bin")).unwrap(), body);
+            assert!(leftovers(&dir).is_empty());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "run with cargo xtask benchmark"]
+    async fn benchmark_loopback_chunks() {
+        for workers in [1, 4] {
+            for damaged in [false, true] {
+                let server = TestServer::start();
+                let dir = scratch_dir("benchmark-chunks");
+                let (specs, bodies) = chunk_specs(&server, 128, Behavior::default());
+                let sink = RecordingSink::new();
+                if damaged {
+                    sink.damaged_once.lock().insert(127);
+                }
+                let rt = runtime(workers);
+                let hooks = Hooks::new(&dir);
+                #[cfg(feature = "bench-alloc")]
+                let sample = crate::allocations::Sample::start();
+                let start = std::time::Instant::now();
+                let report = run_chunks(&rt, &hooks, specs, Arc::clone(&sink)).await.unwrap();
+                let elapsed = start.elapsed();
+                #[cfg(feature = "bench-alloc")]
+                sample.finish("chunk transfer");
+                assert_eq!(report.refetched, u64::from(damaged));
+                let mut accepted = sink.bodies.lock();
+                accepted.sort_unstable_by_key(|(i, _)| *i);
+                assert_eq!(accepted.len(), bodies.len());
+                for (index, body) in bodies.into_iter().enumerate() {
+                    assert_eq!(accepted[index], (index, body));
+                }
+                println!("8 MiB loopback, {workers} workers, damaged={damaged}: {elapsed:?}");
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_final_chunk_is_retried_before_the_workers_finish() {
+        for workers in [1, 4] {
+            let server = TestServer::start();
+            let dir = scratch_dir("final-retry");
+            let (specs, bodies) = chunk_specs(&server, 1, Behavior::default());
+            let sink = RecordingSink::new();
+            sink.damaged_once.lock().insert(0);
+            let report = run_chunks(&runtime(workers), &Hooks::new(&dir), specs, Arc::clone(&sink)).await.unwrap();
+            assert_eq!(report.refetched, 1);
+            assert_eq!(server.requests("/chunk/0"), 2);
+            assert_eq!(*sink.bodies.lock(), vec![(0, bodies[0].clone())]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_chunk_that_never_checks_out_fails_the_job() {
         let server = TestServer::start();
         let dir = scratch_dir("chunks-bad");
         let (specs, _) = chunk_specs(&server, 4, Behavior::default());
-        let sink = Arc::new(RecordingSink {
-            always_damaged: Some(2),
-            ..Arc::try_unwrap(RecordingSink::new()).ok().unwrap()
-        });
+        let sink =
+            Arc::new(RecordingSink { always_damaged: Some(2), ..Arc::try_unwrap(RecordingSink::new()).ok().unwrap() });
         let hooks = Hooks::new(&dir);
         let error = run_chunks(&runtime(2), &hooks, specs, sink).await.unwrap_err();
-        assert!(error.contains("checksum mismatch"), "{error}");
+        assert!(error.message.contains("checksum mismatch"), "{error}");
         assert_eq!(server.requests("/chunk/2"), 4, "the first fetch and three more");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1032,10 +1069,7 @@ mod tests {
             mirror.add(
                 &format!("/chunk/{i}"),
                 bodies[i as usize].clone(),
-                Behavior {
-                    status: Some((usize::MAX, 404)),
-                    ..Behavior::default()
-                },
+                Behavior { status: Some((usize::MAX, 404)), ..Behavior::default() },
             );
         }
         let hooks = Arc::new(Hooks {
@@ -1058,19 +1092,12 @@ mod tests {
         let server = TestServer::start();
         let dir = scratch_dir("refused");
         let body = pattern(1000, 16);
-        let url = server.add(
-            "/x.bin",
-            body.clone(),
-            Behavior {
-                status: Some((usize::MAX, 403)),
-                ..Behavior::default()
-            },
-        );
+        let url =
+            server.add("/x.bin", body.clone(), Behavior { status: Some((usize::MAX, 403)), ..Behavior::default() });
         let hooks = Hooks::new(&dir);
-        let error = run(&runtime(2), &hooks, vec![spec(&dir, "x.bin", &url, &body, None)])
-            .await
-            .unwrap_err();
-        assert!(error.starts_with("HTTP Error: 403"), "{error}");
+        let error = run(&runtime(2), &hooks, vec![spec(&dir, "x.bin", &url, &body, None)]).await.unwrap_err();
+        assert!(error.message.starts_with("HTTP Error: 403"), "{error}");
+        assert_eq!(error.status, Some(403));
         assert_eq!(server.requests("/x.bin"), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

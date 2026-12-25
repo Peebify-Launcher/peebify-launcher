@@ -28,29 +28,19 @@ fn top_name(rel: &str) -> &str {
 
 // Returns the top level names a launcher install always has.
 pub fn expected_top_names() -> Vec<String> {
-    [consts::MAIN_BINARY, "resources", "icons"]
-        .iter()
-        .map(|n| n.to_string())
-        .collect()
+    [consts::MAIN_BINARY, "resources", "icons"].iter().map(|n| n.to_string()).collect()
 }
 
 // Lists existing entries in a folder that is not ours which the new files would overwrite.
 pub fn foreign_collisions(dir: &Path, staged_files: &[String]) -> Vec<String> {
-    let ours_already = [
-        consts::INSTALL_MANIFEST_NAME,
-        consts::MAIN_BINARY,
-        consts::UNINSTALLER_NAME,
-    ]
-    .iter()
-    .any(|name| dir.join(name).exists());
+    let ours_already = [consts::INSTALL_MANIFEST_NAME, consts::MAIN_BINARY, consts::UNINSTALLER_NAME]
+        .iter()
+        .any(|name| dir.join(name).exists());
     if ours_already || paths::is_default_install_dir(dir) {
         return Vec::new();
     }
-    let tops: Vec<String> = staged_files
-        .iter()
-        .map(|rel| top_name(rel).to_lowercase())
-        .filter(|name| !name.is_empty())
-        .collect();
+    let tops: Vec<String> =
+        staged_files.iter().map(|rel| top_name(rel).to_lowercase()).filter(|name| !name.is_empty()).collect();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -130,19 +120,15 @@ pub fn swap(
 
     for (done, from) in old.iter().enumerate() {
         let to = backup.join(from.file_name().unwrap_or_default());
-        win::retry(20, Duration::from_millis(250), || {
-            std::fs::rename(from, &to)
-        })
-        .map_err(|e| format!("backup {}: {e}", from.display()))?;
+        win::retry(20, Duration::from_millis(250), || std::fs::rename(from, &to))
+            .map_err(|e| format!("backup {}: {e}", from.display()))?;
         progress((done + 1) as f32 / total);
     }
 
     for (done, from) in new.iter().enumerate() {
         let to = dir.join(from.file_name().unwrap_or_default());
-        win::retry(20, Duration::from_millis(250), || {
-            std::fs::rename(from, &to)
-        })
-        .map_err(|e| format!("install {}: {e}", to.display()))?;
+        win::retry(20, Duration::from_millis(250), || std::fs::rename(from, &to))
+            .map_err(|e| format!("install {}: {e}", to.display()))?;
         installed.push(to);
         progress((old.len() + done + 1) as f32 / total);
     }
@@ -151,11 +137,7 @@ pub fn swap(
 
 // Deletes a file or folder, treating one that is already gone as success.
 fn remove_entry(path: &Path) -> std::io::Result<()> {
-    let result = if path.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    };
+    let result = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
     match result {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -196,10 +178,8 @@ pub fn restore_backup(dir: &Path, backup: &Path) -> Result<(), String> {
         let from = entry.path();
         let to = dir.join(entry.file_name());
         let _ = remove_entry(&to);
-        win::retry(20, Duration::from_millis(250), || {
-            std::fs::rename(&from, &to)
-        })
-        .map_err(|e| format!("restore {}: {e}", to.display()))?;
+        win::retry(20, Duration::from_millis(250), || std::fs::rename(&from, &to))
+            .map_err(|e| format!("restore {}: {e}", to.display()))?;
     }
     let _ = std::fs::remove_dir_all(backup);
     Ok(())
@@ -222,21 +202,14 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "peebify-swap-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("peebify-swap-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     fn staged_files() -> Vec<String> {
-        vec![
-            consts::MAIN_BINARY.to_string(),
-            "resources/7z.exe".to_string(),
-            "icons/app.png".to_string(),
-        ]
+        vec![consts::MAIN_BINARY.to_string(), "resources/7z.exe".to_string(), "icons/app.png".to_string()]
     }
 
     #[test]
@@ -246,10 +219,7 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), b"x").unwrap();
         assert_eq!(foreign_collisions(&dir, &staged_files()), vec!["Resources"]);
         std::fs::create_dir_all(dir.join("icons")).unwrap();
-        assert_eq!(
-            foreign_collisions(&dir, &staged_files()),
-            vec!["Resources", "icons"]
-        );
+        assert_eq!(foreign_collisions(&dir, &staged_files()), vec!["Resources", "icons"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -308,11 +278,7 @@ mod tests {
         std::fs::create_dir_all(&backup).unwrap();
         let stuck = dir.join(consts::UNINSTALLER_NAME);
         std::fs::write(&stuck, b"new").unwrap();
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&stuck)
-            .unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&stuck).unwrap();
 
         let result = roll_back_swap(&dir, &backup, std::slice::from_ref(&stuck));
         drop(lock);

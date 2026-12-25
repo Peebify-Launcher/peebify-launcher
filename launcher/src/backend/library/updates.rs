@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -17,19 +17,14 @@ use crate::backend::library::launch::{
 };
 use crate::backend::library::playtime::local_day_key;
 use crate::backend::system::host::{self, App};
+use crate::backend::system::platform::{notify, open_link, Toast};
 use crate::backend::system::{fs_util, http, process};
 use crate::backend::{err_response, ok_with};
-use crate::backend::system::platform::{notify, open_link, Toast};
 use crate::views::text::{t, tv, Arg};
 
 impl GameManager {
     // Compares a game's installed version with its server's latest, answering from a fresh cache when allowed.
-    pub async fn check_for_updates(
-        &self,
-        force_check: bool,
-        target_game_id: Option<&str>,
-        reason: &str,
-    ) -> Value {
+    pub async fn check_for_updates(&self, force_check: bool, target_game_id: Option<&str>, reason: &str) -> Value {
         let game_id = self.resolve_game_id(target_game_id);
         let profile = game_profiles::profile(&game_id);
         let profile_id = game_profiles::profile_id(profile).to_string();
@@ -63,9 +58,7 @@ impl GameManager {
         let _flight = flight.lock().await;
         if let Some((cached, at)) = self.cached_update_entry(&profile_id) {
             if reuse_cached_check(force_check, at, requested_at) {
-                log::debug!(
-                    "Reusing the update check for {profile_id} that finished while this one waited ({reason})"
-                );
+                log::debug!("Reusing the update check for {profile_id} that finished while this one waited ({reason})");
                 return ok_with(cached);
             }
         }
@@ -73,13 +66,10 @@ impl GameManager {
         let started = Instant::now();
         let game_path = self.config().get(&format!("games.{profile_id}.gamePath"));
         let path = game_path.as_str().unwrap_or("").to_string();
-        let local_version =
-            host::spawn_blocking(move || local_game_version_for(profile, &path)).await.ok().flatten();
-        let local_label = local_version_label(
-            local_version.as_deref(),
-            game_path.as_str().is_some_and(|p| !p.is_empty()),
-        );
-        let feed = game_profiles::install_mode(profile).unwrap_or("game config");
+        let local_version = host::spawn_blocking(move || local_game_version_for(profile, &path)).await.ok().flatten();
+        let local_label =
+            local_version_label(local_version.as_deref(), game_path.as_str().is_some_and(|p| !p.is_empty()));
+        let feed = game_profiles::InstallMode::of(profile).name().unwrap_or("game config");
         log::debug!("Checking for updates ({profile_id}, {reason}). Local version: {local_label}");
 
         let publisher = manifest::publisher(profile);
@@ -100,18 +90,19 @@ impl GameManager {
         };
         note_early_keys(&profile_id, remote_version, &game_config);
 
-        let update_available = local_version
-            .as_deref()
-            .map(|local| fs_util::is_version_newer(remote_version, local))
-            .unwrap_or(false)
-            || (local_version.is_some() && publisher.update_pending(&game_config, Path::new(game_path.as_str().unwrap_or(""))));
+        let update_available =
+            local_version.as_deref().map(|local| fs_util::is_version_newer(remote_version, local)).unwrap_or(false)
+                || (local_version.is_some()
+                    && publisher.update_pending(profile, &game_config, Path::new(game_path.as_str().unwrap_or(""))));
 
         let dir = Path::new(game_path.as_str().unwrap_or(""));
         let (predownload, too_old) = match (&local_version, update_available) {
             (Some(_), false) => {
                 (crate::backend::downloads::engine::offer(&self.app, profile, dir, remote_version).await, Value::Null)
             }
-            (Some(_), true) => (Value::Null, crate::backend::downloads::engine::patch_gap(&self.app, profile, dir).await),
+            (Some(_), true) => {
+                (Value::Null, crate::backend::downloads::engine::patch_gap(&self.app, profile, dir).await)
+            }
             _ => (Value::Null, Value::Null),
         };
         let result = json!({
@@ -122,9 +113,7 @@ impl GameManager {
             "predownload": predownload,
             "tooOldToPatch": too_old,
         });
-        self.update_cache
-            .lock()
-            .insert(profile_id.clone(), (result.clone(), Instant::now()));
+        self.update_cache.lock().insert(profile_id.clone(), (result.clone(), Instant::now()));
 
         log::info!(
             "Update check ({profile_id}, {reason}): local {local_label}, remote {remote_version} via {feed}, update available: {update_available}, {} ms",
@@ -306,9 +295,7 @@ impl GameUpdater {
 
     // Tells whether any game has auto update on.
     fn any_enabled(&self) -> bool {
-        game_profiles::GAME_IDS
-            .iter()
-            .any(|id| self.auto_update_enabled(id))
+        game_profiles::GAME_IDS.iter().any(|id| self.auto_update_enabled(id))
     }
 
     // Tells whether the game already has a job other than a pre-download running, waiting or parked in the queue.
@@ -359,26 +346,20 @@ impl GameUpdater {
     fn defer(self: &Arc<Self>, game_id: &str, busy: &str, reason: &str) {
         let name = game_profiles::display_name(game_profiles::profile(game_id));
         match busy {
-            BUSY_RUNNING => log::info!(
-                "Auto-update: {name} is running, the update will retry when it closes ({reason})."
-            ),
+            BUSY_RUNNING => {
+                log::info!("Auto-update: {name} is running, the update will retry when it closes ({reason}).")
+            }
             BUSY_EXTERNAL => {
-                log::info!(
-                    "Auto-update: {name} is running, the update will retry when it closes ({reason})."
-                );
+                log::info!("Auto-update: {name} is running, the update will retry when it closes ({reason}).");
                 self.watch_until_closed(game_id, reason);
             }
             BUSY_LAUNCHING => {
                 log::info!("Auto-update: {name} launch in progress, deferring update ({reason}).");
-                self.deferred
-                    .lock()
-                    .insert(game_id.to_string(), replay_reason(reason));
+                self.deferred.lock().insert(game_id.to_string(), replay_reason(reason));
             }
             _ => {
                 log::info!("Auto-update: a game session is running, deferring {name} ({reason}).");
-                self.deferred
-                    .lock()
-                    .insert(game_id.to_string(), replay_reason(reason));
+                self.deferred.lock().insert(game_id.to_string(), replay_reason(reason));
             }
         }
     }
@@ -394,11 +375,17 @@ impl GameUpdater {
         host::spawn(async move {
             let proc_name = game_profiles::client_process_name(game_profiles::profile(&game_id));
             loop {
-                tokio::time::sleep(PROCESS_WATCH_INTERVAL).await;
-                if !process::is_process_running(proc_name).await {
-                    break;
+                match process::open_by_name(proc_name) {
+                    Some(game) => {
+                        let _ = host::spawn_blocking(move || game.wait(std::time::Duration::MAX)).await;
+                    }
+                    None if process::is_process_running(proc_name).await => {
+                        tokio::time::sleep(PROCESS_WATCH_INTERVAL).await;
+                    }
+                    None => break,
                 }
             }
+            tokio::time::sleep(POST_CLOSE_DELAY).await;
             me.watching.lock().remove(&game_id);
             me.maybe_update_game(&game_id, replay).await;
         });
@@ -420,9 +407,7 @@ impl GameUpdater {
             }
             return;
         }
-        if reason.starts_with("startup")
-            && self.game_key(game_id, "autoUpdateOnStartup") == Value::Bool(false)
-        {
+        if reason.starts_with("startup") && self.game_key(game_id, "autoUpdateOnStartup") == Value::Bool(false) {
             return;
         }
         if self.already_queued(game_id).await {
@@ -442,20 +427,13 @@ impl GameUpdater {
         }
 
         let state = self.app.backend();
-        let result = state
-            .game
-            .check_for_updates(force_update_check(reason), Some(game_id), reason)
-            .await;
+        let result = state.game.check_for_updates(force_update_check(reason), Some(game_id), reason).await;
         if result["success"] != Value::Bool(true) {
             return;
         }
         let stamp_key = format!("games.{game_id}.lastAutoUpdateCheck");
         let previous_stamp = self.config().get(&stamp_key);
-        crate::backend::system::config::set_config_value(
-            &self.app,
-            &stamp_key,
-            json!(chrono::Utc::now().timestamp_millis()),
-        );
+        crate::backend::system::config::set_config_value(&self.app, &stamp_key, json!(crate::backend::now_ms()));
         if result["updateAvailable"] != Value::Bool(true) {
             self.offer_predownload(game_id, &result, true);
             return;
@@ -513,11 +491,7 @@ impl GameUpdater {
                     if let Some(busy) = outcome.get("deferredBusy").and_then(Value::as_str) {
                         let tried = format!("{game_id}@");
                         me.staged_tried.lock().retain(|key| !key.starts_with(&tried));
-                        crate::backend::system::config::set_config_value(
-                            &me.app,
-                            &stamp_key,
-                            previous_stamp,
-                        );
+                        crate::backend::system::config::set_config_value(&me.app, &stamp_key, previous_stamp);
                         log::info!(
                             "Auto-update: {} became busy before its queued update ran.",
                             game_profiles::display_name(game_profiles::profile(&game_id))
@@ -598,11 +572,7 @@ impl GameUpdater {
         }
         let stamp_key = format!("games.{game_id}.lastUpdateNotifyCheck");
         let previous_stamp = self.config().get(&stamp_key);
-        crate::backend::system::config::set_config_value(
-            &self.app,
-            &stamp_key,
-            json!(chrono::Utc::now().timestamp_millis()),
-        );
+        crate::backend::system::config::set_config_value(&self.app, &stamp_key, json!(crate::backend::now_ms()));
         if result["updateAvailable"] != Value::Bool(true) {
             self.offer_predownload(game_id, &result, false);
             return;
@@ -708,17 +678,14 @@ impl GameUpdater {
         host::spawn(async move {
             loop {
                 tokio::time::sleep(POLL_INTERVAL).await;
-                let now = chrono::Utc::now().timestamp_millis();
+                let now = crate::backend::now_ms();
                 for game_id in game_profiles::GAME_IDS {
                     if me.waits_for_release(game_id).await {
                         me.maybe_update_game(game_id, STAGED).await;
                         continue;
                     }
                     if !me.auto_update_enabled(game_id) {
-                        let last_ts = me
-                            .game_key(game_id, "lastUpdateNotifyCheck")
-                            .as_i64()
-                            .unwrap_or(0);
+                        let last_ts = me.game_key(game_id, "lastUpdateNotifyCheck").as_i64().unwrap_or(0);
                         if daily_weekly_due("daily", last_ts, now) {
                             me.notify_update(game_id).await;
                         }
@@ -733,13 +700,9 @@ impl GameUpdater {
                     if schedule == "off" {
                         continue;
                     }
-                    let last_ts = me
-                        .game_key(game_id, "lastAutoUpdateCheck")
-                        .as_i64()
-                        .unwrap_or(0);
+                    let last_ts = me.game_key(game_id, "lastAutoUpdateCheck").as_i64().unwrap_or(0);
                     if daily_weekly_due(schedule, last_ts, now) {
-                        me.maybe_update_game(game_id, &format!("schedule:{schedule}"))
-                            .await;
+                        me.maybe_update_game(game_id, &format!("schedule:{schedule}")).await;
                     }
                 }
             }

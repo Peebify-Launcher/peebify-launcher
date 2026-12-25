@@ -1,6 +1,6 @@
 // ------------ Neverness to Everness ------------
 // Neverness to Everness: an encrypted resource list whose files come from md5-and-size URLs, whole or in blocks.
-// Turns it and the launcher runtime feed into the manifest, and answers the install preview and voice pack list.
+// Turns it and the launcher feed into the manifest and pre-download, and answers the install preview and voice packs.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockModeDecrypt, KeyIvInit};
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -18,15 +18,14 @@ use peebify_transfer::Sealed;
 use crate::backend::downloads::engine::{JobCore, JobKind};
 use crate::backend::downloads::install::{merge_parts, offline_or, Preview};
 use crate::backend::downloads::manifest::{
-    Base, Cx, Delta, Entry, Hash, Manifest, Patch, Policy, Publisher, Segment, Source,
+    md5_from_hex, Base, Cx, Delta, Entry, Hash, Manifest, Patch, Policy, Publisher, Segment, Source,
 };
 use crate::backend::downloads::validator::{self, Record, RecordEntry, Triage};
 use crate::backend::downloads::{extract, members};
-use crate::backend::library::game_profiles;
+use crate::backend::library::game_profiles::{self, Endpoint, EndpointList, GameProfile, InstallMode};
 use crate::backend::system::fs_util::{manifest_key, md5_hex};
 use crate::backend::system::host::{self, App};
 use crate::backend::system::http;
-use crate::backend::{err_response, ok_with};
 
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
@@ -39,12 +38,14 @@ const PATCHER_RECORD: &str = "UserData/Patcher/PatcherSDK";
 const MAX_LIST_BYTES: u64 = 64 * 1024 * 1024;
 
 const MAX_BRANCH_HOPS: usize = 3;
+const PRE_RELEASE_OPEN: &str = "start";
 
 pub struct Config {
     pub res_version: String,
     pub list_hash: String,
     pub diff_hash: Option<String>,
     pub bases: Vec<String>,
+    pub pre_release: Option<Vec<String>>,
 }
 
 // Returns the language a voice pack tag carries, or None for other tags.
@@ -59,8 +60,8 @@ pub fn tag_language(tag: &str) -> Option<&'static str> {
 }
 
 // Returns the profile's resource root URLs without trailing slashes.
-fn res_roots(profile: &Value) -> Vec<String> {
-    trimmed_urls(game_profiles::endpoint_list(profile, "nteResUrls"))
+fn res_roots(profile: &GameProfile) -> Vec<String> {
+    trimmed_urls(game_profiles::endpoint_list(profile, EndpointList::NteResUrls))
 }
 
 // Drops the trailing slashes of a list of feed URLs.
@@ -74,17 +75,17 @@ fn bases_of(roots: &[String], branch: &str) -> Vec<String> {
 }
 
 // Returns the profile's feed branch, defaulting to publish_PC.
-fn branch(profile: &Value) -> String {
-    game_profiles::endpoint(profile, "nteBranch").unwrap_or_else(|| "publish_PC".to_string())
+fn branch(profile: &GameProfile) -> String {
+    game_profiles::endpoint(profile, Endpoint::NteBranch).unwrap_or_else(|| "publish_PC".to_string())
 }
 
 // Returns the profile's app id, defaulting to the global one.
-fn app_id(profile: &Value) -> String {
-    game_profiles::endpoint(profile, "nteAppId").unwrap_or_else(|| "3000001".to_string())
+fn app_id(profile: &GameProfile) -> String {
+    game_profiles::endpoint(profile, Endpoint::NteAppId).unwrap_or_else(|| "3000001".to_string())
 }
 
 // Derives the resource list's AES key from the app id.
-fn crypto_key(profile: &Value) -> [u8; 16] {
+fn crypto_key(profile: &GameProfile) -> [u8; 16] {
     let mut key = [b'0'; 16];
     let source = format!("{}@Patcher0", app_id(profile));
     for (slot, byte) in key.iter_mut().zip(source.bytes()) {
@@ -114,11 +115,7 @@ fn attribute<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
     loop {
         let at = rest.find(name)?;
         let after = &rest[at + name.len()..];
-        let before_ok = at == 0
-            || rest[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_whitespace());
+        let before_ok = at == 0 || rest[..at].chars().next_back().is_some_and(|c| c.is_whitespace());
         let trimmed = after.trim_start();
         if before_ok && trimmed.starts_with('=') {
             let quoted = trimmed[1..].trim_start();
@@ -144,9 +141,7 @@ fn need_number(body: &str, name: &str, owner: &str) -> Result<u64, String> {
 
 // Decodes a hex md5 into bytes, or an error naming its owner.
 fn md5_bytes(text: &str, owner: &str) -> Result<[u8; 16], String> {
-    let mut md5 = [0u8; 16];
-    hex::decode_to_slice(text.trim(), &mut md5).map_err(|_| format!("{owner} with a bad md5"))?;
-    Ok(md5)
+    md5_from_hex(text).ok_or_else(|| format!("{owner} with a bad md5"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -161,10 +156,11 @@ struct Feed {
     list_hash: Option<String>,
     diff_hash: Option<String>,
     redirect: Option<Redirect>,
+    pre_release: Option<String>,
 }
 
 // Reads the version feed, following branch redirects up to three hops, into the list's config.
-pub async fn fetch_config(profile: &Value) -> Result<Config, String> {
+pub async fn fetch_config(profile: &GameProfile) -> Result<Config, String> {
     let mut roots = res_roots(profile);
     if roots.is_empty() {
         return Err("no nteResUrls for profile".to_string());
@@ -173,8 +169,8 @@ pub async fn fetch_config(profile: &Value) -> Result<Config, String> {
     let mut visited = vec![branch.clone()];
     for _ in 0..=MAX_BRANCH_HOPS {
         let bases = bases_of(&roots, &branch);
-        let feed = read_feed(&bases).await?;
-        match feed.redirect.filter(|r| !visited.contains(&r.branch)) {
+        let mut feed = read_feed(&bases).await?;
+        match feed.redirect.take().filter(|r| !visited.contains(&r.branch)) {
             Some(next) => {
                 log::info!("nte: the {branch} feed points at branch {}", next.branch);
                 branch = next.branch;
@@ -184,16 +180,31 @@ pub async fn fetch_config(profile: &Value) -> Result<Config, String> {
                 }
             }
             None => {
-                return Ok(Config {
-                    res_version: feed.res_version.ok_or("NTE config.xml has no ResVersion")?,
-                    list_hash: feed.list_hash.ok_or("NTE config.xml has no listHash")?,
-                    diff_hash: feed.diff_hash,
-                    bases,
-                })
+                let pre_release = feed.pre_release.as_deref().map(|next| bases_of(&roots, next));
+                return Ok(Config { pre_release, ..config_of(feed, bases)? });
             }
         }
     }
     Err("The NTE version feed points from branch to branch without end".to_string())
+}
+
+// Turns a feed into the config of its list, naming no pre-release.
+fn config_of(feed: Feed, bases: Vec<String>) -> Result<Config, String> {
+    Ok(Config {
+        res_version: feed.res_version.ok_or("NTE config.xml has no ResVersion")?,
+        list_hash: feed.list_hash.ok_or("NTE config.xml has no listHash")?,
+        diff_hash: feed.diff_hash,
+        bases,
+        pre_release: None,
+    })
+}
+
+// Reads the feed of the pre-release branch a config names into its list's config, or None while none is open.
+async fn fetch_pre_release(config: &Config) -> Result<Option<Config>, String> {
+    let Some(bases) = config.pre_release.clone() else {
+        return Ok(None);
+    };
+    Ok(Some(config_of(read_feed(&bases).await?, bases)?))
 }
 
 // Reads config.xml from the first base that answers.
@@ -212,14 +223,22 @@ async fn read_feed(bases: &[String]) -> Result<Feed, String> {
     Err(format!("Could not read the NTE version feed: {last}"))
 }
 
-// Reads the version, list hash, diff hash and branch redirect out of config.xml.
+// Reads the version, list hash, diff hash, branch redirect and open pre-release branch out of config.xml.
 fn parse_config(xml: &str) -> Feed {
+    let open = xml_value(xml, "PreReleaseStatus") == Some(PRE_RELEASE_OPEN);
     Feed {
         res_version: xml_value(xml, "ResVersion").filter(|v| !v.is_empty()).map(str::to_string),
         list_hash: xml_value(xml, "listHash").filter(|v| v.len() == 32).map(str::to_lowercase),
         diff_hash: xml_value(xml, "diffHash").filter(|v| v.len() == 32).map(str::to_lowercase),
         redirect: xml_value(xml, "ResConfig").and_then(parse_redirect),
+        pre_release: xml_value(xml, "PreReleaseBranch").filter(|b| open && safe_branch(b)).map(str::to_string),
     }
+}
+
+// Tells whether a branch name is a short plain folder name.
+fn safe_branch(branch: &str) -> bool {
+    let plain = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    !branch.is_empty() && branch.len() <= 64 && branch.bytes().all(plain)
 }
 
 // Decodes the base64 ResConfig redirect, keeping a safe branch name and only https roots.
@@ -227,10 +246,7 @@ fn parse_redirect(encoded: &str) -> Option<Redirect> {
     use base64::Engine;
     let raw = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
     let config: Value = serde_json::from_slice(&raw).ok()?;
-    let branch = config["branchName"]
-        .as_str()
-        .filter(|b| !b.is_empty() && b.len() <= 64 && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))?
-        .to_string();
+    let branch = config["branchName"].as_str().filter(|b| safe_branch(b))?.to_string();
     let roots = config["gameResUrl"]
         .as_array()
         .map(|urls| {
@@ -270,10 +286,7 @@ pub fn decode_container(raw: &[u8], key: &[u8; 16]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("NTE resource list is not valid zlib: {e}"))?;
 
     if xml.len() != declared {
-        return Err(format!(
-            "NTE resource list expanded to {} bytes, expected {declared}",
-            xml.len()
-        ));
+        return Err(format!("NTE resource list expanded to {} bytes, expected {declared}", xml.len()));
     }
     Ok(xml)
 }
@@ -307,11 +320,7 @@ const RESLIST_KEPT: std::time::Duration = std::time::Duration::from_secs(10 * 60
 
 // Returns the cached resource list when it was parsed for the same hash and base.
 fn cached_reslist(key: &str) -> Option<Arc<ResList>> {
-    RESLIST_CACHE
-        .lock()
-        .as_ref()
-        .filter(|(cached, _, _)| cached == key)
-        .map(|(_, _, list)| Arc::clone(list))
+    RESLIST_CACHE.lock().as_ref().filter(|(cached, _, _)| cached == key).map(|(_, _, list)| Arc::clone(list))
 }
 
 // Caches the resource list and drops it after ten minutes unless replaced sooner.
@@ -328,7 +337,7 @@ fn keep_reslist(key: String, list: Arc<ResList>) {
 }
 
 // Returns the resource list from cache, else downloads it once even when several callers ask.
-pub async fn fetch_reslist(profile: &Value, config: &Config) -> Result<Arc<ResList>, String> {
+pub async fn fetch_reslist(profile: &GameProfile, config: &Config) -> Result<Arc<ResList>, String> {
     let bases = &config.bases;
     let first = bases.first().ok_or("no nteResUrls for profile")?;
     let key = format!("{}@{first}", config.list_hash);
@@ -345,15 +354,12 @@ pub async fn fetch_reslist(profile: &Value, config: &Config) -> Result<Arc<ResLi
 }
 
 // Downloads and parses the resource list from the first base that serves a valid one.
-async fn download_reslist(profile: &Value, config: &Config, bases: &[String]) -> Result<ResList, String> {
+async fn download_reslist(profile: &GameProfile, config: &Config, bases: &[String]) -> Result<ResList, String> {
     let key = crypto_key(profile);
     let mut last = String::new();
 
     for base in bases {
-        let url = format!(
-            "{base}/Version/Windows/version/{}/ResList.bin.zip",
-            config.res_version
-        );
+        let url = format!("{base}/Version/Windows/version/{}/ResList.bin.zip", config.res_version);
         let (xml, diffs) = match fetch_reslist_xml(&url, &key, config).await {
             Ok(fetched) => fetched,
             Err(e) => {
@@ -362,8 +368,7 @@ async fn download_reslist(profile: &Value, config: &Config, bases: &[String]) ->
                 continue;
             }
         };
-        let text = String::from_utf8(xml)
-            .map_err(|e| format!("NTE resource list is not valid UTF-8: {e}"))?;
+        let text = String::from_utf8(xml).map_err(|e| format!("NTE resource list is not valid UTF-8: {e}"))?;
         let mut list = parse_reslist(&text, &bases[0])?;
         list.diffs = diffs;
         return Ok(list);
@@ -428,9 +433,7 @@ pub fn parse_reslist(xml: &str, base: &str) -> Result<ResList, String> {
     for (name, body, self_closing, closing) in tags(xml) {
         match (name, closing) {
             ("BaseVersion", false) => {
-                let tag = attribute(body, "tag")
-                    .map(str::to_string)
-                    .unwrap_or_else(|| current_tag(&tag_stack));
+                let tag = attribute(body, "tag").map(str::to_string).unwrap_or_else(|| current_tag(&tag_stack));
                 if let Some(version) = attribute(body, "version") {
                     sections.push((version.to_string(), tag.clone()));
                 }
@@ -486,7 +489,10 @@ pub fn parse_reslist(xml: &str, base: &str) -> Result<ResList, String> {
                     path: normalise(need(body, "name", owner)?).into(),
                     size,
                     hash: Hash::Md5(md5),
-                    source: Source::Segments { object: object_url(base, &pak_md5, pak_size).into(), parts: Arc::from([part]) },
+                    source: Source::Segments {
+                        object: object_url(base, &pak_md5, pak_size).into(),
+                        parts: Arc::from([part]),
+                    },
                     live: true,
                 };
                 items.push((current_tag(&tag_stack), entry));
@@ -503,10 +509,7 @@ pub fn parse_reslist(xml: &str, base: &str) -> Result<ResList, String> {
 
 // Returns the innermost group tag, or the base tag.
 fn current_tag(stack: &[String]) -> String {
-    stack
-        .last()
-        .cloned()
-        .unwrap_or_else(|| BASE_TAG.to_string())
+    stack.last().cloned().unwrap_or_else(|| BASE_TAG.to_string())
 }
 
 // Turns a listed path into a relative path with forward slashes.
@@ -532,9 +535,7 @@ fn tags(xml: &str) -> Vec<(&str, &str, bool, bool)> {
         let closing = raw.starts_with('/');
         let self_closing = raw.ends_with('/');
         let inner = raw.trim_start_matches('/').trim_end_matches('/');
-        let name_end = inner
-            .find(|c: char| c.is_whitespace())
-            .unwrap_or(inner.len());
+        let name_end = inner.find(|c: char| c.is_whitespace()).unwrap_or(inner.len());
         let name = &inner[..name_end];
         if name.is_empty() {
             continue;
@@ -552,8 +553,8 @@ fn tags(xml: &str) -> Vec<(&str, &str, bool, bool)> {
 // Each is a zip of one file, installed with the game; an entry that names no such feed installs the game alone.
 
 // Returns the profile's launcher feed URLs without trailing slashes.
-fn launcher_bases(profile: &Value) -> Vec<String> {
-    trimmed_urls(game_profiles::endpoint_list(profile, "nteLauncherUrls"))
+fn launcher_bases(profile: &GameProfile) -> Vec<String> {
+    trimmed_urls(game_profiles::endpoint_list(profile, EndpointList::NteLauncherUrls))
 }
 
 // Parses the launcher manifest into entries, each fetched from a zip of one file.
@@ -603,14 +604,18 @@ pub fn parse_launcher_manifest(xml: &str) -> Result<Vec<Entry>, String> {
             path: format!("{LAUNCHER_DIR}/{path}").into(),
             size,
             hash: if size == 0 { Hash::None } else { Hash::Md5(md5) },
-            source: Source::Zip { url: format!("{base}/{version}/{path}.zip").into(), size: zip_size, hash: Hash::Md5(zip_md5) },
+            source: Source::Zip {
+                url: format!("{base}/{version}/{path}.zip").into(),
+                size: zip_size,
+                hash: Hash::Md5(zip_md5),
+            },
             live: true,
         })
         .collect())
 }
 
 // Reads Version.ini and the launcher manifest it names from the first feed that answers, or nothing without a feed.
-pub async fn fetch_launcher(profile: &Value) -> Result<Vec<Entry>, String> {
+pub async fn fetch_launcher(profile: &GameProfile) -> Result<Vec<Entry>, String> {
     let bases = launcher_bases(profile);
     if bases.is_empty() {
         log::info!("nte: {} has no launcher feed, so only the game is installed.", game_profiles::profile_id(profile));
@@ -649,16 +654,22 @@ pub async fn fetch_launcher(profile: &Value) -> Result<Vec<Entry>, String> {
 }
 
 // ------------ Manifest ------------
-// The base game, the voice packs picked (all when none are set) and the launcher runtime make up the files.
-// An install uses the packs picked now, and repair and clean-up check the groups the install holds.
+// Every group but the voice packs, the voice packs picked (all when none are set) and the launcher runtime make up the
+// files. An install uses the packs picked now, and repair and clean-up check the groups the install holds.
 
-// Tells whether a group is kept: always the base game, and voice packs when picked.
+// Tells whether a group is kept: always one that is not a voice pack, and a voice pack when picked.
 fn keeps(picked: Option<&[String]>, tag: &str) -> bool {
-    tag == BASE_TAG || picked.is_none_or(|list| list.iter().any(|t| t == tag))
+    tag_language(tag).is_none() || picked.is_none_or(|list| list.iter().any(|t| t == tag))
 }
 
 // Builds the manifest from the kept groups' files plus the launcher runtime, listing the groups.
-fn manifest_of(version: String, mirrors: Vec<String>, list: &ResList, launcher: Vec<Entry>, picked: Option<&[String]>) -> Manifest {
+fn manifest_of(
+    version: String,
+    mirrors: Vec<String>,
+    list: &ResList,
+    launcher: Vec<Entry>,
+    picked: Option<&[String]>,
+) -> Manifest {
     let mut manifest = Manifest { version, mirrors, ..Manifest::default() };
     for (tag, entry) in list.items.iter().filter(|(tag, _)| keeps(picked, tag)) {
         if !manifest.groups.contains(tag) {
@@ -672,7 +683,8 @@ fn manifest_of(version: String, mirrors: Vec<String>, list: &ResList, launcher: 
 
 // Picks patches that turn recorded files of the kept groups into their new versions.
 fn update_patches(list: &ResList, manifest: &Manifest, record: &Record, base: &str) -> Vec<Delta> {
-    let files = list.items.iter().filter(|(tag, _)| manifest.groups.contains(tag)).map(|(tag, entry)| (tag.as_str(), entry));
+    let files =
+        list.items.iter().filter(|(tag, _)| manifest.groups.contains(tag)).map(|(tag, entry)| (tag.as_str(), entry));
     let chosen = select(&list.diffs, &list.sections, files, record.files(), &record.groups, base);
     if !chosen.deltas.is_empty() || chosen.too_big > 0 {
         log::info!(
@@ -685,10 +697,26 @@ fn update_patches(list: &ResList, manifest: &Manifest, record: &Record, base: &s
     chosen.deltas
 }
 
+// Builds the manifest of a config's version for the picked or installed groups, with patches for an install.
+async fn build(cx: &Cx<'_>, config: Config) -> Result<Manifest, String> {
+    let (list, launcher) = tokio::join!(fetch_reslist(cx.profile, &config), fetch_launcher(cx.profile));
+    let (list, launcher) = (list?, launcher?);
+    let selected = game_profiles::content_tags(game_profiles::profile_id(cx.profile));
+    let picked = match cx.purpose {
+        JobKind::Install => selected,
+        JobKind::Repair | JobKind::Cleanup => installed_groups(cx).await.or(selected),
+    };
+    let base = config.bases.first().cloned().unwrap_or_default();
+    let mut manifest = manifest_of(config.res_version, config.bases, &list, launcher, picked.as_deref());
+    if cx.purpose == JobKind::Install && !list.diffs.is_empty() {
+        manifest.deltas = update_patches(&list, &manifest, &*cx.install_record().await, &base);
+    }
+    Ok(manifest)
+}
+
 // Returns the content groups the install record holds, or None when it holds none.
-async fn installed_groups(dir: &Path) -> Option<Vec<String>> {
-    let dir = dir.to_path_buf();
-    let groups = host::spawn_blocking(move || Record::load(&dir).groups).await.ok()?;
+async fn installed_groups(cx: &Cx<'_>) -> Option<Vec<String>> {
+    let groups = cx.install_record().await.groups.clone();
     (!groups.is_empty()).then_some(groups)
 }
 
@@ -706,7 +734,9 @@ fn forget_patcher_record(dir: &Path) -> usize {
         forgotten += 1;
         match std::fs::remove_dir_all(&record) {
             Ok(()) => log::info!("nte: removed {} so the official launcher checks the files again", record.display()),
-            Err(e) => log::warn!("nte: could not remove {} ({e}); the official launcher may delete files", record.display()),
+            Err(e) => {
+                log::warn!("nte: could not remove {} ({e}); the official launcher may delete files", record.display())
+            }
         }
     }
     forgotten
@@ -727,36 +757,35 @@ pub struct Nte;
 impl Publisher for Nte {
     // Builds the manifest for the picked or installed groups, with patches for an update.
     fn manifest<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Manifest, String>> {
+        Box::pin(async move { build(cx, fetch_config(cx.profile).await?).await })
+    }
+
+    // Builds the manifest of the version the open pre-release branch offers, with patches from the install.
+    fn predownload<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Option<Manifest>, String>> {
         Box::pin(async move {
-            let config = fetch_config(cx.profile).await?;
-            let (list, launcher) = tokio::join!(fetch_reslist(cx.profile, &config), fetch_launcher(cx.profile));
-            let (list, launcher) = (list?, launcher?);
-            let selected = game_profiles::content_tags(game_profiles::profile_id(cx.profile));
-            let picked = match cx.purpose {
-                JobKind::Install => selected,
-                JobKind::Repair | JobKind::Cleanup => installed_groups(cx.dir).await.or(selected),
+            let Some(next) = fetch_pre_release(&fetch_config(cx.profile).await?).await? else {
+                return Ok(None);
             };
-            let base = config.bases.first().cloned().unwrap_or_default();
-            let mut manifest = manifest_of(config.res_version, config.bases, &list, launcher, picked.as_deref());
-            if cx.purpose == JobKind::Install && !list.diffs.is_empty() {
-                manifest.deltas = update_patches(&list, &manifest, &validator::recorded(cx.dir).await, &base);
-            }
-            Ok(manifest)
+            Ok(Some(build(cx, next).await?))
         })
     }
 
     // Trusts the files the install record vouches for.
-    fn triage(&self, dir: &Path, files: &[Entry]) -> Triage {
-        Triage { trusted: Record::load(dir).triage(dir, files).trusted, ..Triage::default() }
+    fn triage(&self, record: &Record, dir: &Path, files: &[Entry]) -> Triage {
+        Triage { trusted: record.triage(dir, files).trusted, ..Triage::default() }
     }
 
     // Returns the latest resource version from the version feed.
-    fn latest<'a>(&'a self, profile: &'a Value, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+    fn latest<'a>(&'a self, profile: &'a GameProfile, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move { Ok(json!({ "version": fetch_config(profile).await?.res_version })) })
     }
 
-    // Sizes the Arknights download and install for the preview.
-    fn preview<'a>(&'a self, profile: &'a Value, _quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+    // Sizes the game's download and install for the preview.
+    fn preview<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        _quality: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Preview, String>> {
         Box::pin(preview(profile))
     }
 
@@ -783,7 +812,7 @@ impl Publisher for Nte {
     }
 
     // Drops the official launcher's file record when it names another version than the one installed.
-    fn before_launch(&self, _profile: &Value, root: &Path) {
+    fn before_launch(&self, _profile: &GameProfile, root: &Path) {
         let (Some(recorded), Some(installed)) = (patcher_record_version(root), self.installed_version(root)) else {
             return;
         };
@@ -798,7 +827,7 @@ impl Publisher for Nte {
 // The download and install size of the selected voice packs, and the packs on offer.
 
 // Returns the download and install size per picked group and the launcher runtime.
-pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
+pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
     let (config_list, launcher) = tokio::join!(
         async {
             let config = fetch_config(profile).await?;
@@ -816,13 +845,9 @@ pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
         .into_iter()
         .filter(|(tag, _, _)| keeps(wanted.as_deref(), tag))
         .map(|(tag, bytes, files)| {
-            let label = if tag == BASE_TAG {
-                "game files".to_string()
-            } else {
-                match tag_language(&tag) {
-                    Some(language) => format!("{language} voice"),
-                    None => "voice pack".to_string(),
-                }
+            let label = match tag_language(&tag) {
+                Some(language) => format!("{language} voice"),
+                None => "game files".to_string(),
             };
             (tag, label, bytes, files)
         })
@@ -838,65 +863,63 @@ pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
         version: config.res_version,
         download_bytes: game_bytes + packed,
         install_bytes: game_bytes + launcher.iter().map(|e| e.size).sum::<u64>(),
-        file_count: (chosen.count() + launcher.len()) as u64,
         approximate: false,
         parts: merge_parts(&entries),
     })
 }
 
 // Returns the voice packs on offer with sizes and whether each is picked.
-pub(in crate::backend) async fn get_content_packs(app: &App, args: &[Value]) -> Result<Value, String> {
-    let requested = args
-        .first()
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
-    if let Some(refusal) = crate::backend::unknown_game_refusal(requested) {
-        return Ok(refusal);
+pub(crate) async fn get_content_packs(app: &App, game_id: &str) -> Result<ContentPacks, String> {
+    if let Some(refusal) = crate::backend::unknown_game_refusal(Some(game_id)) {
+        return Err(crate::backend::refusal_text(&refusal));
     }
-    let game_id = match requested {
-        Some(id) => id.to_string(),
-        None => app.backend().config.active_game_id(),
-    };
+    let game_id = if game_id.is_empty() { app.backend().config.active_game_id() } else { game_id.to_string() };
     let profile = game_profiles::profile(&game_id);
     let profile_id = game_profiles::profile_id(profile).to_string();
 
-    if game_profiles::install_mode(profile) != Some("netease") {
-        return Ok(ok_with(
-            json!({ "gameId": profile_id, "packs": [], "supported": false }),
-        ));
+    if InstallMode::of(profile) != InstallMode::Netease {
+        return Ok(ContentPacks { supported: false, packs: Vec::new() });
     }
     let config = match fetch_config(profile).await {
         Ok(config) => config,
-        Err(e) => return Ok(err_response(offline_or(e).await)),
+        Err(e) => return Err(offline_or(e).await),
     };
     let list = match fetch_reslist(profile, &config).await {
         Ok(list) => list,
-        Err(e) => return Ok(err_response(offline_or(e).await)),
+        Err(e) => return Err(offline_or(e).await),
     };
 
     let selected = game_profiles::content_tags(&profile_id);
-    let packs: Vec<Value> = list
+    let packs = list
         .tag_totals()
         .into_iter()
-        .filter(|(tag, _, _)| tag != BASE_TAG)
+        .filter(|(tag, _, _)| tag_language(tag).is_some())
         .map(|(tag, bytes, files)| {
             let on = match selected.as_deref() {
                 None => true,
                 Some(list) => list.contains(&tag),
             };
-            json!({
-                "tag": tag,
-                "language": tag_language(&tag),
-                "bytes": bytes,
-                "files": files,
-                "selected": on
-            })
+            let language = tag_language(&tag).map(str::to_string);
+            ContentPack { tag, language, bytes: bytes as f64, files: files as f64, selected: on }
         })
         .collect();
 
-    Ok(ok_with(
-        json!({ "gameId": profile_id, "packs": packs, "supported": true }),
-    ))
+    Ok(ContentPacks { supported: true, packs })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ContentPack {
+    pub tag: String,
+    pub language: Option<String>,
+    pub bytes: f64,
+    pub files: f64,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ContentPacks {
+    pub supported: bool,
+    pub packs: Vec<ContentPack>,
 }
 
 // ------------ Patch Updates ------------
@@ -923,9 +946,7 @@ struct Diff {
 // Reads an md5-dot-size object name, or None when either half is malformed.
 fn object(text: &str) -> Option<Object> {
     let (md5, size) = text.trim().rsplit_once('.')?;
-    let mut bytes = [0u8; 16];
-    hex::decode_to_slice(md5, &mut bytes).ok()?;
-    Some(Object { md5: bytes, size: size.parse().ok()? })
+    Some(Object { md5: md5_from_hex(md5)?, size: size.parse().ok()? })
 }
 
 // Parses the patch list into diffs with their voice section, skipping unreadable patches.
@@ -957,7 +978,8 @@ fn parse_lastdiff(xml: &str) -> Vec<Diff> {
 
 // Decodes and checks the patch list from the list zip, giving no patches on any failure.
 fn read_lastdiff(archive: Vec<u8>, key: &[u8; 16], expected: Option<&str>) -> Vec<Diff> {
-    let decoded = members::read_member(archive, LASTDIFF_MEMBER, MAX_LIST_BYTES).and_then(|raw| decode_container(&raw, key));
+    let decoded =
+        members::read_member(archive, LASTDIFF_MEMBER, MAX_LIST_BYTES).and_then(|raw| decode_container(&raw, key));
     let xml = match decoded {
         Ok(xml) => xml,
         Err(e) => {
@@ -968,7 +990,9 @@ fn read_lastdiff(archive: Vec<u8>, key: &[u8; 16], expected: Option<&str>) -> Ve
     if let Some(expected) = expected {
         let got = md5_hex(&xml);
         if got != expected {
-            log::warn!("nte: the patch list digest {got} does not match the {expected} config.xml gives; patches are not used");
+            log::warn!(
+                "nte: the patch list digest {got} does not match the {expected} config.xml gives; patches are not used"
+            );
             return Vec::new();
         }
     }
@@ -1012,7 +1036,9 @@ fn select<'a>(
     }
     let applies = |diff: &Diff, tag: &str| match diff.section.as_deref() {
         None => true,
-        Some(version) => voices.get(version) == Some(&tag) && (installed.is_empty() || installed.iter().any(|t| t == tag)),
+        Some(version) => {
+            voices.get(version) == Some(&tag) && (installed.is_empty() || installed.iter().any(|t| t == tag))
+        }
     };
     for (tag, entry) in files {
         let Hash::Md5(md5) = entry.hash else {
@@ -1028,7 +1054,8 @@ fn select<'a>(
         if new == from {
             continue;
         }
-        let Some(diff) = by_new.get(&new).and_then(|found| found.iter().find(|d| d.old == from && applies(d, tag))) else {
+        let Some(diff) = by_new.get(&new).and_then(|found| found.iter().find(|d| d.old == from && applies(d, tag)))
+        else {
             continue;
         };
         if !worth_it(diff.patch.size, entry.size) {
@@ -1117,7 +1144,8 @@ mod tests {
     fn a_patch_is_used_when_the_recorded_file_is_its_old_object() {
         let diffs = parse_lastdiff(&sample());
         let files = [entry("Paks/a.pak", NEW, 1100), entry("Paks/b.pak", NEW, 1100), entry("Paks/c.pak", NEW, 1100)];
-        let record = [recorded("paks/A.pak", OLD, 1000), recorded("Paks/b.pak", OLD, 999), recorded("Paks/c.pak", NEW, 1100)];
+        let record =
+            [recorded("paks/A.pak", OLD, 1000), recorded("Paks/b.pak", OLD, 999), recorded("Paks/c.pak", NEW, 1100)];
         let listed = files.iter().map(|e| ("baseTag", e));
         let chosen = select(&diffs, &sections(), listed, &record, &[], BASE);
         assert_eq!(chosen.deltas.len(), 1, "only the file whose recorded md5 and size match the old object");
@@ -1134,7 +1162,8 @@ mod tests {
         assert!(worth_it(0, 0));
         let diffs = parse_lastdiff(&sample());
         let files = [entry("a.pak", OLD, 1000)];
-        let chosen = select(&diffs, &[], files.iter().map(|e| ("baseTag", e)), &[recorded("a.pak", NEW, 1100)], &[], BASE);
+        let chosen =
+            select(&diffs, &[], files.iter().map(|e| ("baseTag", e)), &[recorded("a.pak", NEW, 1100)], &[], BASE);
         assert!(chosen.deltas.is_empty());
         assert_eq!(chosen.too_big, 1);
     }
@@ -1144,9 +1173,20 @@ mod tests {
         let diffs = parse_lastdiff(&sample());
         let files = [entry("a.pak", NEW, 1100)];
         assert!(select(&diffs, &[], files.iter().map(|e| ("baseTag", e)), &[], &[], BASE).deltas.is_empty());
-        assert!(select(&[], &[], files.iter().map(|e| ("baseTag", e)), &[recorded("a.pak", OLD, 1000)], &[], BASE).deltas.is_empty());
+        assert!(select(&[], &[], files.iter().map(|e| ("baseTag", e)), &[recorded("a.pak", OLD, 1000)], &[], BASE)
+            .deltas
+            .is_empty());
         let unhashed = [Entry { hash: Hash::None, ..entry("a.pak", NEW, 1100) }];
-        assert!(select(&diffs, &[], unhashed.iter().map(|e| ("baseTag", e)), &[recorded("a.pak", OLD, 1000)], &[], BASE).deltas.is_empty());
+        assert!(select(
+            &diffs,
+            &[],
+            unhashed.iter().map(|e| ("baseTag", e)),
+            &[recorded("a.pak", OLD, 1000)],
+            &[],
+            BASE
+        )
+        .deltas
+        .is_empty());
     }
 
     #[test]
@@ -1154,13 +1194,19 @@ mod tests {
         let diffs = parse_lastdiff(&sample());
         let voice = entry("TagPatchPaks/pakchunk104-Windows_0_P.pak", VOICE_NEW, 600);
         let record = [recorded("TagPatchPaks/pakchunk104-Windows_0_P.pak", VOICE_OLD, 500)];
-        let run = |tag: &'static str, installed: &[String]| select(&diffs, &sections(), [(tag, &voice)], &record, installed, BASE).deltas.len();
+        let run = |tag: &'static str, installed: &[String]| {
+            select(&diffs, &sections(), [(tag, &voice)], &record, installed, BASE).deltas.len()
+        };
         assert_eq!(run("pakchunk104", &["baseTag".into(), "pakchunk104".into()]), 1);
         assert_eq!(run("pakchunk104", &[]), 1, "a record without groups still matches by tag");
         assert_eq!(run("pakchunk104", &["baseTag".into(), "pakchunk103".into()]), 0, "the pack is not installed");
         assert_eq!(run("pakchunk103", &[]), 0, "the section belongs to another pack");
         assert_eq!(run("baseTag", &[]), 0);
-        assert_eq!(select(&diffs, &[], [("pakchunk104", &voice)], &record, &[], BASE).deltas.len(), 0, "an unknown section is never used");
+        assert_eq!(
+            select(&diffs, &[], [("pakchunk104", &voice)], &record, &[], BASE).deltas.len(),
+            0,
+            "an unknown section is never used"
+        );
     }
 
     #[test]
@@ -1373,14 +1419,12 @@ mod nte_tests {
                 res_version: Some("1.4.5".into()),
                 list_hash: Some(MD5_B.into()),
                 diff_hash: Some(MD5_A.into()),
-                redirect: None
+                redirect: None,
+                pre_release: None
             }
         );
-        for json in [
-            r#"{"branchName":"../../etc"}"#,
-            r#"{"branchName":""}"#,
-            r#"{"gameResUrl":["https://x.example"]}"#,
-        ] {
+        for json in [r#"{"branchName":"../../etc"}"#, r#"{"branchName":""}"#, r#"{"gameResUrl":["https://x.example"]}"#]
+        {
             assert_eq!(parse_redirect(&encoded(json)), None, "{json}");
         }
         assert_eq!(parse_redirect("not base64!"), None);
@@ -1389,8 +1433,55 @@ mod nte_tests {
         assert!(insecure.roots.is_empty(), "only https roots are taken");
         assert_eq!(
             parse_config("<config/>"),
-            Feed { res_version: None, list_hash: None, diff_hash: None, redirect: None }
+            Feed { res_version: None, list_hash: None, diff_hash: None, redirect: None, pre_release: None }
         );
+    }
+
+    #[tokio::test]
+    async fn only_an_open_pre_release_names_its_branch() {
+        let feed = |status: &str, branch: &str| {
+            parse_config(&format!(
+                "<config><ResVersion>1.5.12</ResVersion><PreReleaseBranch>{branch}</PreReleaseBranch>\
+                 <PreReleaseVersion>1.6.2</PreReleaseVersion><PreReleaseStatus>{status}</PreReleaseStatus></config>"
+            ))
+            .pre_release
+        };
+        assert_eq!(feed("start", "PC_160").as_deref(), Some("PC_160"));
+        assert_eq!(feed("end", "PC_150"), None, "a pre-release that has ended is not offered");
+        assert_eq!(feed("start", "../PC_160"), None);
+        assert_eq!(feed("start", ""), None);
+        assert_eq!(parse_config("<config><PreReleaseBranch>PC_160</PreReleaseBranch></config>").pre_release, None);
+        let live = Config {
+            res_version: "1.5.12".into(),
+            list_hash: MD5_A.into(),
+            diff_hash: None,
+            bases: vec![BASE.into()],
+            pre_release: None,
+        };
+        assert_eq!(fetch_pre_release(&live).await.map(|next| next.is_none()), Ok(true));
+    }
+
+    #[test]
+    fn every_group_but_a_voice_pack_is_kept_whatever_is_picked() {
+        let xml = format!(
+            r#"<ResList version="1.6.2">
+            <Res filename="a.pak" filesize="1" md5="{MD5_A}"/>
+            <BaseVersion version="0.101.2" tag="ManageResTag">
+                <Res filename="m.pak" filesize="2" md5="{MD5_A}"/>
+            </BaseVersion>
+            <BaseVersion version="0.102.2" tag="MoviesTag">
+                <Res filename="s.mp4" filesize="3" md5="{MD5_A}"/>
+            </BaseVersion>
+            <BaseVersion version="0.102.13" tag="pakchunk102">
+                <Res filename="v.pak" filesize="4" md5="{MD5_A}"/>
+            </BaseVersion>
+        </ResList>"#
+        );
+        let list = parse_reslist(&xml, BASE).unwrap();
+        let none = manifest_of("1.6.2".into(), vec![], &list, vec![], Some(&[]));
+        assert_eq!(none.groups, vec![BASE_TAG.to_string(), "ManageResTag".into(), "MoviesTag".into()]);
+        let english = manifest_of("1.6.2".into(), vec![], &list, vec![], Some(&["pakchunk102".into()]));
+        assert_eq!(english.entries.len(), 4);
     }
 
     #[tokio::test]
@@ -1427,13 +1518,13 @@ mod nte_tests {
         dir.write("launcherDownloadConfig.json", br#"{ "version": "1.5.8" }"#);
         dir.write(config, b"<config>\n    <ResVersion>1.5.8</ResVersion>\n</config>");
         assert_eq!(patcher_record_version(dir.path()).as_deref(), Some("1.5.8"));
-        Nte.before_launch(&Value::Null, dir.path());
+        Nte.before_launch(&GameProfile::BLANK, dir.path());
         assert!(dir.path().join(config).is_file());
 
         dir.write(config, b"<config>\n    <ResVersion>1.5.5</ResVersion>\n</config>");
-        Nte.before_launch(&Value::Null, dir.path());
+        Nte.before_launch(&GameProfile::BLANK, dir.path());
         assert!(!dir.path().join("NTEGlobal/UserData/Patcher/PatcherSDK").exists());
         assert_eq!(patcher_record_version(dir.path()), None);
-        Nte.before_launch(&Value::Null, dir.path());
+        Nte.before_launch(&GameProfile::BLANK, dir.path());
     }
 }

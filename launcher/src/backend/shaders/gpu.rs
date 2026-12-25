@@ -2,30 +2,27 @@
 // The graphics card shader pre-compilation targets and what its vendor can do: the card followed through driver
 // reloads, its driver and the label people know it by, and NVIDIA's driver settings.
 
-use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use peebify_helpers::shaders;
-use peebify_helpers::shaders::nvapi::{self, Limit};
-use serde_json::Value;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+use peebify_helpers::shaders::nvapi::{self, Limit, WriteError};
 use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 
-use crate::backend::system::host::{self, App};
-use crate::backend::system::process::{run_elevated_helper, HelperOutcome};
-use crate::backend::{arg_str, err_response, ok_response};
+use crate::backend::system::host;
 
 const NVIDIA: u32 = 0x10de;
 const AMD: u32 = 0x1002;
 const INTEL: u32 = 0x8086;
 const MICROSOFT: u32 = 0x1414;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum Vendor {
     Nvidia,
     Amd,
     Intel,
+    #[default]
     Other,
 }
 
@@ -276,7 +273,8 @@ fn amd_versions(name: &str) -> (Option<String>, Option<String>) {
         }
     }
     let (_, radeon, driver) = best.unwrap_or_default();
-    let radeon = radeon.or_else(|| text(&hklm.open_subkey_with_flags(r"SOFTWARE\AMD\CN", KEY_READ).ok()?, "RadeonSoftwareVersion"));
+    let radeon = radeon
+        .or_else(|| text(&hklm.open_subkey_with_flags(r"SOFTWARE\AMD\CN", KEY_READ).ok()?, "RadeonSoftwareVersion"));
     (radeon, driver)
 }
 
@@ -421,7 +419,10 @@ impl Follower {
             }
             Follow::Missing => {
                 if let Some(prev) = self.gpu.as_ref().filter(|_| self.missing_since.is_none()) {
-                    log::warn!("shaders: {} isn't there right now (its driver may be installing), so compiles wait for it", prev.name);
+                    log::warn!(
+                        "shaders: {} isn't there right now (its driver may be installing), so compiles wait for it",
+                        prev.name
+                    );
                     self.missing_since = Some(now);
                 }
             }
@@ -433,7 +434,11 @@ impl Follower {
                         gpu.name
                     ),
                     Some(prev) => {
-                        log::info!("shaders: {} has more video memory than {}, so it now compiles for it", gpu.name, prev.name)
+                        log::info!(
+                            "shaders: {} has more video memory than {}, so it now compiles for it",
+                            gpu.name,
+                            prev.name
+                        )
                     }
                     None if gpu.driver_version.is_empty() => {
                         log::info!("shaders: the graphics card is {} (its driver version can't be read)", gpu.name)
@@ -460,13 +465,13 @@ const SETTING_FRESH: Duration = Duration::from_secs(300);
 
 // Returns the saved value when read in the last five minutes, else reads and saves it again.
 fn cached<T: Copy>(slot: &Mutex<Option<(Instant, T)>>, read: impl FnOnce() -> T) -> T {
-    if let Some((at, value)) = *slot.lock().unwrap_or_else(|p| p.into_inner()) {
+    if let Some((at, value)) = *slot.lock() {
         if at.elapsed() < SETTING_FRESH {
             return value;
         }
     }
     let value = read();
-    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), value));
+    *slot.lock() = Some((Instant::now(), value));
     value
 }
 
@@ -477,142 +482,76 @@ pub fn cache_limit() -> Option<Limit> {
 
 // Drops the saved cache limit so the next read asks the driver again.
 pub fn forget_cache_limit() {
-    *LIMIT.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *LIMIT.lock() = None;
 }
 
 // ------------ Changing NVIDIA's Settings ------------
-// The elevated helper's gpu job changes the cache limit and Windows' disk cleanup as administrator, leaving a result.
-pub(in crate::backend) const GPU_TOOL: &str = peebify_helpers::common::ELEVATED_EXE;
-const TOOL_WAIT: Duration = Duration::from_secs(60);
-const DECLINED: u32 = 1223;
-const CACHE_ADMIN: &str = "Changing the cache size needs administrator rights.";
-const CLEANUP_ADMIN: &str = "Changing Windows' disk cleanup needs administrator rights.";
+// The launcher, as administrator, saves the cache limit through the driver and keeps compiled shaders from Windows'
+// disk cleanup in the same step.
 
-// Turns a cache limit request into the GPU tool's argument, refusing sizes outside 1 to 65,536 GB.
-fn cache_limit_argument(mode: Option<&str>, gigabytes: Option<f64>) -> Result<String, &'static str> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LimitMode {
+    Default,
+    Unlimited,
+    Size,
+}
+
+// Turns a cache limit request into the driver's size in MiB, nothing for its default, refusing outside 1 to 65,536 GB.
+fn cache_limit_request(mode: LimitMode, gigabytes: Option<f64>) -> Result<Option<u32>, &'static str> {
     match mode {
-        Some("default") => Ok("default".to_string()),
-        Some("unlimited") => Ok("unlimited".to_string()),
-        Some("off") => Ok("off".to_string()),
-        Some("size") => gigabytes
+        LimitMode::Default => Ok(None),
+        LimitMode::Unlimited => Ok(Some(nvapi::UNLIMITED)),
+        LimitMode::Size => gigabytes
             .filter(|gb| (1.0..=65_536.0).contains(gb))
-            .map(|gb| ((gb * 1024.0).round() as u64).to_string())
+            .map(|gb| Some((gb * 1024.0).round() as u32))
             .ok_or("Pick a cache size between 1 and 65,536 GB."),
-        _ => Err("Unknown cache limit"),
     }
 }
 
-// Reads the GPU tool's one-line result into whether it worked and its message.
-fn tool_result(text: &str) -> Option<(bool, String)> {
-    let line: Value = serde_json::from_str(text.trim()).ok()?;
-    let ok = line.get("ok")?.as_bool()?;
-    let message = line.get("message").and_then(Value::as_str).unwrap_or_default().trim().to_string();
-    Some((ok, message))
-}
-
-// Turns the tool's result line, or else its exit code, into success or a message the person can read.
-fn tool_outcome(outcome: Result<HelperOutcome, u32>, result: Option<&str>, needs_admin: &str) -> Result<(), String> {
-    match result.and_then(tool_result) {
-        Some((true, _)) => return Ok(()),
-        Some((false, message)) if !message.is_empty() => return Err(message),
-        _ => {}
-    }
-    match outcome {
-        Ok(HelperOutcome::Exited(0)) => Ok(()),
-        Ok(HelperOutcome::Exited(2)) => Err("The GPU tool didn't understand the request.".to_string()),
-        Ok(HelperOutcome::Exited(3)) => Err(needs_admin.to_string()),
-        Ok(HelperOutcome::Exited(code)) => Err(format!("The GPU tool failed (exit code {code}).")),
-        Ok(HelperOutcome::TimedOut) => Err("The GPU tool is still running. Check again in a minute.".to_string()),
-        Ok(HelperOutcome::Refused(message)) => Err(message),
-        Err(DECLINED) => Err("You declined the Windows prompt.".to_string()),
-        Err(code) => Err(format!(
-            "Windows could not start the GPU tool: {}",
-            std::io::Error::from_raw_os_error(code as i32)
-        )),
+// Names a cache limit for the log.
+fn limit_label(limit: Option<u32>) -> String {
+    match limit {
+        None => "the driver's default".to_string(),
+        Some(nvapi::UNLIMITED) => "unlimited".to_string(),
+        Some(0) => "off".to_string(),
+        Some(mib) => format!("{mib} MiB"),
     }
 }
 
-// Returns a fresh temp file path for the GPU tool to write its result to.
-fn result_path() -> PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("peebify-gpu-tool-{}-{stamp}.json", std::process::id()))
+// Saves the cache limit through the driver, turning its refusal into words the person can read.
+fn save_cache_limit(limit: Option<u32>) -> Result<(), String> {
+    match nvapi::write_cache_limit(limit) {
+        Ok(()) => Ok(()),
+        Err(WriteError::NeedsAdministrator) => {
+            Err("The NVIDIA driver needs administrator rights to save the cache size.".to_string())
+        }
+        Err(WriteError::Failed(error)) => Err(format!("The NVIDIA driver didn't save the cache size: {error}.")),
+    }
 }
 
-// Runs the GPU tool as administrator, waiting up to a minute, and returns what it reported.
-fn run_tool(helper: &std::path::Path, mut arguments: Vec<String>, needs_admin: &str) -> Result<(), String> {
-    let dir = helper.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
-    let result = result_path();
-    arguments.insert(0, peebify_helpers::common::MODE_GPU.to_string());
-    arguments.extend(["--result".to_string(), result.to_string_lossy().into_owned()]);
-    let outcome = run_elevated_helper(helper, &arguments, &dir, TOOL_WAIT);
-    let text = std::fs::read_to_string(&result).ok();
-    let _ = std::fs::remove_file(&result);
-    tool_outcome(outcome, text.as_deref(), needs_admin)
-}
-
-// Returns the GPU tool's path, or an error response when this install lacks it.
-fn gpu_tool() -> Result<PathBuf, Value> {
-    crate::backend::system::fs_util::resource(GPU_TOOL)
-        .ok_or_else(|| err_response("The GPU tool is missing from this install."))
-}
-
-// Sets NVIDIA's shader cache limit through the GPU tool and answers with success or the reason it failed.
-pub async fn set_cache_limit(_app: &App, args: &[Value]) -> Result<Value, String> {
-    let value = match cache_limit_argument(arg_str(args, 0), args.get(1).and_then(Value::as_f64)) {
-        Ok(value) => value,
-        Err(message) => return Ok(err_response(message)),
-    };
-    let helper = match gpu_tool() {
-        Ok(helper) => helper,
-        Err(missing) => return Ok(missing),
-    };
-    let requested = value.clone();
-    let ran = host::spawn_blocking(move || {
-        run_tool(&helper, vec!["--cache-limit".to_string(), value], CACHE_ADMIN)
+// Sets NVIDIA's shader cache limit, keeping compiled shaders from Windows' cleanup, and answers how it went.
+pub(crate) async fn set_cache_limit(mode: LimitMode, gigabytes: Option<f64>) -> Result<(), String> {
+    let limit = cache_limit_request(mode, gigabytes)?;
+    let saved = host::spawn_blocking(move || {
+        save_cache_limit(limit)?;
+        if super::d3dscache::cleanup_unkept_now() {
+            if let Err(e) = super::d3dscache::keep_from_cleanup() {
+                log::warn!("shaders: Windows' disk cleanup may still empty D3DSCache: {e}");
+            }
+        }
+        Ok::<(), String>(())
     })
     .await
     .map_err(|e| e.to_string())?;
     forget_cache_limit();
-    match ran {
+    match saved {
         Ok(()) => {
-            log::info!("shaders: the GPU tool set the NVIDIA cache limit to {requested}");
-            Ok(ok_response())
+            log::info!("shaders: the NVIDIA cache limit is now {}", limit_label(limit));
+            Ok(())
         }
         Err(message) => {
-            log::warn!("shaders: the NVIDIA cache limit was not set to {requested}: {message}");
-            Ok(err_response(message))
-        }
-    }
-}
-
-// Keeps compiled shaders from Windows' disk cleanup, or allows it again, through the GPU tool.
-pub async fn set_cleanup(_app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(keep) = args.first().and_then(Value::as_bool) else {
-        return Ok(err_response("Say whether to keep compiled shaders from Windows' disk cleanup"));
-    };
-    let helper = match gpu_tool() {
-        Ok(helper) => helper,
-        Err(missing) => return Ok(missing),
-    };
-    let value = if keep { "keep" } else { "allow" };
-    let ran = host::spawn_blocking(move || {
-        run_tool(&helper, vec!["--d3dscache-cleanup".to_string(), value.to_string()], CLEANUP_ADMIN)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    match ran {
-        Ok(()) => {
-            match keep {
-                true => log::info!("shaders: Windows' automatic disk cleanup no longer clears compiled shaders"),
-                false => log::info!("shaders: Windows' automatic disk cleanup may clear compiled shaders again"),
-            }
-            Ok(ok_response())
-        }
-        Err(message) => {
-            log::warn!("shaders: Windows' disk cleanup setting was not changed: {message}");
-            Ok(err_response(message))
+            log::warn!("shaders: the NVIDIA cache limit was not set to {}: {message}", limit_label(limit));
+            Err(message)
         }
     }
 }
@@ -639,7 +578,7 @@ mod tests {
 
     #[test]
     fn driver_versions_read_as_four_parts() {
-        let umd = (32i64 << 48) | (0 << 32) | (16 << 16) | 1742;
+        let umd = (32i64 << 48) | (16 << 16) | 1742;
         assert_eq!(version_text(umd), "32.0.16.1742");
     }
 
@@ -703,10 +642,18 @@ mod tests {
         assert_eq!(nvidia.fixed_cap_bytes, None, "NVIDIA's cache size is a setting");
         assert_eq!(nvidia.game_cap_bytes, None);
         assert_eq!(caps(Vendor::Other), NO_CAPS);
-        assert!(NO_CAPS.key_case_sensitive);
-        assert!(!(NO_CAPS.compile_files_dx11 || NO_CAPS.compile_recorded || NO_CAPS.record || NO_CAPS.auto_scan));
-        assert!(!NO_CAPS.cache_limit_settable);
-        assert!(!(NO_CAPS.state_independent || NO_CAPS.cache_files_named || NO_CAPS.reach_check));
+        const {
+            assert!(NO_CAPS.key_case_sensitive);
+        }
+        const {
+            assert!(!(NO_CAPS.compile_files_dx11 || NO_CAPS.compile_recorded || NO_CAPS.record || NO_CAPS.auto_scan));
+        }
+        const {
+            assert!(!NO_CAPS.cache_limit_settable);
+        }
+        const {
+            assert!(!(NO_CAPS.state_independent || NO_CAPS.cache_files_named || NO_CAPS.reach_check));
+        }
     }
 
     #[test]
@@ -746,7 +693,9 @@ mod tests {
         assert!(!nvidia.ags_app_key, "an NVIDIA compile never loads AGS");
         assert!(!nvidia.nt_heap, "NVIDIA's compiler threads queue on the NT heap's lock");
         assert!(!nvidia.keep_aside);
-        assert!(!(NO_CAPS.ags_app_key || NO_CAPS.nt_heap || NO_CAPS.keep_aside));
+        const {
+            assert!(!(NO_CAPS.ags_app_key || NO_CAPS.nt_heap || NO_CAPS.keep_aside));
+        }
     }
 
     #[test]
@@ -796,7 +745,9 @@ mod tests {
     fn direct3d_11_is_cached_per_shader_on_nvidia_and_intel_and_only_intels_share_caps_its_plans() {
         assert!(caps(Vendor::Nvidia).d3d11_per_shader && caps(Vendor::Intel).d3d11_per_shader);
         assert!(!caps(Vendor::Amd).d3d11_per_shader, "AMD's vertex shaders are built for their layouts");
-        assert!(!NO_CAPS.d3d11_per_shader);
+        const {
+            assert!(!NO_CAPS.d3d11_per_shader);
+        }
         assert_eq!(caps(Vendor::Intel).d3d11_plan_cap(), Some(18_724), "one file per exe name holds both APIs");
         assert_eq!(caps(Vendor::Amd).d3d11_plan_cap(), None, "AMD's cap is on its Direct3D 12 folder");
         assert_eq!(caps(Vendor::Nvidia).d3d11_plan_cap(), None);
@@ -815,7 +766,11 @@ mod tests {
         let now = Instant::now();
         let followed = card(1, 0x2b85, 8192, "old");
         let list = [card(2, 0x20, 8192, "b"), card(1, 0x2b85, 8192, "new")];
-        assert_eq!(follow(Some(&followed), &list, None, now), Follow::Found(list[1].clone()), "not a card with as much");
+        assert_eq!(
+            follow(Some(&followed), &list, None, now),
+            Follow::Found(list[1].clone()),
+            "not a card with as much"
+        );
         let reloaded = [card(2, 0x20, 8192, "b"), card(9, 0x2b85, 8192, "new")];
         assert_eq!(follow(Some(&followed), &reloaded, None, now), Follow::Found(reloaded[1].clone()), "a new LUID");
         let bigger = [card(1, 0x2b85, 8192, "new"), card(2, 0x20, 16384, "b")];
@@ -830,7 +785,10 @@ mod tests {
         let Follow::Found(found) = follow(Some(&followed), &unread, None, now) else {
             panic!("the same card");
         };
-        assert_eq!((found.driver_id, found.driver_version), (followed.driver_id.clone(), followed.driver_version.clone()));
+        assert_eq!(
+            (found.driver_id, found.driver_version),
+            (followed.driver_id.clone(), followed.driver_version.clone())
+        );
         let Follow::Switch(first) = follow(None, &unread, None, now) else {
             panic!("a first card");
         };
@@ -851,40 +809,14 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_limit_request_becomes_the_argument_the_gpu_tool_takes() {
-        assert_eq!(cache_limit_argument(Some("default"), None), Ok("default".to_string()));
-        assert_eq!(cache_limit_argument(Some("unlimited"), None), Ok("unlimited".to_string()));
-        assert_eq!(cache_limit_argument(Some("off"), Some(5.0)), Ok("off".to_string()));
-        assert_eq!(cache_limit_argument(Some("size"), Some(100.0)), Ok("102400".to_string()));
-        assert_eq!(cache_limit_argument(Some("size"), Some(0.4)).is_err(), true);
-        assert!(cache_limit_argument(Some("size"), Some(70_000.0)).is_err());
-        assert!(cache_limit_argument(Some("size"), None).is_err());
-        assert!(cache_limit_argument(Some("bogus"), None).is_err());
-        assert!(cache_limit_argument(None, None).is_err());
-    }
-
-    #[test]
-    fn the_gpu_tools_result_line_wins_and_its_exit_code_explains_the_rest() {
-        let exited = |code| Ok(HelperOutcome::Exited(code));
-        let limit_outcome = |outcome, result| tool_outcome(outcome, result, CACHE_ADMIN);
-        assert_eq!(limit_outcome(exited(0), Some(r#"{"ok":true,"message":""}"#)), Ok(()));
-        assert_eq!(limit_outcome(exited(1), Some("{\"ok\":true}\r\n")), Ok(()));
-        let failed = r#"{"ok":false,"message":"The NVIDIA driver didn't save the cache size: NvAPI_DRS_SaveSettings failed: -1 NVAPI_ERROR."}"#;
-        assert_eq!(
-            limit_outcome(exited(1), Some(failed)),
-            Err("The NVIDIA driver didn't save the cache size: NvAPI_DRS_SaveSettings failed: -1 NVAPI_ERROR.".to_string())
-        );
-        assert_eq!(limit_outcome(exited(0), None), Ok(()));
-        assert!(limit_outcome(exited(2), None).unwrap_err().contains("didn't understand"));
-        assert!(limit_outcome(exited(3), None).unwrap_err().contains("administrator"));
-        assert_eq!(limit_outcome(exited(1), None), Err("The GPU tool failed (exit code 1).".to_string()));
-        assert_eq!(limit_outcome(exited(1), Some(r#"{"ok":false,"message":""}"#)), Err("The GPU tool failed (exit code 1).".to_string()));
-        assert_eq!(limit_outcome(exited(3), Some(r#"{"ok":"#)).unwrap_err(), "Changing the cache size needs administrator rights.");
-        assert!(limit_outcome(Ok(HelperOutcome::TimedOut), None).unwrap_err().contains("still running"));
-        let refused = "peebify-elevated.exe does not match this version of Peebify.".to_string();
-        assert_eq!(limit_outcome(Ok(HelperOutcome::Refused(refused.clone())), None), Err(refused));
-        assert_eq!(limit_outcome(Err(1223), None), Err("You declined the Windows prompt.".to_string()));
-        assert!(limit_outcome(Err(2), None).unwrap_err().starts_with("Windows could not start the GPU tool"));
-        assert_eq!(tool_outcome(exited(3), None, CLEANUP_ADMIN).unwrap_err(), CLEANUP_ADMIN);
+    fn a_cache_limit_request_becomes_the_size_the_driver_takes() {
+        assert_eq!(cache_limit_request(LimitMode::Default, None), Ok(None));
+        assert_eq!(cache_limit_request(LimitMode::Unlimited, None), Ok(Some(nvapi::UNLIMITED)));
+        assert_eq!(cache_limit_request(LimitMode::Size, Some(100.0)), Ok(Some(102_400)));
+        assert_eq!(cache_limit_request(LimitMode::Size, Some(65_536.0)), Ok(Some(67_108_864)));
+        assert!(cache_limit_request(LimitMode::Size, Some(0.4)).is_err());
+        assert!(cache_limit_request(LimitMode::Size, Some(70_000.0)).is_err());
+        assert!(cache_limit_request(LimitMode::Size, None).is_err());
+        assert_eq!(limit_label(Some(102_400)), "102400 MiB");
     }
 }

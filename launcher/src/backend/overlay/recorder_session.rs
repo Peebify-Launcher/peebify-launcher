@@ -4,11 +4,12 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use windows::core::{Interface, Ref, PCWSTR};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -27,32 +28,31 @@ use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eRender, ActivateAudioInterfaceAsync, EDataFlow, ERole,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
-    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, MFAudioFormat_AAC,
     MFAudioFormat_PCM, MFMediaType_Audio, MFMediaType_Video, MFTranscodeContainerType_MPEG4, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MF_TRANSCODE_CONTAINERTYPE,
+    MFVideoInterlace_Progressive, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER,
+    MF_TRANSCODE_CONTAINERTYPE,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
-use windows::core::{Interface, Ref, PCWSTR};
+use windows::Win32::UI::Shell::SHCreateMemStream;
 
-use crate::backend::overlay::capture::Region;
+use crate::backend::overlay::capture::{CaptureEvent, Region};
 use crate::backend::overlay::recorder;
 use crate::backend::overlay::recorder::{
     audio_target, audio_warning, build_converter, configure_encoder, crop_region, denied_by_windows, discard,
@@ -118,7 +118,6 @@ pub(super) struct Session {
     skipped: u64,
     audio_failures: u64,
     replay: Option<Ring>,
-    slept: bool,
 }
 
 impl Session {
@@ -142,13 +141,8 @@ impl Session {
         }
 
         unsafe {
-            let super::capture::Device {
-                device,
-                context,
-                winrt,
-            } = super::capture::create_device(
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            )?;
+            let super::capture::Device { device, context, winrt } =
+                super::capture::create_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)?;
             if let Ok(mt) = context.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
@@ -161,12 +155,10 @@ impl Session {
 
             let closed = Arc::new(AtomicBool::new(false));
             let flag = closed.clone();
-            let handler = TypedEventHandler::<GraphicsCaptureItem, windows::core::IInspectable>::new(
-                move |_, _| {
-                    flag.store(true, Ordering::Release);
-                    Ok(())
-                },
-            );
+            let handler = TypedEventHandler::<GraphicsCaptureItem, windows::core::IInspectable>::new(move |_, _| {
+                flag.store(true, Ordering::Release);
+                Ok(())
+            });
             let closed_token = match item.Closed(&handler) {
                 Ok(token) => Some(token),
                 Err(e) => {
@@ -182,21 +174,15 @@ impl Session {
                 size,
             )
             .map_err(|e| format!("could not create the capture pool: {e}"))?;
-            let capture = pool
-                .CreateCaptureSession(&item)
-                .map_err(|e| format!("could not start recording: {e}"))?;
+            let capture = pool.CreateCaptureSession(&item).map_err(|e| format!("could not start recording: {e}"))?;
             let _ = capture.SetIsBorderRequired(false);
             let _ = capture.SetIsCursorCaptureEnabled(false);
-            capture
-                .StartCapture()
-                .map_err(|e| format!("could not start recording: {e}"))?;
+            capture.StartCapture().map_err(|e| format!("could not start recording: {e}"))?;
 
-            let vctx: ID3D11VideoContext1 = context
-                .cast()
-                .map_err(|e| format!("this GPU cannot be used for recording: {e}"))?;
-            let vdev: ID3D11VideoDevice = device
-                .cast()
-                .map_err(|e| format!("this GPU cannot be used for recording: {e}"))?;
+            let vctx: ID3D11VideoContext1 =
+                context.cast().map_err(|e| format!("this GPU cannot be used for recording: {e}"))?;
+            let vdev: ID3D11VideoDevice =
+                device.cast().map_err(|e| format!("this GPU cannot be used for recording: {e}"))?;
 
             let mut nv12 = Vec::with_capacity(RING);
             let desc = D3D11_TEXTURE2D_DESC {
@@ -205,10 +191,7 @@ impl Session {
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                 ..Default::default()
@@ -232,27 +215,19 @@ impl Session {
                 .ResetDevice(&device, token)
                 .map_err(|e| format!("could not share the GPU with the encoder: {e}"))?;
 
-            let directory = settings
-                .directory
-                .join(super::capture::game_folder(game_id));
+            let directory = settings.directory.join(super::capture::game_folder(game_id));
             let path = if replay.is_some() {
                 PathBuf::new()
             } else {
-                std::fs::create_dir_all(&directory).map_err(|e| {
-                    super::capture::save_error("Could not create the captures folder", &directory, &e)
-                })?;
+                std::fs::create_dir_all(&directory)
+                    .map_err(|e| super::capture::save_error("Could not create the captures folder", &directory, &e))?;
                 sweep_partials(&directory, &settings.directory);
                 super::capture::capture_path(&directory, game_id, "mp4")
             };
 
-            let attrs = recorder::create_attributes(4)
-                .map_err(|e| format!("could not prepare the recorder: {e}"))?;
-            attrs
-                .SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)
-                .ok();
-            attrs
-                .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
-                .ok();
+            let attrs = recorder::create_attributes(4).map_err(|e| format!("could not prepare the recorder: {e}"))?;
+            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).ok();
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).ok();
             attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager).ok();
 
             let wanted = match settings.codec.as_str() {
@@ -260,17 +235,11 @@ impl Session {
                 "av1" => "av1",
                 _ => "h264",
             };
-            let candidates: &[&str] = if wanted == "h264" {
-                &["h264"]
-            } else {
-                &[wanted, "h264"]
-            };
+            let candidates: &[&str] = if wanted == "h264" { &["h264"] } else { &[wanted, "h264"] };
             let mut pending = Discard(None);
             let mut chosen = None;
             let mut last = String::new();
-            let attempts = candidates
-                .iter()
-                .flat_map(|codec| [(*codec, true), (*codec, false)]);
+            let attempts = candidates.iter().flat_map(|codec| [(*codec, true), (*codec, false)]);
             for (attempt, (codec, color)) in attempts.enumerate() {
                 let (writer, memory, partial) = if replay.is_some() {
                     let (writer, memory) = memory_writer(&attrs)?;
@@ -288,8 +257,7 @@ impl Session {
                     (writer, None, partial)
                 };
                 let bitrate = target_bitrate(dst_w, dst_h, settings.fps, codec, &settings.quality);
-                match Self::add_video(&writer, codec, (dst_w, dst_h), settings.fps, bitrate, color)
-                {
+                match Self::add_video(&writer, codec, (dst_w, dst_h), settings.fps, bitrate, color) {
                     Ok((stream, tuned)) => {
                         pending.0 = memory.is_none().then(|| partial.clone());
                         chosen = Some((writer, stream, codec, bitrate, tuned, color, partial, memory));
@@ -311,17 +279,13 @@ impl Session {
                     }
                 }
             }
-            let Some((writer, video_stream, codec, bitrate, tuned, color_tagged, partial, memory)) = chosen
-            else {
+            let Some((writer, video_stream, codec, bitrate, tuned, color_tagged, partial, memory)) = chosen else {
                 return Err(format!("This machine cannot encode video. {last}"));
             };
             if codec != wanted {
-                log::info!(
-                    "recorder: recording {codec} because this machine cannot encode {wanted}"
-                );
+                log::info!("recorder: recording {codec} because this machine cannot encode {wanted}");
             }
-            let rate_control =
-                configure_encoder(&writer, video_stream, bitrate, settings.fps, tuned);
+            let rate_control = configure_encoder(&writer, video_stream, bitrate, settings.fps, tuned);
             let codec = codec.to_string();
 
             let audio_names: Vec<String> = settings.audio.iter().map(|s| s.name.clone()).collect();
@@ -339,12 +303,7 @@ impl Session {
                         let (tx, rx) = std::sync::mpsc::channel();
                         let mut started = Vec::new();
                         for (index, source) in settings.audio.iter().enumerate() {
-                            match start(
-                                index,
-                                source.kind,
-                                source.name.clone(),
-                                tx.clone(),
-                            ) {
+                            match start(index, source.kind, source.name.clone(), tx.clone()) {
                                 Ok(capture) => started.push(capture),
                                 Err(e) => {
                                     log::warn!("recorder: {} audio: {e}", source.name);
@@ -376,18 +335,13 @@ impl Session {
                     }
                     Err(e) => {
                         log::warn!("recorder: no audio stream ({e})");
-                        warnings.push(
-                            "The audio track could not be added, so this clip has no sound."
-                                .to_string(),
-                        );
+                        warnings.push("The audio track could not be added, so this clip has no sound.".to_string());
                         (None, Vec::new(), None)
                     }
                 }
             };
 
-            writer
-                .BeginWriting()
-                .map_err(|e| format!("could not start writing the video: {e}"))?;
+            writer.BeginWriting().map_err(|e| format!("could not start writing the video: {e}"))?;
             pending.0 = None;
             let replay = match (replay, memory) {
                 (Some(app), Some(memory)) => {
@@ -457,18 +411,13 @@ impl Session {
                 skipped: 0,
                 audio_failures: 0,
                 replay,
-                slept: false,
             })
         }
     }
 
     // Describes the clip's sizes, codec, bitrate and audio for the log.
     pub(super) fn describe(&self) -> String {
-        let audio = if self.audio_stream.is_some() {
-            self.audio_names.join(", ")
-        } else {
-            "none".to_string()
-        };
+        let audio = if self.audio_stream.is_some() { self.audio_names.join(", ") } else { "none".to_string() };
         format!(
             "{}, {}x{} game area of a {}x{} window scaled to {}x{} at {} fps, {} at {:.1} Mbps with {}, {}, audio [{}]",
             self.path.display(),
@@ -482,11 +431,7 @@ impl Session {
             self.codec,
             self.bitrate as f64 / 1_000_000.0,
             self.rate_control,
-            if self.color_tagged {
-                "tagged BT.709"
-            } else {
-                "untagged color"
-            },
+            if self.color_tagged { "tagged BT.709" } else { "untagged color" },
             audio
         )
     }
@@ -512,9 +457,7 @@ impl Session {
         media.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height)).ok();
         media.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1)).ok();
         media.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1)).ok();
-        media
-            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-            .ok();
+        media.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).ok();
         if color {
             tag_bt709(&media);
         }
@@ -522,23 +465,14 @@ impl Session {
     }
 
     // Builds a 48 kHz stereo 16-bit audio media type of the given subtype.
-    unsafe fn audio_type(
-        subtype: &windows::core::GUID,
-        bytes_per_second: u32,
-    ) -> Result<IMFMediaType, String> {
+    unsafe fn audio_type(subtype: &windows::core::GUID, bytes_per_second: u32) -> Result<IMFMediaType, String> {
         let media = recorder::create_media_type()?;
         media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok();
         media.SetGUID(&MF_MT_SUBTYPE, subtype).ok();
-        media
-            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, SAMPLE_RATE)
-            .ok();
-        media
-            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, CHANNELS)
-            .ok();
+        media.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, SAMPLE_RATE).ok();
+        media.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, CHANNELS).ok();
         media.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).ok();
-        media
-            .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_second)
-            .ok();
+        media.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_second).ok();
         Ok(media)
     }
 
@@ -560,14 +494,10 @@ impl Session {
         if let Some(params) = encoding_params(bitrate, fps) {
             match writer.SetInputMediaType(stream, &input, &params) {
                 Ok(()) => return Ok((stream, true)),
-                Err(e) => log::debug!(
-                    "recorder: the {codec} encoder refused the rate control settings ({e})"
-                ),
+                Err(e) => log::debug!("recorder: the {codec} encoder refused the rate control settings ({e})"),
             }
         }
-        writer
-            .SetInputMediaType(stream, &input, None)
-            .map_err(|e| e.to_string())?;
+        writer.SetInputMediaType(stream, &input, None).map_err(|e| e.to_string())?;
         Ok((stream, false))
     }
 
@@ -575,15 +505,11 @@ impl Session {
     pub(super) unsafe fn add_audio(writer: &IMFSinkWriter) -> Result<u32, String> {
         let out = Self::audio_type(&MFAudioFormat_AAC, AUDIO_BYTES_PER_SECOND)?;
         out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0).ok();
-        let stream = writer
-            .AddStream(&out)
-            .map_err(|e| format!("could not add the audio stream: {e}"))?;
+        let stream = writer.AddStream(&out).map_err(|e| format!("could not add the audio stream: {e}"))?;
 
         let input = Self::audio_type(&MFAudioFormat_PCM, 192_000)?;
         input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4).ok();
-        writer
-            .SetInputMediaType(stream, &input, None)
-            .map_err(|e| format!("could not add the audio stream: {e}"))?;
+        writer.SetInputMediaType(stream, &input, None).map_err(|e| format!("could not add the audio stream: {e}"))?;
         Ok(stream)
     }
 
@@ -602,7 +528,7 @@ impl Session {
                 Ok(Command::SaveReplay) if replaying => self.save_replay(app),
                 Ok(Command::SaveReplay) => {
                     let error = "Instant replay pauses while a clip records.";
-                    let _ = app.emit("overlay-replay-failed", serde_json::json!({ "error": error }));
+                    super::capture::tell(app, CaptureEvent::ReplayFailed(error.to_string()));
                 }
                 Ok(Command::Stop) if replaying => {}
                 Ok(command @ (Command::Replay { .. } | Command::ReplayOff)) if !replaying => queue.push_back(command),
@@ -622,25 +548,15 @@ impl Session {
             let now = now_qpc_100ns();
             let gap = now.saturating_sub(self.last_tick);
             if gap > SLEEP_GAP_100NS {
-                self.slept = true;
-                self.audio_cap = self
-                    .origin
-                    .map(|origin| frames_since(self.last_tick, origin));
-                log::warn!(
-                    "recorder: stopped at a {}s clock gap (system sleep)",
-                    gap / 10_000_000
-                );
-                return Ok(Some(
-                    "Recording stopped because the PC went to sleep.".to_string(),
-                ));
+                self.audio_cap = self.origin.map(|origin| frames_since(self.last_tick, origin));
+                log::warn!("recorder: stopped at a {}s clock gap (system sleep)", gap / 10_000_000);
+                return Ok(Some("Recording stopped because the PC went to sleep.".to_string()));
             }
             self.last_tick = now;
 
             if self.closed.load(Ordering::Acquire) {
                 log::info!("recorder: the game window closed, ending the clip");
-                return Ok(Some(
-                    "Recording stopped because the game window closed.".to_string(),
-                ));
+                return Ok(Some("Recording stopped because the game window closed.".to_string()));
             }
             if let Some(reason) = self.out_of_room() {
                 return Ok(Some(reason));
@@ -659,13 +575,8 @@ impl Session {
                                 continue;
                             }
                             if let Err(e) = self.resize(seen) {
-                                log::warn!(
-                                    "recorder: could not follow the new window size ({e}), ending the clip"
-                                );
-                                return Ok(Some(
-                                    "Recording stopped because the game changed resolution."
-                                        .to_string(),
-                                ));
+                                log::warn!("recorder: could not follow the new window size ({e}), ending the clip");
+                                return Ok(Some("Recording stopped because the game changed resolution.".to_string()));
                             }
                             continue;
                         }
@@ -673,13 +584,8 @@ impl Session {
                     if self.region_checked.elapsed() >= REGION_CHECK {
                         if let Err(e) = self.follow_region() {
                             let _ = frame.Close();
-                            log::warn!(
-                                "recorder: could not follow the new game area ({e}), ending the clip"
-                            );
-                            return Ok(Some(
-                                "Recording stopped because the game changed resolution."
-                                    .to_string(),
-                            ));
+                            log::warn!("recorder: could not follow the new game area ({e}), ending the clip");
+                            return Ok(Some("Recording stopped because the game changed resolution.".to_string()));
                         }
                     }
                     self.write_frame(&frame)?;
@@ -730,9 +636,8 @@ impl Session {
 
     // Swaps in a new converter for the given source size and game area.
     fn convert_from(&mut self, source: (u32, u32), region: Region) -> Result<(), String> {
-        let (enumerator, processor, views) = unsafe {
-            build_converter(&self.device, &self.video, source, region, self.output, &self.nv12)?
-        };
+        let (enumerator, processor, views) =
+            unsafe { build_converter(&self.device, &self.video, source, region, self.output, &self.nv12)? };
         self.enumerator = enumerator;
         self.processor = processor;
         self.views = views;
@@ -757,10 +662,7 @@ impl Session {
                 &self.winrt,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 RING as i32,
-                SizeInt32 {
-                    Width: size.0 as i32,
-                    Height: size.1 as i32,
-                },
+                SizeInt32 { Width: size.0 as i32, Height: size.1 as i32 },
             )
             .map_err(|e| format!("could not resize the capture pool: {e}"))?;
         self.region_checked = std::time::Instant::now();
@@ -768,15 +670,9 @@ impl Session {
     }
 
     // Converts one captured frame and queues it on its time slot, repeating the last frame over gaps.
-    fn write_frame(
-        &mut self,
-        frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
-    ) -> Result<(), String> {
+    fn write_frame(&mut self, frame: &windows::Graphics::Capture::Direct3D11CaptureFrame) -> Result<(), String> {
         unsafe {
-            let stamp = frame
-                .SystemRelativeTime()
-                .map(|t| t.Duration as u64)
-                .unwrap_or(0);
+            let stamp = frame.SystemRelativeTime().map(|t| t.Duration as u64).unwrap_or(0);
             let origin = *self.origin.get_or_insert(stamp);
             let elapsed = stamp.saturating_sub(origin);
             let slot = ((elapsed as i128 * self.fps as i128 + 5_000_000) / 10_000_000) as i64;
@@ -785,15 +681,10 @@ impl Session {
                 return Ok(());
             }
 
-            let surface = frame
-                .Surface()
-                .map_err(|e| format!("the frame had no surface: {e}"))?;
-            let access: IDirect3DDxgiInterfaceAccess = surface
-                .cast()
-                .map_err(|e| format!("could not reach the frame: {e}"))?;
-            let bgra: ID3D11Texture2D = access
-                .GetInterface()
-                .map_err(|e| format!("could not reach the frame: {e}"))?;
+            let surface = frame.Surface().map_err(|e| format!("the frame had no surface: {e}"))?;
+            let access: IDirect3DDxgiInterfaceAccess =
+                surface.cast().map_err(|e| format!("could not reach the frame: {e}"))?;
+            let bgra: ID3D11Texture2D = access.GetInterface().map_err(|e| format!("could not reach the frame: {e}"))?;
 
             let mut surface_desc = D3D11_TEXTURE2D_DESC::default();
             bgra.GetDesc(&mut surface_desc);
@@ -815,12 +706,7 @@ impl Session {
             };
             let mut input = None;
             self.vdev
-                .CreateVideoProcessorInputView(
-                    &bgra,
-                    &self.enumerator,
-                    &view_desc,
-                    Some(&mut input),
-                )
+                .CreateVideoProcessorInputView(&bgra, &self.enumerator, &view_desc, Some(&mut input))
                 .map_err(|e| format!("could not convert the frame: {e}"))?;
 
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
@@ -828,9 +714,7 @@ impl Session {
                 pInputSurface: std::mem::ManuallyDrop::new(input),
                 ..Default::default()
             }];
-            let blt = self
-                .video
-                .VideoProcessorBlt(&self.processor, &self.views[index], 0, &streams);
+            let blt = self.video.VideoProcessorBlt(&self.processor, &self.views[index], 0, &streams);
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
             blt.map_err(|e| format!("could not convert the frame: {e}"))?;
 
@@ -849,20 +733,15 @@ impl Session {
 
     // Saves the clip's thumbnail from the frame half a second in, on a background thread.
     unsafe fn snapshot_thumbnail(&self, texture: &ID3D11Texture2D) {
-        let Ok(frame) = super::capture::read_texture(
-            &self.device,
-            &self.context,
-            texture,
-            Some(self.region),
-            None,
-        ) else {
+        let Ok(frame) = super::capture::read_texture(&self.device, &self.context, texture, Some(self.region), None)
+        else {
             return;
         };
 
         let dest = self.thumb.clone();
         std::thread::spawn(move || {
-            let written = super::capture::frame_to_rgb(frame)
-                .and_then(|img| super::capture::write_thumbnail(&img, &dest));
+            let written =
+                super::capture::frame_to_rgb(frame).and_then(|img| super::capture::write_thumbnail(&img, &dest));
             if let Err(e) = written {
                 log::debug!("recorder: no clip thumbnail: {e}");
             }
@@ -880,9 +759,8 @@ impl Session {
             }
             time = slot - self.replay.as_ref().map_or(0, |ring| ring.base);
         }
-        let buffer: IMFMediaBuffer =
-            recorder::create_dxgi_surface_buffer(&ID3D11Texture2D::IID, &self.nv12[index], 0)
-                .map_err(|e| format!("could not wrap the frame: {e}"))?;
+        let buffer: IMFMediaBuffer = recorder::create_dxgi_surface_buffer(&ID3D11Texture2D::IID, &self.nv12[index], 0)
+            .map_err(|e| format!("could not wrap the frame: {e}"))?;
         if let Ok(two_d) = buffer.cast::<IMF2DBuffer>() {
             if let Ok(len) = two_d.GetContiguousLength() {
                 let _ = buffer.SetCurrentLength(len);
@@ -890,21 +768,17 @@ impl Session {
         }
 
         let sample: IMFSample = recorder::create_sample().map_err(|e| e.to_string())?;
-        sample
-            .AddBuffer(&buffer)
-            .map_err(|e| format!("could not queue the frame: {e}"))?;
+        sample.AddBuffer(&buffer).map_err(|e| format!("could not queue the frame: {e}"))?;
         let ticks = 10_000_000i64 / self.fps.max(1) as i64;
         sample.SetSampleTime(time * ticks).ok();
         sample.SetSampleDuration(span.max(1) * ticks).ok();
-        self.writer
-            .WriteSample(self.video_stream, &sample)
-            .map_err(|e| {
-                if is_disk_full(&e) {
-                    "the disk is full".to_string()
-                } else {
-                    format!("could not write the video: {e}")
-                }
-            })?;
+        self.writer.WriteSample(self.video_stream, &sample).map_err(|e| {
+            if is_disk_full(&e) {
+                "the disk is full".to_string()
+            } else {
+                format!("could not write the video: {e}")
+            }
+        })?;
         Ok(())
     }
 
@@ -914,9 +788,7 @@ impl Session {
             return;
         };
         let sources = self.audio_names.len();
-        let mixer = self
-            .mixer
-            .get_or_insert_with(|| Mixer::new(origin, sources));
+        let mixer = self.mixer.get_or_insert_with(|| Mixer::new(origin, sources));
 
         if let Some(rx) = self.audio_rx.as_ref() {
             while let Ok(packet) = rx.try_recv() {
@@ -957,9 +829,7 @@ impl Session {
             if let Err(e) = unsafe { self.write_audio_sample(stream, part, time, duration) } {
                 self.audio_failures += 1;
                 if self.audio_failures == 1 {
-                    log::warn!(
-                        "recorder: could not write audio ({e}), later failures are only counted"
-                    );
+                    log::warn!("recorder: could not write audio ({e}), later failures are only counted");
                 }
             }
         }
@@ -979,18 +849,11 @@ impl Session {
         self.drain_audio(true);
         if let Some(mixer) = self.mixer.as_ref() {
             for (index, frames) in mixer.contributed().iter().enumerate() {
-                let name = self
-                    .audio_names
-                    .get(index)
-                    .map(String::as_str)
-                    .unwrap_or("unknown");
+                let name = self.audio_names.get(index).map(String::as_str).unwrap_or("unknown");
                 if *frames == 0 {
                     log::warn!("recorder: {name} contributed no audio to this clip");
                 } else {
-                    log::info!(
-                        "recorder: {name} contributed {:.1}s of audio",
-                        *frames as f64 / SAMPLE_RATE as f64
-                    );
+                    log::info!("recorder: {name} contributed {:.1}s of audio", *frames as f64 / SAMPLE_RATE as f64);
                 }
             }
         }
@@ -1025,16 +888,12 @@ pub(super) unsafe fn write_pcm_sample(
     time: u64,
     duration: u64,
 ) -> Result<(), String> {
-    let bytes: &[u8] =
-        std::slice::from_raw_parts(pcm.as_ptr() as *const u8, std::mem::size_of_val(pcm));
+    let bytes: &[u8] = std::slice::from_raw_parts(pcm.as_ptr() as *const u8, std::mem::size_of_val(pcm));
     let len = u32::try_from(bytes.len()).map_err(|_| "the audio chunk is too large")?;
-    let buffer = recorder::create_memory_buffer(len)
-        .map_err(|e| format!("no audio buffer: {e}"))?;
+    let buffer = recorder::create_memory_buffer(len).map_err(|e| format!("no audio buffer: {e}"))?;
     let mut target: *mut u8 = std::ptr::null_mut();
     let mut max = 0u32;
-    buffer
-        .Lock(&mut target, Some(&mut max), None)
-        .map_err(|e| format!("could not lock the audio buffer: {e}"))?;
+    buffer.Lock(&mut target, Some(&mut max), None).map_err(|e| format!("could not lock the audio buffer: {e}"))?;
     if target.is_null() || (max as usize) < bytes.len() {
         let _ = buffer.Unlock();
         return Err("the audio buffer is too small".to_string());
@@ -1044,14 +903,10 @@ pub(super) unsafe fn write_pcm_sample(
     let _ = buffer.SetCurrentLength(len);
 
     let sample = recorder::create_sample().map_err(|e| format!("no audio sample: {e}"))?;
-    sample
-        .AddBuffer(&buffer)
-        .map_err(|e| format!("could not queue the audio: {e}"))?;
+    sample.AddBuffer(&buffer).map_err(|e| format!("could not queue the audio: {e}"))?;
     sample.SetSampleTime(time as i64).ok();
     sample.SetSampleDuration(duration as i64).ok();
-    writer
-        .WriteSample(stream, &sample)
-        .map_err(|e| format!("could not write the audio: {e}"))
+    writer.WriteSample(stream, &sample).map_err(|e| format!("could not write the audio: {e}"))
 }
 
 // ------------ Instant Replay ------------
@@ -1130,11 +985,11 @@ impl Ring {
 unsafe fn memory_writer(
     attrs: &windows::Win32::Media::MediaFoundation::IMFAttributes,
 ) -> Result<(IMFSinkWriter, IStream), String> {
-    let memory = CreateStreamOnHGlobal(Default::default(), true)
-        .map_err(|e| format!("could not set aside memory for the replay: {e}"))?;
+    // Windows 11 build 26300 refuses to start an MP4 on a CreateStreamOnHGlobal stream.
+    let memory = SHCreateMemStream(None).ok_or("could not set aside memory for the replay")?;
     let bytes = recorder::create_byte_stream(&memory)?;
-    let writer = recorder::create_stream_sink_writer(&bytes, attrs)
-        .map_err(|e| format!("could not prepare the replay: {e}"))?;
+    let writer =
+        recorder::create_stream_sink_writer(&bytes, attrs).map_err(|e| format!("could not prepare the replay: {e}"))?;
     Ok((writer, memory))
 }
 
@@ -1219,7 +1074,7 @@ impl Session {
     // Hands the replay's last half minute to the finisher to save as a clip, telling the overlay when it cannot.
     fn save_replay(&mut self, app: &App) {
         let refuse = |error: &str| {
-            let _ = app.emit("overlay-replay-failed", serde_json::json!({ "error": error }));
+            super::capture::tell(app, CaptureEvent::ReplayFailed(error.to_string()));
         };
         if self.last_slot < 0 {
             return refuse("Nothing has been recorded yet.");
@@ -1338,20 +1193,15 @@ fn save_clip(app: &App, root: &Path, kept: &VecDeque<Segment>, fps: u32, end: i6
             if let Err(e) = super::capture::make_thumbnail(root, path) {
                 log::debug!("recorder: no thumbnail for the replay: {e}");
             }
-            let _ = app.emit(
-                "overlay-replay-saved",
-                serde_json::json!({
-                    "path": path.to_string_lossy(),
-                    "durationMs": length,
-                    "item": super::capture::capture_entry(root, path, Some(length)),
-                }),
-            );
+            let item = super::capture::capture_entry(root, path, Some(length));
+            let path = path.to_string_lossy().to_string();
+            super::capture::tell(app, CaptureEvent::ReplaySaved { path, duration_ms: length, item });
             super::capture::keep_clips(app);
         }
         Err(e) => {
             log::warn!("recorder: the instant replay was not saved ({e})");
             let error = format!("The replay could not be saved. {e}");
-            let _ = app.emit("overlay-replay-failed", serde_json::json!({ "error": error }));
+            super::capture::tell(app, CaptureEvent::ReplayFailed(error.to_string()));
         }
     }
 }
@@ -1421,9 +1271,7 @@ impl AudioCapture {
         match self.ready.recv_timeout(wait) {
             Ok(result) => Some(result),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => {
-                Some(Err("the audio thread ended before it started".to_string()))
-            }
+            Err(RecvTimeoutError::Disconnected) => Some(Err("the audio thread ended before it started".to_string())),
         }
     }
 }
@@ -1436,12 +1284,7 @@ impl Drop for AudioCapture {
 }
 
 // Starts a capture thread for one audio source that sends packets to the mixer.
-pub fn start(
-    index: usize,
-    kind: SourceKind,
-    name: String,
-    tx: Sender<Packet>,
-) -> Result<AudioCapture, String> {
+pub fn start(index: usize, kind: SourceKind, name: String, tx: Sender<Packet>) -> Result<AudioCapture, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
     let (ready_tx, ready) = std::sync::mpsc::channel();
@@ -1549,9 +1392,7 @@ unsafe fn process_loopback_client(pid: u32) -> Result<IAudioClient, String> {
         inner.Anonymous.blob.pBlobData = &mut params as *mut _ as *mut u8;
     }
 
-    let handler = ActivationDone {
-        signal: signal.clone(),
-    };
+    let handler = ActivationDone { signal: signal.clone() };
     let handler: IActivateAudioInterfaceCompletionHandler = handler.into();
 
     let operation = ActivateAudioInterfaceAsync(
@@ -1571,9 +1412,7 @@ unsafe fn process_loopback_client(pid: u32) -> Result<IAudioClient, String> {
     operation
         .GetActivateResult(&mut status, &mut activated)
         .map_err(|e| format!("could not open that app's audio: {e}"))?;
-    status
-        .ok()
-        .map_err(|e| format!("that app's audio could not be captured: {e}"))?;
+    status.ok().map_err(|e| format!("that app's audio could not be captured: {e}"))?;
     activated
         .ok_or_else(|| "Windows returned no audio client for that app.".to_string())?
         .cast::<IAudioClient>()
@@ -1608,9 +1447,7 @@ unsafe fn device_id(device: &IMMDevice) -> Option<String> {
 
 // Returns the id of the current default device for a source.
 unsafe fn default_device_id(enumerator: &IMMDeviceEnumerator, kind: SourceKind) -> Option<String> {
-    let device = enumerator
-        .GetDefaultAudioEndpoint(flow_of(kind), role_of(kind))
-        .ok()?;
+    let device = enumerator.GetDefaultAudioEndpoint(flow_of(kind), role_of(kind)).ok()?;
     device_id(&device)
 }
 
@@ -1638,9 +1475,7 @@ unsafe fn native_client(device: &IMMDevice, loopback: u32) -> Result<(IAudioClie
     let client: IAudioClient = device
         .Activate(CLSCTX_ALL, None)
         .map_err(|e| capture_error(loopback, "could not open the audio device", &e))?;
-    let mix = client
-        .GetMixFormat()
-        .map_err(|e| format!("could not read the audio format: {e}"))?;
+    let mix = client.GetMixFormat().map_err(|e| format!("could not read the audio format: {e}"))?;
     let source = describe(mix);
     let result = client.Initialize(AUDCLNT_SHAREMODE_SHARED, loopback, 10_000_000, 0, mix, None);
     CoTaskMemFree(Some(mix as *const _));
@@ -1649,15 +1484,8 @@ unsafe fn native_client(device: &IMMDevice, loopback: u32) -> Result<(IAudioClie
 }
 
 // Opens a device client, converted when Windows allows it and native otherwise.
-unsafe fn endpoint_client(
-    device: &IMMDevice,
-    kind: SourceKind,
-) -> Result<(IAudioClient, Source), String> {
-    let loopback = if matches!(kind, SourceKind::Microphone) {
-        0
-    } else {
-        AUDCLNT_STREAMFLAGS_LOOPBACK
-    };
+unsafe fn endpoint_client(device: &IMMDevice, kind: SourceKind) -> Result<(IAudioClient, Source), String> {
+    let loopback = if matches!(kind, SourceKind::Microphone) { 0 } else { AUDCLNT_STREAMFLAGS_LOOPBACK };
     match converted_client(device, loopback) {
         Ok(client) => Ok((client, Source::stereo(true))),
         Err(e) => {
@@ -1695,15 +1523,12 @@ unsafe fn open_stream(kind: SourceKind) -> Result<Stream, String> {
                     None,
                 )
                 .map_err(|e| format!("could not start that app's audio: {e}"))?;
-            client
-                .SetEventHandle(signal.0)
-                .map_err(|e| format!("could not arm that app's audio: {e}"))?;
+            client.SetEventHandle(signal.0).map_err(|e| format!("could not arm that app's audio: {e}"))?;
             (client, Source::stereo(false), None, Some(signal))
         }
         _ => {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(|e| format!("no audio device enumerator: {e}"))?;
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("no audio device enumerator: {e}"))?;
             let device = enumerator
                 .GetDefaultAudioEndpoint(flow_of(kind), role_of(kind))
                 .map_err(|e| format!("no default audio device: {e}"))?;
@@ -1713,20 +1538,11 @@ unsafe fn open_stream(kind: SourceKind) -> Result<Stream, String> {
         }
     };
 
-    let capture: IAudioCaptureClient = client
-        .GetService()
-        .map_err(|e| format!("could not get the capture client: {e}"))?;
-    client
-        .Start()
-        .map_err(|e| format!("could not start capturing: {e}"))?;
+    let capture: IAudioCaptureClient =
+        client.GetService().map_err(|e| format!("could not get the capture client: {e}"))?;
+    client.Start().map_err(|e| format!("could not start capturing: {e}"))?;
 
-    Ok(Stream {
-        client,
-        capture,
-        source,
-        watch,
-        signal,
-    })
+    Ok(Stream { client, capture, source, watch, signal })
 }
 
 enum Outcome {
@@ -1787,13 +1603,7 @@ unsafe fn run(
             let mut frames = 0u32;
             let mut flags = 0u32;
             let mut position = 0u64;
-            if let Err(e) = stream.capture.GetBuffer(
-                &mut data,
-                &mut frames,
-                &mut flags,
-                None,
-                Some(&mut position),
-            ) {
+            if let Err(e) = stream.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut position)) {
                 return Outcome::Lost(e.to_string());
             }
 
@@ -1807,14 +1617,7 @@ unsafe fn run(
                 let pcm = resampler.push(&stereo);
                 if !pcm.is_empty() {
                     *delivered += 1;
-                    if tx
-                        .send(Packet {
-                            source: index,
-                            pcm,
-                            qpc_100ns: position,
-                        })
-                        .is_err()
-                    {
+                    if tx.send(Packet { source: index, pcm, qpc_100ns: position }).is_err() {
                         let _ = stream.capture.ReleaseBuffer(frames);
                         return Outcome::Closed;
                     }
@@ -1852,10 +1655,7 @@ unsafe fn reopen(kind: SourceKind, stop: &AtomicBool) -> Option<Stream> {
             Err(e) => {
                 if !reported {
                     reported = true;
-                    log::warn!(
-                        "recorder: {} audio could not be reopened yet ({e}), still trying",
-                        kind.label()
-                    );
+                    log::warn!("recorder: {} audio could not be reopened yet ({e}), still trying", kind.label());
                 }
                 delay = (delay * 2).min(REOPEN_MAX);
             }
@@ -1885,14 +1685,10 @@ fn pump(
                 Outcome::Lost(reason) if matches!(kind, SourceKind::Process(_)) => {
                     return Err(format!("the app's audio stream went away: {reason}"));
                 }
-                Outcome::Lost(reason) => log::warn!(
-                    "recorder: {} audio device went away ({reason}), reopening",
-                    kind.label()
-                ),
-                Outcome::Moved => log::info!(
-                    "recorder: the default {} device changed, following it",
-                    kind.label()
-                ),
+                Outcome::Lost(reason) => {
+                    log::warn!("recorder: {} audio device went away ({reason}), reopening", kind.label())
+                }
+                Outcome::Moved => log::info!("recorder: the default {} device changed, following it", kind.label()),
             }
             drop(stream);
             match reopen(kind, stop) {
@@ -1905,10 +1701,7 @@ fn pump(
         }
 
         if delivered == 0 {
-            log::warn!(
-                "recorder: {} produced no audio at all during this recording",
-                kind.label()
-            );
+            log::warn!("recorder: {} produced no audio at all during this recording", kind.label());
         }
     }
     Ok(())
@@ -1977,25 +1770,16 @@ fn channel_gains(mask: u32, channels: usize) -> Vec<(f32, f32)> {
     if channels <= 1 {
         return vec![(1.0, 1.0)];
     }
-    let mask = if mask.count_ones() as usize >= channels {
-        mask
-    } else {
-        default_mask(channels)
-    };
-    let mut bits = (0..32u32)
-        .map(|shift| 1u32 << shift)
-        .filter(|bit| mask & bit != 0);
-    (0..channels)
-        .map(|_| bits.next().map(speaker_gain).unwrap_or((0.0, 0.0)))
-        .collect()
+    let mask = if mask.count_ones() as usize >= channels { mask } else { default_mask(channels) };
+    let mut bits = (0..32u32).map(|shift| 1u32 << shift).filter(|bit| mask & bit != 0);
+    (0..channels).map(|_| bits.next().map(speaker_gain).unwrap_or((0.0, 0.0))).collect()
 }
 
 // Reads a wave format into the rate, sample type and channel gains used to mix it down.
 fn describe(format: *const WAVEFORMATEX) -> Source {
     let header = unsafe { std::ptr::read_unaligned(format) };
     let channels = header.nChannels.max(1);
-    let extensible =
-        header.wFormatTag == WAVE_FORMAT_EXTENSIBLE && header.cbSize >= EXTENSIBLE_EXTRA;
+    let extensible = header.wFormatTag == WAVE_FORMAT_EXTENSIBLE && header.cbSize >= EXTENSIBLE_EXTRA;
     let (float, mask) = if extensible {
         let extended = unsafe { std::ptr::read_unaligned(format as *const WAVEFORMATEXTENSIBLE) };
         let sub = extended.SubFormat;
@@ -2004,11 +1788,7 @@ fn describe(format: *const WAVEFORMATEX) -> Source {
     } else {
         (header.wFormatTag == WAVE_FORMAT_IEEE_FLOAT, 0)
     };
-    let bytes = if header.nBlockAlign >= channels {
-        header.nBlockAlign / channels
-    } else {
-        header.wBitsPerSample / 8
-    };
+    let bytes = if header.nBlockAlign >= channels { header.nBlockAlign / channels } else { header.wBitsPerSample / 8 };
     Source {
         rate: header.nSamplesPerSec,
         channels: channels as u32,
@@ -2087,13 +1867,7 @@ struct Resampler {
 impl Resampler {
     // Creates a resampler between two sample rates.
     fn new(from: u32, to: u32) -> Self {
-        Self {
-            from: from.max(1),
-            to,
-            position: 0.0,
-            tail: [0, 0],
-            primed: false,
-        }
+        Self { from: from.max(1), to, position: 0.0, tail: [0, 0], primed: false }
     }
 
     // Resamples stereo frames by linear interpolation, carrying the last frame into the next call.
@@ -2222,11 +1996,8 @@ impl Mixer {
         if self.accumulator.len() < samples {
             self.accumulator.resize(samples, 0);
         }
-        let out: Vec<i16> = self
-            .accumulator
-            .drain(..samples)
-            .map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16)
-            .collect();
+        let out: Vec<i16> =
+            self.accumulator.drain(..samples).map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16).collect();
         self.base = up_to;
         out
     }
@@ -2262,6 +2033,47 @@ mod tests {
         assert!(replay_audio((10, &pcm), 5, 5).is_empty());
     }
 
+    #[test]
+    fn a_replay_segment_is_encoded_into_memory_and_joined_into_a_clip() {
+        let (size, fps, frames) = ((320u32, 240u32), 30u32, 30i64);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if recorder::start_up().is_err() {
+                return;
+            }
+            let attrs = recorder::create_attributes(2).unwrap();
+            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).unwrap();
+            let spec = Spec { attrs, codec: "h264".to_string(), size, fps, bitrate: 1_000_000, color: true };
+            let (writer, stream, video) = build_segment(&spec).expect("the segment starts");
+            let bytes = size.0 * size.1 * 3 / 2;
+            for slot in 0..frames {
+                let buffer = recorder::create_memory_buffer(bytes).unwrap();
+                let mut at = std::ptr::null_mut();
+                buffer.Lock(&mut at, None, None).unwrap();
+                std::ptr::write_bytes(at, 16 + slot as u8 * 4, bytes as usize);
+                buffer.Unlock().unwrap();
+                buffer.SetCurrentLength(bytes).unwrap();
+                let sample = recorder::create_sample().unwrap();
+                sample.AddBuffer(&buffer).unwrap();
+                sample.SetSampleTime(slot * 10_000_000 / i64::from(fps)).unwrap();
+                sample.SetSampleDuration(10_000_000 / i64::from(fps)).unwrap();
+                writer.WriteSample(video, &sample).unwrap();
+            }
+            writer.Finalize().unwrap();
+            drop(writer);
+            let held = stream_len(&stream).unwrap();
+            assert!(held > 0);
+            let clip = std::env::temp_dir().join(format!("peebify-replay-{}.mp4", std::process::id()));
+            let segment = Segment { stream, first: 0, last: frames, bytes: held };
+            let length = join_segments(&[&segment], fps, &vec![0i16; 48_000 * 2], &clip).expect("the clip is saved");
+            assert!((900..=1100).contains(&length), "{length} ms of a one second replay");
+            assert!(std::fs::metadata(&clip).unwrap().len() > 0);
+            let _ = std::fs::remove_file(&clip);
+            drop(segment);
+            recorder::shut_down();
+        }
+    }
+
     // ------------ Audio Capture Tests ------------
     // Packets lined up on the clock with gaps filled, sources mixed, the resampler, surround downmixes and the soft
     // limit, and the sample formats a device describes.
@@ -2273,11 +2085,7 @@ mod tests {
             pcm.push(v);
             pcm.push(v);
         }
-        Packet {
-            source,
-            pcm,
-            qpc_100ns: qpc,
-        }
+        Packet { source, pcm, qpc_100ns: qpc }
     }
 
     #[test]
@@ -2320,11 +2128,7 @@ mod tests {
         mixer.add(&packet(1, 100_000 + 40, 485, 480));
         let out = mixer.take(960);
         for frame in 0..960usize {
-            assert_eq!(
-                out[frame * 2],
-                (100 + frame) as i16 + (5 + frame) as i16,
-                "frame {frame}"
-            );
+            assert_eq!(out[frame * 2], (100 + frame) as i16 + (5 + frame) as i16, "frame {frame}");
         }
     }
 
@@ -2340,14 +2144,7 @@ mod tests {
     }
 
     fn surround_source(mask: u32) -> Source {
-        Source {
-            rate: SAMPLE_RATE,
-            channels: 8,
-            float: true,
-            bytes: 4,
-            gains: channel_gains(mask, 8),
-            limit: true,
-        }
+        Source { rate: SAMPLE_RATE, channels: 8, float: true, bytes: 4, gains: channel_gains(mask, 8), limit: true }
     }
 
     #[test]
@@ -2431,12 +2228,8 @@ mod tests {
         format.Format.nBlockAlign = channels * bits / 8;
         format.Format.cbSize = EXTENSIBLE_EXTRA;
         format.dwChannelMask = mask;
-        format.SubFormat = windows::core::GUID::from_values(
-            sub,
-            0,
-            0x10,
-            [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
-        );
+        format.SubFormat =
+            windows::core::GUID::from_values(sub, 0, 0x10, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]);
         format
     }
 

@@ -23,7 +23,7 @@ const SLOTS: [usize; 6] = [12, 13, 15, 16, 17, 18];
 const SLOT_INPUT_LAYOUT: usize = 11;
 const D3D_DRIVER_TYPE_HARDWARE: i32 = 1;
 const D3D11_SDK_VERSION: u32 = 7;
-const DEVICE_TRIES: u32 = 5;
+const DEVICE_TRIES: u32 = 25;
 const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 
 static PATCHING: Mutex<()> = Mutex::new(());
@@ -239,7 +239,10 @@ pub unsafe fn install() -> Install {
         &mut context,
     );
     if made < 0 || device.is_null() {
-        return device_refused(&DEVICE_FAILURES, "the small device the recorder makes to find the shader methods kept failing");
+        return device_refused(
+            &DEVICE_FAILURES,
+            "the small device the recorder makes to find the shader methods kept failing",
+        );
     }
     let table = *(device as *const *mut usize);
     let mut hooked = 0;
@@ -286,7 +289,8 @@ mod tests {
         use windows_sys::Win32::Foundation::FreeLibrary;
         use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_SYSTEM32};
         assert!(system_module("peebify-no-such-module.dll").is_null());
-        let real = unsafe { LoadLibraryExW(wide("d3d11.dll").as_ptr(), core::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        let real =
+            unsafe { LoadLibraryExW(wide("d3d11.dll").as_ptr(), core::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         assert!(!real.is_null());
         let folder = std::env::temp_dir().join(format!("peebify-recorder-module-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);

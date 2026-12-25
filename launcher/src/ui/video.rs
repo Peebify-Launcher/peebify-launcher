@@ -12,27 +12,25 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use windows::UI::Composition::{
-    CompositionClip, CompositionStretch, CompositionSurfaceBrush, Compositor, ICompositionSurface, SpriteVisual, Visual,
-};
+use windows::core::{w, Error, Interface, GUID, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, HMODULE, PRESENTATION_ERROR_LOST, RECT, WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::CompositionSwapchain::{
     IPresentationBuffer, IPresentationFactory, IPresentationManager, IPresentationSurface,
 };
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext1, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+    D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE,
     DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
@@ -48,10 +46,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video, MFNominalRange_0_255,
     MFRegisterPlatformWithMMCSS, MFShutdown, MFStartup, MFUnregisterPlatformFromMMCSS, MFVideoArea, MFVideoFormat_NV12,
     MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
-    MFSTARTUP_LITE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
-    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
+    MFSTARTUP_LITE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0};
 use windows::Win32::System::Threading::{
@@ -61,7 +59,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::VT_I8;
 use windows::Win32::System::WinRT::Composition::ICompositorInterop;
-use windows::core::{w, Error, Interface, GUID, HRESULT, HSTRING, PCWSTR};
+use windows::UI::Composition::{
+    CompositionClip, CompositionStretch, CompositionSurfaceBrush, Compositor, ICompositionSurface, SpriteVisual, Visual,
+};
 use windows_numerics::Vector2;
 
 use crate::compose::Compose;
@@ -483,9 +483,11 @@ pub fn still(_ui: &mut Ui, path: &Path, at_ms: u32) -> Source {
 pub fn hidden(ui: &mut Ui, hidden: bool) {
     let resumed = with(|videos| {
         videos.hidden = hidden;
-        let resumed = videos.entries.iter().filter_map(|(id, entry)| {
-            entry.run(hidden).then(|| (*id, entry.feed.clone(), entry.feed.frames()))
-        });
+        let resumed = videos
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.run(hidden))
+            .map(|(id, entry)| (*id, entry.feed.clone(), entry.feed.frames()));
         resumed.collect::<Vec<Resumed>>()
     });
     watch(ui, resumed.unwrap_or_default());
@@ -1521,12 +1523,15 @@ impl Convert {
             let Some(view) = self.views.get(&key) else {
                 return Ok(());
             };
-            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
-                pInputSurface: std::mem::transmute_copy(view),
+                pInputSurface: ManuallyDrop::new(Some(view.clone())),
                 ..Default::default()
-            };
-            device.context.VideoProcessorBlt(&self.processor, &target, 0, &[stream])?;
+            }];
+            let blitted = device.context.VideoProcessorBlt(&self.processor, &target, 0, &streams);
+            let [stream] = streams;
+            drop(ManuallyDrop::into_inner(stream.pInputSurface));
+            blitted?;
         }
         Ok(())
     }

@@ -27,7 +27,7 @@ const STALE_RUNS: u64 = 4;
 const GUTTER_PASSES: usize = 3;
 const FIELD_LEADING: f32 = 1.5;
 
-type Ruler<'a> = dyn FnMut(&TextLook, f32) -> Measured + 'a;
+type Ruler<'a> = dyn FnMut(&TextLook, f32, bool) -> Measured + 'a;
 
 // ------------ The Run ------------
 // The first step of every flush: marked nodes are copied into the taffy tree and the roots holding them laid again.
@@ -35,7 +35,7 @@ type Ruler<'a> = dyn FnMut(&TextLook, f32) -> Measured + 'a;
 
 // Lays out the scene's marked nodes with the text service as ruler and tells whether anything was laid.
 pub(crate) fn run(scene: &mut Scene, size: (f32, f32), text: &mut Text) -> bool {
-    lay(scene, size, motion::reduced(), &mut |look, scale| text.measure(look, scale))
+    lay(scene, size, motion::reduced(), &mut |look, scale, probe| text.measure(look, scale, probe))
 }
 
 // Lays out the scene through its record with the given ruler, returning false when the records are busy.
@@ -99,7 +99,6 @@ struct Entry {
     kids: Vec<NodeId>,
     placed: Option<Placed>,
     watched: bool,
-    veiled: Option<f32>,
     words: Option<Words>,
     bar: Option<(Axis, f32)>,
     reserved: bool,
@@ -296,8 +295,7 @@ impl Record {
             return false;
         };
         let words = look.map(|look| Words::new(look.clone()));
-        let entry =
-            Entry { twin, kids: Vec::new(), placed: None, watched: false, veiled: None, words, bar, reserved: false };
+        let entry = Entry { twin, kids: Vec::new(), placed: None, watched: false, words, bar, reserved: false };
         self.entries.insert(id, entry);
         true
     }
@@ -308,9 +306,7 @@ impl Record {
             return false;
         };
         let _ = self.tree.remove(entry.twin);
-        if let Some(kept) = entry.veiled {
-            scene.set(id, Property::Opacity, kept);
-        }
+        scene.restore_for_layout(id);
         if let Some(words) = &entry.words {
             rewrap(scene, id, words.own.wrap);
         }
@@ -461,8 +457,8 @@ impl Record {
         let Some(entry) = self.entries.get_mut(&id) else {
             return Vec::new();
         };
-        if let Some(kept) = entry.veiled.take() {
-            scene.set(id, Property::Opacity, kept);
+        if entry.placed.is_none() {
+            scene.restore_for_layout(id);
         }
         let before = entry.placed.replace(placed);
         let resized = before.map(|before| before.laid) != Some(laid);
@@ -492,12 +488,7 @@ impl Record {
 
     // Hides a node that is not displayed by fading it to zero and clears the laid rectangles under it.
     fn conceal(&mut self, scene: &mut Scene, id: NodeId) {
-        if let Some(entry) = self.entries.get_mut(&id) {
-            if entry.veiled.is_none() {
-                entry.veiled = Some(scene.node(id).map_or(1.0, |node| node.bound(Property::Opacity)));
-                scene.set(id, Property::Opacity, 0.0);
-            }
-        }
+        scene.conceal_for_layout(id);
         let mut walk = vec![id];
         while let Some(at) = walk.pop() {
             let Some(entry) = self.entries.get_mut(&at) else {
@@ -612,7 +603,25 @@ impl Words {
 
     // Tells whether a look is the one this measure holds, apart from the wrap layout wrote into it.
     fn holds(&self, look: &TextLook) -> bool {
-        look.wrap == self.left && *look == TextLook { wrap: self.left, ..self.own.clone() }
+        let TextLook {
+            text,
+            font,
+            color,
+            wrap: _,
+            centered,
+            line_height,
+            tracking_em,
+            trim,
+            runs,
+            tabular,
+            upper,
+            language,
+            break_anywhere,
+        } = &self.own;
+        let looks = (look.font == *font && look.color == *color && look.centered == *centered)
+            && (look.line_height == *line_height && look.tracking_em == *tracking_em && look.trim == *trim)
+            && (look.tabular == *tabular && look.upper == *upper && look.break_anywhere == *break_anywhere);
+        look.wrap == self.left && looks && look.text == *text && look.language == *language && look.runs == *runs
     }
 
     // Forgets every cached measure of the text.
@@ -628,7 +637,7 @@ impl Words {
 
     // Returns the text's natural measure, measuring it once and keeping it.
     fn natural(&mut self, scale: f32, ruler: &mut Ruler<'_>) -> Measured {
-        *self.natural.get_or_insert_with(|| ruler(&self.own, scale))
+        *self.natural.get_or_insert_with(|| ruler(&self.own, scale, false))
     }
 
     // Returns the text's measure at a width, from the cache when it was measured there before.
@@ -641,7 +650,7 @@ impl Words {
         if let Some((_, kept)) = self.widths.iter().find(|(at, _)| *at == key) {
             return *kept;
         }
-        let measured = ruler(&TextLook { wrap: Some(width.max(0.0)), ..self.own.clone() }, scale);
+        let measured = ruler(&TextLook { wrap: Some(width.max(0.0)), ..self.own.clone() }, scale, true);
         if self.widths.len() >= KEPT_WIDTHS {
             self.widths.remove(0);
         }
@@ -869,8 +878,8 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
 
-    use crate::Curve;
     use crate::motion::Timed;
+    use crate::Curve;
 
     use super::*;
 
@@ -907,12 +916,12 @@ mod tests {
         let widest = |all: &[f32]| all.iter().copied().fold(0.0, f32::max);
         let (width, count) = (widest(&lines), lines.len());
         let (height, lines, min_width) = (count as f32 * LINE, count as u32, widest(&words));
-        Measured { width, height, lines, min_width, overhang: 0.0, baseline: LINE }
+        Measured { width, height, lines, min_width, baseline: LINE }
     }
 
     fn measured(scene: &mut Scene, reduced: bool) -> Vec<String> {
         let mut seen = Vec::new();
-        lay(scene, WINDOW, reduced, &mut |look, _| {
+        lay(scene, WINDOW, reduced, &mut |look, _, _| {
             seen.push(look.text.clone());
             gauge(look)
         });
@@ -1266,6 +1275,76 @@ mod tests {
         scene.set_style(pane, shown);
         laid_out(&mut scene);
         assert_eq!(scene.value(pane, Property::Opacity, now), 1.0);
+    }
+
+    #[test]
+    fn a_sliding_panel_is_opaque_on_every_open_and_can_reverse_mid_close() {
+        let mut scene = fresh(1.5);
+        let root = scene.root();
+        let shown = Style { size: (px(360.0), px(300.0)), ..flow() };
+        let hidden = Style { display: Display::None, ..shown.clone() };
+        let pane = styled(&mut scene, root, Content::Group, hidden.clone());
+        scene.set(pane, Property::OffsetX, 376.0);
+        let start = Instant::now();
+        for cycle in 0..2 {
+            let now = start + Duration::from_secs(cycle * 3);
+            laid_out(&mut scene);
+            scene.arrange(1.5);
+            scene.reveal(now);
+            assert_eq!(scene.value(pane, Property::Opacity, now), 0.0);
+
+            scene.set_style(pane, shown.clone());
+            scene.ask(pane, &[(Property::OffsetX, 0.0)], GLIDE, Duration::ZERO, false);
+            laid_out(&mut scene);
+            scene.arrange(1.5);
+            scene.reveal(now);
+            assert_eq!(scene.value(pane, Property::Opacity, now), 1.0);
+            let halfway = now + Duration::from_millis(100);
+            let x = scene.value(pane, Property::OffsetX, halfway);
+            assert!(x > 0.0 && x < 376.0);
+
+            let close = now + Duration::from_secs(1);
+            assert_eq!(scene.value(pane, Property::OffsetX, close), 0.0);
+            scene.ask(pane, &[(Property::OffsetX, 376.0)], GLIDE, Duration::ZERO, false);
+            scene.reveal(close);
+            if cycle == 0 {
+                scene.set_style(pane, hidden.clone());
+            } else {
+                let reopen = close + Duration::from_millis(80);
+                let before = scene.value(pane, Property::OffsetX, reopen);
+                scene.ask(pane, &[(Property::OffsetX, 0.0)], GLIDE, Duration::ZERO, false);
+                scene.reveal(reopen);
+                assert_eq!(scene.value(pane, Property::OffsetX, reopen), before);
+                assert_eq!(scene.value(pane, Property::OffsetX, reopen + Duration::from_secs(1)), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_fade_when_showing_a_panel_overrides_its_saved_opacity() {
+        for motion in [GLIDE, Motion::Instant] {
+            let mut scene = fresh(1.0);
+            let root = scene.root();
+            let shown = Style { size: (px(240.0), px(120.0)), ..flow() };
+            let pane = styled(&mut scene, root, Content::Group, Style { display: Display::None, ..shown.clone() });
+            scene.set(pane, Property::Opacity, 0.0);
+            laid_out(&mut scene);
+            scene.arrange(1.0);
+            let now = Instant::now();
+            scene.reveal(now);
+
+            scene.set_style(pane, shown);
+            scene.prepare_reveal(pane);
+            scene.ask(pane, &[(Property::Opacity, 1.0)], motion, Duration::ZERO, false);
+            laid_out(&mut scene);
+            scene.arrange(1.0);
+            scene.reveal(now);
+            assert_eq!(scene.value(pane, Property::Opacity, now + Duration::from_secs(1)), 1.0);
+            if motion == GLIDE {
+                let opacity = scene.value(pane, Property::Opacity, now + Duration::from_millis(100));
+                assert!(opacity > 0.0 && opacity < 1.0);
+            }
+        }
     }
 
     #[test]

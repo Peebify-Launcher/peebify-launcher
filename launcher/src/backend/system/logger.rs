@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
@@ -94,17 +94,16 @@ fn should_log(level: &str) -> bool {
 
 // Returns the current UTC time with milliseconds, for stamping lines and file names.
 fn iso_now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format!("{:.3}", jiff::Timestamp::now())
 }
 
-// Returns the Windows user folder without a trailing slash, or None when it is too short to hide safely.
+// Returns the desktop user's folder without a trailing slash, or None when it is too short to hide safely.
 fn profile_prefix() -> Option<&'static str> {
     static PREFIX: OnceLock<Option<String>> = OnceLock::new();
     PREFIX
         .get_or_init(|| {
-            std::env::var("USERPROFILE")
-                .ok()
-                .map(|p| p.trim().trim_end_matches(['\\', '/']).to_string())
+            super::host::profile_dir()
+                .map(|p| p.to_string_lossy().trim().trim_end_matches(['\\', '/']).to_string())
                 .filter(|p| p.chars().count() >= MIN_PROFILE_PREFIX_CHARS)
         })
         .as_deref()
@@ -122,10 +121,8 @@ fn replace_ascii_case_insensitive(haystack: &str, needle: &str, with: &str) -> S
     while let Some(found) = lower[from..].find(&needle) {
         let start = from + found;
         let end = start + needle.len();
-        let at_boundary = haystack[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')));
+        let at_boundary =
+            haystack[end..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')));
         out.push_str(&haystack[from..start]);
         out.push_str(if at_boundary { with } else { &haystack[start..end] });
         from = end;
@@ -197,11 +194,7 @@ pub fn init(logs_dir: &Path, boot_launch: Option<bool>) {
         launch_file: logs_dir.join(&launch_name),
         crash_file: logs_dir.join("crashes.log"),
         session_marker,
-        launch: Mutex::new(LaunchWriter {
-            writer: None,
-            written: 0,
-            last_flush: Instant::now(),
-        }),
+        launch: Mutex::new(LaunchWriter { writer: None, written: 0, last_flush: Instant::now() }),
     };
     if SINK.set(sink).is_err() {
         return;
@@ -249,7 +242,7 @@ fn session_header(boot_launch: Option<bool>) -> String {
         std::process::id(),
         windows_build(),
         level_name(min_rank()),
-        chrono::Local::now().offset()
+        jiff::ZonedDateTime::now().offset()
     )
 }
 
@@ -280,25 +273,23 @@ fn mark_unflushed() {
 
 // Starts the thread that flushes the launch log a short while after lines were written.
 fn start_flush_ticker() {
-    let _ = std::thread::Builder::new()
-        .name("log-flush".to_string())
-        .spawn(|| loop {
-            {
-                let mut woken = UNFLUSHED_LOCK.lock();
-                while !UNFLUSHED.load(Ordering::SeqCst) {
-                    UNFLUSHED_SIGNAL.wait(&mut woken);
-                }
+    let _ = std::thread::Builder::new().name("log-flush".to_string()).spawn(|| loop {
+        {
+            let mut woken = UNFLUSHED_LOCK.lock();
+            while !UNFLUSHED.load(Ordering::SeqCst) {
+                UNFLUSHED_SIGNAL.wait(&mut woken);
             }
-            std::thread::sleep(FLUSH_INTERVAL);
-            let Some(sink) = SINK.get() else {
-                return;
-            };
-            UNFLUSHED.store(false, Ordering::SeqCst);
-            match sink.launch.try_lock() {
-                Some(mut state) => flush_launch(&mut state),
-                None => UNFLUSHED.store(true, Ordering::SeqCst),
-            }
-        });
+        }
+        std::thread::sleep(FLUSH_INTERVAL);
+        let Some(sink) = SINK.get() else {
+            return;
+        };
+        UNFLUSHED.store(false, Ordering::SeqCst);
+        match sink.launch.try_lock() {
+            Some(mut state) => flush_launch(&mut state),
+            None => UNFLUSHED.store(true, Ordering::SeqCst),
+        }
+    });
 }
 
 // Writes the session end line once, removes the open-session marker and flushes the log.
@@ -321,19 +312,14 @@ struct LaunchLogFile {
 
 // Returns the launch log name without its rotated or plain ending, so both files group together.
 fn launch_log_group(name: &str) -> &str {
-    name.strip_suffix(".1.log")
-        .or_else(|| name.strip_suffix(".log"))
-        .unwrap_or(name)
+    name.strip_suffix(".1.log").or_else(|| name.strip_suffix(".log")).unwrap_or(name)
 }
 
 // Picks the launch logs to delete, keeping the four newest sessions within the total size cap.
 fn stale_launch_logs(files: Vec<LaunchLogFile>) -> Vec<String> {
     let mut groups: BTreeMap<String, Vec<LaunchLogFile>> = BTreeMap::new();
     for file in files {
-        groups
-            .entry(launch_log_group(&file.name).to_string())
-            .or_default()
-            .push(file);
+        groups.entry(launch_log_group(&file.name).to_string()).or_default().push(file);
     }
     let mut stale = Vec::new();
     let mut kept_bytes: u64 = 0;
@@ -341,8 +327,7 @@ fn stale_launch_logs(files: Vec<LaunchLogFile>) -> Vec<String> {
     groups.sort_by_key(|group| group.iter().map(|f| f.modified).max());
     for (index, group) in groups.into_iter().rev().enumerate() {
         let bytes: u64 = group.iter().map(|f| f.len).sum();
-        let keep = index < KEEP_PREVIOUS_LAUNCH_LOGS
-            && kept_bytes.saturating_add(bytes) <= MAX_LAUNCH_LOGS_TOTAL_BYTES;
+        let keep = index < KEEP_PREVIOUS_LAUNCH_LOGS && kept_bytes.saturating_add(bytes) <= MAX_LAUNCH_LOGS_TOTAL_BYTES;
         if keep {
             kept_bytes += bytes;
         } else {
@@ -369,11 +354,7 @@ fn prune_old_launch_logs(dir: &Path, current: &str) {
                 return None;
             }
             let meta = e.metadata().ok()?;
-            Some(LaunchLogFile {
-                name,
-                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                len: meta.len(),
-            })
+            Some(LaunchLogFile { name, modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), len: meta.len() })
         })
         .collect();
     for stale in stale_launch_logs(files) {
@@ -394,9 +375,9 @@ pub fn append(level: &str, message: &str) {
     write_line(false, &level, message);
 }
 
-// Returns where the crash log goes before the logger is set up.
+// Returns where the crash log goes before the logger is set up, which is nowhere until the data folder is prepared.
 fn fallback_crash_file() -> Option<PathBuf> {
-    crate::backend::user_data_dir_before_setup().map(|dir| dir.join("logs").join("crashes.log"))
+    super::host::prepared_data_dir().map(|dir| dir.join(super::host::LOGS_NAME).join("crashes.log"))
 }
 
 // Writes a crash line, rotating the crash log first when it has grown past its limit.
@@ -507,11 +488,7 @@ fn append_launch(sink: &Sink, state: &mut LaunchWriter, line: &str) {
         rotate_launch(sink, state);
     }
     if state.writer.is_none() {
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&sink.launch_file)
-        {
+        match std::fs::OpenOptions::new().create(true).append(true).open(&sink.launch_file) {
             Ok(file) => {
                 state.written = file.metadata().map(|m| m.len()).unwrap_or(0);
                 state.writer = Some(BufWriter::new(file));
@@ -583,13 +560,7 @@ fn reply_error(reply: &Value) -> Option<&str> {
     if reply.get("cancelled").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    Some(
-        reply
-            .get("error")
-            .and_then(Value::as_str)
-            .filter(|e| !e.is_empty())
-            .unwrap_or("(no detail)"),
-    )
+    Some(reply.get("error").and_then(Value::as_str).filter(|e| !e.is_empty()).unwrap_or("(no detail)"))
 }
 
 // Tells whether a call's error differs from the last one seen on that call, forgetting it on success.
@@ -605,29 +576,32 @@ fn note_reply_error(seen: &mut HashMap<String, String>, channel: &str, error: Op
 
 // Logs a failed or slow interface call, writing a repeated error only once.
 pub fn record_rpc(channel: &str, elapsed: Duration, result: &Result<Value, String>) {
-    let ms = elapsed.as_millis();
     match result {
-        Err(e) => log::warn!(
-            "rpc {channel} failed after {ms} ms: {}",
-            truncate_on_char_boundary(e.clone(), MAX_RPC_ERROR_BYTES)
-        ),
-        Ok(reply) => {
-            let error = reply_error(reply);
-            let fresh = note_reply_error(
-                &mut RPC_REPLY_ERRORS.get_or_init(Mutex::default).lock(),
-                channel,
-                error,
+        Err(e) => {
+            log::warn!(
+                "rpc {channel} failed after {} ms: {}",
+                elapsed.as_millis(),
+                truncate_on_char_boundary(e.clone(), MAX_RPC_ERROR_BYTES)
             );
-            if let (true, Some(error)) = (fresh, error) {
-                log::info!(
-                    "rpc {channel} returned an error: {}",
-                    truncate_on_char_boundary(error.to_owned(), MAX_RPC_ERROR_BYTES)
-                );
+            if elapsed >= SLOW_RPC {
+                log::debug!("rpc {channel} took {} ms", elapsed.as_millis());
             }
         }
+        Ok(reply) => record_call(channel, elapsed, reply_error(reply)),
+    }
+}
+
+// Logs a call that answered, writing its error only when it differs from the last one, and a slow call.
+pub fn record_call(channel: &str, elapsed: Duration, error: Option<&str>) {
+    let fresh = note_reply_error(&mut RPC_REPLY_ERRORS.get_or_init(Mutex::default).lock(), channel, error);
+    if let (true, Some(error)) = (fresh, error) {
+        log::info!(
+            "rpc {channel} returned an error: {}",
+            truncate_on_char_boundary(error.to_owned(), MAX_RPC_ERROR_BYTES)
+        );
     }
     if elapsed >= SLOW_RPC {
-        log::debug!("rpc {channel} took {ms} ms");
+        log::debug!("rpc {channel} took {} ms", elapsed.as_millis());
     }
 }
 
@@ -646,14 +620,8 @@ mod tests {
         assert_eq!(reply_error(&json!({ "success": true })), None);
         assert_eq!(reply_error(&json!({ "value": 1 })), None);
         assert_eq!(reply_error(&json!(null)), None);
-        assert_eq!(
-            reply_error(&json!({ "success": false, "cancelled": true, "error": "x" })),
-            None
-        );
-        assert_eq!(
-            reply_error(&json!({ "success": false, "error": "Wrong password." })),
-            Some("Wrong password.")
-        );
+        assert_eq!(reply_error(&json!({ "success": false, "cancelled": true, "error": "x" })), None);
+        assert_eq!(reply_error(&json!({ "success": false, "error": "Wrong password." })), Some("Wrong password."));
         assert_eq!(reply_error(&json!({ "success": false, "error": "" })), Some("(no detail)"));
         assert_eq!(reply_error(&json!({ "success": false })), Some("(no detail)"));
     }
@@ -695,10 +663,7 @@ mod tests {
             redact_profile(r#"into "C:\\Users\\alice\\AppData\\x""#, prefix),
             r#"into "%USERPROFILE%\\AppData\\x""#
         );
-        assert_eq!(
-            redact_profile("url file:///c:/users/ALICE/Videos", prefix),
-            "url file:///%USERPROFILE%/Videos"
-        );
+        assert_eq!(redact_profile("url file:///c:/users/ALICE/Videos", prefix), "url file:///%USERPROFILE%/Videos");
         assert_eq!(redact_profile(r"end C:\Users\Alice", prefix), r"end %USERPROFILE%");
     }
 
@@ -709,19 +674,13 @@ mod tests {
             redact_profile(r"C:\Users\Alice2\x and C:\Users\Alice.old\y", prefix),
             r"C:\Users\Alice2\x and C:\Users\Alice.old\y"
         );
-        assert_eq!(
-            redact_profile(r"C:\Users\Alice2\x C:\Users\Alice\y", prefix),
-            r"C:\Users\Alice2\x %USERPROFILE%\y"
-        );
+        assert_eq!(redact_profile(r"C:\Users\Alice2\x C:\Users\Alice\y", prefix), r"C:\Users\Alice2\x %USERPROFILE%\y");
     }
 
     #[test]
     fn profile_redaction_keeps_non_ascii_text_intact() {
         let prefix = r"C:\Users\Jörg";
-        assert_eq!(
-            redact_profile(r"é C:\Users\Jörg\Spiele é", prefix),
-            r"é %USERPROFILE%\Spiele é"
-        );
+        assert_eq!(redact_profile(r"é C:\Users\Jörg\Spiele é", prefix), r"é %USERPROFILE%\Spiele é");
         assert_eq!(replace_ascii_case_insensitive("abc", "", "x"), "abc");
     }
 
@@ -740,24 +699,17 @@ mod tests {
     }
 
     fn log_file(name: &str, age_days: u64, len: u64, now: SystemTime) -> LaunchLogFile {
-        LaunchLogFile {
-            name: name.to_string(),
-            modified: now - Duration::from_secs(age_days * 24 * 60 * 60),
-            len,
-        }
+        LaunchLogFile { name: name.to_string(), modified: now - Duration::from_secs(age_days * 24 * 60 * 60), len }
     }
 
     #[test]
     fn retention_keeps_only_the_newest_four_however_recent() {
         let now = SystemTime::now();
-        let files: Vec<LaunchLogFile> = (0..20)
-            .map(|i| log_file(&format!("launch-2026-09-{:02}.log", i + 1), 20 - i as u64, 1024, now))
-            .collect();
+        let files: Vec<LaunchLogFile> =
+            (0..20).map(|i| log_file(&format!("launch-2026-09-{:02}.log", i + 1), 20 - i as u64, 1024, now)).collect();
         let mut stale = stale_launch_logs(files);
         stale.sort();
-        let expected: Vec<String> = (0..16)
-            .map(|i| format!("launch-2026-09-{:02}.log", i + 1))
-            .collect();
+        let expected: Vec<String> = (0..16).map(|i| format!("launch-2026-09-{:02}.log", i + 1)).collect();
         assert_eq!(stale, expected);
     }
 
@@ -777,9 +729,8 @@ mod tests {
     #[test]
     fn retention_pairs_rotated_files_with_their_base() {
         let now = SystemTime::now();
-        let mut files: Vec<LaunchLogFile> = (0..5)
-            .map(|i| log_file(&format!("launch-2026-01-{:02}.log", i + 1), 10 - i as u64, 1024, now))
-            .collect();
+        let mut files: Vec<LaunchLogFile> =
+            (0..5).map(|i| log_file(&format!("launch-2026-01-{:02}.log", i + 1), 10 - i as u64, 1024, now)).collect();
         files.push(log_file("launch-2026-01-05.1.log", 6, 1024, now));
         files.push(log_file("launch-2026-01-01.1.log", 10, 1024, now));
         let mut stale = stale_launch_logs(files);
@@ -791,9 +742,8 @@ mod tests {
     fn retention_caps_the_total_size() {
         let now = SystemTime::now();
         let mb = 1024 * 1024;
-        let files: Vec<LaunchLogFile> = (0..4)
-            .map(|i| log_file(&format!("launch-2026-09-{:02}.log", i + 1), 4 - i as u64, 20 * mb, now))
-            .collect();
+        let files: Vec<LaunchLogFile> =
+            (0..4).map(|i| log_file(&format!("launch-2026-09-{:02}.log", i + 1), 4 - i as u64, 20 * mb, now)).collect();
         let mut stale = stale_launch_logs(files);
         stale.sort();
         assert_eq!(stale, vec!["launch-2026-09-01.log", "launch-2026-09-02.log"]);

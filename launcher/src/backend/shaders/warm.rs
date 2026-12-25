@@ -5,8 +5,8 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -28,12 +28,11 @@ use crate::backend::shaders::d3dscache::on_d3dscache;
 use crate::backend::shaders::gpu::{self, Caps, Gpu, Vendor};
 use crate::backend::shaders::jobs::{stage_folder, Code, Failure, WarmPid};
 use crate::backend::shaders::status::{
-    behavior, decode_keys, encode_keys, game_dir, load_state, same_target, take_u32, target_identity, with_ags,
-    write_key_file, Counts, GameState,
+    decode_keys, encode_keys, game_dir, load_state, same_target, take_u32, target_identity, with_ags, write_key_file,
+    Counts, GameState,
 };
 use crate::backend::shaders::unity;
 use crate::backend::shaders::{Phase, Progress, ShaderService};
-use crate::backend::system::host::App;
 use crate::backend::system::{fs_util, host, logger, process};
 
 pub(super) const ADAPTER_CHANGED: &str = "the graphics card changed while compiling";
@@ -195,11 +194,7 @@ pub(super) async fn warm(
     run: Warm<'_>,
     checkpoint: Checkpoint<'_>,
 ) -> Result<WarmEnd, Failure> {
-    let name = format!(
-        "Local\\PeebifyShaderStop-{}-{}",
-        std::process::id(),
-        EVENT_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
+    let name = format!("Local\\PeebifyShaderStop-{}-{}", std::process::id(), EVENT_SEQ.fetch_add(1, Ordering::Relaxed));
     let no_signal = || Failure::new(Code::CompilerStart, "could not create the stop signal");
     let event = create_event(&name).ok_or_else(no_signal)?;
     let _awake = crate::backend::system::platform::CompileGuard::acquire();
@@ -262,8 +257,8 @@ pub(super) fn shipped_ags() -> Option<PathBuf> {
 
 // Tells whether the AGS library's SHA-256 hash matches the trusted one.
 fn trusted_ags(dll: &Path) -> bool {
-    use sha2::Digest;
-    std::fs::read(dll).is_ok_and(|bytes| warm_states::ags_trusted(&sha2::Sha256::digest(bytes)))
+    use ring::digest::{digest, SHA256};
+    std::fs::read(dll).is_ok_and(|bytes| warm_states::ags_trusted(digest(&SHA256, &bytes).as_ref()))
 }
 
 // Returns the Unreal engine name for AGS from the exe version, or an empty name for other games.
@@ -396,10 +391,8 @@ fn parse_done(event: &Value) -> Done {
             Some(Tally { reason, hr: field(t, "hr")? as u32, count: field(t, "count")? as usize })
         })
         .collect();
-    let first = list("first")
-        .iter()
-        .filter_map(|f| Some((field(f, "item")? as usize, field(f, "hr")? as u32)))
-        .collect();
+    let first =
+        list("first").iter().filter_map(|f| Some((field(f, "item")? as usize, field(f, "hr")? as u32))).collect();
     let seconds = event.get("seconds").and_then(Value::as_f64).unwrap_or(0.0);
     let memory = Memory { peak_mb: num("peakMb") as u64, budget_mb: num("budgetMb") as u64, workers: num("workers") };
     let noflush = event.get("noflush") == Some(&Value::Bool(true));
@@ -469,10 +462,10 @@ fn done_note(done: &Done, total: usize) -> String {
 }
 
 // Works out how a run ended and its failure when the compiler gave no done line.
-fn classify(done: Option<Ended>, error: Option<String>, killed: bool, exit: Option<u32>) -> (Ended, Option<Failure>) {
+fn classify(done: Option<Ended>, error: Option<Failure>, killed: bool, exit: Option<u32>) -> (Ended, Option<Failure>) {
     match (done, error) {
         (Some(ended), _) => (ended, None),
-        (None, Some(message)) => (Ended::Failed, Some(Failure::new(helper_code(&message), message))),
+        (None, Some(failure)) => (Ended::Failed, Some(failure)),
         (None, None) if killed => (Ended::Killed, None),
         (None, None) => match exit.and_then(exit_name) {
             Some(name) => (Ended::Crashed, Some(Failure::new(Code::CompilerCrashed, format!("{CLOSED} ({name})")))),
@@ -481,8 +474,14 @@ fn classify(done: Option<Ended>, error: Option<String>, killed: bool, exit: Opti
     }
 }
 
-// Sorts a compiler error message into a failure code: crash, device or other.
-fn helper_code(message: &str) -> Code {
+// Sorts a compiler error into a failure code by the kind it names, or by its words from a compiler that names none.
+fn helper_code(kind: Option<&str>, message: &str) -> Code {
+    match kind {
+        Some("crash") => return Code::CompilerCrashed,
+        Some("device") => return Code::Device,
+        Some(_) => return Code::Other,
+        None => {}
+    }
     match message.to_ascii_lowercase() {
         lower if lower.starts_with("the shader compiler failed") => Code::CompilerCrashed,
         lower if ["device", "gpu", "dxgi", "graphics card"].iter().any(|word| lower.contains(word)) => Code::Device,
@@ -924,8 +923,8 @@ extern "system" {
     fn NtResumeProcess(process: *mut std::ffi::c_void) -> i32;
 }
 
-// Suspends or resumes the compiler process, logging when Windows refuses.
-pub(super) fn suspend_process(handle: usize, suspend: bool) {
+// Suspends or resumes a compiler process, logging when Windows refuses and telling whether it did it.
+fn set_suspended(handle: usize, suspend: bool) -> bool {
     let status = unsafe {
         match suspend {
             true => NtSuspendProcess(handle as _),
@@ -936,6 +935,13 @@ pub(super) fn suspend_process(handle: usize, suspend: bool) {
         let what = if suspend { "suspended" } else { "resumed" };
         log::warn!("shaders: the shader compiler couldn't be {what} (status {:#010x})", status as u32);
     }
+    status >= 0
+}
+
+// Suspends or resumes this run's compiler, which lets the PC sleep while it is held.
+pub(super) fn suspend_process(handle: usize, suspend: bool) {
+    let done = set_suspended(handle, suspend);
+    crate::backend::system::platform::compile_held(suspend && done);
 }
 
 // Resumes a compiler left suspended by an earlier run, found by its process id.
@@ -944,7 +950,7 @@ pub(super) fn resume_pid(pid: u32) {
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
     let handle = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
     if !handle.is_null() {
-        suspend_process(handle as usize, false);
+        set_suspended(handle as usize, false);
         unsafe { CloseHandle(handle) };
     }
 }
@@ -1059,7 +1065,7 @@ async fn attempt(
     let tail = child.stderr.take().map(|stderr| read_tail(stderr, Arc::clone(&log)));
     let (mut stdout, mut raw) = (BufReader::new(stdout), Vec::new());
     let mut finished: Option<Done> = None;
-    let mut error: Option<String> = None;
+    let mut error: Option<Failure> = None;
     let mut started = None::<Instant>;
     let (mut stop_at, mut done_at) = (None::<Instant>, None::<Instant>);
     let (mut stuck, mut shown, mut settling, mut stalled, mut heard) = (false, false, false, false, false);
@@ -1174,8 +1180,9 @@ async fn attempt(
                 finished = Some(done);
             }
             Some("error") => {
-                error = event["message"].as_str().map(str::to_string);
-                log.lock().push(&format!("error: {}", error.as_deref().unwrap_or_default()));
+                let message = event["message"].as_str();
+                log.lock().push(&format!("error: {}", message.unwrap_or_default()));
+                error = message.map(|message| Failure::new(helper_code(event["kind"].as_str(), message), message));
             }
             _ => {}
         }
@@ -1256,24 +1263,15 @@ fn exit_fine(exit: Option<u32>) -> bool {
 // same driver and flush mode scaled to the threads, else other games' on the same vendor and API, else the vendor's.
 
 // ------------ Threads ------------
-// Auto gives a compile every logical processor but two, and a background compile a quarter of them. A setting chooses
-// up to all of them.
+// A compile gets every logical processor but two, and a background compile a quarter of them.
 
 // Returns how many logical processors the PC has, at least one.
 pub(super) fn logical_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
-// Reads a thread count setting capped at the processor count, or zero when it is Auto or unreadable.
-fn threads_value(app: &App, key: &str) -> usize {
-    behavior(app, key)
-        .as_str()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(0, |n| n.min(logical_cpus()))
-}
-
-// Returns the Auto thread count: all processors but two, or a quarter of them in the background.
-pub(super) fn auto_threads(background: bool) -> usize {
+// Returns the threads a compile gets: all processors but two, or a quarter of them in the background.
+pub(super) fn threads_for(background: bool) -> usize {
     let logical = logical_cpus();
     if background {
         (logical / 4).max(1)
@@ -1282,26 +1280,16 @@ pub(super) fn auto_threads(background: bool) -> usize {
     }
 }
 
-// Returns the threads a compile gets from its setting, falling back to Auto.
-pub(super) fn threads_for(app: &App, background: bool) -> usize {
-    let key = if background { "shaderBackgroundThreads" } else { "shaderThreads" };
-    match threads_value(app, key) {
-        0 => auto_threads(background),
-        n => n,
-    }
-}
-
 // ------------ Compile Memory ------------
-// What a compile may gain after loading its pack: Auto gives 2, 4, 6 or 8 GB up to 20, 28, 40 or 56 GB of RAM, then a
-// quarter (at least 16); the setting spans 2 GB to RAM less 2 GB (at least 16), and background compiles use Auto.
-pub(in crate::backend) const MIN_COMPILE_MEMORY_GB: u64 = 2;
+// What a compile may gain after loading its pack: 2, 4, 6 or 8 GB up to 20, 28, 40 or 56 GB of RAM, then a quarter
+// (at least 16).
 
 // Returns the PC's installed memory in GB, or zero when Windows cannot tell.
 pub(in crate::backend) fn ram_gb() -> f64 {
     peebify_helpers::shaders::physical_memory().map_or(0.0, |(total, _)| total as f64 / (1u64 << 30) as f64)
 }
 
-// Returns the Auto compile memory for this much RAM, from 2 GB up to a quarter of large amounts.
+// Returns the compile memory for this much RAM, from 2 GB up to a quarter of large amounts.
 pub(super) fn auto_memory_gb(ram_gb: f64) -> u64 {
     match ram_gb {
         gb if gb <= 20.0 => 2,
@@ -1312,23 +1300,9 @@ pub(super) fn auto_memory_gb(ram_gb: f64) -> u64 {
     }
 }
 
-// Returns the most compile memory the setting allows: RAM less 2 GB, at least 16.
-pub(in crate::backend) fn max_memory_gb(ram_gb: f64) -> u64 {
-    (ram_gb.floor() as u64).saturating_sub(2).max(16)
-}
-
-// Picks the compile memory in GB from the setting, using Auto for background compiles.
-fn budget_gb(setting: u64, background: bool, ram_gb: f64) -> u64 {
-    match (setting, background) {
-        (0, _) | (_, true) => auto_memory_gb(ram_gb),
-        (gb, false) => gb.clamp(MIN_COMPILE_MEMORY_GB, max_memory_gb(ram_gb)),
-    }
-}
-
 // Returns the memory budget in MB a compile may use after loading its pack.
-pub(super) fn memory_budget_mb(app: &App, background: bool) -> u64 {
-    let setting = behavior(app, "shaderCompileMemory").as_str().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-    budget_gb(setting, background, ram_gb()) * 1024
+pub(super) fn memory_budget_mb() -> u64 {
+    auto_memory_gb(ram_gb()) * 1024
 }
 
 // ------------ Measuring ------------
@@ -2331,22 +2305,25 @@ mod tests {
     fn a_run_ends_as_its_done_line_says_fails_on_an_error_line_and_crashed_otherwise() {
         let fault = Some(0xC000_0005);
         assert_eq!(classify(Some(Ended::Complete), None, false, fault), (Ended::Complete, None), "done wins");
-        assert_eq!(classify(Some(Ended::Stopped), Some("late".into()), true, Some(1)), (Ended::Stopped, None));
-        let panic = classify(None, Some("the shader compiler failed: boom".into()), false, Some(0xC000_0409));
+        let late = Some(Failure::new(Code::Other, "late"));
+        assert_eq!(classify(Some(Ended::Stopped), late, true, Some(1)), (Ended::Stopped, None));
         let failed = |code, detail: &str| Some(Failure::new(code, detail));
-        assert_eq!(panic, (Ended::Failed, failed(Code::CompilerCrashed, "the shader compiler failed: boom")));
+        let panic = classify(None, failed(Code::CompilerCrashed, "boom"), false, Some(0xC000_0409));
+        assert_eq!(panic, (Ended::Failed, failed(Code::CompilerCrashed, "boom")), "the error line wins");
         assert_eq!(classify(None, None, true, Some(1)), (Ended::Killed, None), "closed for being stuck");
         let crashed = classify(None, None, false, fault);
         let closed = "the shader compiler closed partway (access violation)";
         assert_eq!(crashed, (Ended::Crashed, failed(Code::CompilerCrashed, closed)));
         assert_eq!(classify(None, None, false, None), (Ended::Crashed, failed(Code::CompilerCrashed, CLOSED)));
         assert_eq!(classify(None, None, false, Some(0)), (Ended::Crashed, failed(Code::CompilerCrashed, CLOSED)));
-        let device = classify(None, Some("could not create a D3D12 device: 0x887a0004".into()), false, Some(1));
-        assert_eq!(device.1.map(|f| f.code), Some(Code::Device));
-        assert_eq!(
-            classify(None, Some("states file busy".into()), false, Some(1)).1.map(|f| f.code),
-            Some(Code::Other)
-        );
+        assert_eq!(helper_code(Some("crash"), "boom"), Code::CompilerCrashed);
+        assert_eq!(helper_code(Some("device"), "Vulkan isn't installed"), Code::Device);
+        let named = "could not read D:\\GPU Games\\order.bin";
+        assert_eq!(helper_code(Some("other"), named), Code::Other, "not by its words");
+        assert_eq!(helper_code(Some("new"), "a kind this launcher doesn't know"), Code::Other);
+        assert_eq!(helper_code(None, "the shader compiler failed: boom"), Code::CompilerCrashed, "an older compiler");
+        assert_eq!(helper_code(None, "could not create a D3D12 device: 0x887a0004"), Code::Device);
+        assert_eq!(helper_code(None, "states file busy"), Code::Other);
         assert_eq!(exit_text(0xC000_0409), "0xc0000409 (fail-fast abort)");
         assert_eq!(exit_text(0xC000_001D), "0xc000001d (illegal instruction)");
         assert_eq!(exit_text(0xC000_0135), "0xc0000135");
@@ -2440,20 +2417,10 @@ mod tests {
     // ------------ Shader Speed Tests ------------
 
     #[test]
-    fn auto_gives_a_compile_a_memory_budget_by_the_pcs_ram_and_a_quarter_of_it_above_64_gb() {
+    fn a_compile_gets_a_memory_budget_by_the_pcs_ram_and_a_quarter_of_it_above_64_gb() {
         for (ram, gb) in [(15.8, 2), (23.9, 4), (31.7, 6), (47.65, 8), (63.6, 16), (128.0, 32), (188.0, 47)] {
             assert_eq!(auto_memory_gb(ram), gb, "{ram} GB of RAM");
         }
-        assert_eq!((max_memory_gb(47.65), max_memory_gb(8.0)), (45, 16), "2 GB below the RAM, at least 16");
-    }
-
-    #[test]
-    fn a_background_compile_always_uses_auto_and_a_foreground_one_the_setting_within_its_range() {
-        assert_eq!(budget_gb(0, false, 31.7), 6);
-        assert_eq!(budget_gb(12, false, 31.7), 12);
-        assert_eq!(budget_gb(12, true, 31.7), 6, "background");
-        assert_eq!(budget_gb(500, false, 31.7), 29, "never more than 2 GB below the RAM");
-        assert_eq!(budget_gb(1, false, 31.7), MIN_COMPILE_MEMORY_GB);
     }
 
     fn leg(items: usize, created: usize) -> Counts {
@@ -2571,7 +2538,11 @@ mod tests {
         let held = GameState { speed: Some(at_621(true)), ..own.clone() };
         assert_eq!(rate_for(&held, "dx12", &on_621, &[], 30), Some(800.0));
         let hook_failed = GameState { speed: Some(at_621(false)), ..own.clone() };
-        assert_eq!(rate_for(&hook_failed, "dx12", &on_621, &[], 30), Some(800.0), "flushes stayed on, as they will again");
+        assert_eq!(
+            rate_for(&hook_failed, "dx12", &on_621, &[], 30),
+            Some(800.0),
+            "flushes stayed on, as they will again"
+        );
     }
 
     #[test]
@@ -2583,7 +2554,11 @@ mod tests {
         assert_eq!(rate_for(&old, "dx12", &nvidia(), &[], 30), Some(600.0), "before 621");
         let on_621 = card(Vendor::Nvidia, DRIVER_621, "621.01");
         assert_eq!(rate_with(&old, "dx12", &on_621, true, &[], 30), Some(450.0), "run without flushes");
-        assert_eq!(rate_with(&old, "dx12", &on_621, false, &[], 30), Some(600.0), "a Windows without D3DSCache flushes");
+        assert_eq!(
+            rate_with(&old, "dx12", &on_621, false, &[], 30),
+            Some(600.0),
+            "a Windows without D3DSCache flushes"
+        );
         assert_eq!(rate_for(&old, "dx11", &on_621, &[], 30), Some(1_030.0), "measured on another API");
     }
 
@@ -2634,8 +2609,8 @@ mod crashes_tests {
     use crate::backend::shaders::gpu;
     use crate::backend::shaders::status::{save_keys, Counts, CRASHED_FILE};
 
-    use super::*;
     use super::Ended::{Crashed, Hang, Removed};
+    use super::*;
 
     // ------------ Shader Compile Crashes Tests ------------
     // Suspects blamed and run alone, giving up, running out of memory and starved pipelines, the order of a run started

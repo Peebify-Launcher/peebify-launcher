@@ -12,8 +12,7 @@ name = "peebify-installer"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "glow"] }
-rfd = "0.18"
+peebify-ui = { path = "../launcher/src/ui" }
 
 tar = "0.4"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
@@ -21,29 +20,34 @@ sha2 = "0.11"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-chrono = "0.4"
+jiff = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
-    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
-    "Win32_Graphics_Imaging",
     "Win32_Networking_WinHttp",
     "Win32_Security",
-    "Win32_Security_Cryptography",
-    "Win32_Security_Cryptography_Catalog",
-    "Win32_Security_Cryptography_Sip",
-    "Win32_Security_WinTrust",
+    "Win32_Security_Authorization",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_TaskScheduler",
     "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
@@ -54,4 +58,3 @@ windows = { version = "0.62", features = [
 
 [build-dependencies]
 embed-resource = "3"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }

@@ -2,14 +2,15 @@
 // Keeps each game's launcher background (image or video) downloaded in the user data folder and checked against the
 // server's hashes, syncing in the background so wallpapers still show when offline.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use futures::{FutureExt, StreamExt};
-use parking_lot::RwLock;
+use futures_util::{FutureExt, StreamExt};
+use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::backend::library::game_profiles;
@@ -19,10 +20,7 @@ use crate::backend::system::remote_config::ApiConfig;
 
 // Gives the server folder a game's wallpapers live in, its wallpaper slug or else its id.
 fn server_wallpaper_dir(game_id: &str) -> &str {
-    game_profiles::known_profile(game_id)
-        .and_then(|profile| profile.get("wallpaperSlug"))
-        .and_then(Value::as_str)
-        .unwrap_or(game_id)
+    game_profiles::known_profile(game_id).map_or(game_id, |profile| profile.wallpaper_slug)
 }
 
 // Gives the feed fields for a kind's file address and hash, static or animated.
@@ -39,6 +37,7 @@ const HIDDEN_GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const HIDDEN_AT: &str = "hiddenAt";
 const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const RETRY_STEPS: [Duration; 3] = [RETRY_INTERVAL, Duration::from_secs(5 * 60), Duration::from_secs(30 * 60)];
 const DOWNLOAD_RETRIES: u32 = 2;
 const DOWNLOAD_RETRY_BASE_MS: u64 = 2000;
 const STATE_FILE: &str = "state.json";
@@ -47,14 +46,10 @@ const VIDEO_EXTENSIONS: [&str; 4] = [".mp4", ".webm", ".mov", ".m4v"];
 
 // Tells whether a file extension is a video one, ignoring case.
 pub(super) fn is_video_ext(ext: &str) -> bool {
-    VIDEO_EXTENSIONS
-        .iter()
-        .any(|video| video.eq_ignore_ascii_case(ext))
+    VIDEO_EXTENSIONS.iter().any(|video| video.eq_ignore_ascii_case(ext))
 }
 
-const CACHEABLE_EXTENSIONS: [&str; 9] = [
-    ".mp4", ".webm", ".mov", ".m4v", ".png", ".jpg", ".jpeg", ".webp", ".gif",
-];
+const CACHEABLE_EXTENSIONS: [&str; 9] = [".mp4", ".webm", ".mov", ".m4v", ".png", ".jpg", ".jpeg", ".webp", ".gif"];
 const MAX_WALLPAPER_BYTES: u64 = 512 * 1024 * 1024;
 
 // Gives the extension to cache a wallpaper under, or nothing when the address is not http or https.
@@ -110,17 +105,13 @@ fn is_up_to_date(prev: &Value, dir: &Path, server_hash: Option<&str>, remote_fil
 
 // Gives the cached file the state lists, when it is still whole on disk.
 fn listed_file(dir: &Path, prev: &Value) -> Option<PathBuf> {
-    prev.get("file")
-        .and_then(Value::as_str)
-        .map(|name| dir.join(name))
-        .filter(|path| is_whole_file(path, None))
+    prev.get("file").and_then(Value::as_str).map(|name| dir.join(name)).filter(|path| is_whole_file(path, None))
 }
 
 // Tells whether the state lists a file that is missing or empty on disk.
 fn holds_a_broken_file(state: &Value, dir: &Path) -> bool {
     KINDS.iter().any(|kind| {
-        state[*kind].get("file").and_then(Value::as_str).is_some()
-            && listed_file(dir, &state[*kind]).is_none()
+        state[*kind].get("file").and_then(Value::as_str).is_some() && listed_file(dir, &state[*kind]).is_none()
     })
 }
 
@@ -144,31 +135,19 @@ fn parse_state(text: &str) -> Result<Value, String> {
 
 // Gives the game whose wallpapers an entry shows: its base game for a regional entry, else the entry itself.
 fn art_id(game_id: &str) -> &str {
-    game_profiles::known_profile(game_id).map_or(game_id, game_profiles::base_id)
+    game_profiles::known_profile(game_id).map_or(game_id, |p| game_profiles::base_id(p))
 }
 
 // Gives the games to sync, the active one first, then the visible library once setup is done, regions as their base.
 fn sync_order(active_id: &str, visible: &Value, setup_complete: bool) -> Vec<&'static str> {
     let active_id = art_id(active_id);
     let listed: Vec<&str> = if setup_complete {
-        visible
-            .as_array()
-            .map(|ids| ids.iter().filter_map(Value::as_str).map(art_id).collect())
-            .unwrap_or_default()
+        visible.as_array().map(|ids| ids.iter().filter_map(Value::as_str).map(art_id).collect()).unwrap_or_default()
     } else {
         Vec::new()
     };
-    let mut order: Vec<&'static str> = game_profiles::GAME_IDS
-        .iter()
-        .copied()
-        .filter(|id| *id == active_id)
-        .collect();
-    order.extend(
-        game_profiles::GAME_IDS
-            .iter()
-            .copied()
-            .filter(|id| *id != active_id && listed.contains(id)),
-    );
+    let mut order: Vec<&'static str> = game_profiles::GAME_IDS.iter().copied().filter(|id| *id == active_id).collect();
+    order.extend(game_profiles::GAME_IDS.iter().copied().filter(|id| *id != active_id && listed.contains(id)));
     order
 }
 
@@ -198,6 +177,55 @@ struct GameSync {
     changed: bool,
     downloads: Vec<String>,
     failures: Vec<String>,
+    network: bool,
+}
+
+// Tells whether a sync failure is a network one worth retrying soon: no answer, a cut stream or a busy server.
+fn network_failure(error: &str) -> bool {
+    match http::http_status(error) {
+        Some(code) => code >= 500 || matches!(code, 408 | 429),
+        None => error.starts_with("Request error") || error.starts_with("Stream error"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Synced,
+    NetworkFailure,
+    Failure,
+}
+
+#[derive(Default)]
+struct Retries(HashMap<&'static str, (usize, Instant)>);
+
+impl Retries {
+    // Tells whether a game syncs in this pass: when its retry is due, or in a full pass when none is waiting.
+    fn due(&self, game_id: &str, full: bool, now: Instant) -> bool {
+        match self.0.get(game_id) {
+            Some((_, at)) => *at <= now,
+            None => full,
+        }
+    }
+
+    // Notes a game's outcome: a sync clears its wait, a network failure steps it up, any other waits the longest.
+    fn note(&mut self, game_id: &'static str, outcome: Outcome, now: Instant) {
+        let last = RETRY_STEPS.len() - 1;
+        let step = match (outcome, self.0.get(game_id)) {
+            (Outcome::Synced, _) => {
+                self.0.remove(game_id);
+                return;
+            }
+            (Outcome::Failure, _) => last,
+            (Outcome::NetworkFailure, Some((step, _))) => (step + 1).min(last),
+            (Outcome::NetworkFailure, None) => 0,
+        };
+        self.0.insert(game_id, (step, now + RETRY_STEPS[step]));
+    }
+
+    // Gives the wait until the soonest retry, at most the given pause.
+    fn pause(&self, now: Instant, longest: Duration) -> Duration {
+        self.0.values().map(|(_, at)| at.saturating_duration_since(now)).fold(longest, Duration::min)
+    }
 }
 
 pub struct WallpaperCache {
@@ -208,6 +236,8 @@ pub struct WallpaperCache {
     refresh_lock: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
     deferred: AtomicBool,
+    retries: Mutex<Retries>,
+    last_full: Mutex<Option<Instant>>,
 }
 
 impl WallpaperCache {
@@ -221,6 +251,8 @@ impl WallpaperCache {
             refresh_lock: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             deferred: AtomicBool::new(false),
+            retries: Mutex::new(Retries::default()),
+            last_full: Mutex::new(None),
         })
     }
 
@@ -251,12 +283,7 @@ impl WallpaperCache {
 
     // Tells whether the user turned animations off.
     fn animations_disabled(&self) -> bool {
-        self.app.try_backend().is_some_and(|s| {
-            matches!(
-                s.config.get("behavior.disableAnimations"),
-                Value::Bool(true)
-            )
-        })
+        self.app.try_backend().is_some_and(|s| matches!(s.config.get("behavior.disableAnimations"), Value::Bool(true)))
     }
 
     // Reads a game's cache state, starting empty when it is missing or unreadable.
@@ -297,9 +324,12 @@ impl WallpaperCache {
         self.loaded.load(Ordering::SeqCst)
     }
 
-    // Gives a copy of the media map with each game's cached file paths.
-    pub fn media_map(&self) -> Value {
-        Value::Object(self.media.read().clone())
+    // Gives each game's cached wallpaper and still, leaving out empty paths.
+    pub(crate) fn media(&self) -> HashMap<String, GameMedia> {
+        let path = |entry: &Value, kind: &str| entry[kind].as_str().filter(|p| !p.is_empty()).map(str::to_string);
+        let media = self.media.read();
+        let game = |entry: &Value| GameMedia { wallpaper: path(entry, "wallpaper"), still: path(entry, "static") };
+        media.iter().map(|(id, entry)| (id.clone(), game(entry))).collect()
     }
 
     // Gives a game's wallpaper feed address: the server config's when it is on the API's own origin, else the default.
@@ -307,13 +337,12 @@ impl WallpaperCache {
         let origin = super::remote_config::api_origin();
         match api_config.wallpapers_slogan_url_for_client(Some(game_id)) {
             Some(url) if on_origin(&url, &origin) => return url,
-            Some(url) => log::debug!("Wallpaper cache: {game_id} feed {url} is not on {origin}, so the default is used"),
+            Some(url) => {
+                log::debug!("Wallpaper cache: {game_id} feed {url} is not on {origin}, so the default is used")
+            }
             None => {}
         }
-        format!(
-            "{origin}/launcher/wallpaper/{}/wallpapers-slogan.json",
-            server_wallpaper_dir(game_id)
-        )
+        format!("{origin}/launcher/wallpaper/{}/wallpapers-slogan.json", server_wallpaper_dir(game_id))
     }
 
     // Syncs one game's wallpapers with its feed, downloading only changed files.
@@ -331,15 +360,19 @@ impl WallpaperCache {
             }
         }
 
-        let known = state
-            .get("feedEtag")
-            .and_then(|v| v.as_str())
-            .filter(|e| !e.is_empty())
-            .map(str::to_string);
+        let known = state.get("feedEtag").and_then(|v| v.as_str()).filter(|e| !e.is_empty()).map(str::to_string);
 
-        let mut answer = http::get_text_conditional(&url, known.as_deref()).await?;
+        let mut answer = match http::get_text_conditional(&url, known.as_deref()).await {
+            Err(e) if http::http_status(&e) == Some(404) => {
+                log::debug!("{game_id}: no wallpaper feed (404), keeping what is cached");
+                return Ok(sync);
+            }
+            answer => answer?,
+        };
         if matches!(answer, http::Conditional::Unchanged) && holds_a_broken_file(&state, &dir) {
-            log::info!("Wallpaper cache: {game_id} feed unchanged (304) but a cached file is incomplete, fetching it again");
+            log::info!(
+                "Wallpaper cache: {game_id} feed unchanged (304) but a cached file is incomplete, fetching it again"
+            );
             answer = http::get_text_conditional(&url, None).await?;
         }
         let (body, feed_etag) = match answer {
@@ -350,8 +383,8 @@ impl WallpaperCache {
             http::Conditional::Fresh { text, etag } => (text, etag),
         };
 
-        let remote: Value = serde_json::from_str(&body)
-            .map_err(|e| format!("Invalid wallpaper JSON from {url}: {e}"))?;
+        let remote: Value =
+            serde_json::from_str(&body).map_err(|e| format!("Invalid wallpaper JSON from {url}: {e}"))?;
 
         let etag_moved = feed_etag.is_some() && feed_etag != known;
 
@@ -362,11 +395,8 @@ impl WallpaperCache {
 
         for kind in KINDS {
             let (url_field, hash_field) = remote_fields_for(kind);
-            let remote_file = remote
-                .get(url_field)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let remote_file =
+                remote.get(url_field).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
 
             let Some(remote_file) = remote_file else {
                 if state.get(kind).is_some_and(|v| !v.is_null()) {
@@ -382,11 +412,8 @@ impl WallpaperCache {
                 sync.failures.push(format!("{kind}: not on Peebify's server"));
                 continue;
             }
-            let server_hash = remote
-                .get(hash_field)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let server_hash =
+                remote.get(hash_field).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
 
             if is_up_to_date(&state[kind], &dir, server_hash.as_deref(), &remote_file) {
                 continue;
@@ -424,23 +451,17 @@ impl WallpaperCache {
                 Ok(fetched) => fetched,
                 Err(e) => {
                     log::warn!("Wallpaper cache: {game_id} {kind} failed: {e}");
+                    sync.network |= network_failure(&e);
                     sync.failures.push(format!("{kind}: {e}"));
                     continue;
                 }
             };
-            let file_name = file
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let file_name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             state[kind] = json!({ "file": file_name, "hash": hash, "url": remote_file });
             changed = true;
             match transfer {
                 Some((bytes, elapsed)) => {
-                    let detail = format!(
-                        "{} in {:.1} s",
-                        megabytes(bytes),
-                        elapsed.as_secs_f64()
-                    );
+                    let detail = format!("{} in {:.1} s", megabytes(bytes), elapsed.as_secs_f64());
                     log::info!("Wallpaper cache: {game_id} {kind} cached as {file_name} ({detail})");
                     sync.downloads.push(format!("{kind} {detail}"));
                 }
@@ -458,13 +479,10 @@ impl WallpaperCache {
         }
 
         if changed {
-            state["lastSync"] =
-                json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            state["lastSync"] = json!(format!("{:.3}", jiff::Timestamp::now()));
             self.save_state(game_id, &state)?;
             self.prune_game_cache(game_id, &state);
-            self.media
-                .write()
-                .insert(game_id.to_string(), self.entry_for(game_id, &state));
+            self.media.write().insert(game_id.to_string(), self.entry_for(game_id, &state));
         } else if etag_moved && complete {
             self.save_state(game_id, &state)?;
         }
@@ -555,23 +573,27 @@ impl WallpaperCache {
         pruned
     }
 
-    // Syncs every listed game once at a time and tells whether to retry sooner.
-    pub async fn refresh_all(self: &Arc<Self>) -> bool {
+    // Syncs the listed games, all in a full pass or else only those due a retry, and gives the wait before the next.
+    pub async fn refresh_all(self: &Arc<Self>, woken: bool) -> Duration {
         let Ok(_guard) = self.refresh_lock.try_lock() else {
             let _wait = self.refresh_lock.lock().await;
-            return false;
+            return REFRESH_INTERVAL;
         };
 
         if !super::http::is_online_cached() {
             log::debug!("Wallpaper cache: offline, serving the existing cache.");
-            return true;
+            return RETRY_INTERVAL;
         }
         if !super::remote_config::peebify_content_on(&self.app) {
             log::debug!("Wallpaper cache: Peebify online content is off, serving the existing cache.");
-            return false;
+            return REFRESH_INTERVAL;
         }
 
         let started = std::time::Instant::now();
+        let full = woken || self.last_full.lock().is_none_or(|at| started.duration_since(at) >= REFRESH_INTERVAL);
+        if full {
+            *self.last_full.lock() = Some(started);
+        }
         let state = self.app.backend();
         let api_config = state.api_config.clone();
         let active_id = state.config.active_game_id();
@@ -587,8 +609,21 @@ impl WallpaperCache {
         let mut unchanged = 0usize;
         let mut updated: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
+        let mut synced = 0usize;
         for game_id in &order {
-            match self.refresh_game(game_id, &api_config).await {
+            if !self.retries.lock().due(game_id, full, Instant::now()) {
+                continue;
+            }
+            synced += 1;
+            let result = self.refresh_game(game_id, &api_config).await;
+            let outcome = match &result {
+                Ok(sync) if sync.failures.is_empty() => Outcome::Synced,
+                Ok(sync) if sync.network => Outcome::NetworkFailure,
+                Err(e) if network_failure(e) => Outcome::NetworkFailure,
+                _ => Outcome::Failure,
+            };
+            self.retries.lock().note(game_id, outcome, Instant::now());
+            match result {
                 Ok(sync) => {
                     if sync.changed {
                         any_changed = true;
@@ -615,6 +650,7 @@ impl WallpaperCache {
             self.notify_renderer();
         }
         let any_failed = !failed.is_empty();
+        let pause = self.retries.lock().pause(Instant::now(), REFRESH_INTERVAL);
         let list = |items: &[String]| {
             if items.is_empty() {
                 String::new()
@@ -625,30 +661,24 @@ impl WallpaperCache {
         let level = if updated.is_empty() && !any_failed { log::Level::Debug } else { log::Level::Info };
         log::log!(
             level,
-            "Wallpaper cache sync: {} games, {unchanged} unchanged, {} updated{}, {} failed{} in {:.1} s{}.",
-            order.len(),
+            "Wallpaper cache sync: {synced} games, {unchanged} unchanged, {} updated{}, {} failed{} in {:.1} s{}.",
             updated.len(),
             list(&updated),
             failed.len(),
             list(&failed),
             started.elapsed().as_secs_f64(),
-            if any_failed { ", retrying sooner" } else { "" }
+            if pause < REFRESH_INTERVAL { ", retrying sooner" } else { "" }
         );
-        any_failed
+        pause
     }
 
     // Sends the new media map to the window.
     fn notify_renderer(&self) {
-        if let Err(e) = self.app.emit(
-            "wallpaper-media-updated",
-            json!({ "media": self.media_map() }),
-        ) {
-            log::warn!("Wallpaper cache: renderer notify failed: {e}");
-        }
+        self.app.emit_typed(host::TypedEvent::WallpaperMedia(Arc::new(self.media())));
     }
 
-    // Waits for the pause or an early wake, letting a burst of wakes settle into one.
-    async fn wait_for_sync(&self, pause: std::time::Duration) {
+    // Waits for the pause or an early wake, letting a burst of wakes settle into one, and tells whether it was woken.
+    async fn wait_for_sync(&self, pause: std::time::Duration) -> bool {
         let woken = tokio::select! {
             _ = tokio::time::sleep(pause) => false,
             _ = self.wake.notified() => true,
@@ -657,13 +687,14 @@ impl WallpaperCache {
             tokio::time::sleep(WAKE_SETTLE).await;
         }
         let _ = self.wake.notified().now_or_never();
+        woken
     }
 
     // Starts the background sync loop, which waits while the launcher is backgrounded.
     pub fn start(self: &Arc<Self>) {
         let me = Arc::clone(self);
         host::spawn(async move {
-            me.wait_for_sync(STARTUP_DELAY).await;
+            let mut woken = me.wait_for_sync(STARTUP_DELAY).await;
             loop {
                 if super::window::is_backgrounded() {
                     me.deferred.store(true, Ordering::SeqCst);
@@ -671,14 +702,10 @@ impl WallpaperCache {
                     me.deferred.store(false, Ordering::SeqCst);
                     tokio::time::sleep(WAKE_SETTLE).await;
                     let _ = me.wake.notified().now_or_never();
+                    woken = true;
                 }
-                let failed = me.refresh_all().await;
-                let pause = if failed {
-                    RETRY_INTERVAL
-                } else {
-                    REFRESH_INTERVAL
-                };
-                me.wait_for_sync(pause).await;
+                let pause = me.refresh_all(woken).await;
+                woken = me.wait_for_sync(pause).await;
             }
         });
     }
@@ -692,10 +719,7 @@ async fn download_verified(
     ext: &str,
     expected_hash: Option<&str>,
 ) -> Result<(PathBuf, String, u64), String> {
-    let tmp_path = dest_dir.join(format!(
-        ".{kind}-{}.tmp",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let tmp_path = dest_dir.join(format!(".{kind}-{}.tmp", crate::backend::now_ms()));
 
     let cleanup_tmp = |path: &Path| {
         if let Err(e) = std::fs::remove_file(path) {
@@ -706,48 +730,32 @@ async fn download_verified(
     };
 
     let result: Result<(PathBuf, String, u64), String> = async {
-        let response = http::download_client()
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("Request error: {e}"))?;
+        let response = http::download_client().get(url).send().await.map_err(|e| format!("Request error: {e}"))?;
         if response.status().as_u16() != 200 {
             return Err(format!("HTTP {} for {url}", response.status().as_u16()));
         }
         if let Some(len) = response.content_length().filter(|len| *len > MAX_WALLPAPER_BYTES) {
-            return Err(format!(
-                "Refusing {url}: it declares {len} bytes, over the {MAX_WALLPAPER_BYTES}-byte limit"
-            ));
+            return Err(format!("Refusing {url}: it declares {len} bytes, over the {MAX_WALLPAPER_BYTES}-byte limit"));
         }
 
-        let mut hasher = Sha256::new();
-        let mut file = tokio::fs::File::create(&tmp_path)
-            .await
-            .map_err(|e| format!("Write error: {e}"))?;
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| format!("Write error: {e}"))?;
         let mut stream = response.bytes_stream();
         let mut bytes = 0u64;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
             if bytes + chunk.len() as u64 > MAX_WALLPAPER_BYTES {
-                return Err(format!(
-                    "Refusing {url}: it exceeded the {MAX_WALLPAPER_BYTES}-byte limit"
-                ));
+                return Err(format!("Refusing {url}: it exceeded the {MAX_WALLPAPER_BYTES}-byte limit"));
             }
             hasher.update(&chunk);
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("Write error: {e}"))?;
+            file.write_all(&chunk).await.map_err(|e| format!("Write error: {e}"))?;
             bytes += chunk.len() as u64;
         }
-        file.flush()
-            .await
-            .map_err(|e| format!("Write error: {e}"))?;
-        file.sync_all()
-            .await
-            .map_err(|e| format!("Write error: {e}"))?;
+        file.flush().await.map_err(|e| format!("Write error: {e}"))?;
+        file.sync_all().await.map_err(|e| format!("Write error: {e}"))?;
         drop(file);
 
-        let hash = hex::encode(hasher.finalize());
+        let hash = hex::encode(hasher.finish());
         if let Some(expected) = expected_hash {
             if hash != expected {
                 return Err(format!("sha256 mismatch for {url} (got {}…)", &hash[..8]));
@@ -774,13 +782,19 @@ async fn download_verified(
     result
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GameMedia {
+    pub wallpaper: Option<String>,
+    pub still: Option<String>,
+}
+
 // Gives the window the cached wallpaper media, loading it from disk on first use.
-pub(in crate::backend) async fn get_wallpaper_media(app: &App) -> Result<Value, String> {
+pub(crate) fn get_wallpaper_media(app: &App) -> HashMap<String, GameMedia> {
     let cache = app.backend().wallpaper.clone();
     if !cache.is_loaded() {
         cache.load_from_disk();
     }
-    Ok(crate::backend::ok_with(json!({ "media": cache.media_map() })))
+    cache.media()
 }
 
 // ------------ Tests ------------
@@ -812,14 +826,8 @@ mod tests {
 
     #[test]
     fn only_media_extensions_are_cached() {
-        assert_eq!(
-            wallpaper_ext("https://cdn.example.com/w/bg.WEBM", "wallpaper").as_deref(),
-            Some(".webm")
-        );
-        assert_eq!(
-            wallpaper_ext("https://cdn.example.com/w/still.png?v=2", "static").as_deref(),
-            Some(".png")
-        );
+        assert_eq!(wallpaper_ext("https://cdn.example.com/w/bg.WEBM", "wallpaper").as_deref(), Some(".webm"));
+        assert_eq!(wallpaper_ext("https://cdn.example.com/w/still.png?v=2", "static").as_deref(), Some(".png"));
         for (url, kind, fallback) in [
             ("https://cdn.example.com/w/evil.html", "wallpaper", ".mp4"),
             ("https://cdn.example.com/w/evil.svg", "static", ".webp"),
@@ -836,10 +844,7 @@ mod tests {
     fn the_reuse_path_matches_the_download_naming() {
         let dir = Path::new("cache");
         let hash = "72f7d3da0123456789";
-        assert_eq!(
-            content_named_path(dir, "wallpaper", ".mp4", hash),
-            Some(dir.join("wallpaper-72f7d3da.mp4"))
-        );
+        assert_eq!(content_named_path(dir, "wallpaper", ".mp4", hash), Some(dir.join("wallpaper-72f7d3da.mp4")));
         assert_eq!(content_named_path(dir, "static", ".webp", "abc"), None);
     }
 
@@ -858,15 +863,45 @@ mod tests {
         assert_eq!(hidden_cache_action(&json!({}), now), HiddenCache::Mark);
         assert_eq!(hidden_cache_action(&json!({ "hiddenAt": "x" }), now), HiddenCache::Mark);
         assert_eq!(hidden_cache_action(&json!({ "hiddenAt": now }), now), HiddenCache::Keep);
-        assert_eq!(
-            hidden_cache_action(&json!({ "hiddenAt": now - HIDDEN_GRACE_MS + 1 }), now),
-            HiddenCache::Keep
-        );
-        assert_eq!(
-            hidden_cache_action(&json!({ "hiddenAt": now - HIDDEN_GRACE_MS }), now),
-            HiddenCache::Remove
-        );
+        assert_eq!(hidden_cache_action(&json!({ "hiddenAt": now - HIDDEN_GRACE_MS + 1 }), now), HiddenCache::Keep);
+        assert_eq!(hidden_cache_action(&json!({ "hiddenAt": now - HIDDEN_GRACE_MS }), now), HiddenCache::Remove);
         assert_eq!(hidden_cache_action(&json!({ "hiddenAt": now + 1 }), now), HiddenCache::Mark);
+    }
+
+    #[test]
+    fn only_network_failures_count_as_network_ones() {
+        assert!(network_failure("Request error: timed out"));
+        assert!(network_failure("Stream error: connection reset"));
+        assert!(network_failure("HTTP 503 for https://peebify.net/x"));
+        assert!(network_failure("HTTP 429 for https://peebify.net/x"));
+        assert!(!network_failure("HTTP 403 for https://peebify.net/x"));
+        assert!(!network_failure("sha256 mismatch for https://peebify.net/x (got 01234567…)"));
+        assert!(!network_failure("Invalid wallpaper JSON from https://peebify.net/x: eof"));
+    }
+
+    #[test]
+    fn a_failing_game_backs_off_alone_and_a_sync_clears_it() {
+        let now = Instant::now();
+        let mut retries = Retries::default();
+        assert!(retries.due("zzz", true, now) && !retries.due("zzz", false, now));
+        assert_eq!(retries.pause(now, REFRESH_INTERVAL), REFRESH_INTERVAL);
+
+        retries.note("zzz", Outcome::NetworkFailure, now);
+        assert_eq!(retries.pause(now, REFRESH_INTERVAL), RETRY_STEPS[0]);
+        assert!(!retries.due("zzz", true, now), "a full pass leaves a waiting game alone");
+        assert!(retries.due("zzz", false, now + RETRY_STEPS[0]));
+        assert!(!retries.due("wuwa", false, now + RETRY_STEPS[0]), "a retry pass leaves healthy games alone");
+
+        for step in [1, 2, 2] {
+            retries.note("zzz", Outcome::NetworkFailure, now);
+            assert_eq!(retries.pause(now, Duration::from_secs(24 * 60 * 60)), RETRY_STEPS[step]);
+        }
+        retries.note("wuwa", Outcome::Failure, now);
+        assert_eq!(retries.0["wuwa"].0, RETRY_STEPS.len() - 1, "a failure retrying will not fix waits the longest");
+
+        retries.note("zzz", Outcome::Synced, now);
+        retries.note("wuwa", Outcome::Synced, now);
+        assert!(retries.0.is_empty());
     }
 
     #[test]
@@ -903,10 +938,7 @@ mod tests {
                     Ok(n) => request.extend_from_slice(&buf[..n]),
                 }
             }
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(body);
         });
@@ -917,14 +949,12 @@ mod tests {
     async fn an_empty_file_at_the_cache_path_is_replaced() {
         let dir = super::super::fs_util::TempDir::new("wallpaper-replace");
         let body: &'static [u8] = b"still wallpaper bytes";
-        let hash = hex::encode(Sha256::digest(body));
+        let hash = hex::encode(ring::digest::digest(&ring::digest::SHA256, body));
         let cached = content_named_path(dir.path(), "static", ".webp", &hash).unwrap();
         std::fs::write(&cached, b"").unwrap();
 
         let (path, got, bytes) =
-            download_verified(&serve_once(body), dir.path(), "static", ".webp", Some(&hash))
-                .await
-                .unwrap();
+            download_verified(&serve_once(body), dir.path(), "static", ".webp", Some(&hash)).await.unwrap();
         assert_eq!(path, cached);
         assert_eq!(got, hash);
         assert_eq!(bytes, body.len() as u64);

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -41,6 +41,7 @@ pub struct Behavior {
     pub status: Option<(usize, u16)>,
     pub wrong_range_once: bool,
     pub drip: Option<u64>,
+    pub drip_only: Option<usize>,
     pub max_concurrent: Option<usize>,
     pub no_etag: bool,
     pub etag_changes_after: Option<usize>,
@@ -86,11 +87,7 @@ impl TestServer {
                 }
             });
         }
-        Self {
-            base,
-            files,
-            peak_connections,
-        }
+        Self { base, files, peak_connections }
     }
 
     pub fn add(&self, path: &str, body: Vec<u8>, behavior: Behavior) -> String {
@@ -233,19 +230,12 @@ fn respond(stream: &mut TcpStream, entry: &Entry, request: &Request, nth: usize,
         }
         _ => (200, 0, size),
     };
-    let mut head = format!(
-        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n",
-        to - from
-    );
+    let mut head = format!("HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n", to - from);
     if !b.no_etag {
         head.push_str(&format!("ETag: {etag}\r\n"));
     }
     if status == 206 {
-        let shown = if b.wrong_range_once && entry.ranged.load(Ordering::SeqCst) == 1 {
-            from + 1
-        } else {
-            from
-        };
+        let shown = if b.wrong_range_once && entry.ranged.load(Ordering::SeqCst) == 1 { from + 1 } else { from };
         head.push_str(&format!("Content-Range: bytes {shown}-{}/{size}\r\n", to - 1));
     }
     head.push_str("\r\n");
@@ -279,7 +269,7 @@ fn respond(stream: &mut TcpStream, entry: &Entry, request: &Request, nth: usize,
             return false;
         }
         sent += piece.len();
-        if let Some(bps) = b.drip {
+        if let Some(bps) = b.drip.filter(|_| b.drip_only.is_none_or(|only| only == nth)) {
             std::thread::sleep(Duration::from_secs_f64(piece.len() as f64 / bps as f64));
         }
     }

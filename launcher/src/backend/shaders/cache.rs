@@ -7,18 +7,18 @@ use std::io::Read;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use parking_lot::Mutex;
 use peebify_helpers::shaders::nvapi::Limit;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-use crate::backend::library::game_profiles::{self, Engine};
+use crate::backend::library::game_profiles::{self, Engine, GameProfile};
 use crate::backend::library::launch::split_launch_args;
 use crate::backend::mods;
 use crate::backend::shaders::amd::fills;
@@ -41,13 +41,6 @@ const LISTING_FRESH: Duration = Duration::from_secs(30);
 pub(super) const TRIMMED_SHARE: f64 = 0.25;
 const FULL_TENTHS: u128 = 9;
 const COPY_SLACK_MS: i64 = 2_000;
-const OWN_CACHE_MARK: &str = "d3ddriverbytecodeblob";
-const OWN_CACHE_DEPTH: usize = 3;
-
-// Locks the mutex, carrying on with its data even when another thread panicked holding it.
-pub(super) fn locked<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
-    slot.lock().unwrap_or_else(|p| p.into_inner())
-}
 
 // ------------ Cache Folders ------------
 // NVIDIA keeps both APIs in DXCache (older drivers' LocalLow one when it holds the newest file), AMD D3D12 in DxcCache
@@ -63,7 +56,7 @@ pub(super) enum Folder {
 impl Folder {
     // Returns the folder on disk this cache folder lives in, or nothing when the profile path is unknown.
     pub(super) fn path(self) -> Option<PathBuf> {
-        let local = || std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let local = crate::backend::system::host::local_app_data;
         Some(match self {
             Folder::Nvidia => nvidia_dir()?.0,
             Folder::AmdD3d12 => local()?.join("AMD").join("DxcCache"),
@@ -120,7 +113,7 @@ static NVIDIA_DIR: OnceLock<Option<(PathBuf, bool)>> = OnceLock::new();
 // Returns NVIDIA's cache folder and whether it is the older drivers' one, worked out once per run.
 fn nvidia_dir() -> Option<(PathBuf, bool)> {
     let pick = || {
-        let current = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("NVIDIA").join("DXCache");
+        let current = crate::backend::system::host::local_app_data()?.join("NVIDIA").join("DXCache");
         Some(pick_nvidia(current, local_low().map(|low| low.join("NVIDIA").join("PerDriverVersion").join("DXCache"))))
     };
     NVIDIA_DIR.get_or_init(pick).clone()
@@ -228,13 +221,12 @@ pub(super) fn used_or_known(read: Option<Option<u64>>, known: Option<u64>, len: 
     }
 }
 
-static USED: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
+static USED: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Default::default);
 
 // Returns an NVIDIA file's bytes in use and remembers it for when the driver holds the file locked.
 fn in_use(path: &Path, len: u64) -> Option<u64> {
     let read = used_bytes(path, len);
-    let mut known = locked(&USED);
-    let known = known.get_or_insert_default();
+    let mut known = USED.lock();
     let used = used_or_known(read, known.get(path).copied(), len);
     match (read, used) {
         (Some(_), Some(used)) => known.insert(path.to_path_buf(), used),
@@ -244,12 +236,14 @@ fn in_use(path: &Path, len: u64) -> Option<u64> {
     used
 }
 
+// Forgets the bytes in use of NVIDIA files that are gone.
+pub(super) fn trim_used() {
+    USED.lock().retain(|path, _| path.is_file());
+}
+
 // Returns a file's creation time in milliseconds since 1970, or zero when it can't be read.
 pub(super) fn created_ms(meta: &std::fs::Metadata) -> i64 {
-    meta.created()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_millis() as i64)
+    meta.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
 }
 
 // ------------ AMD's Cache Files ------------
@@ -402,30 +396,28 @@ fn tree_bytes(dir: &Path, depth: usize) -> u64 {
 
 type Listed = HashMap<Folder, (Instant, Option<Arc<Listing>>)>;
 
-static LISTED: Mutex<Option<Listed>> = Mutex::new(None);
+static LISTED: LazyLock<Mutex<Listed>> = LazyLock::new(Default::default);
 
 // Returns a cache folder's listing, reusing one made within the last 30 seconds.
 pub(super) fn listing(folder: Folder) -> Option<Arc<Listing>> {
-    if let Some((at, listing)) = locked(&LISTED).as_ref().and_then(|kept| kept.get(&folder)) {
+    if let Some((at, listing)) = LISTED.lock().get(&folder) {
         if at.elapsed() < LISTING_FRESH {
             return listing.clone();
         }
     }
     let listing = folder.path().and_then(|dir| list(&dir, folder)).map(Arc::new);
-    locked(&LISTED).get_or_insert_default().insert(folder, (Instant::now(), listing.clone()));
+    LISTED.lock().insert(folder, (Instant::now(), listing.clone()));
     listing
 }
 
 // Drops every kept folder listing so the next look lists the folders again.
 pub(super) fn forget_cache_used() {
-    *locked(&LISTED) = None;
+    LISTED.lock().clear();
 }
 
 // Drops the kept folder listings older than 30 seconds.
 pub(super) fn trim_listings() {
-    if let Some(kept) = locked(&LISTED).as_mut() {
-        kept.retain(|_, (at, _)| at.elapsed() < LISTING_FRESH);
-    }
+    LISTED.lock().retain(|_, (at, _)| at.elapsed() < LISTING_FRESH);
 }
 
 // Returns the bytes all of a vendor's cache folders take on disk.
@@ -585,7 +577,13 @@ pub(super) fn bytes_per_item(measured: Option<u64>, profile: Option<u64>, caps: 
 }
 
 // Builds a game's cache size estimate from its items, keeping what its files hold when that is more.
-pub(super) fn sized(bytes: Option<u64>, per_item: u64, items: usize, pending: usize, on_disk: Option<u64>) -> CacheSize {
+pub(super) fn sized(
+    bytes: Option<u64>,
+    per_item: u64,
+    items: usize,
+    pending: usize,
+    on_disk: Option<u64>,
+) -> CacheSize {
     let estimate = Some(items as u64 * per_item).filter(|planned| *planned > 0).max(on_disk);
     CacheSize { bytes, estimate, growth: Some(pending as u64 * per_item), capped: false }
 }
@@ -593,8 +591,8 @@ pub(super) fn sized(bytes: Option<u64>, per_item: u64, items: usize, pending: us
 // ------------ Trimmed Or Lost ------------
 // Checked after a complete compile, from each file's name, file id, size and creation time against the saved ones.
 // A file created after the compile but last written over 2s before that was restored or copied, so it isn't remade.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum CacheLoss {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum CacheLoss {
     Gone,
     PartGone,
     OverLimit,
@@ -604,18 +602,6 @@ pub(super) enum CacheLoss {
 }
 
 impl CacheLoss {
-    // Returns the code the page uses for this kind of cache loss.
-    pub(super) fn code(self) -> &'static str {
-        match self {
-            CacheLoss::Gone => "gone",
-            CacheLoss::PartGone => "partGone",
-            CacheLoss::OverLimit => "overLimit",
-            CacheLoss::Full => "full",
-            CacheLoss::GameFull => "gameFull",
-            CacheLoss::Missed => "missed",
-        }
-    }
-
     // Tells whether this loss means compiled shaders are gone, rather than the cache being too small.
     pub(super) fn lost(self) -> bool {
         matches!(self, CacheLoss::Gone | CacheLoss::PartGone | CacheLoss::Missed)
@@ -718,7 +704,13 @@ pub(super) fn loss(
     };
     let limit = limit.filter(|limit| caps.cache_limit_settable && !limit.off()).and_then(Limit::bytes);
     let over = limit.is_some_and(|bytes| need >= bytes);
-    Some(if over { CacheLoss::OverLimit } else if full(caps, cap_used) { CacheLoss::Full } else { lost })
+    Some(if over {
+        CacheLoss::OverLimit
+    } else if full(caps, cap_used) {
+        CacheLoss::Full
+    } else {
+        lost
+    })
 }
 
 // Tells whether a compile should start over from nothing for this loss, or because it was asked.
@@ -731,8 +723,8 @@ fn changed(seen: &mut HashMap<String, Option<CacheLoss>>, game_id: &str, loss: O
     seen.insert(game_id.to_string(), loss) != Some(loss)
 }
 
-static LOGGED: Mutex<Option<HashMap<String, Option<CacheLoss>>>> = Mutex::new(None);
-static QUEUED: Mutex<Option<HashMap<String, Option<CacheLoss>>>> = Mutex::new(None);
+static LOGGED: LazyLock<Mutex<HashMap<String, Option<CacheLoss>>>> = LazyLock::new(Default::default);
+static QUEUED: LazyLock<Mutex<HashMap<String, Option<CacheLoss>>>> = LazyLock::new(Default::default);
 
 // Returns the loss of a game's driver cache files, counting the AMD files kept aside.
 fn dx_loss(dir: &Path, state: &GameState, gpu: &Gpu) -> Option<CacheLoss> {
@@ -764,7 +756,7 @@ pub(super) fn cache_loss(game_id: &str, dir: &Path, state: &GameState, gpu: &Gpu
         true => d3dscache::combined(d3dscache::d3d12_loss(game_id, dir, state), dx(), dx_counts),
         false => dx(),
     };
-    if changed(locked(&LOGGED).get_or_insert_default(), game_id, found) {
+    if changed(&mut LOGGED.lock(), game_id, found) {
         if let Some(found) = found {
             log::info!("shaders: {game_id}: {}", found.note());
         }
@@ -786,7 +778,6 @@ pub(super) async fn cache_loss_async(game_id: &str, dir: &Path, state: &GameStat
 impl ShaderService {
     // Checks every game's cache again in the background and queues a compile for each newly lost one.
     pub(super) fn recheck_caches(&self) {
-        *locked(&OWN_CACHE) = None;
         let app = self.app.clone();
         host::spawn(async move {
             let service = super::service(&app);
@@ -795,13 +786,12 @@ impl ShaderService {
             };
             forget_cache_used();
             let lost = host::spawn_blocking(move || {
-                let mut queued = locked(&QUEUED);
-                let queued = queued.get_or_insert_default();
+                let mut queued = QUEUED.lock();
                 game_profiles::shader_game_ids()
                     .filter(|id| {
                         let dir = game_dir(&app, id);
                         let found = cache_loss(id, &dir, &load_state(&dir), &gpu);
-                        changed(queued, id, found) && found.is_some_and(CacheLoss::lost)
+                        changed(&mut queued, id, found) && found.is_some_and(CacheLoss::lost)
                     })
                     .map(String::from)
                     .collect::<Vec<_>>()
@@ -813,56 +803,6 @@ impl ShaderService {
             }
         });
     }
-}
-
-// ------------ A Game's Own Cache ------------
-// Peebify never touches a game's own driver-made cache, a D3DDriverByteCodeBlob file under a top folder's Saved.
-// Only names are read, links skipped, and the answer is kept per install until a game closes.
-static OWN_CACHE: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
-
-// Tells whether an entry is a real folder and not a link.
-fn plain_folder(meta: &std::fs::Metadata) -> bool {
-    meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-}
-
-// Tells whether a folder holds a D3DDriverByteCodeBlob file, looking a set number of folders down.
-fn holds_blob(dir: &Path, depth: usize) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let Ok(meta) = entry.metadata() else {
-            return false;
-        };
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            false
-        } else if meta.is_dir() {
-            depth > 0 && holds_blob(&entry.path(), depth - 1)
-        } else {
-            meta.is_file() && entry.file_name().to_string_lossy().to_ascii_lowercase().contains(OWN_CACHE_MARK)
-        }
-    })
-}
-
-// Tells whether an install keeps its own driver-made shader cache in a top folder's Saved.
-pub(super) fn keeps_own_cache(install: &Path) -> bool {
-    let Ok(children) = std::fs::read_dir(install) else {
-        return false;
-    };
-    children.flatten().filter(|child| child.metadata().is_ok_and(|meta| plain_folder(&meta))).any(|child| {
-        let saved = child.path().join("Saved");
-        std::fs::symlink_metadata(&saved).is_ok_and(|meta| plain_folder(&meta)) && holds_blob(&saved, OWN_CACHE_DEPTH)
-    })
-}
-
-// Tells whether an install keeps its own shader cache, looking once and remembering the answer.
-pub(super) fn own_cache(install: &Path) -> bool {
-    if let Some(known) = locked(&OWN_CACHE).as_ref().and_then(|kept| kept.get(install).copied()) {
-        return known;
-    }
-    let found = keeps_own_cache(install);
-    locked(&OWN_CACHE).get_or_insert_default().insert(install.to_path_buf(), found);
-    found
 }
 
 // ------------ Shader Graphics API ------------
@@ -910,7 +850,7 @@ pub(super) fn can_compile(api: &str) -> bool {
 }
 
 // Returns the API choice and arguments a launch would use right now, mods and player flags first.
-fn launch_now(app: &App, game_id: &str, profile: &Value) -> Launch {
+fn launch_now(app: &App, game_id: &str, profile: &GameProfile) -> Launch {
     let forced = game_profiles::mod_force_dx11_args(profile);
     if !forced.is_empty() && mods::active_for(app, game_id, profile) {
         return Launch { choice: Some("dx11".into()), args: forced };
@@ -920,8 +860,8 @@ fn launch_now(app: &App, game_id: &str, profile: &Value) -> Launch {
         return Launch { choice: Some(api.into()), args: vec![flag] };
     }
     let choice = app.backend().game.graphics_api(game_id, profile);
-    let args = choice.as_deref().and_then(|choice| profile.get("graphicsApiArgs")?.get(choice)?.as_array());
-    let args = args.map(|args| args.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    let args = choice.as_deref().and_then(|choice| profile.graphics_api?.args_of(choice));
+    let args = args.map(|args| args.iter().map(|arg| arg.to_string()).collect());
     Launch { choice, args: args.unwrap_or_default() }
 }
 
@@ -950,19 +890,19 @@ pub(super) fn planned_api(now: &Launch, seen: &ApiSeen, named: Option<&str>) -> 
 }
 
 // Returns the API to plan the game's shaders for, given its saved state.
-pub(super) fn api_for(app: &App, game_id: &str, profile: &Value, state: &GameState) -> String {
+pub(super) fn api_for(app: &App, game_id: &str, profile: &GameProfile, state: &GameState) -> String {
     let named = game_profiles::shader_profile(profile).and_then(|shaders| shaders.api);
     planned_api(&launch_now(app, game_id, profile), &state.api_seen, named)
 }
 
 // Returns the API to plan the game's shaders for, loading its saved state.
-pub(super) fn profile_api(app: &App, game_id: &str, profile: &Value) -> String {
+pub(super) fn profile_api(app: &App, game_id: &str, profile: &GameProfile) -> String {
     api_for(app, game_id, profile, &load_state(&game_dir(app, game_id)))
 }
 
 // Lists the current API first, then each other DirectX API the game can run.
-pub(super) fn profile_apis(profile: &Value, current: &str) -> Vec<String> {
-    let chosen = profile.get("graphicsApiArgs").and_then(Value::as_object).into_iter().flat_map(|by| by.keys().cloned());
+pub(super) fn profile_apis(profile: &GameProfile, current: &str) -> Vec<String> {
+    let chosen = profile.graphics_api.into_iter().flat_map(|by| by.args.iter().map(|(api, _)| api.to_string()));
     let forced = (!game_profiles::mod_force_dx11_args(profile).is_empty()).then(|| "dx11".to_string());
     let named = game_profiles::shader_profile(profile).and_then(|shaders| shaders.api).map(str::to_string);
     let mut apis = vec![current.to_string()];
@@ -1053,8 +993,6 @@ fn judge_pso(state: &mut GameState, took: bool) {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-
-    use serde_json::json;
 
     use crate::backend::shaders::amd::{
         candidates, evidence, keys_by_case, launched_name, name_key, project_name, reaches, staging_name, warm_name,
@@ -1327,11 +1265,6 @@ mod tests {
         assert!(CacheLoss::Gone.lost() && CacheLoss::PartGone.lost() && !CacheLoss::OverLimit.lost());
         assert!(!starts_over(CacheLoss::Full, false) && starts_over(CacheLoss::Full, true), "a full AMD cache too");
         assert!(starts_over(CacheLoss::Missed, false), "a compile that missed the game's key starts over");
-        assert_eq!((CacheLoss::Full.code(), CacheLoss::Missed.code()), ("full", "missed"));
-        assert_eq!(
-            (CacheLoss::Gone.code(), CacheLoss::PartGone.code(), CacheLoss::OverLimit.code()),
-            ("gone", "partGone", "overLimit")
-        );
     }
 
     #[test]
@@ -1534,31 +1467,6 @@ mod tests {
         };
         assert_eq!(on_amd(Some(20_000)), None, "a copy gets a new file id too");
         assert_eq!(on_amd(Some(60_000)), Some(CacheLoss::PartGone));
-    }
-
-    #[test]
-    fn a_games_own_shader_cache_is_found_by_name_under_a_top_folders_saved_and_never_through_a_link() {
-        let dir = temp_dir("own-cache");
-        let pso = dir.join("Client").join("Saved").join("PSO");
-        std::fs::create_dir_all(pso.join("OnLoad")).unwrap();
-        std::fs::write(pso.join("OnLoad").join("Client_PCD3D_SM6.upipelinecache"), b"x").unwrap();
-        std::fs::write(dir.join("D3DDriverByteCodeBlob_x.ushaderprecache"), b"x").unwrap();
-        assert!(!keeps_own_cache(&dir), "one in the install folder itself, or a pipeline cache alone");
-        std::fs::create_dir_all(pso.join("D3D12")).unwrap();
-        std::fs::write(pso.join("D3D12").join("D3DDriverByteCodeBlob_V4318_B3.7_C0.ushaderprecache"), b"x").unwrap();
-        assert!(keeps_own_cache(&dir));
-        let linked = temp_dir("own-cache-link");
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(linked.join("Client"))
-            .arg(dir.join("Client"))
-            .output()
-            .is_ok_and(|out| out.status.success());
-        if made {
-            assert!(!keeps_own_cache(&linked), "behind a junction");
-        }
-        let _ = std::fs::remove_dir_all(&linked);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1818,7 +1726,6 @@ mod tests {
         assert_eq!(check(512 * MIB, None), Some(CacheLoss::Gone), "a file that is gone wasn't trimmed by the cap");
         assert!(!CacheLoss::GameFull.lost() && !starts_over(CacheLoss::GameFull, false), "no background compile loop");
         assert!(starts_over(CacheLoss::GameFull, true));
-        assert_eq!(CacheLoss::GameFull.code(), "gameFull");
         assert!(game_full(intel(), at) && !game_full(intel(), at - 1));
         assert!(!game_full(amd(), u64::MAX) && !game_full(nvidia(), u64::MAX), "only Intel caps each game");
     }
@@ -1901,12 +1808,20 @@ mod tests {
 
     #[test]
     fn a_game_lists_its_current_api_first_then_each_other_directx_one_it_can_run() {
-        let chosen = json!({ "graphicsApiArgs": { "dx11": [], "dx12": ["-dx12"] }, "shaders": { "engine": "unity" } });
+        use crate::backend::library::game_profiles::{Choices, ModDefinition, ShaderProfile};
+        let unity = |api| Some(ShaderProfile { api, ..ShaderProfile::UNITY });
+        let chosen = GameProfile {
+            graphics_api: Some(Choices { args: &[("dx11", &[]), ("dx12", &["-dx12"])], default: "dx12" }),
+            shaders: unity(None),
+            ..GameProfile::BLANK
+        };
         assert_eq!(profile_apis(&chosen, "dx12"), vec!["dx12", "dx11"]);
-        let modded = json!({ "mods": { "forceDx11Args": ["-force-d3d11"] }, "shaders": { "engine": "unity", "api": "vulkan" } });
+        let mods = ModDefinition { variant: "x", force_dx11_args: &["-force-d3d11"], ..ModDefinition::BLANK };
+        let modded = GameProfile { mods: Some(mods), shaders: unity(Some("vulkan")), ..GameProfile::BLANK };
         assert_eq!(profile_apis(&modded, "vulkan"), vec!["vulkan", "dx11"]);
         assert_eq!(profile_apis(&modded, "dx11"), vec!["dx11"]);
-        assert_eq!(profile_apis(&json!({ "shaders": { "engine": "unity", "api": "dx11" } }), "dx11"), vec!["dx11"]);
+        let dx11 = GameProfile { shaders: unity(Some("dx11")), ..GameProfile::BLANK };
+        assert_eq!(profile_apis(&dx11, "dx11"), vec!["dx11"]);
     }
 
     #[test]

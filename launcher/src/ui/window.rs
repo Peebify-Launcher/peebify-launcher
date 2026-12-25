@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -18,7 +19,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_COPYDATA, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED,
     WS_POPUP, WS_VISIBLE,
 };
-use windows::core::{w, PCWSTR};
 
 use crate::event::Cursor;
 use crate::procedure::{procedure, Block, Received};
@@ -68,7 +68,7 @@ pub(crate) struct Answers {
 // size it last had), routing its recorded messages to its handler, and destroying it as an effect.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WindowId(u32);
+pub struct WindowId(pub(crate) u32);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Activations {
@@ -312,6 +312,13 @@ pub fn set_cursor(ui: &mut Ui, window: WindowId, cursor: Cursor) {
     }
 }
 
+// Makes the window's next restore from the taskbar an event for its views, which then show it themselves.
+pub fn hold_restore(ui: &mut Ui, window: WindowId) {
+    if let Some(block) = block(ui, window) {
+        block.holds_restore.set(true);
+    }
+}
+
 // Sets the holes in the caption strips where clicks reach the views.
 pub(crate) fn set_holes(ui: &mut Ui, window: WindowId, holes: Vec<Rect>) {
     if let Some(mut answers) = block(ui, window).and_then(|block| block.answers.try_borrow_mut().ok()) {
@@ -322,7 +329,9 @@ pub(crate) fn set_holes(ui: &mut Ui, window: WindowId, holes: Vec<Rect>) {
 // Sets the character boxes of the focused field, which the procedure gives the input method.
 pub(crate) fn set_char_boxes(ui: &mut Ui, window: WindowId, boxes: Vec<Rect>) {
     if let Some(mut kept) = block(ui, window).and_then(|block| block.char_boxes.try_borrow_mut().ok()) {
-        *kept = boxes;
+        if *kept != boxes {
+            *kept = boxes;
+        }
     }
 }
 

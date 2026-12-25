@@ -96,7 +96,7 @@ impl<'a> PlanBudget<'a> {
             return Err(PlanStop::Cancelled);
         }
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks % CLOCK_EVERY != 0 {
+        if !self.ticks.is_multiple_of(CLOCK_EVERY) {
             return Ok(());
         }
         if self.yielded() {
@@ -358,7 +358,10 @@ impl Library {
             plan.items.sort_by_key(|item| !seen(item));
             plan.items.truncate(plan.items.len() - over);
             plan.left_out.over_cache += over;
-            log::info!("shaders: {}: {over} items left out to stay under the driver's fixed shader cache size", self.game());
+            log::info!(
+                "shaders: {}: {over} items left out to stay under the driver's fixed shader cache size",
+                self.game()
+            );
         }
         plan
     }
@@ -450,11 +453,7 @@ fn root_of<'a>(item: &'a Record) -> Option<&'a Key> {
 }
 
 // Finds shared pipelines that differ from kept ones only in how their static samplers filter.
-fn other_filtering<'a>(
-    pipelines: &[Record],
-    own: usize,
-    blob: impl Fn(&Key) -> Option<&'a [u8]>,
-) -> Filtering {
+fn other_filtering<'a>(pipelines: &[Record], own: usize, blob: impl Fn(&Key) -> Option<&'a [u8]>) -> Filtering {
     let (mut read, mut ids, mut sets) = (HashMap::new(), HashMap::new(), Vec::new());
     let placed: Vec<Option<(Key, usize)>> = pipelines
         .iter()
@@ -967,7 +966,8 @@ pub fn plan_d3d11<'a>(
     let mut items = Vec::new();
     let mut covered: HashSet<Key> = HashSet::new();
     let mut fallback: HashMap<String, Option<Key>> = HashMap::new();
-    let (mut pairs, mut tried): (Vec<(Key, Key)>, HashSet<(Key, Key)>) = (Vec::new(), HashSet::new());
+    type KeyPair = (Key, Key);
+    let (mut pairs, mut tried): (Vec<KeyPair>, HashSet<KeyPair>) = (Vec::new(), HashSet::new());
     let links = |vs: &Key, ps: &Key| dxbc::links(&info[vs].outputs, &info[ps].inputs, Stage::Pixel);
     for group in groups {
         let here = |stage: Stage| -> Vec<&Key> {
@@ -1160,10 +1160,10 @@ fn learn<'a>(
         }
         let mut parts = Vec::with_capacity(stages.len());
         for (stage, key) in stages {
-            if !read.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(e) = read.entry(key) {
                 budget.charge(KEY_BYTES + size_of::<Option<Counts>>() as u64)?;
                 let shader = blob(&key).and_then(|bytes| Shader::read(key, bytes)).filter(|s| s.stage == stage);
-                read.insert(key, shader.map(|s| s.counts));
+                e.insert(shader.map(|s| s.counts));
             }
             match read[&key] {
                 Some(counts) => parts.push((stage, counts)),
@@ -1254,7 +1254,7 @@ impl Pace {
         budget.tick()?;
         if self.examined > MAX_EXAMINED {
             self.stopped = Some(format!("over {MAX_EXAMINED} pairs examined"));
-        } else if self.examined % LEARN_CLOCK_EVERY == 0 && self.started.elapsed() >= self.limit {
+        } else if self.examined.is_multiple_of(LEARN_CLOCK_EVERY) && self.started.elapsed() >= self.limit {
             self.stopped = Some(format!("pairing took over {} s", self.limit.as_secs()));
         }
         Ok(self.stopped.is_none())
@@ -1310,7 +1310,8 @@ impl Taken {
 
 // Groups a file group's shaders of one stage by their resource counts, in the order first seen.
 fn by_counts(shaders: &[Shader], here: &[usize], stage: Stage) -> Vec<(Counts, Vec<usize>)> {
-    let (mut out, mut at): (Vec<(Counts, Vec<usize>)>, HashMap<Counts, usize>) = (Vec::new(), HashMap::new());
+    type CountGroup = (Counts, Vec<usize>);
+    let (mut out, mut at): (Vec<CountGroup>, HashMap<Counts, usize>) = (Vec::new(), HashMap::new());
     for shader in here.iter().copied().filter(|s| shaders[*s].stage == stage) {
         let slot = *at.entry(shaders[shader].counts).or_insert_with(|| {
             out.push((shaders[shader].counts, Vec::new()));
@@ -1448,7 +1449,8 @@ pub(super) fn learned<'a>(
         units: HashMap::new(),
         blob,
     };
-    let mut taken = Taken { items: Vec::new(), covered: HashSet::new(), placed: HashSet::new(), uncovered: HashSet::new() };
+    let mut taken =
+        Taken { items: Vec::new(), covered: HashSet::new(), placed: HashSet::new(), uncovered: HashSet::new() };
     for item in planned {
         let units = match item {
             Record::Graphics12(pso) => pso.stage_units(),
@@ -1471,10 +1473,13 @@ pub(super) fn learned<'a>(
                 budget.charge(KEY_BYTES + size_of::<Option<usize>>() as u64)?;
                 let shader = blob(key).and_then(|bytes| Shader::read(*key, bytes));
                 budget.charge(shader.as_ref().map_or(0, Shader::bytes))?;
-                read.insert(*key, shader.map(|shader| {
-                    shaders.push(shader);
-                    shaders.len() - 1
-                }));
+                read.insert(
+                    *key,
+                    shader.map(|shader| {
+                        shaders.push(shader);
+                        shaders.len() - 1
+                    }),
+                );
             }
             if let Some(at) = read[key].filter(|at| seen.insert(*at)) {
                 here.push(at);
@@ -1895,9 +1900,8 @@ mod tests {
         let key = key_of(&vs);
         let blob = |k: &Key| (*k == key).then_some(vs.as_slice());
         let go = AtomicBool::new(false);
-        let plan = |recorded: Vec<Layout11>| {
-            plan_d3d11(&[vec![key]], blob, Some(&recorded), &mut unlimited(&go)).unwrap()
-        };
+        let plan =
+            |recorded: Vec<Layout11>| plan_d3d11(&[vec![key]], blob, Some(&recorded), &mut unlimited(&go)).unwrap();
         let own = |layouts: &[&Vec<InputElement>]| {
             plan(layouts.iter().map(|input| Layout11 { vs: key, input: input.to_vec() }).collect()).items
         };
@@ -2084,7 +2088,7 @@ mod tests {
         assert_eq!(library.blob(&vk), Some(&vs[..]));
 
         let fed = Record::Pixel { vs: NONE, ps: pk };
-        let written = write_pack(&dir.join("warm.pack"), &[fed.clone()], &library).unwrap();
+        let written = write_pack(&dir.join("warm.pack"), std::slice::from_ref(&fed), &library).unwrap();
         assert_eq!(written, vec![item_key(&fed)], "a pixel shader the warm feeds itself needs no vertex shader blob");
         let records = pack::parse(&std::fs::read(dir.join("warm.pack")).unwrap()).unwrap().len();
         assert_eq!(records, 2, "the pixel shader and the item");
@@ -2234,9 +2238,9 @@ mod tests {
 
     #[test]
     fn a_recorded_game_is_planned_again_from_its_packs_without_a_shared_pipeline_that_lacks_a_shader() {
-        use peebify_helpers::shaders::d3d12::ComputePso;
         use crate::backend::shaders::status::target_identity;
         use crate::backend::shaders::verdict::key_counts;
+        use peebify_helpers::shaders::d3d12::ComputePso;
 
         let dir = std::env::temp_dir().join(format!("peebify-shader-replan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2282,8 +2286,8 @@ mod tests {
 
     #[test]
     fn what_a_newer_peebify_adds_to_a_compiled_games_plan_is_noted_until_other_growth_or_nothing_is_left() {
-        use peebify_helpers::shaders::d3d12::ComputePso;
         use crate::backend::shaders::status::{save_state, target_identity, ScanRecord};
+        use peebify_helpers::shaders::d3d12::ComputePso;
 
         let dir = std::env::temp_dir().join(format!("peebify-shader-more-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2311,9 +2315,8 @@ mod tests {
             let items: HashSet<Key> = shaders.iter().map(|n| item_key(&compute(*n))).collect();
             save_warmed(&dir.join(WARMED_FILE), &identity, &items, &HashSet::new(), &HashSet::new()).unwrap();
         };
-        let older = |state: &GameState| {
-            format!("{}|{}", PLANNER_VERSION + 1, state.plan_stamp.split_once('|').unwrap().1)
-        };
+        let older =
+            |state: &GameState| format!("{}|{}", PLANNER_VERSION + 1, state.plan_stamp.split_once('|').unwrap().1);
 
         record(&[2]);
         let first = made(&GameState::default());

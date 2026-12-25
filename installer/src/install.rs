@@ -1,6 +1,6 @@
 // ------------ Install And Uninstall Engine ------------
-// The work behind both setup flows, with no window code: install swaps the files in and registers with Windows.
-// Uninstall removes it all again, sparing games, captures and anything else that is not ours.
+// The work behind both setup flows, with no window code: install swaps the files into their folder, registers with
+// Windows and moves an earlier install over. Uninstall removes it, sparing games, captures and what isn't ours.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,19 +16,19 @@ use crate::swap;
 use crate::win;
 
 // ------------ Uninstall ------------
-// What an uninstall removes (sparing anything not ours, Steam libraries and the captures folder), the second stage
-// run from a temp copy of setup, and its last steps: the device id, the startup entry and the self delete.
+// What an uninstall removes (sparing anything not ours, Steam libraries and the captures folder), for the desktop user
+// and, once no other user has Peebify set up, for the machine; the second stage run from a copy, and the self delete.
 mod uninstall {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use super::{band, release_install_dir, webview_profile, InstallManifest};
     use crate::consts;
     use crate::ilog::ilog;
     use crate::msg::{status, warn, EngineError, EventSink};
     use crate::paths;
     use crate::swap;
     use crate::win;
-    use super::{band, release_install_dir, webview_profile, InstallManifest};
 
     // ------------ Uninstall Helpers ------------
     // Uninstall starts here. These work out what to remove: the launcher files, installed games, settings and cache,
@@ -40,11 +40,12 @@ mod uninstall {
         pub remove_games: bool,
     }
 
-    // Reads the launcher's saved settings, or nothing when they are missing or unreadable.
-    fn read_launcher_config() -> Option<serde_json::Value> {
-        let path = consts::user_data_dir()?.join("launcher-config.json");
-        let bytes = std::fs::read(path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+    // Reads the launcher's saved settings, from the data folder or the one older versions used, or nothing.
+    pub(super) fn read_launcher_config() -> Option<serde_json::Value> {
+        [consts::user_data_dir(), consts::old_data_dir()].into_iter().flatten().find_map(|dir| {
+            let bytes = std::fs::read(dir.join("launcher-config.json")).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        })
     }
 
     // Returns the game folders the launcher's settings list.
@@ -64,13 +65,7 @@ mod uninstall {
 
     // Returns a folder set under the behavior settings, or nothing when it is unset or blank.
     fn configured_behavior_folder(config: Option<&serde_json::Value>, key: &str) -> Option<PathBuf> {
-        config?
-            .get("behavior")?
-            .get(key)?
-            .as_str()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
+        config?.get("behavior")?.get(key)?.as_str().map(str::trim).filter(|path| !path.is_empty()).map(PathBuf::from)
     }
 
     // Returns the folder the overlay saves captures to, when one is set.
@@ -114,10 +109,7 @@ mod uninstall {
     fn game_dirs_from(install_dir: &Path, config: Option<&serde_json::Value>) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut push = |dir: PathBuf| {
-            if !dir.as_os_str().is_empty()
-                && dir.is_dir()
-                && !dirs.iter().any(|existing| existing == &dir)
-            {
+            if !dir.as_os_str().is_empty() && dir.is_dir() && !dirs.iter().any(|existing| existing == &dir) {
                 dirs.push(dir);
             }
         };
@@ -157,16 +149,12 @@ mod uninstall {
 
     // Returns a lowercase backslash form of a path so paths can be compared as text.
     pub(super) fn sweep_key(path: &Path) -> String {
-        path.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
+        path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
     }
 
     // Tells whether a path key equals a folder key or lies inside that folder.
     fn is_same_or_inside(key: &str, ancestor: &str) -> bool {
-        key.strip_prefix(ancestor)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+        key.strip_prefix(ancestor).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
     }
 
     // Deletes everything in a folder except the kept paths, returning what could not be removed.
@@ -218,11 +206,7 @@ mod uninstall {
         if leftovers.is_empty() {
             return;
         }
-        ilog!(
-            "uninstall: {} item(s) in {} could not be removed",
-            leftovers.len(),
-            dir.display()
-        );
+        ilog!("uninstall: {} item(s) in {} could not be removed", leftovers.len(), dir.display());
         warn(
             sink,
             format!(
@@ -243,11 +227,7 @@ mod uninstall {
         let mut cur = path.as_path();
         loop {
             if paths::same_path(cur, root) {
-                return Some(
-                    tail.iter()
-                        .rev()
-                        .fold(root.to_path_buf(), |acc, part| acc.join(part)),
-                );
+                return Some(tail.iter().rev().fold(root.to_path_buf(), |acc, part| acc.join(part)));
             }
             tail.push(cur.file_name()?.to_os_string());
             cur = cur.parent()?;
@@ -343,10 +323,7 @@ mod uninstall {
             if !is_plain_relative(rel) {
                 continue;
             }
-            let parts: Vec<&str> = rel
-                .split(['/', '\\'])
-                .filter(|part| !part.is_empty() && *part != ".")
-                .collect();
+            let parts: Vec<&str> = rel.split(['/', '\\']).filter(|part| !part.is_empty() && *part != ".").collect();
             for depth in 1..parts.len() {
                 dirs.insert(parts[..depth].join("/"));
             }
@@ -358,10 +335,7 @@ mod uninstall {
 
     // Removes the empty folders our recorded files lived in, then the install folder if empty.
     pub(super) fn prune_manifest_dirs(dir: &Path, manifest: Option<&InstallManifest>) {
-        for rel in manifest
-            .map(|m| manifest_parent_dirs(&m.files))
-            .unwrap_or_default()
-        {
+        for rel in manifest.map(|m| manifest_parent_dirs(&m.files)).unwrap_or_default() {
             if let Some(path) = manifest_entry_path(dir, &rel) {
                 let _ = std::fs::remove_dir(path);
             }
@@ -395,13 +369,13 @@ mod uninstall {
     pub(super) fn directory_ownership(dir: &Path, old: Option<&InstallManifest>) -> bool {
         match old {
             Some(old) => old.created_dir,
-            None => !dir.exists() || paths::may_claim_existing_dir(dir),
+            None => !dir.exists() || paths::may_claim_existing_dir(dir) || win::locked_home(dir),
         }
     }
 
     // Tells whether uninstall may delete the whole install folder rather than only our files.
     pub(super) fn owns_directory(dir: &Path, manifest: Option<&InstallManifest>) -> bool {
-        manifest.map(|m| m.created_dir).unwrap_or(false) || paths::is_default_install_dir(dir)
+        manifest.map(|m| m.created_dir).unwrap_or(false) || paths::is_default_install_dir(dir) || win::locked_home(dir)
     }
 
     // ------------ Uninstall Run ------------
@@ -428,8 +402,7 @@ mod uninstall {
     // Copies setup to a temp run folder and starts the uninstall second stage from there.
     pub fn respawn_for_uninstall(opts: &UninstallOptions, stage: SecondStage) -> Result<(), String> {
         let current = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let run_dir =
-            win::create_run_dir(UNINSTALL_RUN_PREFIX).map_err(|e| format!("stage uninstaller: {e}"))?;
+        let run_dir = win::create_run_dir(UNINSTALL_RUN_PREFIX).map_err(|e| format!("stage uninstaller: {e}"))?;
         let temp_copy = run_dir.join(format!("{UNINSTALL_RUN_PREFIX}.exe"));
         if let Err(e) = std::fs::copy(&current, &temp_copy) {
             let _ = std::fs::remove_dir_all(&run_dir);
@@ -453,52 +426,74 @@ mod uninstall {
             let _ = std::fs::remove_dir_all(&run_dir);
             return Err(e);
         }
-        ilog!(
-            "uninstall: second stage spawned from {}",
-            temp_copy.display()
-        );
+        ilog!("uninstall: second stage spawned from {}", temp_copy.display());
         Ok(())
     }
 
-    // Removes the launcher, its Windows entries and, as chosen, its games and data, warning on leftovers.
-    pub fn perform_uninstall(opts: &UninstallOptions, silent: bool, sink: &EventSink) -> Result<(), EngineError> {
-        let dir = &opts.install_dir;
-        ilog!(
-            "uninstall: {} (remove data: {}, remove games: {})",
-            dir.display(),
-            opts.remove_data,
-            opts.remove_games
-        );
+    // Lists the other Windows users still set up: a folder under ProgramData no uninstall marked, of a known account.
+    pub(super) fn other_users(own: Option<&str>) -> Vec<String> {
+        let Some(users) = consts::machine_data_dir().map(|dir| dir.join(consts::USERS_DIR_NAME)) else {
+            return Vec::new();
+        };
+        let folders: Vec<(String, bool)> = std::fs::read_dir(users)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| {
+                let sid = entry.file_name().into_string().ok()?;
+                let gone = entry.path().join(consts::UNINSTALLED_NAME).exists() || !win::has_profile(&sid);
+                Some((sid, gone))
+            })
+            .collect();
+        others_set_up(folders, own)
+    }
 
-        status(sink, "Closing Peebify Launcher…", 5.0);
-        let main_binary = InstallManifest::load(dir)
-            .map(|m| m.main_binary)
-            .unwrap_or_else(|_| consts::MAIN_BINARY.to_string());
-        if !win::close_all_by_name(&main_binary, Duration::from_secs(4), Duration::from_secs(5)) {
-            return Err(format!(
-                "{} is still running and could not be closed. Close it manually and try again.",
-                consts::PRODUCT_NAME
-            )
-            .into());
+    // Picks the users other than this one whose folder is a plain SID and who have not gone, by uninstall or account.
+    pub(super) fn others_set_up(folders: Vec<(String, bool)>, own: Option<&str>) -> Vec<String> {
+        folders
+            .into_iter()
+            .filter(|(sid, gone)| !gone && win::plain_sid(sid) && Some(sid.as_str()) != own)
+            .map(|(sid, _)| sid)
+            .collect()
+    }
+
+    // Marks the desktop user's locked folder as uninstalled, so another user's uninstall no longer counts them.
+    fn mark_uninstalled() {
+        let (Some(root), Some(base)) = (consts::user_root(), win::program_data_dir()) else {
+            return;
+        };
+        if !root.is_dir() || !win::trusted_chain(&root, &base) {
+            return;
         }
-        release_install_dir(dir)?;
-        win::restore_disk_cleanup(dir, silent);
-        win::remove_recorder_layers(dir, silent);
+        if let Err(e) = std::fs::write(root.join(consts::UNINSTALLED_NAME), b"") {
+            ilog!("uninstall: {} could not be marked as uninstalled ({e})", root.display());
+        }
+    }
 
-        status(sink, "Removing files…", 20.0);
+    // Takes away the uninstalled mark when the desktop user sets Peebify up again.
+    pub(super) fn clear_uninstalled() {
+        if let Some(root) = consts::user_root() {
+            let _ = std::fs::remove_file(root.join(consts::UNINSTALLED_NAME));
+        }
+    }
+
+    // Removes the launcher's own files from the install folder, sparing games, mods and captures as the options say.
+    pub(super) fn remove_install_files(
+        dir: &Path,
+        opts: &UninstallOptions,
+        config: Option<&serde_json::Value>,
+        sink: &EventSink,
+    ) {
         let manifest = InstallManifest::load(dir).ok();
         let owned = owns_directory(dir, manifest.as_ref());
-        let config = read_launcher_config();
         let mut leftovers: Vec<PathBuf> = Vec::new();
         match &manifest {
             Some(manifest) => {
                 let total = manifest.files.len().max(1);
                 for (i, rel) in manifest.files.iter().enumerate() {
                     let Some(path) = manifest_entry_path(dir, rel) else {
-                        ilog!(
-                            "uninstall: skipping manifest entry {rel:?}, it is not inside {}",
-                            dir.display()
-                        );
+                        ilog!("uninstall: skipping manifest entry {rel:?}, it is not inside {}", dir.display());
                         continue;
                     };
                     let result = win::remove_quietly(|| std::fs::remove_file(&path));
@@ -506,11 +501,7 @@ mod uninstall {
                         ilog!("uninstall: could not remove {} ({e})", path.display());
                         leftovers.push(path);
                     }
-                    status(
-                        sink,
-                        "Removing files…",
-                        20.0 + (i as f32 / total as f32) * 50.0,
-                    );
+                    status(sink, "Removing files…", 20.0 + (i as f32 / total as f32) * 50.0);
                 }
             }
             None => {
@@ -521,7 +512,7 @@ mod uninstall {
                         .to_string(),
                 );
                 if !owned {
-                    let keep = owned_dir_keep_list(dir, opts, config.as_ref());
+                    let keep = owned_dir_keep_list(dir, opts, config);
                     leftovers.extend(remove_known_layout(dir, &keep));
                 }
             }
@@ -538,15 +529,11 @@ mod uninstall {
             let _ = std::fs::remove_dir_all(dir.join(name));
         }
 
-        let games_dir = dir.join(consts::GAMES_DIR_NAME);
         if !owned {
-            ilog!(
-                "uninstall: {} was not created by setup, removing only our files",
-                dir.display()
-            );
+            ilog!("uninstall: {} was not created by setup, removing only our files", dir.display());
             prune_manifest_dirs(dir, manifest.as_ref());
         } else {
-            let keep = owned_dir_keep_list(dir, opts, config.as_ref());
+            let keep = owned_dir_keep_list(dir, opts, config);
             if keep.is_empty() {
                 let result = win::remove_quietly(|| std::fs::remove_dir_all(dir));
                 if let Err(e) = result {
@@ -560,62 +547,97 @@ mod uninstall {
             }
         }
         report_leftovers(sink, dir, &leftovers);
+    }
 
-        status(sink, "Removing shortcuts and registry entries…", 80.0);
-        let registered = win::registered_install_location();
-        let other_install = registered
-            .as_deref()
-            .filter(|registered| !paths::same_path(registered, dir));
-        match other_install {
-            Some(registered) => {
-                ilog!(
-                    "uninstall: keeping the shortcuts and install entry of {}",
-                    registered.display()
-                );
-            }
-            None => {
-                win::remove_shortcuts();
-                win::delete_uninstall_entry();
-                win::delete_app_user_model_id();
-                win::delete_launch_link();
-            }
+    // Removes the desktop user's tasks, shortcuts, launch link, app entry, Run command and recorder layers.
+    fn remove_for_user(dir: &Path, exe: &Path) {
+        if let Some(sid) = win::session_sid() {
+            win::remove_user_tasks(sid);
         }
-        remove_startup_registration(dir);
+        let removed = win::as_desktop_user(|| {
+            [win::desktop_dir(), win::user_start_menu_dir(), win::taskbar_pins_dir()]
+                .into_iter()
+                .flatten()
+                .map(|folder| win::remove_shortcuts_to(&folder, exe))
+                .sum::<usize>()
+        });
+        match removed {
+            Some(count) => ilog!("uninstall: removed {count} of the desktop user's shortcuts"),
+            None => ilog!("uninstall: the desktop user's shortcuts were left alone"),
+        }
+        win::delete_launch_link();
+        win::delete_app_user_model_id();
+        win::delete_user_run_command(|command| run_command_targets(command, dir));
+        win::remove_user_recorder_layers();
+    }
 
-        if let Some(cache) = consts::app_cache_dir() {
-            for target in app_cache_removals(&cache, opts.remove_data) {
-                let result = win::remove_quietly(|| std::fs::remove_dir_all(&target));
-                if let Err(e) = result {
-                    ilog!("uninstall: could not remove the cache folder {} ({e})", target.display());
-                }
-            }
+    // Deletes a folder's contents but the kept paths, then the folder once empty, warning on what stays.
+    fn sweep_folder(folder: &Path, keep: &[PathBuf], sink: &EventSink) {
+        for kept in keep {
+            ilog!("uninstall: keeping {} inside {}", kept.display(), folder.display());
         }
+        let leftovers = remove_dir_contents_keeping(folder, keep);
+        report_leftovers(sink, folder, &leftovers);
+        let _ = std::fs::remove_dir(folder);
+    }
+
+    // Removes the launcher for this user, and its folder and the machine's entries once no one else has it.
+    pub fn perform_uninstall(opts: &UninstallOptions, sink: &EventSink) -> Result<(), EngineError> {
+        let dir = &opts.install_dir;
+        ilog!("uninstall: {} (remove data: {}, remove games: {})", dir.display(), opts.remove_data, opts.remove_games);
+
+        status(sink, "Closing Peebify Launcher…", 5.0);
+        let main_binary =
+            InstallManifest::load(dir).map(|m| m.main_binary).unwrap_or_else(|_| consts::MAIN_BINARY.to_string());
+        if !win::close_all_by_name(&main_binary, Duration::from_secs(4), Duration::from_secs(5)) {
+            return Err(format!(
+                "{} is still running and could not be closed. Close it manually and try again.",
+                consts::PRODUCT_NAME
+            )
+            .into());
+        }
+        let others = other_users(win::session_sid());
+        let last = others.is_empty();
+        if last {
+            release_install_dir(dir)?;
+        }
+        let config = read_launcher_config();
+        let exe = dir.join(&main_binary);
+
+        status(sink, "Removing shortcuts and registry entries…", 10.0);
+        remove_for_user(dir, &exe);
+        if last {
+            win::restore_disk_cleanup();
+            win::remove_machine_recorder_layers(dir);
+            status(sink, "Removing files…", 20.0);
+            remove_install_files(dir, opts, config.as_ref(), sink);
+            status(sink, "Removing shortcuts and registry entries…", 80.0);
+            if let Some(menu) = win::common_start_menu_dir() {
+                win::remove_shortcuts_to(&menu, &exe);
+            }
+            win::delete_uninstall_entry();
+        } else {
+            let (count, shown) = (others.len(), dir.display());
+            ilog!("uninstall: {count} other Windows user(s) still have Peebify set up, so {shown} stays");
+            warn(sink, format!("{} stays on this PC for its other Windows users.", consts::PRODUCT_NAME));
+        }
+
         if opts.remove_games {
             status(sink, "Removing installed games…", 85.0);
             let game_dirs = game_dirs_from(dir, config.as_ref());
             let count = game_dirs.len();
             for (i, game_dir) in game_dirs.into_iter().enumerate() {
-                status(
-                    sink,
-                    &game_removal_phase(&game_dir),
-                    band(i as f32 / count as f32, 85.0, 90.0),
-                );
+                status(sink, &game_removal_phase(&game_dir), band(i as f32 / count as f32, 85.0, 90.0));
                 match game_dir_verdict(&game_dir) {
                     GameDirVerdict::Removable => {}
                     GameDirVerdict::Steam => {
-                        warn(
-                            sink,
-                            format!("Kept {} because Steam manages that folder.", game_dir.display()),
-                        );
+                        warn(sink, format!("Kept {} because Steam manages that folder.", game_dir.display()));
                         continue;
                     }
                     GameDirVerdict::Guarded => {
                         warn(
                             sink,
-                            format!(
-                                "Kept {} because setup cannot safely delete that folder.",
-                                game_dir.display()
-                            ),
+                            format!("Kept {} because setup cannot safely delete that folder.", game_dir.display()),
                         );
                         continue;
                     }
@@ -623,37 +645,22 @@ mod uninstall {
                 ilog!("uninstall: removing game folder {}", game_dir.display());
                 let result = win::remove_quietly(|| std::fs::remove_dir_all(&game_dir));
                 if let Err(e) = result {
-                    warn(
-                        sink,
-                        format!("Could not remove {}: {e}", game_dir.display()),
-                    );
+                    warn(sink, format!("Could not remove {}: {e}", game_dir.display()));
                 }
             }
+            if last && dir.exists() {
+                let _ = std::fs::remove_dir(dir.join(consts::GAMES_DIR_NAME));
+                let _ = std::fs::remove_dir(dir);
+            }
         }
-        if !owned {
-            let _ = std::fs::remove_dir(&games_dir);
-            let _ = std::fs::remove_dir(dir);
-        }
-        if opts.remove_data {
-            status(sink, "Removing settings and data…", 90.0);
-            if let Some(data) = consts::user_data_dir() {
-                let device_id = device_id_in(config.as_ref());
-                let keep = data_dir_keep_list(&data, dir, opts, config.as_ref());
-                if keep.is_empty() {
-                    let result = win::remove_quietly(|| std::fs::remove_dir_all(&data));
-                    if let Err(e) = result {
-                        ilog!("uninstall: could not remove the data folder {} ({e})", data.display());
-                    }
-                } else {
-                    for kept in &keep {
-                        ilog!("uninstall: keeping {} inside the data folder", kept.display());
-                    }
-                    let leftovers = remove_dir_contents_keeping(&data, &keep);
-                    report_leftovers(sink, &data, &leftovers);
-                }
-                if let Some(id) = device_id {
-                    restore_device_id(&data, &id);
-                }
+
+        status(sink, "Removing settings and data…", 90.0);
+        remove_user_data(dir, opts, config.as_ref(), sink);
+        mark_uninstalled();
+        if last {
+            if let Some(machine) = consts::machine_data_dir() {
+                let _ = std::fs::remove_dir(machine.join(consts::USERS_DIR_NAME));
+                let _ = std::fs::remove_dir(machine);
             }
         }
 
@@ -661,21 +668,57 @@ mod uninstall {
         Ok(())
     }
 
-    // ------------ Startup Entry And Self Delete ------------
-    // Last bits of uninstall: keeping the device id when settings are removed, dropping the start with Windows entry
-    // and scheduling the temp copy of setup to delete itself.
+    // Removes the user's data but the kept paths and device id, or only the old web profile.
+    fn remove_user_data(dir: &Path, opts: &UninstallOptions, config: Option<&serde_json::Value>, sink: &EventSink) {
+        if !opts.remove_data {
+            if let Some(cache) = consts::old_cache_dir() {
+                let removals = app_cache_removals(&cache, false);
+                win::as_desktop_user(|| {
+                    for target in &removals {
+                        if let Err(e) = win::remove_quietly(|| std::fs::remove_dir_all(target)) {
+                            ilog!("uninstall: could not remove the cache folder {} ({e})", target.display());
+                        }
+                    }
+                });
+            }
+            return;
+        }
+        let device_id = device_id_in(config);
+        if let (Some(root), Some(data)) = (consts::user_root(), consts::user_data_dir()) {
+            let ours = win::program_data_dir().is_some_and(|base| win::trusted_chain(&root, &base));
+            if root.is_dir() && ours {
+                let keep = data_dir_keep_list(&data, dir, opts, config);
+                sweep_folder(&root, &keep, sink);
+                if let Some(id) = device_id {
+                    restore_device_id(&data, &id);
+                }
+            }
+        }
+        for old in [consts::old_data_dir(), consts::old_cache_dir()].into_iter().flatten() {
+            if !old.is_dir() || win::is_link(&old) {
+                continue;
+            }
+            let keep = data_dir_keep_list(&old, dir, opts, config);
+            if win::as_desktop_user(|| sweep_folder(&old, &keep, sink)).is_none() {
+                ilog!("uninstall: {} was left alone, as it can only change with its user's rights", old.display());
+            }
+        }
+    }
+
+    // ------------ Device Id And Self Delete ------------
+    // Last bits of uninstall: keeping the device id when settings are removed, telling which start with Windows command
+    // is ours, and scheduling the copy of setup to delete itself.
 
     // Returns the device id from the settings when it looks valid, else nothing.
     fn device_id_in(config: Option<&serde_json::Value>) -> Option<String> {
         let id = config?.get("deviceId")?.as_str()?.trim().to_string();
-        let valid =
-            (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        let valid = (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
         valid.then_some(id)
     }
 
     // Writes a fresh settings file holding only the device id, so a reinstall rejoins the same device.
     fn restore_device_id(data_dir: &Path, device_id: &str) {
-        if std::fs::create_dir_all(data_dir).is_err() {
+        if win::make_locked_dir(data_dir, win::ADMINS_LOCK).is_err() {
             return;
         }
         let body = serde_json::json!({ "deviceId": device_id }).to_string();
@@ -696,31 +739,13 @@ mod uninstall {
 
     // Tells whether a command line runs a program that sits directly in the given folder.
     pub(super) fn run_command_targets(cmd: &str, dir: &Path) -> bool {
-        run_command_exe(cmd)
-            .and_then(|exe| Path::new(exe).parent())
-            .is_some_and(|parent| paths::same_path(parent, dir))
-    }
-
-    // Deletes the start with Windows entry when it points at this install folder.
-    fn remove_startup_registration(dir: &Path) {
-        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
-        let hkcu = winreg::RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok(key) = hkcu.open_subkey_with_flags(consts::RUN_KEY, KEY_READ | KEY_SET_VALUE) {
-            if let Ok(cmd) = key.get_value::<String, _>(consts::RUN_VALUE) {
-                if run_command_targets(&cmd, dir) {
-                    let _ = key.delete_value(consts::RUN_VALUE);
-                }
-            }
-        }
+        run_command_exe(cmd).and_then(|exe| Path::new(exe).parent()).is_some_and(|parent| paths::same_path(parent, dir))
     }
 
     // Builds the cmd arguments that wait a few seconds, delete setup and then its run folder.
     pub(super) fn self_delete_command(me: &Path, system32: &Path) -> String {
-        let mut script = format!(
-            "\"{}\" 127.0.0.1 -n 4 >nul & del /f \"{}\"",
-            system32.join("PING.EXE").display(),
-            me.display()
-        );
+        let mut script =
+            format!("\"{}\" 127.0.0.1 -n 4 >nul & del /f \"{}\"", system32.join("PING.EXE").display(), me.display());
         if let Some(run_dir) = me.parent().filter(|dir| is_run_dir(dir)) {
             script.push_str(&format!(" & rmdir \"{}\"", run_dir.display()));
         }
@@ -742,13 +767,13 @@ mod uninstall {
             .spawn();
     }
 }
+#[cfg(test)]
+pub use uninstall::RECOVER_RUN_PREFIX;
+use uninstall::{clear_uninstalled, directory_ownership, other_users, read_launcher_config, remove_install_files};
 pub use uninstall::{
     dir_size, game_dir_verdict, installed_game_dirs, is_run_dir, perform_uninstall, respawn_for_uninstall,
     schedule_self_delete, GameDirVerdict, SecondStage, UninstallOptions,
 };
-#[cfg(test)]
-pub use uninstall::RECOVER_RUN_PREFIX;
-use uninstall::directory_ownership;
 
 pub const ROLLBACK_FAILED: &str = "rollback failed";
 
@@ -784,7 +809,7 @@ impl InstallManifest {
 pub struct InstallOptions {
     pub install_dir: PathBuf,
     pub desktop_shortcut: bool,
-    pub install_vc_redist: bool,
+    pub move_from: Option<PathBuf>,
 }
 
 // Returns the bytes an install needs, the payload's estimated size plus a safety margin.
@@ -822,11 +847,7 @@ pub(crate) fn check_free_space(dir: &Path, payload: &Payload) -> Result<(), Stri
 }
 
 // Rolls back an update that was cut off, returning the old install record when the rollback failed.
-fn recover_interrupted_update(
-    dir: &Path,
-    backup: &Path,
-    sink: &EventSink,
-) -> Option<InstallManifest> {
+fn recover_interrupted_update(dir: &Path, backup: &Path, sink: &EventSink) -> Option<InstallManifest> {
     let marker = dir.join(consts::UPDATE_STATE_NAME);
     if !marker.exists() {
         return None;
@@ -844,7 +865,7 @@ fn recover_interrupted_update(
     fallback
 }
 
-// Installs the payload into the chosen folder after verifying it and closing the running launcher.
+// Installs the payload, rolling back on failure, then adds the Windows entries and moves an earlier install over.
 pub fn perform_install(
     payload: &Payload,
     opts: &InstallOptions,
@@ -853,17 +874,14 @@ pub fn perform_install(
 ) -> Result<(), EngineError> {
     let normalized = paths::normalize_install_dir(&opts.install_dir);
     let dir = &normalized;
-    ilog!(
-        "install: v{} -> {} (desktop shortcut: {})",
-        payload.manifest.version,
-        dir.display(),
-        opts.desktop_shortcut
-    );
+    ilog!("install: v{} -> {} (desktop shortcut: {})", payload.manifest.version, dir.display(), opts.desktop_shortcut);
 
-    if let Err(refusal) = paths::validate_install_dir(dir) {
+    if let Err(refusal) = paths::may_install_into(dir) {
         ilog!("install: refusing target {}: {refusal:?}", dir.display());
         return Err(refusal.message().to_string().into());
     }
+    let earlier = win::registered_install_location()
+        .filter(|earlier| !paths::same_path(earlier, dir) && paths::validate_install_dir(earlier).is_ok());
 
     payload.verify_with_progress(|frac| {
         status(sink, "Verifying installer…", frac * 4.0);
@@ -872,17 +890,19 @@ pub fn perform_install(
     let main_exe = dir.join(&payload.manifest.main_binary);
     if !win::pids_by_exe_name(&payload.manifest.main_binary).is_empty() {
         status(sink, "Closing Peebify Launcher…", 4.0);
-        if !win::close_all_by_name(
-            &payload.manifest.main_binary,
-            Duration::from_secs(4),
-            Duration::from_secs(5),
-        ) {
+        if !win::close_all_by_name(&payload.manifest.main_binary, Duration::from_secs(4), Duration::from_secs(5)) {
             return Err(format!(
                 "{} is still running and could not be closed. Close it manually and run the installer again.",
                 consts::PRODUCT_NAME
             )
             .into());
         }
+    }
+    if let Some(earlier) = &earlier {
+        release_install_dir(earlier)?;
+    }
+    if win::can_lock(dir) {
+        win::claim_home(dir)?;
     }
     if dir.is_dir() {
         release_install_dir(dir)?;
@@ -892,8 +912,14 @@ pub fn perform_install(
     let backup = dir.join(consts::BACKUP_DIR_NAME);
     let interrupted_manifest = recover_interrupted_update(dir, &backup, sink);
     let old_manifest = InstallManifest::load(dir).ok().or(interrupted_manifest);
+    let created_install = old_manifest.is_none();
     let created_dir = directory_ownership(dir, old_manifest.as_ref());
-    check_free_space(dir, payload)?;
+    if let Err(e) = check_free_space(dir, payload) {
+        if created_dir {
+            let _ = std::fs::remove_dir(dir);
+        }
+        return Err(e.into());
+    }
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
 
     let _ = std::fs::remove_dir_all(&staged);
@@ -931,11 +957,8 @@ pub fn perform_install(
     }
 
     status(sink, "Registering with Windows…", 78.0);
-    if let Err(e) = win::write_uninstall_entry(
-        dir,
-        &payload.manifest.version,
-        payload.manifest.estimated_size_kb,
-    ) {
+    clear_uninstalled();
+    if let Err(e) = win::write_uninstall_entry(dir, &payload.manifest.version, payload.manifest.estimated_size_kb) {
         ilog!("install: uninstall entry failed: {e}");
         warn(
             sink,
@@ -947,7 +970,6 @@ pub fn perform_install(
             ),
         );
     }
-    win::fix_run_key(&main_exe);
 
     status(sink, "Creating shortcuts…", 82.0);
     let shortcut = |dir_of: Option<PathBuf>, what: &str| {
@@ -960,27 +982,28 @@ pub fn perform_install(
             Ok(()) => ilog!("install: wrote {}", lnk.display()),
             Err(e) => {
                 ilog!("install: {what} shortcut failed: {e}");
-                warn(
-                    sink,
-                    format!("The {what} shortcut could not be created ({e})."),
-                );
+                warn(sink, format!("The {what} shortcut could not be created ({e})."));
             }
         }
     };
-    shortcut(win::start_menu_programs_dir(), "Start menu");
-    if opts.desktop_shortcut {
-        shortcut(win::desktop_dir(), "desktop");
+    shortcut(win::common_start_menu_dir(), "Start menu");
+    if opts.desktop_shortcut && win::as_desktop_user(|| shortcut(win::desktop_dir(), "desktop")).is_none() {
+        ilog!("install: the desktop shortcut can only be made with the desktop user's rights, skipping it");
     }
 
     remove_webview_profile();
-
-    if opts.install_vc_redist {
-        status(sink, "Checking Visual C++ runtime…", 92.0);
-        if let Err(e) = crate::prereqs::vcredist::ensure(|phase, frac| {
-            status(sink, phase, band(frac, 92.0, 97.0));
-        }) {
-            warn(sink, e);
+    if let Some(old) = opts.move_from.as_deref() {
+        if paths::same_path(old, dir) {
+            let from = old_manifest.map(|manifest| manifest.version).unwrap_or_default();
+            moving::settle_in(dir, &from, &payload.manifest.version, false);
+        } else {
+            status(sink, "Moving your earlier install…", 90.0);
+            moving::move_over(old, dir, &payload.manifest.version, created_install);
         }
+    }
+    if let Some(earlier) = &earlier {
+        status(sink, "Moving your earlier install…", 90.0);
+        moving::leave(earlier, dir);
     }
 
     status(sink, "Finishing up…", 98.0);
@@ -993,17 +1016,22 @@ fn webview_profile(cache: &Path) -> PathBuf {
     cache.join("EBWebView")
 }
 
-// Deletes the web profile the earlier launcher left in the app cache, if it is still there.
+// Deletes the web profile the earlier launcher left in the desktop user's old app cache, if it is still there.
 pub fn remove_webview_profile() {
-    let Some(profile) = consts::app_cache_dir().map(|cache| webview_profile(&cache)) else {
+    let Some(profile) = consts::old_cache_dir().map(|cache| webview_profile(&cache)) else {
         return;
     };
-    if !profile.exists() {
-        return;
-    }
-    match win::remove_quietly(|| std::fs::remove_dir_all(&profile)) {
-        Ok(()) => ilog!("install: removed the old web profile {}", profile.display()),
-        Err(e) => ilog!("install: could not remove the old web profile {} ({e})", profile.display()),
+    let removed = win::as_desktop_user(|| {
+        if !profile.exists() {
+            return;
+        }
+        match win::remove_quietly(|| std::fs::remove_dir_all(&profile)) {
+            Ok(()) => ilog!("install: removed the old web profile {}", profile.display()),
+            Err(e) => ilog!("install: could not remove the old web profile {} ({e})", profile.display()),
+        }
+    });
+    if removed.is_none() {
+        ilog!("install: the old web profile can only be removed with the desktop user's rights, skipping it");
     }
 }
 
@@ -1038,10 +1066,7 @@ fn stage_and_swap(
     if old_manifest.is_none() {
         let collisions = swap::foreign_collisions(dir, &files);
         if !collisions.is_empty() {
-            ilog!(
-                "install: {} already holds {collisions:?}, refusing to replace them",
-                dir.display()
-            );
+            ilog!("install: {} already holds {collisions:?}, refusing to replace them", dir.display());
             return Err(swap::collision_message(&collisions).into());
         }
     }
@@ -1053,7 +1078,7 @@ fn stage_and_swap(
     InstallManifest {
         version: payload.manifest.version.clone(),
         main_binary: payload.manifest.main_binary.clone(),
-        installed_at: chrono::Utc::now().to_rfc3339(),
+        installed_at: jiff::Timestamp::now().to_string(),
         desktop_shortcut: opts.desktop_shortcut,
         created_dir,
         files,
@@ -1144,43 +1169,343 @@ fn release_with(
     }
     if let Some(name) = consts::helper_names().find(|name| running(name)) {
         ilog!("install: {name} is still running and could not be closed");
-        return Err(format!(
-            "Close your game first. {name} from {} is still running.",
-            consts::PRODUCT_NAME
-        ));
+        return Err(format!("Close your game first. {name} from {} is still running.", consts::PRODUCT_NAME));
     }
     Ok(())
 }
 
-// Starts the installed launcher, refusing when setup itself runs as administrator.
-pub fn launch_app(install_dir: &Path, main_binary: &str) -> Result<(), String> {
-    if win::is_elevated() {
-        ilog!("launch: setup is running as administrator, not starting the launcher elevated");
-        return Err(format!(
-            "setup ran as administrator, so it did not start {} with those rights. \
-             Open it from the Start menu",
-            consts::PRODUCT_NAME
-        ));
+// Starts the installed launcher: as administrator from where only they can change it, else as the desktop user.
+pub fn launch_app(install_dir: &Path, main_binary: &str, args: &[&str]) -> Result<(), String> {
+    let exe = install_dir.join(main_binary);
+    if win::is_elevated() && !win::is_protected(&exe) {
+        ilog!("launch: others can change {}, so it starts with the desktop user's rights", exe.display());
+        return win::spawn_as_desktop_user(&exe, args, Some(install_dir)).map(drop);
     }
-    win::spawn_detached(&install_dir.join(main_binary), &[], Some(install_dir))
+    win::spawn_detached(&exe, args, Some(install_dir))
 }
+
+// ------------ Moving An Earlier Install ------------
+// Older versions installed for one user. Setup moves such an install to where every user shares it, or keeps it in the
+// folder its user picked, and records it for the launcher's trial and clean-up. A shared one can change folders.
+pub mod moving {
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{other_users, read_launcher_config, remove_install_files, InstallManifest, UninstallOptions};
+    use crate::consts;
+    use crate::ilog::ilog;
+    use crate::paths;
+    use crate::win;
+
+    pub const ON_TRIAL: &str = "trial";
+    const DONE: &str = "done";
+    const ROLLED_BACK: &str = "rolledBack";
+    const STALE: &str = ".stale-";
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct MoveRecord {
+        pub old_install: PathBuf,
+        pub version: String,
+        pub migrated_exe: String,
+        pub at: String,
+        pub state: String,
+        #[serde(default)]
+        pub to: String,
+        #[serde(default)]
+        pub created_install: bool,
+        #[serde(default)]
+        pub run_command: Option<String>,
+        #[serde(flatten)]
+        pub rest: serde_json::Map<String, serde_json::Value>,
+    }
+
+    impl MoveRecord {
+        // Returns where the desktop user's move record lives, beside their data under ProgramData.
+        fn path() -> Option<PathBuf> {
+            consts::user_root().map(|root| root.join(consts::MIGRATION_NAME))
+        }
+
+        // Reads the desktop user's move record, or nothing when there is none or it can't be read.
+        pub fn load() -> Option<Self> {
+            let bytes = std::fs::read(Self::path()?).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        }
+
+        // Writes the record into the desktop user's locked folder, making that folder first.
+        fn save(&self) -> Result<(), String> {
+            let root = win::secure_user_root()?;
+            let path = root.join(consts::MIGRATION_NAME);
+            let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+            let next = path.with_extension("json.next");
+            std::fs::write(&next, bytes).map_err(|e| format!("write {}: {e}", next.display()))?;
+            std::fs::rename(&next, &path).map_err(|e| format!("write {}: {e}", path.display()))
+        }
+
+        // Tells whether the recorded install was kept in this folder rather than moved to it.
+        fn kept_in(&self, dir: &Path) -> bool {
+            paths::same_path(&self.old_install, dir)
+        }
+
+        // Tells whether the move to this version is still on trial, so a failing start puts the old install back.
+        pub fn on_trial_for(&self, version: &str) -> bool {
+            self.state == ON_TRIAL && self.to == version
+        }
+    }
+
+    // Finds the user's older install to move: the folder named, their Installed apps entry's, or the old default.
+    pub fn per_user_install(named: Option<&Path>) -> Option<PathBuf> {
+        let program_files = consts::default_install_dir();
+        let shared = win::registered_install_location();
+        named
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(win::user_registered_install_location())
+            .chain(consts::per_user_install_dir())
+            .map(|dir| paths::normalize_install_dir(&dir))
+            .filter(|dir| shared.as_ref().is_none_or(|shared| !paths::same_path(shared, dir)))
+            .find(|dir| movable(dir, &program_files, |dir| dir.join(consts::MAIN_BINARY).is_file()))
+    }
+
+    // Tells whether a folder holds an older install to move: not Program Files', not a link, accepted, with its exe.
+    pub(crate) fn movable(dir: &Path, program_files: &Path, has_exe: impl Fn(&Path) -> bool) -> bool {
+        !paths::same_path(dir, program_files)
+            && !win::is_link(dir)
+            && paths::validate_install_dir(dir).is_ok()
+            && has_exe(dir)
+    }
+
+    // Moves the user's older install over: records it, parks its exe, moves shortcuts and its entry, starts a trial.
+    pub fn move_over(old: &Path, dir: &Path, version: &str, created_install: bool) {
+        let old_version = InstallManifest::load(old).map(|m| m.version).unwrap_or_else(|_| "0.0.0".to_string());
+        ilog!("move: v{old_version} in {} moves to {}", old.display(), dir.display());
+        let record = MoveRecord {
+            old_install: old.to_path_buf(),
+            version: old_version.clone(),
+            migrated_exe: format!("{}{}", consts::MAIN_BINARY, consts::MIGRATED_SUFFIX),
+            at: jiff::Timestamp::now().to_string(),
+            state: ON_TRIAL.to_string(),
+            to: version.to_string(),
+            created_install,
+            run_command: win::user_run_command(),
+            rest: serde_json::Map::new(),
+        };
+        if let Err(e) = record.save() {
+            ilog!("move: the old install could not be recorded ({e}), so it stays as it is");
+            return;
+        }
+        set_stale_data_aside();
+        let old_exe = old.join(consts::MAIN_BINARY);
+        let parked = old.join(&record.migrated_exe);
+        match win::as_desktop_user(|| std::fs::rename(&old_exe, &parked)) {
+            Some(Ok(())) => ilog!("move: the old exe is now {}", parked.display()),
+            Some(Err(e)) => ilog!("move: the old exe could not be renamed ({e})"),
+            None => ilog!("move: the old exe can only change with its user's rights, so it stays"),
+        }
+        let new_exe = dir.join(consts::MAIN_BINARY);
+        let moved = win::as_desktop_user(|| {
+            let aimed: usize = [win::desktop_dir(), win::taskbar_pins_dir()]
+                .into_iter()
+                .flatten()
+                .map(|folder| win::retarget_shortcuts(&folder, &old_exe, &new_exe))
+                .sum();
+            let dropped = win::user_start_menu_dir().map_or(0, |menu| win::remove_shortcuts_to(&menu, &old_exe));
+            (aimed, dropped)
+        });
+        match moved {
+            Some((aimed, dropped)) => ilog!("move: {aimed} shortcut(s) moved, {dropped} old Start menu one(s) removed"),
+            None => ilog!("move: the desktop user's shortcuts were left as they are"),
+        }
+        win::delete_user_uninstall_entry();
+        crate::update::UpdateTrial::begin(dir, &old_version, version);
+    }
+
+    // Tells whether an older install is updated in the folder its user picked, also when the last try was rolled back.
+    pub fn stays(dir: &Path) -> bool {
+        let picked = per_user_install(Some(dir)).is_some_and(|old| {
+            paths::same_path(&old, dir) && paths::same_path(&paths::home_for(Some(&old)), dir)
+        });
+        let retried = || MoveRecord::load().is_some_and(|record| record.state == ON_TRIAL && record.kept_in(dir));
+        picked || (paths::is_install_home(dir) && retried())
+    }
+
+    // Makes an older install every user's in the folder it is in: records it and clears what only its user had.
+    pub fn settle_in(dir: &Path, from: &str, to: &str, on_trial: bool) {
+        ilog!("move: v{from} in {} stays there as v{to}, now for every user", dir.display());
+        let mut rest = serde_json::Map::from_iter([("oldFilesRemoved".to_string(), true.into())]);
+        if !on_trial {
+            rest.insert("doneAt".to_string(), jiff::Timestamp::now().to_string().into());
+        }
+        let record = MoveRecord {
+            old_install: dir.to_path_buf(),
+            version: from.to_string(),
+            migrated_exe: String::new(),
+            at: jiff::Timestamp::now().to_string(),
+            state: if on_trial { ON_TRIAL } else { DONE }.to_string(),
+            to: to.to_string(),
+            created_install: false,
+            run_command: None,
+            rest,
+        };
+        if let Err(e) = record.save() {
+            ilog!("move: the old install could not be recorded ({e}), so its old data folders stay");
+        }
+        set_stale_data_aside();
+        let exe = dir.join(consts::MAIN_BINARY);
+        let shared = win::common_start_menu_dir().map(|menu| menu.join(consts::SHORTCUT_NAME));
+        let made = |lnk: PathBuf| {
+            lnk.is_file() || win::create_shortcut(&lnk, &exe, dir, consts::PRODUCT_NAME).is_ok()
+        };
+        if shared.is_some_and(made) {
+            win::as_desktop_user(|| win::user_start_menu_dir().map(|menu| win::remove_shortcuts_to(&menu, &exe)));
+        }
+        win::delete_user_uninstall_entry();
+    }
+
+    // Clears the shared install's last folder once the new one is in, as the user when others can change that folder.
+    pub fn leave(earlier: &Path, dir: &Path) {
+        ilog!("move: the install in {} moves to {}", earlier.display(), dir.display());
+        for sid in other_users(None).iter().map(String::as_str).chain(win::session_sid()) {
+            win::remove_user_tasks(sid);
+        }
+        let (old_exe, new_exe) = (earlier.join(consts::MAIN_BINARY), dir.join(consts::MAIN_BINARY));
+        win::as_desktop_user(|| {
+            for folder in [win::desktop_dir(), win::taskbar_pins_dir()].into_iter().flatten() {
+                win::retarget_shortcuts(&folder, &old_exe, &new_exe);
+            }
+        });
+        if let Some(menu) = win::common_start_menu_dir() {
+            win::retarget_shortcuts(&menu, &old_exe, &new_exe);
+        }
+        let opts = UninstallOptions { install_dir: earlier.to_path_buf(), remove_data: false, remove_games: false };
+        let config = read_launcher_config();
+        let remove = || remove_install_files(earlier, &opts, config.as_ref(), &crate::msg::log_sink());
+        if win::is_protected(&old_exe) {
+            remove();
+        } else {
+            win::as_desktop_user(remove);
+        }
+    }
+
+    // Sets an earlier data folder aside while old data waits, as the launcher moves only into a missing one.
+    fn set_stale_data_aside() {
+        let (Some(old), Some(data)) = (consts::old_data_dir(), consts::user_data_dir()) else {
+            return;
+        };
+        if !old.is_dir() || std::fs::symlink_metadata(&data).is_err() {
+            return;
+        }
+        let stamp = jiff::Timestamp::now().as_second();
+        let aside = data.with_file_name(format!("{}{STALE}{stamp}", consts::DATA_NAME));
+        match std::fs::rename(&data, &aside) {
+            Ok(()) => ilog!("move: an earlier data folder was set aside as {}", aside.display()),
+            Err(e) => ilog!("move: an earlier data folder could not be set aside, so the launcher keeps it ({e})"),
+        }
+    }
+
+    // Gives the start with Windows command to put back: the recorded or default one, unless the tasks say off.
+    pub(crate) fn run_command_to_restore(recorded: Option<&str>, exe: &Path, tasks: (bool, bool)) -> Option<String> {
+        match tasks {
+            (_, true) => Some(recorded.map_or_else(|| format!("\"{}\" --from-boot", exe.display()), str::to_string)),
+            (true, false) => None,
+            (false, false) => recorded.map(str::to_string),
+        }
+    }
+
+    // Adds up the size of the files an install record lists, in KB, for the Installed apps entry.
+    fn installed_size_kb(dir: &Path) -> u64 {
+        let Ok(manifest) = InstallManifest::load(dir) else {
+            return 0;
+        };
+        let bytes: u64 =
+            manifest.files.iter().filter_map(|rel| std::fs::metadata(dir.join(rel)).ok()).map(|meta| meta.len()).sum();
+        bytes / 1024
+    }
+
+    // Puts the desktop user's older install back after the version it moved to kept failing, returning its folder.
+    pub fn move_back(dir: &Path, failed: &str) -> Option<PathBuf> {
+        let mut record = MoveRecord::load().filter(|record| record.on_trial_for(failed) && !record.kept_in(dir))?;
+        let old = record.old_install.clone();
+        let old_exe = old.join(consts::MAIN_BINARY);
+        let parked = old.join(&record.migrated_exe);
+        ilog!("move back: v{failed} kept failing, putting v{} back in {}", record.version, old.display());
+        let restored = win::as_desktop_user(|| {
+            if old_exe.is_file() {
+                return Ok(());
+            }
+            std::fs::rename(&parked, &old_exe)
+        });
+        match restored {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                ilog!("move back: the old exe could not be put back ({e}), so v{failed} stays");
+                return None;
+            }
+            None => {
+                ilog!("move back: the old exe can only change with its user's rights, so v{failed} stays");
+                return None;
+            }
+        }
+        consts::mark_update_failed(failed);
+        let sid = win::session_sid();
+        let tasks = sid.map(win::user_tasks).unwrap_or_default();
+        if let Some(sid) = sid {
+            win::remove_user_tasks(sid);
+        }
+        if let Err(e) = win::write_user_uninstall_entry(&old, &record.version, installed_size_kb(&old)) {
+            ilog!("move back: the old Installed apps entry could not be written ({e})");
+        }
+        if let Some(command) = run_command_to_restore(record.run_command.as_deref(), &old_exe, tasks) {
+            if let Err(e) = win::set_user_run_command(&command) {
+                ilog!("move back: start with Windows could not be put back ({e})");
+            }
+        }
+        let new_exe = dir.join(consts::MAIN_BINARY);
+        win::as_desktop_user(|| {
+            for folder in [win::desktop_dir(), win::taskbar_pins_dir()].into_iter().flatten() {
+                win::retarget_shortcuts(&folder, &new_exe, &old_exe);
+            }
+            if let Some(menu) = win::user_start_menu_dir() {
+                let lnk = menu.join(consts::SHORTCUT_NAME);
+                if let Err(e) = win::create_shortcut(&lnk, &old_exe, &old, consts::PRODUCT_NAME) {
+                    ilog!("move back: {e}");
+                }
+            }
+        });
+        if record.created_install && other_users(sid).is_empty() {
+            ilog!("move back: setup made {} for this move, so it goes", dir.display());
+            let opts = UninstallOptions { install_dir: dir.to_path_buf(), remove_data: false, remove_games: false };
+            remove_install_files(dir, &opts, read_launcher_config().as_ref(), &crate::msg::log_sink());
+            if let Some(menu) = win::common_start_menu_dir() {
+                win::remove_shortcuts_to(&menu, &new_exe);
+            }
+            win::delete_uninstall_entry();
+        }
+        record.state = ROLLED_BACK.to_string();
+        if let Err(e) = record.save() {
+            ilog!("move back: the move record could not be updated ({e})");
+        }
+        let (version, shown) = (&record.version, old.display());
+        ilog!("move back: v{version} is back in {shown}; what changed in v{failed} stays in its own data");
+        Some(old)
+    }
+}
+pub use moving::per_user_install;
 
 // ------------ Tests ------------
 // Mostly uninstall safety: sweeping, keep lists, folder ownership and manifest paths that try to escape the folder.
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::uninstall::{
         app_cache_removals, data_dir_keep_list, is_run_dir, keep_inside, manifest_entry_path, manifest_parent_dirs,
         owned_dir_keep_list, owns_directory, prune_manifest_dirs, remove_dir_contents_keeping, remove_known_layout,
         run_command_exe, run_command_targets, self_delete_command, sweep_key, UNINSTALL_RUN_PREFIX,
     };
+    use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "peebify-install-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("peebify-install-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1388,11 +1713,7 @@ mod tests {
         let dir = scratch("locked");
         std::fs::write(dir.join("locked.bin"), b"x").unwrap();
         std::fs::write(dir.join("free.bin"), b"x").unwrap();
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(dir.join("locked.bin"))
-            .unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("locked.bin")).unwrap();
 
         let leftovers = remove_dir_contents_keeping(&dir, &[]);
 
@@ -1452,18 +1773,9 @@ mod tests {
         ] {
             assert_eq!(manifest_entry_path(&dir, rel), None, "{rel}");
         }
-        assert_eq!(
-            manifest_entry_path(&dir, "resources/app.dll"),
-            Some(dir.join("resources").join("app.dll"))
-        );
-        assert_eq!(
-            manifest_entry_path(&dir, "resources\\./app.dll"),
-            Some(dir.join("resources").join("app.dll"))
-        );
-        assert_eq!(
-            manifest_entry_path(&dir, consts::MAIN_BINARY),
-            Some(dir.join(consts::MAIN_BINARY))
-        );
+        assert_eq!(manifest_entry_path(&dir, "resources/app.dll"), Some(dir.join("resources").join("app.dll")));
+        assert_eq!(manifest_entry_path(&dir, "resources\\./app.dll"), Some(dir.join("resources").join("app.dll")));
+        assert_eq!(manifest_entry_path(&dir, consts::MAIN_BINARY), Some(dir.join(consts::MAIN_BINARY)));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
     }
@@ -1497,8 +1809,7 @@ mod tests {
     fn self_delete_uses_absolute_tools_and_clears_only_its_run_dir() {
         let system32 = Path::new(r"C:\Windows\System32");
         let run_dir = std::env::temp_dir().join(format!("{UNINSTALL_RUN_PREFIX}-1-2-3"));
-        let staged =
-            self_delete_command(&run_dir.join(format!("{UNINSTALL_RUN_PREFIX}.exe")), system32);
+        let staged = self_delete_command(&run_dir.join(format!("{UNINSTALL_RUN_PREFIX}.exe")), system32);
         assert!(staged.starts_with("/S /C \"\"C:\\Windows\\System32\\PING.EXE\" 127.0.0.1"));
         assert!(staged.ends_with(&format!(" & rmdir \"{}\"\"", run_dir.display())));
 
@@ -1626,11 +1937,8 @@ mod tests {
                 "modsPath": data.join("Mods").display().to_string()
             }
         });
-        let opts = |remove_games: bool| UninstallOptions {
-            install_dir: install.clone(),
-            remove_data: true,
-            remove_games,
-        };
+        let opts =
+            |remove_games: bool| UninstallOptions { install_dir: install.clone(), remove_data: true, remove_games };
 
         assert_eq!(data_dir_keep_list(&data, &install, &opts(false), Some(&config)).len(), 2);
         let keep = data_dir_keep_list(&data, &install, &opts(true), Some(&config));
@@ -1740,10 +2048,7 @@ mod tests {
         assert!(run_command_targets(unquoted, dir));
         assert!(!run_command_targets("", dir));
         assert!(!run_command_targets("\"\"", dir));
-        assert_eq!(
-            run_command_exe(sibling),
-            Some(r"D:\Apps\Peebify Launcher\Peebify Launcher.exe")
-        );
+        assert_eq!(run_command_exe(sibling), Some(r"D:\Apps\Peebify Launcher\Peebify Launcher.exe"));
     }
 
     #[test]
@@ -1754,11 +2059,7 @@ mod tests {
         std::fs::write(data.join("logs").join("installer.log"), b"x").unwrap();
         std::fs::write(data.join("logs").join("launcher.log"), b"x").unwrap();
         std::fs::write(data.join("launcher-config.json"), b"{}").unwrap();
-        let opts = UninstallOptions {
-            install_dir: install.clone(),
-            remove_data: true,
-            remove_games: true,
-        };
+        let opts = UninstallOptions { install_dir: install.clone(), remove_data: true, remove_games: true };
 
         let keep = data_dir_keep_list(&data, &install, &opts, None);
         let leftovers = remove_dir_contents_keeping(&data, &keep);
@@ -1773,15 +2074,66 @@ mod tests {
 
     #[test]
     fn game_dir_verdict_keeps_steam_and_guarded_folders() {
-        assert_eq!(
-            game_dir_verdict(Path::new("D:/Games/Wuthering Waves")),
-            GameDirVerdict::Removable
-        );
+        assert_eq!(game_dir_verdict(Path::new("D:/Games/Wuthering Waves")), GameDirVerdict::Removable);
         assert_eq!(
             game_dir_verdict(Path::new("D:/SteamLibrary/steamapps/common/Wuthering Waves")),
             GameDirVerdict::Steam
         );
         assert_eq!(game_dir_verdict(Path::new("C:/")), GameDirVerdict::Guarded);
         assert_eq!(game_dir_verdict(Path::new("Games/Relative")), GameDirVerdict::Guarded);
+    }
+
+    #[test]
+    fn only_other_users_still_set_up_keep_program_files() {
+        let (me, other, gone) = ("S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1003");
+        let folders = || {
+            [(me, false), (other, false), (gone, true), ("S-1-5-21-x", false), ("notes", false)]
+                .map(|(sid, gone)| (sid.to_string(), gone))
+                .to_vec()
+        };
+        assert_eq!(uninstall::others_set_up(folders(), Some(me)), [other], "a standard user without a task counts");
+        assert_eq!(uninstall::others_set_up(folders(), None), [me, other]);
+        assert!(win::has_profile(win::session_sid().unwrap_or("S-1-5-18")) || win::session_sid().is_none());
+        assert!(!win::has_profile("S-1-5-21-1-2-3-999999"), "an account Windows no longer knows doesn't count");
+    }
+
+    #[test]
+    fn start_with_windows_comes_back_only_as_the_tasks_say() {
+        let old = Path::new(r"C:\Users\x\AppData\Local\Programs\Peebify Launcher\Peebify Launcher.exe");
+        let recorded = r#""D:\Old\Peebify Launcher.exe" --from-boot"#;
+        let restore = moving::run_command_to_restore;
+        assert_eq!(restore(Some(recorded), old, (true, true)).as_deref(), Some(recorded));
+        assert_eq!(restore(None, old, (true, true)), Some(format!("\"{}\" --from-boot", old.display())));
+        assert_eq!(restore(Some(recorded), old, (true, false)), None, "the launcher turned it off");
+        assert_eq!(restore(Some(recorded), old, (false, false)).as_deref(), Some(recorded), "no tasks were made yet");
+        assert_eq!(restore(None, old, (false, false)), None);
+    }
+
+    #[test]
+    fn only_an_older_install_with_its_exe_moves() {
+        let program_files = consts::default_install_dir();
+        let old = scratch("movable").join(consts::PRODUCT_NAME);
+        std::fs::create_dir_all(&old).unwrap();
+        assert!(moving::movable(&old, &program_files, |_| true));
+        assert!(!moving::movable(&old, &program_files, |_| false), "no exe, nothing to move");
+        assert!(!moving::movable(&program_files, &program_files, |_| true));
+        assert!(!moving::movable(Path::new(r"C:\"), &program_files, |_| true));
+        let _ = std::fs::remove_dir_all(old.parent().unwrap());
+    }
+
+    #[test]
+    fn a_move_record_keeps_what_the_launcher_adds() {
+        let json = r#"{"oldInstall":"C:\\Old","version":"5.4.0","migratedExe":"Peebify Launcher.exe.migrated",
+            "at":"2026-12-18T00:00:00Z","state":"done","doneAt":"2026-12-18T01:00:00Z","oldFilesRemoved":true}"#;
+        let record: moving::MoveRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(record.old_install, Path::new(r"C:\Old"));
+        assert!(record.to.is_empty() && !record.created_install && record.run_command.is_none());
+        assert!(!record.on_trial_for("5.5.0"));
+        let back = serde_json::to_value(&record).unwrap();
+        assert_eq!(back["doneAt"], "2026-12-18T01:00:00Z");
+        assert_eq!(back["oldFilesRemoved"], true);
+        assert_eq!(back["migratedExe"], format!("{}{}", consts::MAIN_BINARY, consts::MIGRATED_SUFFIX));
+        let trial = moving::MoveRecord { state: moving::ON_TRIAL.into(), to: "5.5.0".into(), ..record };
+        assert!(trial.on_trial_for("5.5.0") && !trial.on_trial_for("5.5.1"));
     }
 }

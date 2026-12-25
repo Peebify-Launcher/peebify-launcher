@@ -153,14 +153,15 @@ impl Context {
         }
         let api = record.api_version.max(vk::API_VERSION_1_1);
         let (app, engine) = (c_text(&record.app), c_text(&record.engine));
-        let mut application = vk::ApplicationInfo::default();
-        application.p_application_name = app.as_ptr();
-        application.application_version = record.app_version;
-        application.p_engine_name = engine.as_ptr();
-        application.engine_version = record.engine_version;
-        application.api_version = api;
-        let mut info = vk::InstanceCreateInfo::default();
-        info.p_application_info = &application;
+        let application = vk::ApplicationInfo {
+            p_application_name: app.as_ptr(),
+            application_version: record.app_version,
+            p_engine_name: engine.as_ptr(),
+            engine_version: record.engine_version,
+            api_version: api,
+            ..Default::default()
+        };
+        let info = vk::InstanceCreateInfo { p_application_info: &application, ..Default::default() };
         let instance =
             unsafe { entry.create_instance(&info, None) }.map_err(|e| format!("Vulkan couldn't start ({e})"))?;
         match unsafe { Context::open(&instance, luid, record, api) } {
@@ -187,8 +188,10 @@ impl Context {
         let physicals = instance.enumerate_physical_devices().map_err(|e| format!("Vulkan lists no GPU ({e})"))?;
         let found = physicals.into_iter().find_map(|physical| {
             let mut id = vk::PhysicalDeviceIDProperties::default();
-            let mut properties = vk::PhysicalDeviceProperties2::default();
-            properties.p_next = (&mut id as *mut vk::PhysicalDeviceIDProperties).cast();
+            let mut properties = vk::PhysicalDeviceProperties2 {
+                p_next: (&mut id as *mut vk::PhysicalDeviceIDProperties).cast(),
+                ..Default::default()
+            };
             instance.get_physical_device_properties2(physical, &mut properties);
             let ours = id.device_luid_valid != 0 && u64::from_le_bytes(id.device_luid) == luid;
             ours.then_some((physical, properties.properties))
@@ -214,17 +217,21 @@ impl Context {
             .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
             .ok_or("the graphics card has no graphics queue")?;
         let priorities = [1.0f32];
-        let mut queue = vk::DeviceQueueCreateInfo::default();
-        queue.queue_family_index = family as u32;
-        queue.queue_count = 1;
-        queue.p_queue_priorities = priorities.as_ptr();
+        let queue = vk::DeviceQueueCreateInfo {
+            queue_family_index: family as u32,
+            queue_count: 1,
+            p_queue_priorities: priorities.as_ptr(),
+            ..Default::default()
+        };
         let mut blocks = features(instance, physical, &record.features);
-        let mut info = vk::DeviceCreateInfo::default();
-        info.p_next = link(&mut blocks);
-        info.queue_create_info_count = 1;
-        info.p_queue_create_infos = &queue;
-        info.enabled_extension_count = pointers.len() as u32;
-        info.pp_enabled_extension_names = pointers.as_ptr();
+        let info = vk::DeviceCreateInfo {
+            p_next: link(&mut blocks),
+            queue_create_info_count: 1,
+            p_queue_create_infos: &queue,
+            enabled_extension_count: pointers.len() as u32,
+            pp_enabled_extension_names: pointers.as_ptr(),
+            ..Default::default()
+        };
         let device = instance
             .create_device(physical, &info, None)
             .map_err(|e| format!("the graphics driver couldn't make a Vulkan device like the game's ({e})"))?;
@@ -319,9 +326,11 @@ unsafe fn seeded(
             skip(seed, "was made for another graphics card or driver");
             continue;
         }
-        let mut info = vk::PipelineCacheCreateInfo::default();
-        info.initial_data_size = data.len();
-        info.p_initial_data = data.as_ptr().cast();
+        let info = vk::PipelineCacheCreateInfo {
+            initial_data_size: data.len(),
+            p_initial_data: data.as_ptr().cast(),
+            ..Default::default()
+        };
         let Ok(made) = device.create_pipeline_cache(&info, None) else {
             skip(seed, "was refused by the graphics driver");
             continue;
@@ -427,24 +436,27 @@ impl States {
                 let format = vk::Format::from_raw(format as i32);
                 out.attributes.push(vk::VertexInputAttributeDescription { location, binding, format, offset });
             }
-            let mut info = vk::PipelineVertexInputStateCreateInfo::default();
-            info.vertex_binding_description_count = out.bindings.len() as u32;
-            info.p_vertex_binding_descriptions = out.bindings.as_ptr();
-            info.vertex_attribute_description_count = out.attributes.len() as u32;
-            info.p_vertex_attribute_descriptions = out.attributes.as_ptr();
+            let info = vk::PipelineVertexInputStateCreateInfo {
+                vertex_binding_description_count: out.bindings.len() as u32,
+                p_vertex_binding_descriptions: out.bindings.as_ptr(),
+                vertex_attribute_description_count: out.attributes.len() as u32,
+                p_vertex_attribute_descriptions: out.attributes.as_ptr(),
+                ..Default::default()
+            };
             out.vertex = Some(info);
         }
         if let Some(words) = &blocks[records::ASSEMBLY] {
             let [topology, restart] = Words(words).array()?;
-            let mut info = vk::PipelineInputAssemblyStateCreateInfo::default();
-            info.topology = vk::PrimitiveTopology::from_raw(topology as i32);
-            info.primitive_restart_enable = restart;
+            let info = vk::PipelineInputAssemblyStateCreateInfo {
+                topology: vk::PrimitiveTopology::from_raw(topology as i32),
+                primitive_restart_enable: restart,
+                ..Default::default()
+            };
             out.assembly = Some(info);
         }
         if let Some(words) = &blocks[records::TESSELLATION] {
             let [points] = Words(words).array()?;
-            let mut info = vk::PipelineTessellationStateCreateInfo::default();
-            info.patch_control_points = points;
+            let info = vk::PipelineTessellationStateCreateInfo { patch_control_points: points, ..Default::default() };
             out.tessellation = Some(info);
         }
         if let Some(words) = &blocks[records::VIEWPORT] {
@@ -460,9 +472,7 @@ impl States {
                 let offset = vk::Offset2D { x: x as i32, y: y as i32 };
                 out.scissors.push(vk::Rect2D { offset, extent: vk::Extent2D { width, height } });
             }
-            let mut info = vk::PipelineViewportStateCreateInfo::default();
-            info.viewport_count = viewport_count;
-            info.scissor_count = scissor_count;
+            let mut info = vk::PipelineViewportStateCreateInfo { viewport_count, scissor_count, ..Default::default() };
             if has_viewports != 0 {
                 info.p_viewports = out.viewports.as_ptr();
             }
@@ -472,18 +482,21 @@ impl States {
             out.viewport = Some(info);
         }
         if let Some(words) = &blocks[records::RASTER] {
-            let [clamp, discard, polygon, cull, front, bias, constant, bias_clamp, slope, line] = Words(words).array()?;
-            let mut info = vk::PipelineRasterizationStateCreateInfo::default();
-            info.depth_clamp_enable = clamp;
-            info.rasterizer_discard_enable = discard;
-            info.polygon_mode = vk::PolygonMode::from_raw(polygon as i32);
-            info.cull_mode = vk::CullModeFlags::from_raw(cull);
-            info.front_face = vk::FrontFace::from_raw(front as i32);
-            info.depth_bias_enable = bias;
-            info.depth_bias_constant_factor = f32::from_bits(constant);
-            info.depth_bias_clamp = f32::from_bits(bias_clamp);
-            info.depth_bias_slope_factor = f32::from_bits(slope);
-            info.line_width = f32::from_bits(line);
+            let [clamp, discard, polygon, cull, front, bias, constant, bias_clamp, slope, line] =
+                Words(words).array()?;
+            let info = vk::PipelineRasterizationStateCreateInfo {
+                depth_clamp_enable: clamp,
+                rasterizer_discard_enable: discard,
+                polygon_mode: vk::PolygonMode::from_raw(polygon as i32),
+                cull_mode: vk::CullModeFlags::from_raw(cull),
+                front_face: vk::FrontFace::from_raw(front as i32),
+                depth_bias_enable: bias,
+                depth_bias_constant_factor: f32::from_bits(constant),
+                depth_bias_clamp: f32::from_bits(bias_clamp),
+                depth_bias_slope_factor: f32::from_bits(slope),
+                line_width: f32::from_bits(line),
+                ..Default::default()
+            };
             out.raster = Some(info);
         }
         if let Some(words) = &blocks[records::MULTISAMPLE] {
@@ -492,12 +505,14 @@ impl States {
             if has_mask != 0 {
                 out.sample_mask = w.take((samples as usize).div_ceil(32))?.to_vec();
             }
-            let mut info = vk::PipelineMultisampleStateCreateInfo::default();
-            info.rasterization_samples = vk::SampleCountFlags::from_raw(samples);
-            info.sample_shading_enable = shading;
-            info.min_sample_shading = f32::from_bits(min_shading);
-            info.alpha_to_coverage_enable = to_coverage;
-            info.alpha_to_one_enable = to_one;
+            let mut info = vk::PipelineMultisampleStateCreateInfo {
+                rasterization_samples: vk::SampleCountFlags::from_raw(samples),
+                sample_shading_enable: shading,
+                min_sample_shading: f32::from_bits(min_shading),
+                alpha_to_coverage_enable: to_coverage,
+                alpha_to_one_enable: to_one,
+                ..Default::default()
+            };
             if has_mask != 0 {
                 info.p_sample_mask = out.sample_mask.as_ptr();
             }
@@ -508,16 +523,18 @@ impl States {
             let [test, write, compare, bounds, stencil_test] = w.array()?;
             let (front, back) = (stencil(w.array()?), stencil(w.array()?));
             let [min, max] = w.array()?.map(f32::from_bits);
-            let mut info = vk::PipelineDepthStencilStateCreateInfo::default();
-            info.depth_test_enable = test;
-            info.depth_write_enable = write;
-            info.depth_compare_op = vk::CompareOp::from_raw(compare as i32);
-            info.depth_bounds_test_enable = bounds;
-            info.stencil_test_enable = stencil_test;
-            info.front = front;
-            info.back = back;
-            info.min_depth_bounds = min;
-            info.max_depth_bounds = max;
+            let info = vk::PipelineDepthStencilStateCreateInfo {
+                depth_test_enable: test,
+                depth_write_enable: write,
+                depth_compare_op: vk::CompareOp::from_raw(compare as i32),
+                depth_bounds_test_enable: bounds,
+                stencil_test_enable: stencil_test,
+                front,
+                back,
+                min_depth_bounds: min,
+                max_depth_bounds: max,
+                ..Default::default()
+            };
             out.depth = Some(info);
         }
         if let Some(words) = &blocks[records::BLEND] {
@@ -536,21 +553,25 @@ impl States {
                     color_write_mask: vk::ColorComponentFlags::from_raw(mask),
                 });
             }
-            let mut info = vk::PipelineColorBlendStateCreateInfo::default();
-            info.logic_op_enable = logic_enable;
-            info.logic_op = vk::LogicOp::from_raw(logic_op as i32);
-            info.attachment_count = out.attachments.len() as u32;
-            info.p_attachments = out.attachments.as_ptr();
-            info.blend_constants = w.array()?.map(f32::from_bits);
+            let info = vk::PipelineColorBlendStateCreateInfo {
+                logic_op_enable: logic_enable,
+                logic_op: vk::LogicOp::from_raw(logic_op as i32),
+                attachment_count: out.attachments.len() as u32,
+                p_attachments: out.attachments.as_ptr(),
+                blend_constants: w.array()?.map(f32::from_bits),
+                ..Default::default()
+            };
             out.blend = Some(info);
         }
         if let Some(words) = &blocks[records::DYNAMIC] {
             let mut w = Words(words);
             let count = w.next()? as usize;
             out.dynamics = w.take(count)?.iter().map(|state| vk::DynamicState::from_raw(*state as i32)).collect();
-            let mut info = vk::PipelineDynamicStateCreateInfo::default();
-            info.dynamic_state_count = out.dynamics.len() as u32;
-            info.p_dynamic_states = out.dynamics.as_ptr();
+            let info = vk::PipelineDynamicStateCreateInfo {
+                dynamic_state_count: out.dynamics.len() as u32,
+                p_dynamic_states: out.dynamics.as_ptr(),
+                ..Default::default()
+            };
             out.dynamic = Some(info);
         }
         if let Some(words) = &blocks[records::RENDERING] {
@@ -558,12 +579,14 @@ impl States {
             let [view_mask, count] = w.array()?;
             out.formats = w.take(count as usize)?.iter().map(|format| vk::Format::from_raw(*format as i32)).collect();
             let [depth, stencil] = w.array()?;
-            let mut info = vk::PipelineRenderingCreateInfo::default();
-            info.view_mask = view_mask;
-            info.color_attachment_count = out.formats.len() as u32;
-            info.p_color_attachment_formats = out.formats.as_ptr();
-            info.depth_attachment_format = vk::Format::from_raw(depth as i32);
-            info.stencil_attachment_format = vk::Format::from_raw(stencil as i32);
+            let info = vk::PipelineRenderingCreateInfo {
+                view_mask,
+                color_attachment_count: out.formats.len() as u32,
+                p_color_attachment_formats: out.formats.as_ptr(),
+                depth_attachment_format: vk::Format::from_raw(depth as i32),
+                stencil_attachment_format: vk::Format::from_raw(stencil as i32),
+                ..Default::default()
+            };
             out.rendering = Some(info);
         }
         Some(out)
@@ -581,8 +604,10 @@ enum Object {
 
 // Creates a sampler from its recorded settings.
 unsafe fn sampler(context: &Context, w: &records::Sampler) -> Result<vk::Sampler, Replay> {
-    let mut reduction = vk::SamplerReductionModeCreateInfo::default();
-    reduction.reduction_mode = vk::SamplerReductionMode::from_raw(w[16] as i32);
+    let reduction = vk::SamplerReductionModeCreateInfo {
+        reduction_mode: vk::SamplerReductionMode::from_raw(w[16] as i32),
+        ..Default::default()
+    };
     let mut info = vk::SamplerCreateInfo::default();
     if w[16] != records::NO_REDUCTION {
         info.p_next = (&reduction as *const vk::SamplerReductionModeCreateInfo).cast();
@@ -629,11 +654,13 @@ unsafe fn pipeline_layout(
             .iter()
             .zip(&samplers)
             .map(|(b, immutable)| {
-                let mut out = vk::DescriptorSetLayoutBinding::default();
-                out.binding = b.binding;
-                out.descriptor_type = vk::DescriptorType::from_raw(b.kind as i32);
-                out.descriptor_count = b.count;
-                out.stage_flags = vk::ShaderStageFlags::from_raw(b.stages);
+                let mut out = vk::DescriptorSetLayoutBinding {
+                    binding: b.binding,
+                    descriptor_type: vk::DescriptorType::from_raw(b.kind as i32),
+                    descriptor_count: b.count,
+                    stage_flags: vk::ShaderStageFlags::from_raw(b.stages),
+                    ..Default::default()
+                };
                 if !immutable.is_empty() {
                     out.p_immutable_samplers = immutable.as_ptr();
                 }
@@ -642,9 +669,11 @@ unsafe fn pipeline_layout(
             .collect();
         let flags: Vec<vk::DescriptorBindingFlags> =
             set.bindings.iter().map(|b| vk::DescriptorBindingFlags::from_raw(b.flags)).collect();
-        let mut binding_flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default();
-        binding_flags.binding_count = flags.len() as u32;
-        binding_flags.p_binding_flags = flags.as_ptr();
+        let binding_flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo {
+            binding_count: flags.len() as u32,
+            p_binding_flags: flags.as_ptr(),
+            ..Default::default()
+        };
         let mut info = vk::DescriptorSetLayoutCreateInfo::default();
         if set.bindings.iter().any(|b| b.flags != 0) {
             info.p_next = (&binding_flags as *const vk::DescriptorSetLayoutBindingFlagsCreateInfo).cast();
@@ -666,12 +695,14 @@ unsafe fn pipeline_layout(
             size: *size,
         })
         .collect();
-    let mut info = vk::PipelineLayoutCreateInfo::default();
-    info.flags = vk::PipelineLayoutCreateFlags::from_raw(layout.flags);
-    info.set_layout_count = sets.len() as u32;
-    info.p_set_layouts = sets.as_ptr();
-    info.push_constant_range_count = push.len() as u32;
-    info.p_push_constant_ranges = push.as_ptr();
+    let info = vk::PipelineLayoutCreateInfo {
+        flags: vk::PipelineLayoutCreateFlags::from_raw(layout.flags),
+        set_layout_count: sets.len() as u32,
+        p_set_layouts: sets.as_ptr(),
+        push_constant_range_count: push.len() as u32,
+        p_push_constant_ranges: push.as_ptr(),
+        ..Default::default()
+    };
     let made = context.device.create_pipeline_layout(&info, None).map_err(|e| context.unbuilt(Reason::Layout, e))?;
     objects.push(Object::Layout(made));
     Ok(made)
@@ -723,13 +754,15 @@ unsafe fn render_pass1(context: &Context, pass: &records::RenderPass) -> Result<
         .iter()
         .zip(&refs)
         .map(|(s, [inputs, colors, resolves, depth])| {
-            let mut out = vk::SubpassDescription::default();
-            out.flags = vk::SubpassDescriptionFlags::from_raw(s.flags);
-            out.pipeline_bind_point = vk::PipelineBindPoint::from_raw(s.bind_point as i32);
-            out.input_attachment_count = inputs.len() as u32;
-            out.p_input_attachments = inputs.as_ptr();
-            out.color_attachment_count = colors.len() as u32;
-            out.p_color_attachments = colors.as_ptr();
+            let mut out = vk::SubpassDescription {
+                flags: vk::SubpassDescriptionFlags::from_raw(s.flags),
+                pipeline_bind_point: vk::PipelineBindPoint::from_raw(s.bind_point as i32),
+                input_attachment_count: inputs.len() as u32,
+                p_input_attachments: inputs.as_ptr(),
+                color_attachment_count: colors.len() as u32,
+                p_color_attachments: colors.as_ptr(),
+                ..Default::default()
+            };
             if !resolves.is_empty() {
                 out.p_resolve_attachments = resolves.as_ptr();
             }
@@ -752,14 +785,16 @@ unsafe fn render_pass1(context: &Context, pass: &records::RenderPass) -> Result<
             dependency_flags: vk::DependencyFlags::from_raw(d[6]),
         })
         .collect();
-    let mut info = vk::RenderPassCreateInfo::default();
-    info.flags = vk::RenderPassCreateFlags::from_raw(pass.flags);
-    info.attachment_count = attachments.len() as u32;
-    info.p_attachments = attachments.as_ptr();
-    info.subpass_count = subpasses.len() as u32;
-    info.p_subpasses = subpasses.as_ptr();
-    info.dependency_count = dependencies.len() as u32;
-    info.p_dependencies = dependencies.as_ptr();
+    let info = vk::RenderPassCreateInfo {
+        flags: vk::RenderPassCreateFlags::from_raw(pass.flags),
+        attachment_count: attachments.len() as u32,
+        p_attachments: attachments.as_ptr(),
+        subpass_count: subpasses.len() as u32,
+        p_subpasses: subpasses.as_ptr(),
+        dependency_count: dependencies.len() as u32,
+        p_dependencies: dependencies.as_ptr(),
+        ..Default::default()
+    };
     context.device.create_render_pass(&info, None)
 }
 
@@ -772,26 +807,24 @@ unsafe fn render_pass2(
     let attachments: Vec<vk::AttachmentDescription2> = pass
         .attachments
         .iter()
-        .map(|a| {
-            let mut out = vk::AttachmentDescription2::default();
-            out.flags = vk::AttachmentDescriptionFlags::from_raw(a[0]);
-            out.format = vk::Format::from_raw(a[1] as i32);
-            out.samples = vk::SampleCountFlags::from_raw(a[2]);
-            out.load_op = vk::AttachmentLoadOp::from_raw(a[3] as i32);
-            out.store_op = vk::AttachmentStoreOp::from_raw(a[4] as i32);
-            out.stencil_load_op = vk::AttachmentLoadOp::from_raw(a[5] as i32);
-            out.stencil_store_op = vk::AttachmentStoreOp::from_raw(a[6] as i32);
-            out.initial_layout = vk::ImageLayout::from_raw(a[7] as i32);
-            out.final_layout = vk::ImageLayout::from_raw(a[8] as i32);
-            out
+        .map(|a| vk::AttachmentDescription2 {
+            flags: vk::AttachmentDescriptionFlags::from_raw(a[0]),
+            format: vk::Format::from_raw(a[1] as i32),
+            samples: vk::SampleCountFlags::from_raw(a[2]),
+            load_op: vk::AttachmentLoadOp::from_raw(a[3] as i32),
+            store_op: vk::AttachmentStoreOp::from_raw(a[4] as i32),
+            stencil_load_op: vk::AttachmentLoadOp::from_raw(a[5] as i32),
+            stencil_store_op: vk::AttachmentStoreOp::from_raw(a[6] as i32),
+            initial_layout: vk::ImageLayout::from_raw(a[7] as i32),
+            final_layout: vk::ImageLayout::from_raw(a[8] as i32),
+            ..Default::default()
         })
         .collect();
-    let reference = |r: &records::Reference| {
-        let mut out = vk::AttachmentReference2::default();
-        out.attachment = r[0];
-        out.layout = vk::ImageLayout::from_raw(r[1] as i32);
-        out.aspect_mask = vk::ImageAspectFlags::from_raw(r[2]);
-        out
+    let reference = |r: &records::Reference| vk::AttachmentReference2 {
+        attachment: r[0],
+        layout: vk::ImageLayout::from_raw(r[1] as i32),
+        aspect_mask: vk::ImageAspectFlags::from_raw(r[2]),
+        ..Default::default()
     };
     let refs: Vec<[Vec<vk::AttachmentReference2>; 4]> = pass
         .subpasses
@@ -806,14 +839,16 @@ unsafe fn render_pass2(
         .iter()
         .zip(&refs)
         .map(|(s, [inputs, colors, resolves, depth])| {
-            let mut out = vk::SubpassDescription2::default();
-            out.flags = vk::SubpassDescriptionFlags::from_raw(s.flags);
-            out.pipeline_bind_point = vk::PipelineBindPoint::from_raw(s.bind_point as i32);
-            out.view_mask = s.view_mask;
-            out.input_attachment_count = inputs.len() as u32;
-            out.p_input_attachments = inputs.as_ptr();
-            out.color_attachment_count = colors.len() as u32;
-            out.p_color_attachments = colors.as_ptr();
+            let mut out = vk::SubpassDescription2 {
+                flags: vk::SubpassDescriptionFlags::from_raw(s.flags),
+                pipeline_bind_point: vk::PipelineBindPoint::from_raw(s.bind_point as i32),
+                view_mask: s.view_mask,
+                input_attachment_count: inputs.len() as u32,
+                p_input_attachments: inputs.as_ptr(),
+                color_attachment_count: colors.len() as u32,
+                p_color_attachments: colors.as_ptr(),
+                ..Default::default()
+            };
             if !resolves.is_empty() {
                 out.p_resolve_attachments = resolves.as_ptr();
             }
@@ -826,29 +861,30 @@ unsafe fn render_pass2(
     let dependencies: Vec<vk::SubpassDependency2> = pass
         .dependencies
         .iter()
-        .map(|d| {
-            let mut out = vk::SubpassDependency2::default();
-            out.src_subpass = d[0];
-            out.dst_subpass = d[1];
-            out.src_stage_mask = vk::PipelineStageFlags::from_raw(d[2]);
-            out.dst_stage_mask = vk::PipelineStageFlags::from_raw(d[3]);
-            out.src_access_mask = vk::AccessFlags::from_raw(d[4]);
-            out.dst_access_mask = vk::AccessFlags::from_raw(d[5]);
-            out.dependency_flags = vk::DependencyFlags::from_raw(d[6]);
-            out.view_offset = d[7] as i32;
-            out
+        .map(|d| vk::SubpassDependency2 {
+            src_subpass: d[0],
+            dst_subpass: d[1],
+            src_stage_mask: vk::PipelineStageFlags::from_raw(d[2]),
+            dst_stage_mask: vk::PipelineStageFlags::from_raw(d[3]),
+            src_access_mask: vk::AccessFlags::from_raw(d[4]),
+            dst_access_mask: vk::AccessFlags::from_raw(d[5]),
+            dependency_flags: vk::DependencyFlags::from_raw(d[6]),
+            view_offset: d[7] as i32,
+            ..Default::default()
         })
         .collect();
-    let mut info = vk::RenderPassCreateInfo2::default();
-    info.flags = vk::RenderPassCreateFlags::from_raw(pass.flags);
-    info.attachment_count = attachments.len() as u32;
-    info.p_attachments = attachments.as_ptr();
-    info.subpass_count = subpasses.len() as u32;
-    info.p_subpasses = subpasses.as_ptr();
-    info.dependency_count = dependencies.len() as u32;
-    info.p_dependencies = dependencies.as_ptr();
-    info.correlated_view_mask_count = pass.correlated.len() as u32;
-    info.p_correlated_view_masks = pass.correlated.as_ptr();
+    let info = vk::RenderPassCreateInfo2 {
+        flags: vk::RenderPassCreateFlags::from_raw(pass.flags),
+        attachment_count: attachments.len() as u32,
+        p_attachments: attachments.as_ptr(),
+        subpass_count: subpasses.len() as u32,
+        p_subpasses: subpasses.as_ptr(),
+        dependency_count: dependencies.len() as u32,
+        p_dependencies: dependencies.as_ptr(),
+        correlated_view_mask_count: pass.correlated.len() as u32,
+        p_correlated_view_masks: pass.correlated.as_ptr(),
+        ..Default::default()
+    };
     let mut made = vk::RenderPass::null();
     match create(context.device.handle(), &info, core::ptr::null(), &mut made) {
         vk::Result::SUCCESS => Ok(made),
@@ -882,11 +918,9 @@ impl<'a> Stages<'a> {
             if !records::is_spirv(bytes) {
                 return Err(Replay::Unbuildable(Reason::Shader, 0));
             }
-            let words: Vec<u32> =
-                bytes.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect();
-            let mut info = vk::ShaderModuleCreateInfo::default();
-            info.code_size = bytes.len();
-            info.p_code = words.as_ptr();
+            let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+            let info =
+                vk::ShaderModuleCreateInfo { code_size: bytes.len(), p_code: words.as_ptr(), ..Default::default() };
             let module =
                 context.device.create_shader_module(&info, None).map_err(|e| context.unbuilt(Reason::Shader, e))?;
             stages.modules.push(module);
@@ -899,11 +933,13 @@ impl<'a> Stages<'a> {
             stages.maps.push(map.collect());
         }
         for (stage, map) in given.iter().zip(&stages.maps) {
-            let mut spec = vk::SpecializationInfo::default();
-            spec.map_entry_count = map.len() as u32;
-            spec.p_map_entries = map.as_ptr();
-            spec.data_size = stage.data.len();
-            spec.p_data = stage.data.as_ptr().cast();
+            let spec = vk::SpecializationInfo {
+                map_entry_count: map.len() as u32,
+                p_map_entries: map.as_ptr(),
+                data_size: stage.data.len(),
+                p_data: stage.data.as_ptr().cast(),
+                ..Default::default()
+            };
             stages.specs.push(spec);
         }
         Ok(stages)
@@ -913,11 +949,13 @@ impl<'a> Stages<'a> {
     fn infos(&self) -> Vec<vk::PipelineShaderStageCreateInfo<'static>> {
         let held = self.given.iter().zip(&self.modules).zip(&self.names).zip(&self.specs);
         held.map(|(((stage, module), name), spec)| {
-            let mut info = vk::PipelineShaderStageCreateInfo::default();
-            info.flags = vk::PipelineShaderStageCreateFlags::from_raw(stage.flags);
-            info.stage = vk::ShaderStageFlags::from_raw(stage.stage);
-            info.module = *module;
-            info.p_name = name.as_ptr();
+            let mut info = vk::PipelineShaderStageCreateInfo {
+                flags: vk::PipelineShaderStageCreateFlags::from_raw(stage.flags),
+                stage: vk::ShaderStageFlags::from_raw(stage.stage),
+                module: *module,
+                p_name: name.as_ptr(),
+                ..Default::default()
+            };
             if !stage.map.is_empty() || !stage.data.is_empty() {
                 info.p_specialization_info = spec;
             }
@@ -1073,11 +1111,13 @@ impl Replayer {
         let context = &self.context;
         let stages = unsafe { Stages::new(context, core::slice::from_ref(&pipeline.stage), blobs) }?;
         let stage = *stages.infos().first().ok_or(DAMAGED)?;
-        let mut info = vk::ComputePipelineCreateInfo::default();
-        info.flags = vk::PipelineCreateFlags::from_raw(pipeline.flags);
-        info.stage = stage;
-        info.layout = layout;
-        info.base_pipeline_index = -1;
+        let info = vk::ComputePipelineCreateInfo {
+            flags: vk::PipelineCreateFlags::from_raw(pipeline.flags),
+            stage,
+            layout,
+            base_pipeline_index: -1,
+            ..Default::default()
+        };
         let made = unsafe { context.device.create_compute_pipelines(context.cache, &[info], None) };
         self.settle(made)
     }

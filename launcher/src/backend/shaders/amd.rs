@@ -7,19 +7,19 @@ use std::io::ErrorKind;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
+use parking_lot::{Mutex, MutexGuard};
 use peebify_helpers::common::process::list_processes;
 use peebify_helpers::shaders::d3d12::NONE;
 use peebify_helpers::shaders::pack::{Key, Record};
 use peebify_helpers::shaders::warm_states::State;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
 
-use crate::backend::library::game_profiles::{self, Engine};
-use crate::backend::shaders::cache::{self, api_for, folder, list, locked, CacheFile, Folder, Listing, SHARE_ALL};
+use crate::backend::library::game_profiles::{self, Engine, GameProfile};
+use crate::backend::shaders::cache::{self, api_for, folder, list, CacheFile, Folder, Listing, SHARE_ALL};
 use crate::backend::shaders::compile::{
     note_unsaved, pick, prepare_run, refresh_library, wait_out, write_leg, Prepared, CRASHED,
 };
@@ -127,7 +127,8 @@ fn shader_set(item: &Record) -> Vec<(u8, Key)> {
 
 // Splits the items into passes so each pass holds one item per shader set.
 fn passes(items: &[Record]) -> Vec<Vec<usize>> {
-    let (mut seen, mut passes): (HashMap<Vec<(u8, Key)>, usize>, Vec<Vec<usize>>) = (HashMap::new(), Vec::new());
+    type PassKey = Vec<(u8, Key)>;
+    let (mut seen, mut passes): (HashMap<PassKey, usize>, Vec<Vec<usize>>) = (HashMap::new(), Vec::new());
     for (at, item) in items.iter().enumerate() {
         let count = seen.entry(shader_set(item)).or_default();
         let pass = *count % PASSES;
@@ -264,7 +265,7 @@ impl ShaderService {
                 break Outcome::Stopped;
             }
             let background = self.is_background();
-            let threads = careful_threads(threads_for(&self.app, background));
+            let threads = careful_threads(threads_for(background));
             if let Some(active) = self.inner.lock().active.as_mut() {
                 (active.background_speed, active.expected) = (background, Some(CAREFUL_RATE));
             }
@@ -283,7 +284,7 @@ impl ShaderService {
                 background,
                 threads,
                 eased: tries.eased(threads),
-                memory_mb: memory_budget_mb(&self.app, background),
+                memory_mb: memory_budget_mb(),
                 cache_before: cache::measure(target.gpu.vendor, &target.api).await,
                 known_keys: state.cache_keys.clone(),
                 sdk_version,
@@ -298,7 +299,7 @@ impl ShaderService {
                     let _ = save_keys(&careful_path, &identity, &done);
                 }
             };
-            let mut end = match warm::warm(&**self, run, &mut checkpoint).await {
+            let mut end = match warm::warm(self, run, &mut checkpoint).await {
                 Ok(end) => end,
                 Err(e) => break Outcome::Failed(e),
             };
@@ -402,8 +403,8 @@ const RADEON_OVERLAY: &str = "AMDRSSrcExt.exe";
 static TURN: Mutex<()> = Mutex::new(());
 
 // Takes the lock that lets only one keep, put back or release run at a time.
-fn turn() -> std::sync::MutexGuard<'static, ()> {
-    TURN.lock().unwrap_or_else(|p| p.into_inner())
+fn turn() -> MutexGuard<'static, ()> {
+    TURN.lock()
 }
 
 // ------------ The Record ------------
@@ -438,9 +439,9 @@ fn save(dir: &Path, kept: &Kept) {
             let _ = std::fs::remove_dir(dir.join(KEPT_DIR));
             std::fs::remove_file(&path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
         }
-        false => serde_json::to_vec_pretty(kept)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| write_atomic(&path, &bytes)),
+        false => {
+            serde_json::to_vec_pretty(kept).map_err(std::io::Error::other).and_then(|bytes| write_atomic(&path, &bytes))
+        }
     };
     if let Err(e) = saved {
         log::warn!("shaders: {} couldn't be saved ({e})", path.display());
@@ -716,25 +717,6 @@ pub(super) fn seen_with_kept(dir: &Path, listing: &Listing, caps: Caps) -> Optio
     with_kept(listing, &kept, caps, |file| linked(&kept_dir, file))
 }
 
-// Returns what the Shaders page shows of the game's kept files, read against the cache right now.
-pub(super) fn kept_now(dir: &Path) -> Value {
-    kept_json(dir, cache::listing(Folder::AmdD3d12).as_deref())
-}
-
-// Returns the bytes kept for a game and how much only the kept links hold, or null when nothing is kept.
-pub(super) fn kept_json(dir: &Path, listing: Option<&Listing>) -> Value {
-    let kept = load(dir);
-    if kept.files.is_empty() {
-        return Value::Null;
-    }
-    let held_here = |l: &Listing, file: &KeptFile| l.files.get(&file.name).is_none_or(|now| now.id != Some(file.id));
-    let outside = |file: &&KeptFile| listing.is_some_and(|l| held_here(l, file));
-    json!({
-        "bytes": kept.files.iter().map(|file| file.len).sum::<u64>(),
-        "outside": kept.files.iter().filter(outside).map(|file| file.len).sum::<u64>(),
-    })
-}
-
 // ------------ When ------------
 // Files go back before every Peebify launch and every compile, are kept after a complete compile and once a closed
 // game has settled, and are let go on a new driver or card, or a Clear.
@@ -822,7 +804,9 @@ impl ShaderService {
             return;
         };
         if !usable(&cache, &dir) {
-            log::debug!("shaders: {game_id}: DxcCache isn't a plain folder on the data folder's drive, so none is kept");
+            log::debug!(
+                "shaders: {game_id}: DxcCache isn't a plain folder on the data folder's drive, so none is kept"
+            );
             return;
         }
         let Some(listing) = cache::list(&cache, Folder::AmdD3d12) else {
@@ -957,7 +941,7 @@ pub(super) fn launched_name(processes: &[(String, u32, u32)], pid: Option<u32>, 
 }
 
 // Returns the exe file name a game's profile launches.
-fn launched_file(root: &Path, profile: &Value) -> Option<String> {
+fn launched_file(root: &Path, profile: &GameProfile) -> Option<String> {
     let (exe, _) = game_profiles::resolve_launch(root, profile);
     exe.file_name().map(|name| name.to_string_lossy().into_owned())
 }
@@ -976,7 +960,7 @@ pub(in crate::backend::shaders) fn warm_name(
     }
 }
 
-static PROFILE_KEYS: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
+static PROFILE_KEYS: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Default::default);
 
 // Logs once per game when an AMD launch filled a key no exe or AGS name explains.
 pub(in crate::backend::shaders) fn note_profile_key(
@@ -991,7 +975,7 @@ pub(in crate::backend::shaders) fn note_profile_key(
     let Some(other) = other.filter(|_| folder == Some(Folder::AmdD3d12) && !expected) else {
         return;
     };
-    if locked(&PROFILE_KEYS).get_or_insert_default().insert(game_id.to_string()) {
+    if PROFILE_KEYS.lock().insert(game_id.to_string()) {
         let exe_name = names[0];
         log::info!(
             "shaders: {game_id}: the AMD driver filled key {other}, not the hash of {exe_name} or its AGS app, so a \
@@ -1411,9 +1395,6 @@ mod tests {
         assert!(with_kept(&reset, &kept, caps, |_| true).is_none(), "after a reset what is kept counts for nothing");
         let elsewhere = Listing { folder: Some(Folder::AmdD3d11), ..after.clone() };
         assert!(with_kept(&elsewhere, &kept, caps, |_| true).is_none(), "only DxcCache files are kept");
-        save(&dir.join("game"), &kept);
-        let shown = kept_json(&dir.join("game"), Some(&after));
-        assert_eq!((shown["bytes"].as_u64(), shown["outside"].as_u64()), (Some(8192), Some(4096)), "what only the link holds");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1442,7 +1423,6 @@ mod tests {
         save(&game, &Kept::default());
         assert!(!game.join(KEPT_FILE).exists() && !game.join(KEPT_DIR).exists());
         assert_eq!(load(&game), Kept::default());
-        assert_eq!(kept_json(&game, None), Value::Null);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

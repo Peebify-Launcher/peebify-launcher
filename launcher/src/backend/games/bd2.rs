@@ -5,13 +5,13 @@
 use std::collections::HashSet;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
-use peebify_transfer::Sealed;
 use peebify_transfer::fsx::ContentHasher;
+use peebify_transfer::Sealed;
 use serde_json::{json, Value};
 
 use crate::backend::downloads::engine::{JobCore, JobKind};
@@ -21,7 +21,7 @@ use crate::backend::downloads::manifest::{
     json_u64, origin_of, Container, Cx, Entry, Hash, Manifest, Policy, Publisher, Unpacked, Unpacker,
 };
 use crate::backend::downloads::validator;
-use crate::backend::library::game_profiles::{self, profile_str, required_endpoint, required_str};
+use crate::backend::library::game_profiles::{self, required_endpoint, Bd2Feed, Endpoint, GameProfile, Install};
 use crate::backend::library::launch::local_game_version_at;
 use crate::backend::system::fs_util::{safe_join, CRC32_PREFIX};
 use crate::backend::system::{host, http};
@@ -75,10 +75,23 @@ fn merge_into(base: &mut Value, overlay: Value) {
 // ------------ Package Lookup ------------
 // Asks Neowiz's starter config for this game's download manifest and turns it into the package URL, size and checksum to download.
 
+// Returns a trimmed text field of a manifest document, or an empty string when it is missing.
+fn manifest_str<'a>(doc: &'a Value, key: &str) -> &'a str {
+    doc.get(key).and_then(Value::as_str).unwrap_or("").trim()
+}
+
+// Returns the game's Brown Dust II feed settings, or an error when the game is not on that feed.
+pub(crate) fn feed(profile: &GameProfile) -> Result<Bd2Feed, String> {
+    match profile.install {
+        Install::Bd2(feed) => Ok(feed),
+        _ => Err(format!("{} has no Brown Dust II feed settings.", game_profiles::display_name(profile))),
+    }
+}
+
 // Fetches the game's download manifest from the starter config, following its extends chain.
-pub async fn fetch_game_manifest(profile: &Value) -> Result<Value, String> {
-    let starter = http::get_json(&required_endpoint(profile, "bdStarterConfigUrl")?).await?;
-    let key = required_str(profile, "bdGameKey")?;
+pub async fn fetch_game_manifest(profile: &GameProfile) -> Result<Value, String> {
+    let starter = http::get_json(&required_endpoint(profile, Endpoint::BdStarterConfigUrl)?).await?;
+    let key = feed(profile)?.game_key;
 
     let entry = starter
         .get("game_config_urls")
@@ -93,9 +106,7 @@ pub async fn fetch_game_manifest(profile: &Value) -> Result<Value, String> {
                 .filter(|s| !s.is_empty())
                 .map(|base| format!("{}/{key}.json", base.trim_end_matches('/')))
         })
-        .ok_or_else(|| {
-            format!("The Brown Dust II starter config lists no download manifest for game {key}.")
-        })?;
+        .ok_or_else(|| format!("The Brown Dust II starter config lists no download manifest for game {key}."))?;
 
     let mut chain: Vec<Value> = Vec::new();
     let mut next = Some(entry);
@@ -106,11 +117,7 @@ pub async fn fetch_game_manifest(profile: &Value) -> Result<Value, String> {
             ));
         }
         let doc = http::get_json(&url).await?;
-        next = doc
-            .get("extends")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        next = doc.get("extends").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
         chain.push(doc);
     }
 
@@ -132,7 +139,7 @@ pub struct Package {
 }
 
 // Works out the package to download: its URL, file name, version, sizes, checksum and settings.
-pub async fn fetch_package(profile: &Value) -> Result<Package, String> {
+pub async fn fetch_package(profile: &GameProfile) -> Result<Package, String> {
     let manifest = fetch_game_manifest(profile).await?;
 
     let last = manifest
@@ -140,29 +147,22 @@ pub async fn fetch_package(profile: &Value) -> Result<Package, String> {
         .filter(|v| v.is_object())
         .ok_or("The Brown Dust II manifest carries no 'last_file' package entry.")?;
 
-    let relative = profile_str(last, "file");
+    let relative = manifest_str(last, "file");
     if relative.is_empty() {
         return Err("The Brown Dust II manifest's 'last_file' has no file name.".to_string());
     }
-    let base = profile_str(&manifest, "download_url");
+    let base = manifest_str(&manifest, "download_url");
     if base.is_empty() {
         return Err("The Brown Dust II manifest has no 'download_url'.".to_string());
     }
 
-    let url = format!(
-        "{}/{}",
-        base.trim_end_matches('/'),
-        relative.trim_start_matches('/')
-    );
+    let url = format!("{}/{}", base.trim_end_matches('/'), relative.trim_start_matches('/'));
     let file_name = package_file_name(relative)?;
 
     let version = manifest_version(&manifest)?;
 
-    let tied_crc = u32::from_str_radix(profile_str(last, "tied_crc"), 16).map_err(|_| {
-        format!(
-            "The Brown Dust II manifest's tied_crc ('{}') is not a hex checksum.",
-            profile_str(last, "tied_crc")
-        )
+    let tied_crc = u32::from_str_radix(manifest_str(last, "tied_crc"), 16).map_err(|_| {
+        format!("The Brown Dust II manifest's tied_crc ('{}') is not a hex checksum.", manifest_str(last, "tied_crc"))
     })?;
 
     let listed_bytes = json_u64(last.get("file_size")).unwrap_or(0);
@@ -193,15 +193,8 @@ pub async fn fetch_package(profile: &Value) -> Result<Package, String> {
 
 // Returns the package version the manifest names, preferring the one on its last file.
 fn manifest_version(manifest: &Value) -> Result<String, String> {
-    let from_file = manifest
-        .get("last_file")
-        .map(|last| profile_str(last, "version"))
-        .unwrap_or_default();
-    let version = if from_file.is_empty() {
-        profile_str(manifest, "last_version")
-    } else {
-        from_file
-    };
+    let from_file = manifest.get("last_file").map(|last| manifest_str(last, "version")).unwrap_or_default();
+    let version = if from_file.is_empty() { manifest_str(manifest, "last_version") } else { from_file };
     if version.is_empty() {
         return Err("The Brown Dust II manifest carries no package version.".to_string());
     }
@@ -211,15 +204,11 @@ fn manifest_version(manifest: &Value) -> Result<String, String> {
 // Returns the package's file name, refusing anything that is not a plain file name.
 fn package_file_name(relative: &str) -> Result<String, String> {
     let name = relative.rsplit('/').next().unwrap_or_default();
-    let plain = name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     if plain && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && !name.ends_with('.') {
         return Ok(name.to_string());
     }
-    Err(format!(
-        "The Brown Dust II manifest's 'last_file' names '{relative}', which is not a plain file name."
-    ))
+    Err(format!("The Brown Dust II manifest's 'last_file' names '{relative}', which is not a plain file name."))
 }
 
 const ZIP_TRAILER_BYTES: u64 = 84;
@@ -300,19 +289,13 @@ fn crc_of(hasher: ContentHasher) -> u32 {
 
 // Opens the outer package and returns a stream of its single inner entry with that entry's name.
 fn open_outer_stream(package: &Path) -> Result<(Box<dyn Read>, String), String> {
-    let file = std::fs::File::open(package)
-        .map_err(|e| format!("Could not open {}: {e}", package.display()))?;
+    let file = std::fs::File::open(package).map_err(|e| format!("Could not open {}: {e}", package.display()))?;
     let mut reader = BufReader::with_capacity(COPY_BUFFER, file);
 
     let mut header = [0u8; 30];
     reader
         .read_exact(&mut header)
-        .map_err(|e| {
-            format!(
-                "Could not read the package header of {} ({e}). {DAMAGED}",
-                package.display()
-            )
-        })?;
+        .map_err(|e| format!("Could not read the package header of {} ({e}). {DAMAGED}", package.display()))?;
 
     if le_u32(&header, 0) != LOCAL_FILE_SIG {
         return Err(format!(
@@ -339,9 +322,7 @@ fn open_outer_stream(package: &Path) -> Result<(Box<dyn Read>, String), String> 
     let extra_len = le_u16(&header, 28) as usize;
 
     let mut name = vec![0u8; name_len];
-    reader
-        .read_exact(&mut name)
-        .map_err(|e| format!("Could not read the package entry name ({e}). {DAMAGED}"))?;
+    reader.read_exact(&mut name).map_err(|e| format!("Could not read the package entry name ({e}). {DAMAGED}"))?;
     let name = String::from_utf8_lossy(&name).into_owned();
     if extra_len > 0 {
         std::io::copy(&mut reader.by_ref().take(extra_len as u64), &mut std::io::sink())
@@ -379,18 +360,11 @@ pub fn extract_package(
     mut on_progress: impl FnMut(u64),
 ) -> Result<Vec<Entry>, String> {
     let (stream, inner_name) = open_outer_stream(package)?;
-    log::info!(
-        "Brown Dust II: unpacking {inner_name} out of {}",
-        package.display()
-    );
+    log::info!("Brown Dust II: unpacking {inner_name} out of {}", package.display());
 
     let mut reader = BufReader::with_capacity(
         COPY_BUFFER,
-        Counting {
-            inner: stream,
-            hasher: ContentHasher::for_expected(CRC32_PREFIX),
-            total: 0,
-        },
+        Counting { inner: stream, hasher: ContentHasher::for_expected(CRC32_PREFIX), total: 0 },
     );
 
     let mut files: Vec<Entry> = Vec::new();
@@ -419,9 +393,7 @@ pub fn extract_package(
         }
 
         let mut header = [0u8; 26];
-        reader
-            .read_exact(&mut header)
-            .map_err(|e| format!("Could not read a package file header ({e}). {DAMAGED}"))?;
+        reader.read_exact(&mut header).map_err(|e| format!("Could not read a package file header ({e}). {DAMAGED}"))?;
 
         let flags = le_u16(&header, 2);
         let method = le_u16(&header, 4);
@@ -445,16 +417,11 @@ pub fn extract_package(
         }
 
         let mut name = vec![0u8; name_len];
-        reader
-            .read_exact(&mut name)
-            .map_err(|e| format!("Could not read a package file name ({e}). {DAMAGED}"))?;
+        reader.read_exact(&mut name).map_err(|e| format!("Could not read a package file name ({e}). {DAMAGED}"))?;
         let name = String::from_utf8_lossy(&name).into_owned();
         if extra_len > 0 {
-            std::io::copy(
-                &mut reader.by_ref().take(extra_len as u64),
-                &mut std::io::sink(),
-            )
-            .map_err(|e| format!("Could not skip a package extra field ({e}). {DAMAGED}"))?;
+            std::io::copy(&mut reader.by_ref().take(extra_len as u64), &mut std::io::sink())
+                .map_err(|e| format!("Could not skip a package extra field ({e}). {DAMAGED}"))?;
         }
 
         let keep = wanted.is_none_or(|set| set.contains(&name));
@@ -462,8 +429,7 @@ pub fn extract_package(
         if name.ends_with('/') || name.ends_with('\\') {
             if keep {
                 let dir = safe_join(install_path, &name)?;
-                std::fs::create_dir_all(&dir)
-                    .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+                std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
             }
             skip_entry_data(&mut reader.by_ref().take(compressed as u64), &name)?;
             continue;
@@ -483,11 +449,10 @@ pub fn extract_package(
         let mut sink: Box<dyn Write> = if keep {
             let dest = safe_join(install_path, &name)?;
             if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+                std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
             }
-            let handle = std::fs::File::create(&dest)
-                .map_err(|e| format!("Could not create {}: {e}", dest.display()))?;
+            let handle =
+                std::fs::File::create(&dest).map_err(|e| format!("Could not create {}: {e}", dest.display()))?;
             Box::new(BufWriter::with_capacity(COPY_BUFFER, handle))
         } else {
             Box::new(std::io::sink())
@@ -500,12 +465,9 @@ pub fn extract_package(
                 return Err("Install cancelled by user.".to_string());
             }
             let want = remaining.min(buffer.len() as u64) as usize;
-            entry
-                .read_exact(&mut buffer[..want])
-                .map_err(|e| format!("Could not unpack {name} ({e}). {DAMAGED}"))?;
+            entry.read_exact(&mut buffer[..want]).map_err(|e| format!("Could not unpack {name} ({e}). {DAMAGED}"))?;
             hasher.update(&buffer[..want]);
-            sink.write_all(&buffer[..want])
-                .map_err(|e| format!("Could not write {name}: {e}"))?;
+            sink.write_all(&buffer[..want]).map_err(|e| format!("Could not write {name}: {e}"))?;
             remaining -= want as u64;
             written += want as u64;
             if written >= next_tick {
@@ -515,8 +477,7 @@ pub fn extract_package(
         }
         drop(entry);
         skip_entry_data(&mut limited, &name)?;
-        sink.flush()
-            .map_err(|e| format!("Could not finish writing {name}: {e}"))?;
+        sink.flush().map_err(|e| format!("Could not finish writing {name}: {e}"))?;
 
         let actual = crc_of(hasher);
         if actual != crc {
@@ -529,9 +490,7 @@ pub fn extract_package(
     }
 
     std::io::copy(&mut reader, &mut std::io::sink())
-        .map_err(|e| {
-            format!("Could not read the end of the Brown Dust II package ({e}). {DAMAGED}")
-        })?;
+        .map_err(|e| format!("Could not read the end of the Brown Dust II package ({e}). {DAMAGED}"))?;
     on_progress(written);
 
     let counting = reader.into_inner();
@@ -560,7 +519,7 @@ pub fn extract_package(
 // The size of the game package.
 
 // Returns the install preview with the package's version and sizes.
-pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
+pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
     let package = fetch_package(profile).await?;
     Ok(package_preview(package.version.clone(), package.download_bytes, package.install_bytes, 1))
 }
@@ -577,7 +536,7 @@ impl Publisher for Bd2 {
     // Builds the manifest of the single package to fetch, with the recorded files when repairing.
     fn manifest<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Manifest, String>> {
         Box::pin(async move {
-            let record = validator::recorded(cx.dir).await;
+            let record = cx.install_record().await;
             let package = fetch_package(cx.profile).await?;
             *self.settings.lock() = package.settings;
             let part = Entry::new(package.file_name.as_str(), package.download_bytes, Hash::None, package.url.as_str());
@@ -589,7 +548,13 @@ impl Publisher for Bd2 {
                 room: package.install_bytes.saturating_sub(installed),
             };
             let entries = if cx.purpose == JobKind::Repair { recorded } else { Vec::new() };
-            Ok(Manifest { version: package.version, entries, mirrors: origin_of(&container.parts), containers: vec![container], ..Default::default() })
+            Ok(Manifest {
+                version: package.version,
+                entries,
+                mirrors: origin_of(&container.parts),
+                containers: vec![container],
+                ..Default::default()
+            })
         })
     }
 
@@ -609,12 +574,16 @@ impl Publisher for Bd2 {
     }
 
     // Returns the latest version the download manifest names.
-    fn latest<'a>(&'a self, profile: &'a Value, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+    fn latest<'a>(&'a self, profile: &'a GameProfile, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move { Ok(json!({ "version": manifest_version(&fetch_game_manifest(profile).await?)? })) })
     }
 
-    // Sizes the Arknights download and install for the preview.
-    fn preview<'a>(&'a self, profile: &'a Value, _quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+    // Sizes the game's download and install for the preview.
+    fn preview<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        _quality: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Preview, String>> {
         Box::pin(preview(profile))
     }
 
@@ -655,8 +624,10 @@ impl Unpacker for Tied {
     ) -> BoxFuture<'a, Result<Unpacked, String>> {
         Box::pin(async move {
             let name = game_profiles::display_name(job.profile());
-            let report = job.unpacking(archive, self.bytes, wanted.map_or(1, HashSet::len), format!("Unpacking {name}..."));
-            let (package, target, wanted, cancel) = (archive.to_path_buf(), dir.to_path_buf(), wanted.cloned(), Arc::clone(job.gate.flag()));
+            let report =
+                job.unpacking(archive, self.bytes, wanted.map_or(1, HashSet::len), format!("Unpacking {name}..."));
+            let (package, target, wanted, cancel) =
+                (archive.to_path_buf(), dir.to_path_buf(), wanted.cloned(), Arc::clone(job.gate.flag()));
             let (crc, bytes) = (self.crc, self.bytes);
             let files = host::spawn_blocking(move || {
                 extract_package(&package, &target, wanted.as_ref(), crc, bytes, &cancel, |done| {
@@ -668,7 +639,9 @@ impl Unpacker for Tied {
             .inspect_err(|e| {
                 if is_damaged_package_error(e) {
                     match std::fs::remove_file(archive) {
-                        Ok(()) => log::warn!("{name}: removed the damaged package so the next attempt downloads it again."),
+                        Ok(()) => {
+                            log::warn!("{name}: removed the damaged package so the next attempt downloads it again.")
+                        }
                         Err(err) => log::warn!("{name}: could not remove the damaged package ({err})."),
                     }
                 }
@@ -724,15 +697,7 @@ mod tests {
             self.add_raw(name, data, 0, crc_of(data), data.len() as u32, flags);
         }
 
-        fn add_raw(
-            &mut self,
-            name: &str,
-            stored: &[u8],
-            method: u16,
-            crc: u32,
-            uncompressed: u32,
-            flags: u16,
-        ) {
+        fn add_raw(&mut self, name: &str, stored: &[u8], method: u16, crc: u32, uncompressed: u32, flags: u16) {
             let offset = self.body.len() as u32;
             let name = name.as_bytes();
             self.body.extend_from_slice(&LOCAL_FILE_SIG.to_le_bytes());
@@ -741,28 +706,23 @@ mod tests {
             self.body.extend_from_slice(&method.to_le_bytes());
             self.body.extend_from_slice(&0u32.to_le_bytes());
             self.body.extend_from_slice(&crc.to_le_bytes());
-            self.body
-                .extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            self.body.extend_from_slice(&(stored.len() as u32).to_le_bytes());
             self.body.extend_from_slice(&uncompressed.to_le_bytes());
-            self.body
-                .extend_from_slice(&(name.len() as u16).to_le_bytes());
+            self.body.extend_from_slice(&(name.len() as u16).to_le_bytes());
             self.body.extend_from_slice(&0u16.to_le_bytes());
             self.body.extend_from_slice(name);
             self.body.extend_from_slice(stored);
 
-            self.central
-                .extend_from_slice(&CENTRAL_DIR_SIG.to_le_bytes());
+            self.central.extend_from_slice(&CENTRAL_DIR_SIG.to_le_bytes());
             self.central.extend_from_slice(&20u16.to_le_bytes());
             self.central.extend_from_slice(&20u16.to_le_bytes());
             self.central.extend_from_slice(&flags.to_le_bytes());
             self.central.extend_from_slice(&method.to_le_bytes());
             self.central.extend_from_slice(&0u32.to_le_bytes());
             self.central.extend_from_slice(&crc.to_le_bytes());
-            self.central
-                .extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            self.central.extend_from_slice(&(stored.len() as u32).to_le_bytes());
             self.central.extend_from_slice(&uncompressed.to_le_bytes());
-            self.central
-                .extend_from_slice(&(name.len() as u16).to_le_bytes());
+            self.central.extend_from_slice(&(name.len() as u16).to_le_bytes());
             self.central.extend_from_slice(&0u16.to_le_bytes());
             self.central.extend_from_slice(&0u16.to_le_bytes());
             self.central.extend_from_slice(&0u16.to_le_bytes());
@@ -798,8 +758,7 @@ mod tests {
     }
 
     fn wrap_as_package(inner: &[u8], version: &str) -> Vec<u8> {
-        let mut encoder =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(inner).unwrap();
         let compressed = encoder.finish().unwrap();
 
@@ -869,27 +828,13 @@ mod tests {
         let archive = src.write("20260905000.tied.dat", &package);
 
         let cancel = AtomicBool::new(false);
-        let files = extract_package(
-            &archive,
-            out.path(),
-            None,
-            crc_of(&inner),
-            inner.len() as u64,
-            &cancel,
-            |_| {},
-        )
-        .expect("a well-formed package unpacks");
+        let files = extract_package(&archive, out.path(), None, crc_of(&inner), inner.len() as u64, &cancel, |_| {})
+            .expect("a well-formed package unpacks");
 
         assert_eq!(files.len(), 3, "directories are not catalogued as files");
-        assert_eq!(
-            std::fs::read(out.path().join("BrownDust II.exe")).unwrap(),
-            b"MZ fake client bytes"
-        );
+        assert_eq!(std::fs::read(out.path().join("BrownDust II.exe")).unwrap(), b"MZ fake client bytes");
         assert!(out.path().join("BrownDust II_Data").is_dir());
-        assert_eq!(
-            std::fs::read(out.path().join("BrownDust II_Data/level0")).unwrap(),
-            b"unity scene payload"
-        );
+        assert_eq!(std::fs::read(out.path().join("BrownDust II_Data/level0")).unwrap(), b"unity scene payload");
 
         assert!(broken(out.path(), &files).is_empty(), "freshly unpacked files must verify");
         std::fs::write(out.path().join("UnityPlayer.dll"), b"engine payloaD").unwrap();
@@ -904,8 +849,7 @@ mod tests {
     #[test]
     fn realigns_after_entries_that_leave_compressed_bytes_unread() {
         let payload = b"deflated payload deflated payload deflated payload".as_slice();
-        let mut encoder =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(payload).unwrap();
         let mut deflated = encoder.finish().unwrap();
         deflated.extend_from_slice(b"PAD!");
@@ -924,16 +868,8 @@ mod tests {
         let archive = src.write("20260905000.tied.dat", &package);
 
         let cancel = AtomicBool::new(false);
-        let files = extract_package(
-            &archive,
-            out.path(),
-            None,
-            crc_of(&inner),
-            inner.len() as u64,
-            &cancel,
-            |_| {},
-        )
-        .expect("leftover entry bytes are skipped, not read as the next header");
+        let files = extract_package(&archive, out.path(), None, crc_of(&inner), inner.len() as u64, &cancel, |_| {})
+            .expect("leftover entry bytes are skipped, not read as the next header");
 
         assert_eq!(files.len(), 3);
         assert_eq!(std::fs::read(out.path().join("dir/a.bin")).unwrap(), payload);
@@ -951,16 +887,8 @@ mod tests {
         let archive = src.write("20260905000.tied.dat", &package);
 
         let cancel = AtomicBool::new(false);
-        let err = extract_package(
-            &archive,
-            out.path(),
-            None,
-            crc_of(&inner),
-            inner.len() as u64,
-            &cancel,
-            |_| {},
-        )
-        .expect_err("a stream that ends inside a file header must fail");
+        let err = extract_package(&archive, out.path(), None, crc_of(&inner), inner.len() as u64, &cancel, |_| {})
+            .expect_err("a stream that ends inside a file header must fail");
         assert!(err.contains("package file header"), "{err}");
         assert!(is_damaged_package_error(&err), "{err}");
     }
@@ -975,16 +903,9 @@ mod tests {
 
         let wanted: HashSet<String> = HashSet::from(["UnityPlayer.dll".to_string()]);
         let cancel = AtomicBool::new(false);
-        let files = extract_package(
-            &archive,
-            out.path(),
-            Some(&wanted),
-            crc_of(&inner),
-            inner.len() as u64,
-            &cancel,
-            |_| {},
-        )
-        .expect("a subset unpack succeeds");
+        let files =
+            extract_package(&archive, out.path(), Some(&wanted), crc_of(&inner), inner.len() as u64, &cancel, |_| {})
+                .expect("a subset unpack succeeds");
 
         assert_eq!(files.len(), 3, "the manifest still covers every file");
         assert!(out.path().join("UnityPlayer.dll").is_file());
@@ -1000,16 +921,8 @@ mod tests {
         let archive = src.write("20260905000.tied.dat", &package);
 
         let cancel = AtomicBool::new(false);
-        let err = extract_package(
-            &archive,
-            out.path(),
-            None,
-            0xDEAD_BEEF,
-            inner.len() as u64,
-            &cancel,
-            |_| {},
-        )
-        .expect_err("a wrong tied_crc must fail");
+        let err = extract_package(&archive, out.path(), None, 0xDEAD_BEEF, inner.len() as u64, &cancel, |_| {})
+            .expect_err("a wrong tied_crc must fail");
         assert!(err.contains("failed its checksum"), "{err}");
         assert!(is_damaged_package_error(&err), "{err}");
     }
@@ -1023,16 +936,8 @@ mod tests {
         let archive = src.write("20260905000.tied.dat", &package);
 
         let cancel = AtomicBool::new(false);
-        let err = extract_package(
-            &archive,
-            out.path(),
-            None,
-            crc_of(&inner),
-            inner.len() as u64 + 1,
-            &cancel,
-            |_| {},
-        )
-        .expect_err("a wrong unziped_size must fail");
+        let err = extract_package(&archive, out.path(), None, crc_of(&inner), inner.len() as u64 + 1, &cancel, |_| {})
+            .expect_err("a wrong unziped_size must fail");
         assert!(err.contains("the manifest promised"), "{err}");
     }
 
@@ -1045,16 +950,8 @@ mod tests {
         let archive = src.write("20260905000.tied.dat", &package);
 
         let cancel = AtomicBool::new(false);
-        let err = extract_package(
-            &archive,
-            out.path(),
-            None,
-            crc_of(&inner),
-            inner.len() as u64,
-            &cancel,
-            |_| {},
-        )
-        .expect_err("a path escaping the install folder must be refused");
+        let err = extract_package(&archive, out.path(), None, crc_of(&inner), inner.len() as u64, &cancel, |_| {})
+            .expect_err("a path escaping the install folder must be refused");
         assert!(err.contains(".."), "{err}");
     }
 
@@ -1067,16 +964,8 @@ mod tests {
         let archive = src.write("20260905000.tied.dat", &package);
 
         let cancel = AtomicBool::new(false);
-        let err = extract_package(
-            &archive,
-            out.path(),
-            None,
-            crc_of(&inner),
-            inner.len() as u64,
-            &cancel,
-            |_| {},
-        )
-        .expect_err("a streamed entry must be refused rather than mis-parsed");
+        let err = extract_package(&archive, out.path(), None, crc_of(&inner), inner.len() as u64, &cancel, |_| {})
+            .expect_err("a streamed entry must be refused rather than mis-parsed");
         assert!(err.contains("data descriptor"), "{err}");
     }
 
@@ -1102,10 +991,7 @@ mod tests {
         std::fs::write(out.path().join("20260905000.tied.dat"), b"new").unwrap();
         std::fs::write(out.path().join("notes.tied.dat"), b"not a version").unwrap();
 
-        assert_eq!(
-            installed_version(out.path()).as_deref(),
-            Some("20260905000")
-        );
+        assert_eq!(installed_version(out.path()).as_deref(), Some("20260905000"));
     }
 
     #[test]
@@ -1155,27 +1041,10 @@ mod tests {
 
     #[test]
     fn only_a_plain_package_file_name_is_taken_from_the_manifest() {
-        assert_eq!(
-            package_file_name("/20260905000.tied.dat").as_deref(),
-            Ok("20260905000.tied.dat")
-        );
-        assert_eq!(
-            package_file_name("files/Game_v2-1.tied.dat").as_deref(),
-            Ok("Game_v2-1.tied.dat")
-        );
-        for bad in [
-            "",
-            "/",
-            "files/",
-            ".",
-            "..",
-            "files/..",
-            r"..\..\x.dat",
-            "C:x.dat",
-            "x.dat.",
-            ".hidden",
-            "a b.dat",
-        ] {
+        assert_eq!(package_file_name("/20260905000.tied.dat").as_deref(), Ok("20260905000.tied.dat"));
+        assert_eq!(package_file_name("files/Game_v2-1.tied.dat").as_deref(), Ok("Game_v2-1.tied.dat"));
+        for bad in ["", "/", "files/", ".", "..", "files/..", r"..\..\x.dat", "C:x.dat", "x.dat.", ".hidden", "a b.dat"]
+        {
             assert!(package_file_name(bad).is_err(), "{bad:?} was accepted");
         }
     }
@@ -1185,8 +1054,7 @@ mod tests {
         let out = Scratch::new("settings");
         write_launcher_settings(out.path(), &json!({ "service": "bd2", "ver": 1 })).unwrap();
         let written: Value =
-            serde_json::from_str(&std::fs::read_to_string(out.path().join(SETTINGS_FILE)).unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(out.path().join(SETTINGS_FILE)).unwrap()).unwrap();
         assert_eq!(written["service"], "bd2");
         assert_eq!(written["ver"], 1);
         assert!(!out.path().join(format!("{SETTINGS_FILE}.tmp")).exists());
@@ -1234,8 +1102,7 @@ mod tests {
     }
 
     fn real_fixture() -> Option<PathBuf> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/bd2-fixture/20260905000.tied.dat");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/bd2-fixture/20260905000.tied.dat");
         path.is_file().then_some(path)
     }
 
@@ -1248,25 +1115,12 @@ mod tests {
         let out = Scratch::new("real");
         let cancel = AtomicBool::new(false);
         let mut ticks = 0usize;
-        let files = extract_package(
-            &package,
-            out.path(),
-            None,
-            0xF0A0_E438,
-            892_948_987,
-            &cancel,
-            |_| ticks += 1,
-        )
-        .expect("the published package unpacks");
+        let files = extract_package(&package, out.path(), None, 0xF0A0_E438, 892_948_987, &cancel, |_| ticks += 1)
+            .expect("the published package unpacks");
 
         assert_eq!(files.len(), 2207);
         assert!(ticks > 50, "a long unpack reports progress");
-        assert_eq!(
-            std::fs::metadata(out.path().join("BrownDust II.exe"))
-                .unwrap()
-                .len(),
-            677_512
-        );
+        assert_eq!(std::fs::metadata(out.path().join("BrownDust II.exe")).unwrap().len(), 677_512);
 
         let broken = broken(out.path(), &files);
         assert!(broken.is_empty(), "{} files failed", broken.len());

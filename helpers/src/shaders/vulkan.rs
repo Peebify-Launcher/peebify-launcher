@@ -130,7 +130,7 @@ pub struct Device {
 // Tells whether the bytes are a whole SPIR-V module by its magic, length and size cap.
 pub fn is_spirv(bytes: &[u8]) -> bool {
     bytes.len() >= 20
-        && bytes.len() % 4 == 0
+        && bytes.len().is_multiple_of(4)
         && bytes.len() <= MAX_SPIRV
         && bytes[..4] == SPIRV_MAGIC.to_le_bytes()
 }
@@ -535,7 +535,7 @@ pub fn unity_file(template: &Template, driver_version: u32, data: &[u8]) -> Opti
     Some(file)
 }
 
-// Builds a small graphics pipeline that uses every kind of record, for tests here and in the warm helper.
+#[cfg(test)]
 pub fn sample_graphics() -> Graphics {
     let mut states: [Option<Vec<u32>>; STATES] = Default::default();
     states[VERTEX] = Some(vec![1, 0, 32, 0, 2, 0, 0, 106, 0, 1, 0, 103, 12]);

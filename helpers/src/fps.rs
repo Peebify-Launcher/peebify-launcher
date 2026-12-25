@@ -84,8 +84,7 @@ pub mod shared {
 
         // Tells whether the section was set up by a helper of this same layout version.
         pub fn is_valid(&self) -> bool {
-            self.magic.load(Ordering::Acquire) == MAGIC
-                && self.layout_version.load(Ordering::Relaxed) == LAYOUT_VERSION
+            self.magic.load(Ordering::Acquire) == MAGIC && self.layout_version.load(Ordering::Relaxed) == LAYOUT_VERSION
         }
 
         // Tells whether the section is valid and the launcher has published a usable target FPS.
@@ -112,11 +111,8 @@ pub mod shared {
         // Returns the FPS to hold now, using the background value when unfocused and one is set.
         pub fn effective_fps(&self, foreground: bool) -> i32 {
             let background = self.background_fps.load(Ordering::Relaxed);
-            let target = if foreground || background <= 0 {
-                self.target_fps.load(Ordering::Relaxed)
-            } else {
-                background
-            };
+            let target =
+                if foreground || background <= 0 { self.target_fps.load(Ordering::Relaxed) } else { background };
             target.clamp(MIN_FPS, MAX_FPS)
         }
     }
@@ -423,10 +419,7 @@ mod scan {
     }
 
     // Finds the frame-rate field by majority vote over all matching call sites, refusing ties.
-    pub fn resolve_framerate_rva<I: Image + ?Sized>(
-        image: &I,
-        range: Range<usize>,
-    ) -> Result<Resolution, ScanError> {
+    pub fn resolve_framerate_rva<I: Image + ?Sized>(image: &I, range: Range<usize>) -> Result<Resolution, ScanError> {
         let range = range.start.min(image.len())..range.end.min(image.len());
 
         let mut votes: Vec<(usize, u32, usize)> = Vec::new();
@@ -452,25 +445,13 @@ mod scan {
         let Some(&(rva, agreeing, site)) = votes.first() else {
             return Err(ScanError::Unresolved { candidates: 0 });
         };
-        if votes
-            .get(1)
-            .is_some_and(|&(_, runner_up, _)| runner_up == agreeing)
-        {
-            return Err(ScanError::Unresolved {
-                candidates: resolved,
-            });
+        if votes.get(1).is_some_and(|&(_, runner_up, _)| runner_up == agreeing) {
+            return Err(ScanError::Unresolved { candidates: resolved });
         }
-        let unresolved = |_| ScanError::Unresolved {
-            candidates: resolved,
-        };
+        let unresolved = |_| ScanError::Unresolved { candidates: resolved };
         let rva = u32::try_from(rva).map_err(unresolved)?;
         let site = u32::try_from(site).map_err(unresolved)?;
-        Ok(Resolution {
-            rva,
-            site,
-            resolved,
-            agreeing,
-        })
+        Ok(Resolution { rva, site, resolved, agreeing })
     }
 
     #[cfg(test)]
@@ -507,10 +488,7 @@ mod scan {
         #[test]
         fn missing_pattern_is_reported() {
             let image = vec![0u8; LEN];
-            assert_eq!(
-                resolve_framerate_rva(&image[..], 0..LEN),
-                Err(ScanError::PatternMissing)
-            );
+            assert_eq!(resolve_framerate_rva(&image[..], 0..LEN), Err(ScanError::PatternMissing));
         }
 
         #[test]
@@ -518,10 +496,7 @@ mod scan {
             let mut image = vec![0u8; LEN];
             put_site(&mut image, 0x10, 0x200);
             put_mov(&mut image, 0x200, 0x89, 0x300);
-            assert_eq!(
-                resolve_framerate_rva(&image[..], 0..LEN),
-                Err(ScanError::Unresolved { candidates: 0 })
-            );
+            assert_eq!(resolve_framerate_rva(&image[..], 0..LEN), Err(ScanError::Unresolved { candidates: 0 }));
         }
 
         #[test]
@@ -530,12 +505,7 @@ mod scan {
             resolving_site(&mut image, 0x10, 0x100, 0x200, 0x300);
             assert_eq!(
                 resolve_framerate_rva(&image[..], 0..LEN),
-                Ok(Resolution {
-                    rva: 0x300,
-                    site: 0x10,
-                    resolved: 1,
-                    agreeing: 1,
-                })
+                Ok(Resolution { rva: 0x300, site: 0x10, resolved: 1, agreeing: 1 })
             );
         }
 
@@ -545,10 +515,7 @@ mod scan {
             put_site(&mut image, 0x10, 0x100);
             put_branch(&mut image, 0x100, 0xE9, 0x200);
             put_mov(&mut image, 0x200, 0x8B, 0x300);
-            assert_eq!(
-                resolve_framerate_rva(&image[..], 0..LEN).map(|r| r.rva),
-                Ok(0x300)
-            );
+            assert_eq!(resolve_framerate_rva(&image[..], 0..LEN).map(|r| r.rva), Ok(0x300));
         }
 
         #[test]
@@ -557,10 +524,7 @@ mod scan {
             put_branch(&mut image, 0x100, 0xE9, 0x100);
             assert_eq!(follow_thunks(&image[..], 0x100), None);
             put_site(&mut image, 0x10, 0x100);
-            assert_eq!(
-                resolve_framerate_rva(&image[..], 0..LEN),
-                Err(ScanError::Unresolved { candidates: 0 })
-            );
+            assert_eq!(resolve_framerate_rva(&image[..], 0..LEN), Err(ScanError::Unresolved { candidates: 0 }));
         }
 
         #[test]
@@ -569,30 +533,21 @@ mod scan {
             put_site(&mut image, 0x10, 0x100);
             put_branch(&mut image, 0x100, 0xE9, 0x200);
             put_mov(&mut image, 0x200, 0x89, LEN as i64 - 2);
-            assert_eq!(
-                resolve_framerate_rva(&image[..], 0..LEN),
-                Err(ScanError::Unresolved { candidates: 0 })
-            );
+            assert_eq!(resolve_framerate_rva(&image[..], 0..LEN), Err(ScanError::Unresolved { candidates: 0 }));
         }
 
         #[test]
         fn pattern_at_the_image_end_is_unresolved() {
             let mut image = vec![0u8; LEN];
             image[LEN - PATTERN.len()..].copy_from_slice(&PATTERN);
-            assert_eq!(
-                resolve_framerate_rva(&image[..], 0..LEN),
-                Err(ScanError::Unresolved { candidates: 0 })
-            );
+            assert_eq!(resolve_framerate_rva(&image[..], 0..LEN), Err(ScanError::Unresolved { candidates: 0 }));
         }
 
         #[test]
         fn pattern_outside_the_range_is_ignored() {
             let mut image = vec![0u8; LEN];
             resolving_site(&mut image, 0x10, 0x100, 0x200, 0x300);
-            assert_eq!(
-                resolve_framerate_rva(&image[..], 0x80..LEN),
-                Err(ScanError::PatternMissing)
-            );
+            assert_eq!(resolve_framerate_rva(&image[..], 0x80..LEN), Err(ScanError::PatternMissing));
         }
 
         #[test]
@@ -603,12 +558,7 @@ mod scan {
             put_site(&mut image, 0x50, 0x110);
             assert_eq!(
                 resolve_framerate_rva(&image[..], 0..LEN),
-                Ok(Resolution {
-                    rva: 0x300,
-                    site: 0x30,
-                    resolved: 3,
-                    agreeing: 2,
-                })
+                Ok(Resolution { rva: 0x300, site: 0x30, resolved: 3, agreeing: 2 })
             );
         }
 
@@ -632,10 +582,7 @@ mod scan {
             let mut image = vec![0u8; LEN];
             resolving_site(&mut image, 0x10, 0x100, 0x200, 0x300);
             resolving_site(&mut image, 0x30, 0x110, 0x210, 0x310);
-            assert_eq!(
-                resolve_framerate_rva(&image[..], 0..LEN),
-                Err(ScanError::Unresolved { candidates: 2 })
-            );
+            assert_eq!(resolve_framerate_rva(&image[..], 0..LEN), Err(ScanError::Unresolved { candidates: 2 }));
         }
 
         struct Holey<'a> {
@@ -655,16 +602,8 @@ mod scan {
 
             fn readable_run(&self, at: usize, end: usize) -> Option<Range<usize>> {
                 let end = end.min(self.bytes.len());
-                let at = if self.hole.contains(&at) {
-                    self.hole.end
-                } else {
-                    at
-                };
-                let end = if at < self.hole.start {
-                    end.min(self.hole.start)
-                } else {
-                    end
-                };
+                let at = if self.hole.contains(&at) { self.hole.end } else { at };
+                let end = if at < self.hole.start { end.min(self.hole.start) } else { end };
                 (at < end).then_some(at..end)
             }
         }
@@ -673,14 +612,8 @@ mod scan {
         fn thunk_into_an_unreadable_page_is_unresolved() {
             let mut image = vec![0u8; LEN];
             resolving_site(&mut image, 0x10, 0x100, 0x200, 0x300);
-            let holey = Holey {
-                bytes: &image,
-                hole: 0x100..0x180,
-            };
-            assert_eq!(
-                resolve_framerate_rva(&holey, 0..LEN),
-                Err(ScanError::Unresolved { candidates: 0 })
-            );
+            let holey = Holey { bytes: &image, hole: 0x100..0x180 };
+            assert_eq!(resolve_framerate_rva(&holey, 0..LEN), Err(ScanError::Unresolved { candidates: 0 }));
         }
 
         #[test]
@@ -689,18 +622,10 @@ mod scan {
             resolving_site(&mut image, 0x10, 0x100, 0x200, 0x300);
             resolving_site(&mut image, 0x50, 0x110, 0x210, 0x310);
             put_site(&mut image, 0x60, 0x110);
-            let holey = Holey {
-                bytes: &image,
-                hole: 0x40..0x80,
-            };
+            let holey = Holey { bytes: &image, hole: 0x40..0x80 };
             assert_eq!(
                 resolve_framerate_rva(&holey, 0..LEN),
-                Ok(Resolution {
-                    rva: 0x300,
-                    site: 0x10,
-                    resolved: 1,
-                    agreeing: 1,
-                })
+                Ok(Resolution { rva: 0x300, site: 0x10, resolved: 1, agreeing: 1 })
             );
         }
 
@@ -710,12 +635,7 @@ mod scan {
             resolving_site(&mut image, CHUNK - 3, 0x100, 0x200, 0x300);
             assert_eq!(
                 resolve_framerate_rva(&image[..], 0..image.len()),
-                Ok(Resolution {
-                    rva: 0x300,
-                    site: (CHUNK - 3) as u32,
-                    resolved: 1,
-                    agreeing: 1,
-                })
+                Ok(Resolution { rva: 0x300, site: (CHUNK - 3) as u32, resolved: 1, agreeing: 1 })
             );
         }
     }
@@ -777,23 +697,12 @@ mod stub {
 
     // Starts the stub's worker thread when the DLL is first attached to the game.
     #[no_mangle]
-    pub unsafe extern "system" fn DllMain(
-        instance: *mut c_void,
-        reason: u32,
-        _reserved: *mut c_void,
-    ) -> BOOL {
+    pub unsafe extern "system" fn DllMain(instance: *mut c_void, reason: u32, _reserved: *mut c_void) -> BOOL {
         if reason != DLL_PROCESS_ATTACH {
             return 1;
         }
         DisableThreadLibraryCalls(instance);
-        let thread = CreateThread(
-            core::ptr::null(),
-            0,
-            Some(worker),
-            instance,
-            0,
-            core::ptr::null_mut(),
-        );
+        let thread = CreateThread(core::ptr::null(), 0, Some(worker), instance, 0, core::ptr::null_mut());
         if !thread.is_null() {
             CloseHandle(thread);
         }
@@ -806,8 +715,7 @@ mod stub {
             return 0;
         };
         let shared = section.shared();
-        if !shared.is_configured() || shared.game_pid.load(Ordering::Acquire) != GetCurrentProcessId()
-        {
+        if !shared.is_configured() || shared.game_pid.load(Ordering::Acquire) != GetCurrentProcessId() {
             return 0;
         }
 
@@ -838,15 +746,10 @@ mod stub {
             return Err("Could not read the game's module base.".to_string());
         }
         let Some(image) = pe::parse(base) else {
-            return Err(
-                "The game's executable is not in a layout the unlocker understands.".to_string(),
-            );
+            return Err("The game's executable is not in a layout the unlocker understands.".to_string());
         };
 
-        let live = LiveImage {
-            base,
-            size: image.size_of_image,
-        };
+        let live = LiveImage { base, size: image.size_of_image };
 
         let site = shared.hint_rva.load(Ordering::Relaxed);
         if shared.hint_fingerprint.load(Ordering::Relaxed) == image.fingerprint {
@@ -861,16 +764,12 @@ mod stub {
         }
 
         let started = std::time::Instant::now();
-        let found = scan::resolve_framerate_rva(&live, image.code_section.clone())
-            .map_err(|error| error.message())?;
+        let found = scan::resolve_framerate_rva(&live, image.code_section.clone()).map_err(|error| error.message())?;
         let elapsed = started.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32;
 
         let pointer = base.add(found.rva as usize) as *mut i32;
         if !is_writable(pointer) {
-            return Err(
-                "The frame-rate value was found in memory the unlocker is not allowed to write to."
-                    .to_string(),
-            );
+            return Err("The frame-rate value was found in memory the unlocker is not allowed to write to.".to_string());
         }
 
         shared.scan_micros.store(elapsed, Ordering::Relaxed);
@@ -879,11 +778,7 @@ mod stub {
     }
 
     // Resolves the saved call site alone, or none when it is not a matching site in code.
-    fn hinted_field<I: scan::Image + ?Sized>(
-        image: &I,
-        code: Range<usize>,
-        site: u64,
-    ) -> Option<usize> {
+    fn hinted_field<I: scan::Image + ?Sized>(image: &I, code: Range<usize>, site: u64) -> Option<usize> {
         let site = usize::try_from(site).ok().filter(|&site| site != 0)?;
         let end = site.checked_add(scan::SITE_LEN)?;
         if site < code.start || end > code.end {
@@ -896,9 +791,7 @@ mod stub {
     // Publishes the call site and exe fingerprint for the launcher to save as the next hint.
     fn publish(shared: &Shared, site: u64, fingerprint: u64) {
         shared.found_rva.store(site, Ordering::Relaxed);
-        shared
-            .found_fingerprint
-            .store(fingerprint, Ordering::Release);
+        shared.found_fingerprint.store(fingerprint, Ordering::Release);
     }
 
     struct LiveImage {
@@ -1014,10 +907,7 @@ mod stub {
         if VirtualQuery(pointer as *const c_void, &mut info, size) != size {
             return false;
         }
-        matches!(
-            info.Protect,
-            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
-        )
+        matches!(info.Protect, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
     }
 
     // Keeps writing the wanted FPS until stopped, telling whether the session ended cleanly.
@@ -1161,19 +1051,13 @@ mod stub {
     impl Focus {
         // Starts focus tracking for the game process, treated as focused.
         fn new(self_pid: u32) -> Self {
-            Self {
-                self_pid,
-                focused: true,
-                away_since: None,
-            }
+            Self { self_pid, focused: true, away_since: None }
         }
 
         // Checks the foreground window and tells whether the game counts as focused.
         unsafe fn poll(&mut self) -> bool {
-            let owner = foreground_window().map(|(window, pid)| Foreground {
-                pid,
-                companion: pid != self.self_pid && is_companion(window),
-            });
+            let owner = foreground_window()
+                .map(|(window, pid)| Foreground { pid, companion: pid != self.self_pid && is_companion(window) });
             self.observe(owner, Instant::now())
         }
 
@@ -1265,12 +1149,8 @@ mod stub {
 
             const PAGE: usize = 4096;
             unsafe {
-                let base = VirtualAlloc(
-                    core::ptr::null(),
-                    PAGE * 3,
-                    MEM_RESERVE | MEM_COMMIT,
-                    PAGE_READWRITE,
-                ) as *mut u8;
+                let base =
+                    VirtualAlloc(core::ptr::null(), PAGE * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut u8;
                 assert!(!base.is_null());
                 for index in 0..PAGE * 3 {
                     base.add(index).write(index as u8);
@@ -1279,10 +1159,7 @@ mod stub {
                 let middle = base.add(PAGE) as *const c_void;
                 assert_ne!(VirtualProtect(middle, PAGE, PAGE_NOACCESS, &mut old), 0);
 
-                let live = LiveImage {
-                    base,
-                    size: PAGE * 3,
-                };
+                let live = LiveImage { base, size: PAGE * 3 };
                 assert_eq!(live.readable_run(0, PAGE * 3), Some(0..PAGE));
                 assert_eq!(live.readable_run(PAGE, PAGE * 3), Some(PAGE * 2..PAGE * 3));
                 assert_eq!(live.readable_run(PAGE + 8, PAGE * 2), None);
@@ -1329,10 +1206,7 @@ mod stub {
         fn hinted_site_in_code_resolves_to_its_field() {
             let image = image_with_site();
             assert_eq!(hinted_field(&image[..], 0..0x400, SITE as u64), Some(FIELD));
-            assert_eq!(
-                hinted_field(&image[..], SITE..SITE + scan::SITE_LEN, SITE as u64),
-                Some(FIELD)
-            );
+            assert_eq!(hinted_field(&image[..], SITE..SITE + scan::SITE_LEN, SITE as u64), Some(FIELD));
         }
 
         #[test]
@@ -1344,10 +1218,7 @@ mod stub {
             assert_eq!(hinted_field(&image[..], 0..0x400, 0), None);
             assert_eq!(hinted_field(&image[..], 0..0x400, u64::MAX), None);
             assert_eq!(hinted_field(&image[..], 0x80..0x400, SITE as u64), None);
-            assert_eq!(
-                hinted_field(&image[..], 0..SITE + scan::SITE_LEN - 1, SITE as u64),
-                None
-            );
+            assert_eq!(hinted_field(&image[..], 0..SITE + scan::SITE_LEN - 1, SITE as u64), None);
         }
 
         #[test]
@@ -1357,10 +1228,7 @@ mod stub {
             put_site(&mut image, 0x60, 0x120, 0x1A0, FIELD);
             let found = scan::resolve_framerate_rva(&image[..], 0..0x400).expect("resolve the field");
             assert_eq!((found.rva as usize, found.site as usize), (FIELD, SITE));
-            assert_eq!(
-                hinted_field(&image[..], 0..0x400, found.site as u64),
-                Some(FIELD)
-            );
+            assert_eq!(hinted_field(&image[..], 0..0x400, found.site as u64), Some(FIELD));
         }
 
         #[test]
@@ -1465,8 +1333,6 @@ pub mod section {
     pub fn publish_settings(section: &SectionView, target_fps: i32, background_fps: i32) {
         let shared = section.shared();
         shared.target_fps.store(target_fps, Ordering::Relaxed);
-        shared
-            .background_fps
-            .store(background_fps, Ordering::Relaxed);
+        shared.background_fps.store(background_fps, Ordering::Relaxed);
     }
 }

@@ -86,7 +86,7 @@ fn games_by_last_play(stores: &Stores) -> Vec<GameId> {
     let mut games: Vec<GameId> =
         stores.library.visible.iter().copied().filter(|id| stores.games.installed.contains(id)).collect();
     let played = |id: &GameId| stores.playtime.data.pill.get(game(*id).id).and_then(|pill| pill.last_played.clone());
-    games.sort_by(|a, b| played(b).cmp(&played(a)));
+    games.sort_by_key(|a| std::cmp::Reverse(played(a)));
     games
 }
 
@@ -188,6 +188,9 @@ pub(crate) fn close(ui: &mut Ui) {
     windows.flyout = None;
     windows.screens.retain(|(open, _)| *open != window);
     surface::close(ui, window);
+    if let Some(app) = super::host() {
+        crate::backend::system::window::rest_again(app);
+    }
 }
 
 // Closes the flyout once the turn that asked for it has ended.
@@ -206,7 +209,7 @@ fn on(ui: &mut Ui, window: WindowId, event: WindowEvent) {
         }),
         WindowEvent::Resized | WindowEvent::Rescaled => app::with(ui, window, |cx, screens| screens.resized(cx)),
         WindowEvent::Activated(false) | WindowEvent::Close => close_soon(ui),
-        WindowEvent::Activated(true) | WindowEvent::Maximized(_) | WindowEvent::Moved => {}
+        WindowEvent::Activated(true) | WindowEvent::Maximized(_) | WindowEvent::Moved | WindowEvent::Restore => {}
     }
 }
 
@@ -371,12 +374,8 @@ impl Flyout {
     pub fn plant(cx: &mut Cx, others: bool, job: bool, update: bool) -> Option<Flyout> {
         let games = games_by_last_play(cx.stores);
         let first = games.first().copied();
-        let rest: Vec<(GameId, Option<ImageLook>)> = games
-            .iter()
-            .skip(1)
-            .take(MAX_OTHERS)
-            .map(|id| (*id, game_icon(cx.stores, *id)))
-            .collect();
+        let rest: Vec<(GameId, Option<ImageLook>)> =
+            games.iter().skip(1).take(MAX_OTHERS).map(|id| (*id, game_icon(cx.stores, *id))).collect();
         let first_look = first.map(|id| (id, game_icon(cx.stores, id), today_words(cx.stores, id)));
         let current = current_job(&cx.stores.queue.jobs).cloned().filter(|_| job);
         let version = offered_update(cx.stores).filter(|_| update);

@@ -18,6 +18,7 @@ use serde_json::Value;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::backend::now_ms;
+use crate::backend::overlay::capture::CaptureEvent;
 use crate::backend::system::host;
 use crate::backend::system::host::App;
 use crate::views::text;
@@ -29,23 +30,13 @@ const EASE_IN_OUT: Curve = curve(EASE_IN_OUT_POINTS);
 const FADE: Timed = Timed { curve: EASE, ms: FADE_MS };
 
 // ------------ Calls From Other Threads ------------
-// The five calls the overlay makes, and the debug snapshot run's own opening. Each only posts to the UI thread and
-// returns: none waits for it, and a post is dropped when that thread never started.
+// The five calls the overlay makes. Each only posts to the UI thread and returns: none waits for it, and a post is
+// dropped when that thread never started.
 
 // Asks the UI thread to open the readout over the game at the given rectangle.
 pub(in crate::backend) fn open(app: &App, rect: super::windows::Rect) {
     let (host, rect) = (app.clone(), strip(rect));
     host::post(move |ui| opened(ui, &host, rect));
-}
-
-// Opens the readout and shows it at once at the rectangle, for the debug snapshot run.
-#[cfg(debug_assertions)]
-pub(crate) fn open_at(app: &App, rect: Px) {
-    let host = app.clone();
-    host::post(move |ui| {
-        opened(ui, &host, rect);
-        placed(ui, Some(rect), Some(true), false);
-    });
 }
 
 // Asks the UI thread to move, show, hide or raise the readout window.
@@ -64,32 +55,21 @@ pub(crate) fn close() {
     host::post(closed);
 }
 
-// Turns an overlay event into a toast or badge change and posts it to the UI thread.
-pub(crate) fn feedback(app: &App, event: &str, payload: &Value) {
-    let Some(feedback) = decode(event, payload) else {
-        return;
-    };
+// Turns decoded overlay feedback into a toast or badge change and posts it to the UI thread.
+pub(crate) fn feedback(app: &App, feedback: Feedback) {
     let setting = shot_toast(app);
     let step = step(&feedback, info_toasts_on(&setting));
     let (at, at_ms) = (peebify_ui::clock::now(), now_ms());
     host::post(move |ui| received(ui, step, at, at_ms));
 }
 
-// Reads the screenshot toast setting, or the debug snapshot's seeded value.
+// Reads the screenshot toast setting.
 fn shot_toast(app: &App) -> Value {
-    #[cfg(debug_assertions)]
-    if let Some(seeded) = crate::views::snapshot::hud_setting() {
-        return seeded;
-    }
     app.try_backend().map_or(Value::Null, |state| state.config.get("behavior.overlayShotToast"))
 }
 
 // Tells whether a recording runs and since when, or nothing before the backend is up.
 fn recording(host: &App) -> Option<(bool, u64)> {
-    #[cfg(debug_assertions)]
-    if let Some(seeded) = crate::views::snapshot::hud_recording() {
-        return Some(seeded);
-    }
     host.try_backend().map(|state| (state.overlay.is_recording(), state.overlay.recording_since_ms()))
 }
 
@@ -136,7 +116,7 @@ impl Slate {
 
     // Sets the badge for a window just opened from the recording's real start, or clears it.
     fn opened(&mut self, recording: bool, since_ms: u64, now_ms: i64) {
-        self.badge = recording.then(|| if since_ms > 0 { since_ms as i64 } else { now_ms });
+        self.badge = recording.then_some(if since_ms > 0 { since_ms as i64 } else { now_ms });
     }
 
     // Keeps a toast from before the window if it is recent enough to replay, else drops it.
@@ -829,36 +809,33 @@ pub(crate) struct Step {
     pub badge: Option<bool>,
 }
 
-// Reads an overlay event into readout feedback, or nothing for events the readout ignores.
+// Reads a launcher event into readout feedback, or nothing for events the readout ignores.
 pub(crate) fn decode(event: &str, payload: &Value) -> Option<Feedback> {
-    let field = |name: &str| payload.get(name).filter(|value| !value.is_null());
     Some(match event {
-        "overlay-capture" => Feedback::Captured { file: file_name(field("path")) },
-        "overlay-capture-failed" => Feedback::CaptureFailed { error: field("error").map(text_of) },
-        "overlay-record-started" => Feedback::RecordStarted {
-            warnings: match payload.get("audioWarnings") {
-                Some(Value::Array(items)) => items.iter().map(text_of).collect(),
-                _ => Vec::new(),
-            },
-        },
-        "overlay-record-stopped" => Feedback::RecordStopped {
-            file: file_name(field("path")),
-            duration_ms: field("durationMs").map_or(0.0, number_of),
-            reason: field("reason")
-                .and_then(Value::as_str)
-                .filter(|reason| !reason.is_empty())
-                .map(str::to_string),
-        },
-        "overlay-record-failed" => Feedback::RecordFailed { error: field("error").map(text_of) },
-        "overlay-replay-saved" => Feedback::ReplaySaved {
-            file: file_name(field("path")),
-            duration_ms: field("durationMs").map_or(0.0, number_of),
-        },
-        "overlay-replay-failed" => Feedback::ReplayFailed { error: field("error").map(text_of) },
         "overlay-starting" => Feedback::Starting,
-        "overlay-shot-busy" => Feedback::ShotBusy,
         "mods-load-failed" => Feedback::ModsFailed,
-        "fps-unlock-status" if field("state").and_then(Value::as_str) == Some("failed") => Feedback::FpsFailed,
+        "fps-unlock-status" if payload.get("state").and_then(Value::as_str) == Some("failed") => Feedback::FpsFailed,
+        _ => return None,
+    })
+}
+
+// Reads a capture event into readout feedback, or nothing for the ones the readout does not show.
+pub(crate) fn capture_feedback(event: &CaptureEvent) -> Option<Feedback> {
+    Some(match event {
+        CaptureEvent::Saved { path, .. } => Feedback::Captured { file: file_name(path) },
+        CaptureEvent::Failed(error) => Feedback::CaptureFailed { error: Some(error.clone()) },
+        CaptureEvent::Busy => Feedback::ShotBusy,
+        CaptureEvent::RecordStarted { warnings } => Feedback::RecordStarted { warnings: warnings.clone() },
+        CaptureEvent::RecordStopped { path, duration_ms, reason, .. } => Feedback::RecordStopped {
+            file: file_name(path),
+            duration_ms: *duration_ms as f64,
+            reason: reason.clone().filter(|reason| !reason.is_empty()),
+        },
+        CaptureEvent::RecordFailed(error) => Feedback::RecordFailed { error: Some(error.clone()) },
+        CaptureEvent::ReplaySaved { path, duration_ms, .. } => {
+            Feedback::ReplaySaved { file: file_name(path), duration_ms: *duration_ms as f64 }
+        }
+        CaptureEvent::ReplayFailed(error) => Feedback::ReplayFailed { error: Some(error.clone()) },
         _ => return None,
     })
 }
@@ -914,10 +891,7 @@ pub(crate) fn step(feedback: &Feedback, info_toasts: bool) -> Step {
             ((error.clone().unwrap_or_else(|| t("hud.replayFailed")), Tone::Error), None)
         }
     };
-    Step {
-        toast: Some(toast).filter(|(_, tone)| info_toasts || *tone != Tone::Info),
-        badge,
-    }
+    Step { toast: Some(toast).filter(|(_, tone)| info_toasts || *tone != Tone::Info), badge }
 }
 
 // Tells whether info toasts are on, treating a missing or empty setting as on.
@@ -930,46 +904,15 @@ pub(crate) fn info_toasts_on(setting: &Value) -> bool {
     }
 }
 
-// Returns the last part of a path value as a file name, or nothing when it is empty.
-fn file_name(path: Option<&Value>) -> Option<String> {
-    let path = path.map(text_of).unwrap_or_default();
+// Returns the last part of a path as a file name, or nothing when it is empty.
+fn file_name(path: &str) -> Option<String> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
     (!name.is_empty()).then(|| name.to_string())
-}
-
-// Turns a JSON value into text the way a script would, so payloads read the same.
-fn text_of(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(on) => on.to_string(),
-        Value::Number(number) => number.as_f64().map_or_else(|| number.to_string(), |n| n.to_string()),
-        Value::String(text) => text.clone(),
-        Value::Array(items) => items
-            .iter()
-            .map(|item| if item.is_null() { String::new() } else { text_of(item) })
-            .collect::<Vec<_>>()
-            .join(","),
-        Value::Object(_) => "[object Object]".to_string(),
-    }
-}
-
-// Turns a JSON value into a number the way a script would, giving NaN for what is not one.
-fn number_of(value: &Value) -> f64 {
-    match value {
-        Value::Null => 0.0,
-        Value::Bool(on) => f64::from(u8::from(*on)),
-        Value::Number(number) => number.as_f64().unwrap_or(f64::NAN),
-        Value::String(text) if text.trim().is_empty() => 0.0,
-        Value::String(text) => text.trim().parse().unwrap_or(f64::NAN),
-        Value::Array(_) | Value::Object(_) => f64::NAN,
-    }
 }
 
 // ------------ Times ------------
 // How long a toast stays, what is left of one seen late, how long one from before the window is replayed.
 // Reduced motion drops the toast's rise and the dot's pulse, never the fades.
-
-const TRACKER_HOLD_MS: u64 = 5_000;
 
 pub(crate) const FADE_MS: u32 = 160;
 pub(crate) const PULSE_LEG_MS: u32 = 800;
@@ -1010,7 +953,7 @@ pub(crate) fn time_on_screen(tone: Tone, late: Duration) -> Option<Duration> {
 
 // Tells whether a toast from before the window is recent enough to replay.
 pub(crate) fn replayed(late: Duration) -> bool {
-    late <= Duration::from_millis(TRACKER_HOLD_MS)
+    late <= Duration::from_millis(super::FEEDBACK_HOLD_MS as u64)
 }
 
 // Tells whether the badge fades in, which it does only after its first show of a session.
@@ -1020,7 +963,11 @@ pub(crate) fn badge_fades_in(shown_before: bool) -> bool {
 
 // Returns how far the toast rises as it fades, none under reduced motion.
 pub(crate) fn toast_rise(reduced: bool) -> f32 {
-    if reduced { 0.0 } else { TOAST_RISE }
+    if reduced {
+        0.0
+    } else {
+        TOAST_RISE
+    }
 }
 
 // Tells whether the badge's dot pulses, which it never does under reduced motion.
@@ -1033,7 +980,7 @@ pub(crate) fn pulse_leg(since_start: Duration) -> Leg {
     let leg = Duration::from_millis(u64::from(PULSE_LEG_MS));
     let count = since_start.as_nanos() / leg.as_nanos();
     let into = Duration::from_nanos((since_start.as_nanos() % leg.as_nanos()) as u64);
-    let (from, to) = if count % 2 == 0 { (1.0, PULSE_LOW) } else { (PULSE_LOW, 1.0) };
+    let (from, to) = if count.is_multiple_of(2) { (1.0, PULSE_LOW) } else { (PULSE_LOW, 1.0) };
     Leg { from, to, into, next: leg - into }
 }
 
@@ -1170,7 +1117,6 @@ mod tests {
     use std::sync::mpsc;
 
     use peebify_ui::thread::Running;
-    use serde_json::json;
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow, IsWindowVisible};
 
@@ -1186,8 +1132,24 @@ mod tests {
         Duration::from_millis(count)
     }
 
-    fn step_of(event: &str, payload: Value) -> Step {
-        super::step(&super::decode(event, &payload).unwrap(), true)
+    fn step_of(feedback: Feedback) -> Step {
+        super::step(&feedback, true)
+    }
+
+    fn started() -> Feedback {
+        Feedback::RecordStarted { warnings: Vec::new() }
+    }
+
+    fn stopped(duration_ms: f64) -> Feedback {
+        Feedback::RecordStopped { file: None, duration_ms, reason: None }
+    }
+
+    fn shot(file: Option<&str>) -> Feedback {
+        Feedback::Captured { file: file.map(str::to_string) }
+    }
+
+    fn shot_failed(error: Option<&str>) -> Feedback {
+        Feedback::CaptureFailed { error: error.map(str::to_string) }
     }
 
     fn ask<R: Send + 'static>(running: &Running, job: impl FnOnce(&mut Ui) -> R + Send + 'static) -> R {
@@ -1217,7 +1179,7 @@ mod tests {
         let mut slate = Slate::default();
         slate.opened(true, 1_700_000_000_000, 1_700_000_065_000);
         assert_eq!(slate.badge, Some(1_700_000_000_000));
-        slate.take(step_of("overlay-record-started", json!({})), Instant::now(), 1_700_000_064_000);
+        slate.take(step_of(started()), Instant::now(), 1_700_000_064_000);
         assert_eq!(slate.badge, Some(1_700_000_064_000));
         slate.opened(true, 1_700_000_000_000, 1_700_000_065_000);
         assert_eq!(slate.badge, Some(1_700_000_000_000));
@@ -1228,13 +1190,13 @@ mod tests {
     #[test]
     fn a_badge_left_on_by_a_missed_stop_is_cleared_when_a_window_opens() {
         let mut slate = Slate::default();
-        let turned = slate.take(step_of("overlay-record-started", json!({})), Instant::now(), 5_000);
+        let turned = slate.take(step_of(started()), Instant::now(), 5_000);
         assert_eq!((turned, slate.badge), ((true, Some(true)), Some(5_000)));
         slate.opened(false, 0, 9_000);
         assert_eq!(slate.badge, None);
         assert!(slate.waiting());
 
-        let stopped = step_of("overlay-record-stopped", json!({ "durationMs": 1 }));
+        let stopped = step_of(stopped(1.0));
         assert_eq!(slate.take(stopped, Instant::now(), 9_500), (true, Some(false)));
         assert_eq!(slate.badge, None);
     }
@@ -1243,20 +1205,20 @@ mod tests {
     fn a_toast_past_its_dwell_is_dropped_not_shown_late() {
         let at = Instant::now();
         let mut slate = Slate::default();
-        slate.take(step_of("overlay-capture", json!({})), at, 0);
+        slate.take(step_of(shot(None)), at, 0);
         assert_eq!(slate.appear(at + ms(2_201)), None);
         assert!(slate.toast.is_none() && !slate.waiting());
 
-        slate.take(step_of("overlay-capture-failed", json!({ "error": "no window" })), at, 0);
+        slate.take(step_of(shot_failed(Some("no window"))), at, 0);
         assert_eq!(slate.appear(at + ms(750)), Some(ms(3_750)));
         assert_eq!(slate.toast.as_ref().unwrap().until, Some(at + ms(4_500)));
         assert_eq!(slate.appear(at + ms(900)), None);
         assert!(slate.toast.is_some());
 
-        slate.take(step_of("overlay-capture", json!({})), at, 0);
+        slate.take(step_of(shot(None)), at, 0);
         assert_eq!(slate.appear(at + ms(1_000)), Some(ms(1_200)));
 
-        slate.take(step_of("overlay-capture-failed", json!({})), at, 0);
+        slate.take(step_of(shot_failed(None)), at, 0);
         assert_eq!(slate.appear(at + ms(4_500)), None);
         assert!(slate.toast.is_none());
     }
@@ -1265,7 +1227,7 @@ mod tests {
     fn the_first_feedback_of_a_session_is_shown_although_no_window_existed() {
         let at = Instant::now();
         let mut slate = Slate::default();
-        let saved = step_of("overlay-capture", json!({ "path": "C:\\shots\\a.png" }));
+        let saved = step_of(shot(Some("a.png")));
         assert_eq!(slate.take(saved, at, 0), (true, None));
         assert!(slate.waiting());
         slate.built(at + ms(300));
@@ -1280,10 +1242,10 @@ mod tests {
         assert!(slate.leave());
         assert!(slate.toast.is_none() && !slate.leave());
 
-        slate.take(step_of("overlay-capture-failed", json!({})), at, 0);
+        slate.take(step_of(shot_failed(None)), at, 0);
         slate.built(at + ms(5_000));
         assert_eq!(slate.appear(at + ms(5_000)), Some(ms(4_500)));
-        slate.take(step_of("overlay-capture-failed", json!({})), at, 0);
+        slate.take(step_of(shot_failed(None)), at, 0);
         slate.built(at + ms(5_001));
         assert!(slate.toast.is_none());
     }
@@ -1292,14 +1254,14 @@ mod tests {
     fn a_new_toast_takes_the_slot_and_an_info_toast_that_is_off_leaves_it_alone() {
         let at = Instant::now();
         let mut slate = Slate::default();
-        slate.take(step_of("overlay-capture-failed", json!({ "error": "first" })), at, 0);
+        slate.take(step_of(shot_failed(Some("first"))), at, 0);
         assert_eq!(slate.appear(at), Some(ms(4_500)));
-        let off = super::step(&super::decode("overlay-record-started", &json!({})).unwrap(), false);
+        let off = super::step(&started(), false);
         assert_eq!(slate.take(off, at + ms(100), 100), (false, Some(true)));
         let kept = slate.toast.as_ref().unwrap();
         assert_eq!((kept.text.as_str(), kept.until, slate.badge), ("first", Some(at + ms(4_500)), Some(100)));
 
-        slate.take(step_of("overlay-capture", json!({})), at + ms(200), 200);
+        slate.take(step_of(shot(None)), at + ms(200), 200);
         let newer = slate.toast.as_ref().unwrap();
         assert_eq!((newer.text.as_str(), newer.tone, newer.until), ("Screenshot saved", Tone::Info, None));
         assert!(!slate.leave());
@@ -1417,7 +1379,7 @@ mod tests {
         let first = Px { x: 0, y: 0, w: 800, h: 450 };
 
         let hwnd = ask(&running, move |ui| {
-            let saved = step_of("overlay-capture", json!({ "path": "D:/Captures/first.png" }));
+            let saved = step_of(shot(Some("first.png")));
             received(ui, saved, Instant::now(), now_ms());
             placed(ui, Some(first), Some(true), true);
             prepared(ui);
@@ -1432,7 +1394,7 @@ mod tests {
         assert!(unsafe { IsWindow(hwnd as HWND) } != 0);
 
         ask(&running, |ui| {
-            received(ui, step_of("overlay-record-started", json!({})), Instant::now(), now_ms() - 65_000);
+            received(ui, step_of(started()), Instant::now(), now_ms() - 65_000);
             placed(ui, Some(Px { x: 10, y: 20, w: 1280, h: 720 }), Some(false), true);
             placed(ui, None, None, true);
         });
@@ -1469,7 +1431,7 @@ mod tests {
         assert!(unsafe { IsWindowVisible(hwnd as HWND) } == 0);
 
         ask(&running, |ui| {
-            let stopped = step_of("overlay-record-stopped", json!({ "durationMs": 65_000 }));
+            let stopped = step_of(stopped(65_000.0));
             received(ui, stopped, Instant::now(), now_ms());
             let readout = ui.slot::<Readout>();
             assert!(readout.slate.badge.is_none() && readout.slate.waiting());
@@ -1509,12 +1471,33 @@ mod hud_rules_tests {
         ("hud.rec", "REC {time}", &["time"]),
     ];
 
-    fn toast_of(event: &str, payload: Value) -> Option<(String, Tone)> {
-        step(&decode(event, &payload).unwrap(), true).toast
+    fn toast_of(feedback: Feedback) -> Option<(String, Tone)> {
+        step(&feedback, true).toast
     }
 
-    fn text_of_toast(event: &str, payload: Value) -> String {
-        toast_of(event, payload).unwrap().0
+    fn text_of_toast(feedback: Feedback) -> String {
+        toast_of(feedback).unwrap().0
+    }
+
+    fn saved(path: &str) -> Feedback {
+        capture_feedback(&CaptureEvent::Saved { path: path.to_string(), item: None }).unwrap()
+    }
+
+    fn stopped(path: &str, duration_ms: u64, reason: Option<&str>) -> Feedback {
+        let (path, reason) = (path.to_string(), reason.map(str::to_string));
+        capture_feedback(&CaptureEvent::RecordStopped { path, duration_ms, reason, item: None }).unwrap()
+    }
+
+    fn started(warnings: &[&str]) -> Feedback {
+        Feedback::RecordStarted { warnings: warnings.iter().map(|warning| warning.to_string()).collect() }
+    }
+
+    fn shot_failed(error: Option<&str>) -> Feedback {
+        Feedback::CaptureFailed { error: error.map(str::to_string) }
+    }
+
+    fn record_failed(error: Option<&str>) -> Feedback {
+        Feedback::RecordFailed { error: error.map(str::to_string) }
     }
 
     fn texts(values: &[(&'static str, &str)]) -> Vec<(&'static str, Arg)> {
@@ -1541,38 +1524,56 @@ mod hud_rules_tests {
     }
 
     #[test]
-    fn each_feedback_event_decodes_from_the_payload_the_backend_sends() {
+    fn each_capture_event_reads_as_the_feedback_it_shows() {
+        let clip = "C:\\Clips\\a.mp4".to_string();
         let cases = [
             (
-                "overlay-capture",
-                json!({ "path": "C:\\Captures\\genshin\\Genshin 2026-11-12.png", "gameId": "genshin" }),
+                CaptureEvent::Saved { path: "C:\\Captures\\genshin\\Genshin 2026-11-12.png".into(), item: None },
                 Some(Feedback::Captured { file: Some("Genshin 2026-11-12.png".to_string()) }),
             ),
             (
-                "overlay-capture-failed",
-                json!({ "error": "No game is running." }),
+                CaptureEvent::Failed("No game is running.".into()),
                 Some(Feedback::CaptureFailed { error: Some("No game is running.".to_string()) }),
             ),
+            (CaptureEvent::Busy, Some(Feedback::ShotBusy)),
             (
-                "overlay-record-started",
-                json!({ "path": "C:\\Clips\\a.mp4", "audioWarnings": ["No microphone."] }),
+                CaptureEvent::RecordStarted { warnings: vec!["No microphone.".to_string()] },
                 Some(Feedback::RecordStarted { warnings: vec!["No microphone.".to_string()] }),
             ),
             (
-                "overlay-record-stopped",
-                json!({ "path": "C:\\Clips\\a.mp4", "durationMs": 61_500, "reason": null }),
+                CaptureEvent::RecordStopped { path: clip, duration_ms: 61_500, reason: None, item: None },
                 Some(Feedback::RecordStopped { file: Some("a.mp4".to_string()), duration_ms: 61_500.0, reason: None }),
             ),
             (
-                "overlay-record-failed",
-                json!({ "gameId": "genshin", "error": "Recording failed (disk full). Nothing was saved." }),
+                CaptureEvent::RecordFailed("Recording failed (disk full). Nothing was saved.".into()),
                 Some(Feedback::RecordFailed {
                     error: Some("Recording failed (disk full). Nothing was saved.".to_string()),
                 }),
             ),
-            ("overlay-record-starting", json!({ "gameId": "genshin" }), None),
-            ("overlay-record-cancelled", json!({ "gameId": "genshin" }), None),
-            ("overlay-capture-deleted", json!({ "path": "C:\\a.png" }), None),
+            (
+                CaptureEvent::ReplaySaved { path: "D:/Clips/b.mp4".into(), duration_ms: 30_000, item: None },
+                Some(Feedback::ReplaySaved { file: Some("b.mp4".to_string()), duration_ms: 30_000.0 }),
+            ),
+            (
+                CaptureEvent::ReplayFailed("Nothing has been recorded yet.".into()),
+                Some(Feedback::ReplayFailed { error: Some("Nothing has been recorded yet.".to_string()) }),
+            ),
+            (CaptureEvent::RecordStarting, None),
+            (CaptureEvent::RecordCancelled, None),
+            (CaptureEvent::Deleted("C:\\a.png".into()), None),
+            (CaptureEvent::Added(None), None),
+            (CaptureEvent::ThumbsReady, None),
+        ];
+        for (event, wanted) in cases {
+            assert_eq!(capture_feedback(&event), wanted, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn each_launcher_event_decodes_from_the_payload_the_backend_sends() {
+        let cases = [
+            ("overlay-starting", json!({}), Some(Feedback::Starting)),
+            ("overlay-capture", json!({ "path": "C:\\a.png" }), None),
             ("mods-load-failed", json!({ "gameId": "zzz", "error": "e", "message": "m" }), Some(Feedback::ModsFailed)),
             (
                 "fps-unlock-status",
@@ -1585,68 +1586,48 @@ mod hud_rules_tests {
         for (event, payload, wanted) in cases {
             assert_eq!(decode(event, &payload), wanted, "{event}");
         }
-        assert_eq!(decode("overlay-capture", &Value::Null), Some(Feedback::Captured { file: None }));
-        assert_eq!(
-            decode("overlay-record-started", &json!("text")),
-            Some(Feedback::RecordStarted { warnings: vec![] })
-        );
-        assert_eq!(
-            decode("overlay-record-started", &json!({ "audioWarnings": [1, null, true] })),
-            Some(Feedback::RecordStarted { warnings: vec!["1".into(), "null".into(), "true".into()] })
-        );
-        assert_eq!(
-            decode("overlay-record-stopped", &json!({ "durationMs": " 61500 " })),
-            Some(Feedback::RecordStopped { file: None, duration_ms: 61_500.0, reason: None })
-        );
-        assert_eq!(
-            decode("overlay-capture-failed", &json!({ "error": 404 })),
-            Some(Feedback::CaptureFailed { error: Some("404".into()) })
-        );
     }
 
     #[test]
     fn a_saved_screenshot_shows_its_file_name_without_the_folder() {
-        let shot = |path: &str| text_of_toast("overlay-capture", json!({ "path": path }));
+        let shot = |path: &str| text_of_toast(saved(path));
         assert_eq!(shot("C:\\Users\\a\\Pictures\\Peebify\\genshin\\shot 1.png"), "Saved shot 1.png");
         assert_eq!(shot("D:/captures/genshin/shot.jpg"), "Saved shot.jpg");
         assert_eq!(shot("C:\\mixed/folders\\shot.png"), "Saved shot.png");
         assert_eq!(shot("shot.png"), "Saved shot.png");
-        assert_eq!(toast_of("overlay-capture", json!({ "path": "a.png" })).unwrap().1, Tone::Info);
+        assert_eq!(toast_of(saved("a.png")).unwrap().1, Tone::Info);
     }
 
     #[test]
     fn a_screenshot_path_with_no_file_name_says_screenshot_saved() {
-        for payload in [json!({}), json!({ "path": null }), json!({ "path": "" }), json!({ "path": "C:\\captures\\" })]
-        {
-            assert_eq!(text_of_toast("overlay-capture", payload), "Screenshot saved");
+        for path in ["", "C:\\captures\\", "D:/captures/"] {
+            assert_eq!(text_of_toast(saved(path)), "Screenshot saved");
         }
     }
 
     #[test]
     fn a_failed_capture_shows_the_backend_error_as_written() {
-        let toast = toast_of("overlay-capture-failed", json!({ "error": "Could not create the captures folder" }));
+        let failed = |error: &str| capture_feedback(&CaptureEvent::Failed(error.to_string())).unwrap();
+        let toast = toast_of(failed("Could not create the captures folder"));
         assert_eq!(toast, Some(("Could not create the captures folder".to_string(), Tone::Error)));
-        assert_eq!(text_of_toast("overlay-capture-failed", json!({ "error": "" })), "");
+        assert_eq!(text_of_toast(failed("")), "");
     }
 
     #[test]
     fn a_failed_capture_with_no_error_uses_the_translated_text() {
-        for payload in [json!({}), json!({ "error": null }), Value::Null] {
-            assert_eq!(text_of_toast("overlay-capture-failed", payload.clone()), "The screenshot failed.");
-            assert_eq!(text_of_toast("overlay-record-failed", payload), "Recording failed.");
-        }
+        assert_eq!(text_of_toast(shot_failed(None)), "The screenshot failed.");
+        assert_eq!(text_of_toast(record_failed(None)), "Recording failed.");
     }
 
     #[test]
     fn newlines_and_runs_of_spaces_in_a_message_are_kept() {
         let error = "First line.\n  Second   line. ";
-        assert_eq!(text_of_toast("overlay-record-failed", json!({ "error": error })), error);
+        assert_eq!(text_of_toast(record_failed(Some(error))), error);
     }
 
     #[test]
     fn recording_started_with_audio_warnings_is_a_warning_joined_by_spaces() {
-        let payload = json!({ "path": "a.mp4", "audioWarnings": ["No microphone.", "Game audio is muted."] });
-        let shown = step(&decode("overlay-record-started", &payload).unwrap(), true);
+        let shown = step(&started(&["No microphone.", "Game audio is muted."]), true);
         assert_eq!(
             shown,
             Step {
@@ -1654,20 +1635,14 @@ mod hud_rules_tests {
                 badge: Some(true),
             }
         );
-        for payload in [json!({ "audioWarnings": [] }), json!({ "audioWarnings": "No microphone." }), json!({})] {
-            let shown = step(&decode("overlay-record-started", &payload).unwrap(), true);
-            assert_eq!(shown, Step { toast: Some(("Recording started".to_string(), Tone::Info)), badge: Some(true) });
-        }
+        let shown = step(&started(&[]), true);
+        assert_eq!(shown, Step { toast: Some(("Recording started".to_string(), Tone::Info)), badge: Some(true) });
     }
 
     #[test]
     fn a_stopped_recording_with_a_reason_puts_the_reason_first() {
-        let payload = json!({
-            "path": "C:\\Clips\\genshin\\clip.mp4",
-            "durationMs": 61_500,
-            "reason": "Recording stopped early (the game closed). The clip was saved up to that point.",
-        });
-        let shown = step(&decode("overlay-record-stopped", &payload).unwrap(), true);
+        let reason = "Recording stopped early (the game closed). The clip was saved up to that point.";
+        let shown = step(&stopped("C:\\Clips\\genshin\\clip.mp4", 61_500, Some(reason)), true);
         assert_eq!(
             shown,
             Step {
@@ -1679,27 +1654,19 @@ mod hud_rules_tests {
                 badge: Some(false),
             }
         );
-        assert_eq!(
-            text_of_toast("overlay-record-stopped", json!({ "durationMs": 7_000, "reason": "Stopped." })),
-            "Stopped. Recording saved · 0:07"
-        );
+        assert_eq!(text_of_toast(stopped("", 7_000, Some("Stopped."))), "Stopped. Recording saved · 0:07");
     }
 
     #[test]
-    fn an_empty_or_non_text_reason_is_ignored() {
-        for reason in [json!(""), json!(null), json!(5), json!(true), json!(["a"])] {
-            let payload = json!({ "path": "clip.mp4", "durationMs": 3_000, "reason": reason });
-            assert_eq!(text_of_toast("overlay-record-stopped", payload), "Saved clip.mp4 · 0:03");
+    fn an_empty_reason_is_ignored() {
+        for reason in [Some(""), None] {
+            assert_eq!(text_of_toast(stopped("clip.mp4", 3_000, reason)), "Saved clip.mp4 · 0:03");
         }
     }
 
     #[test]
-    fn a_missing_duration_reads_zero() {
-        for payload in
-            [json!({}), json!({ "durationMs": null }), json!({ "durationMs": "soon" }), json!({ "durationMs": {} })]
-        {
-            assert_eq!(text_of_toast("overlay-record-stopped", payload), "Recording saved · 0:00");
-        }
+    fn a_zero_duration_reads_zero() {
+        assert_eq!(text_of_toast(stopped("", 0, None)), "Recording saved · 0:00");
     }
 
     #[test]
@@ -1741,23 +1708,22 @@ mod hud_rules_tests {
     #[test]
     fn the_shot_toast_setting_drops_info_toasts_only() {
         let cases = [
-            ("overlay-capture", json!({ "path": "a.png" }), false, None),
-            ("overlay-capture-failed", json!({ "error": "x" }), true, None),
-            ("overlay-record-started", json!({ "audioWarnings": [] }), false, Some(true)),
-            ("overlay-record-started", json!({ "audioWarnings": ["w"] }), true, Some(true)),
-            ("overlay-record-stopped", json!({ "durationMs": 1_000 }), false, Some(false)),
-            ("overlay-record-failed", json!({ "error": "x" }), true, Some(false)),
+            (saved("a.png"), false, None),
+            (shot_failed(Some("x")), true, None),
+            (started(&[]), false, Some(true)),
+            (started(&["w"]), true, Some(true)),
+            (stopped("", 1_000, None), false, Some(false)),
+            (record_failed(Some("x")), true, Some(false)),
         ];
-        for (event, payload, kept, badge) in cases {
-            let feedback = decode(event, &payload).unwrap();
+        for (feedback, kept, badge) in cases {
             let quiet = step(&feedback, false);
             let loud = step(&feedback, true);
-            assert_eq!(quiet.toast.is_some(), kept, "{event}");
-            assert!(loud.toast.is_some(), "{event}");
-            assert_eq!(quiet.badge, badge, "{event}");
-            assert_eq!(loud.badge, badge, "{event}");
+            assert_eq!(quiet.toast.is_some(), kept, "{feedback:?}");
+            assert!(loud.toast.is_some(), "{feedback:?}");
+            assert_eq!(quiet.badge, badge, "{feedback:?}");
+            assert_eq!(loud.badge, badge, "{feedback:?}");
             if kept {
-                assert_eq!(quiet.toast, loud.toast, "{event}");
+                assert_eq!(quiet.toast, loud.toast, "{feedback:?}");
             }
         }
     }
@@ -1767,15 +1733,6 @@ mod hud_rules_tests {
         assert_eq!(dwell(Tone::Info), Duration::from_millis(2_200));
         assert_eq!(dwell(Tone::Warning), Duration::from_millis(4_500));
         assert_eq!(dwell(Tone::Error), Duration::from_millis(4_500));
-    }
-
-    #[test]
-    fn the_tracker_holds_the_window_as_long_as_the_overlay_says() {
-        let hold = OVERLAY
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("const FEEDBACK_HOLD_MS: i64 = "))
-            .unwrap();
-        assert_eq!(hold.trim_end_matches(';').replace('_', "").parse::<u64>().unwrap(), TRACKER_HOLD_MS);
     }
 
     #[test]
@@ -1802,8 +1759,8 @@ mod hud_rules_tests {
     fn a_toast_from_before_the_window_is_replayed_within_the_tracker_hold() {
         let ms = Duration::from_millis;
         assert!(replayed(ms(0)));
-        assert!(replayed(ms(TRACKER_HOLD_MS)));
-        assert!(!replayed(ms(TRACKER_HOLD_MS + 1)));
+        assert!(replayed(ms(5_000)));
+        assert!(!replayed(ms(5_001)));
     }
 
     #[test]
@@ -1887,14 +1844,14 @@ mod hud_rules_tests {
             assert_eq!(placeholders(&t(key)), names, "{key}");
         }
         let shown = [
-            text_of_toast("overlay-capture", json!({ "path": "a.png" })),
-            text_of_toast("overlay-capture", json!({})),
-            text_of_toast("overlay-capture-failed", json!({})),
-            text_of_toast("overlay-record-started", json!({})),
-            text_of_toast("overlay-record-started", json!({ "audioWarnings": ["w"] })),
-            text_of_toast("overlay-record-stopped", json!({ "path": "a.mp4", "durationMs": 1 })),
-            text_of_toast("overlay-record-stopped", json!({ "durationMs": 1, "reason": "r" })),
-            text_of_toast("overlay-record-failed", json!({})),
+            text_of_toast(saved("a.png")),
+            text_of_toast(saved("")),
+            text_of_toast(shot_failed(None)),
+            text_of_toast(started(&[])),
+            text_of_toast(started(&["w"])),
+            text_of_toast(stopped("a.mp4", 1, None)),
+            text_of_toast(stopped("", 1, Some("r"))),
+            text_of_toast(record_failed(None)),
             badge_text(1.0),
         ];
         for text in shown {
@@ -1915,7 +1872,7 @@ mod hud_rules_tests {
         let text = tv("hud.withReason", &texts(&[("reason", "{saved}"), ("saved", "{reason}")]));
         assert_eq!(text, "{saved} {reason}");
         assert_eq!(tv("hud.savedFile", &texts(&[("name", "{name}.png")])), "Saved {name}.png");
-        let reason = text_of_toast("overlay-record-stopped", json!({ "durationMs": 1_000, "reason": "{saved}" }));
+        let reason = text_of_toast(stopped("", 1_000, Some("{saved}")));
         assert_eq!(reason, "{saved} Recording saved · 0:01");
     }
 
@@ -1929,8 +1886,8 @@ mod hud_rules_tests {
     fn a_recording_refusal_reaches_the_hud_as_an_error_toast() {
         let refusal = "No game is running.";
         assert!(OVERLAY.contains(&format!("self.refuse_recording(\"{refusal}\")")));
-        assert!(OVERLAY.contains("self.app.emit(\"overlay-record-failed\", json!({ \"error\": error }))"));
-        let shown = step(&decode("overlay-record-failed", &json!({ "error": refusal })).unwrap(), false);
+        assert!(OVERLAY.contains("capture::tell(&self.app, CaptureEvent::RecordFailed(error.to_string()));"));
+        let shown = step(&capture_feedback(&CaptureEvent::RecordFailed(refusal.to_string())).unwrap(), false);
         assert_eq!(shown, Step { toast: Some((refusal.to_string(), Tone::Error)), badge: Some(false) });
     }
 

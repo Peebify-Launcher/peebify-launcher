@@ -4,16 +4,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
-use peebify_transfer::Sealed;
 use peebify_transfer::krdiff::{self, Info, KrFile};
 use peebify_transfer::net::url_host;
 use peebify_transfer::part::{discard_part, part_path_for};
+use peebify_transfer::Sealed;
 use serde_json::{json, Value};
 
 use crate::backend::downloads::engine::{JobCore, JobKind};
@@ -24,17 +24,24 @@ use crate::backend::downloads::manifest::{
     PatchFile, PatchJob, Patched, Patcher, Policy, Publisher, Unpacked, Unpacker,
 };
 use crate::backend::downloads::members;
-use crate::backend::downloads::validator::{write_game_config, GAME_CONFIG_FILE};
-use crate::backend::library::game_profiles;
+use crate::backend::downloads::validator::{
+    self, write_game_config, SavedEntry, SavedIndex, GAME_CONFIG_FILE, LOCAL_INDEX_FILE,
+};
+use crate::backend::library::game_profiles::{self, Endpoint, GameProfile};
 use crate::backend::system::fs_util::{json_version, manifest_key, md5_hex, safe_join};
 use crate::backend::system::host::{self, App};
 use crate::backend::system::http;
-use crate::backend::{err_response, ok_with};
+use crate::backend::system::sqlite;
 
 const LIVE_CHANNEL: &str = "default";
 const PREDOWNLOAD_CHANNEL: &str = "predownload";
 pub(super) const PACK_RECORD_DIR: &str = "launcherDownloadConfig";
 const RESOURCE_DIR: &str = "Client/Saved/Resources";
+const ORIGIN_INDEX_FILE: &str = "OriginResource.json";
+
+static CONFIG_CACHE: http::TtlCache<Arc<Value>> = http::TtlCache::new(Duration::from_secs(120), 4);
+const INDEX_KEPT: Duration = Duration::from_secs(120);
+static INDEX_CACHE: http::TtlCache<Arc<SavedIndex>> = http::TtlCache::new(INDEX_KEPT, 2);
 
 // ------------ Publisher ------------
 // A quality's packs are one exclusive group: once on disk, files only other qualities use go at their listed size.
@@ -79,8 +86,7 @@ impl Publisher for Kuro {
     // Builds the manifest of the version the pre-download channel or quality packs offer, with its patches, while open.
     fn predownload<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Option<Manifest>, String>> {
         Box::pin(async move {
-            let url = game_profiles::endpoint(cx.profile, "gameConfigUrl").ok_or("no gameConfigUrl for profile")?;
-            let game_config = http::with_retry(|| http::get_json(&url), 3, 1000, "Kuro game config").await?;
+            let game_config = game_config(cx.profile, false).await?;
             if game_config["resourcePacks"].is_object() {
                 return quality_predownload(cx, &game_config, self.installed_version(cx.dir)).await;
             }
@@ -98,17 +104,22 @@ impl Publisher for Kuro {
     }
 
     // Fetches Kuro's game config, which carries the latest version.
-    fn latest<'a>(&'a self, profile: &'a Value, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async move {
-            let url = game_profiles::endpoint(profile, "gameConfigUrl").ok_or("no gameConfigUrl for profile")?;
-            log::debug!("Fetching game config from: {url}");
-            http::get_json(&url).await
-        })
+    fn latest<'a>(&'a self, profile: &'a GameProfile, fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { Ok(Value::clone(&*game_config(profile, fresh).await?)) })
     }
 
     // Returns the install preview for the chosen quality.
-    fn preview<'a>(&'a self, profile: &'a Value, quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+    fn preview<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        quality: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Preview, String>> {
         Box::pin(preview(profile, quality))
+    }
+
+    // Tells whether a Steam edition still holds the files of Kuro's other channel, which an update then swaps.
+    fn update_pending(&self, profile: &GameProfile, _latest: &Value, dir: &Path) -> bool {
+        game_profiles::is_steam_edition(profile) && from_other_channel(dir, app_id(profile).as_deref())
     }
 
     // Checks checksums and keeps records only for an install with no version file yet, such as a Steam copy.
@@ -150,7 +161,7 @@ impl Publisher for Kuro {
     }
 
     // Returns the selected resource quality as the install's variant.
-    fn variant(&self, app: &App, profile: &Value) -> Option<String> {
+    fn variant(&self, app: &App, profile: &GameProfile) -> Option<String> {
         selected_quality(app, profile)
     }
 
@@ -165,7 +176,7 @@ impl Publisher for Kuro {
     }
 
     // Refuses a Steam launch when the quality Steam forces is not on disk, saying how to fix it.
-    fn launch_refusal(&self, app: &App, profile: &Value, root: &Path, via_steam: bool) -> Option<String> {
+    fn launch_refusal(&self, app: &App, profile: &GameProfile, root: &Path, via_steam: bool) -> Option<String> {
         if !via_steam {
             return None;
         }
@@ -183,8 +194,8 @@ impl Publisher for Kuro {
     }
 
     // Returns the launch arguments for the quality on disk that is closest to the selected one.
-    fn launch_args(&self, app: &App, profile: &Value, root: &Path) -> Vec<String> {
-        let Some(by_quality) = profile.get("resourceQualityArgs") else {
+    fn launch_args(&self, app: &App, profile: &GameProfile, root: &Path) -> Vec<String> {
+        let Some(by_quality) = profile.resource_quality else {
             return Vec::new();
         };
         let Some(selected) = selected_quality(app, profile) else {
@@ -196,15 +207,7 @@ impl Publisher for Kuro {
             game_profiles::profile_id(profile),
             qualities_on_disk(profile, root)
         );
-        by_quality
-            .get(&choice)
-            .and_then(Value::as_array)
-            .map(|args| {
-                args.iter()
-                    .filter_map(|a| a.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
+        by_quality.args_of(&choice).map(|args| args.iter().map(|a| a.to_string()).collect()).unwrap_or_default()
     }
 
     // Clears the pending quality switch note.
@@ -217,13 +220,13 @@ impl Publisher for Kuro {
         Some(OfficialLauncher { name: "Kuro Games' launcher", process: "launcher.exe", beside_game: true })
     }
 
-    // Tells the engine to keep the local index of installed files for Arknights.
-    fn keeps_local_index(&self) -> bool {
-        true
+    // Keeps the game's local index of installed files and reads the one the game ships for a quick repair.
+    fn local_indexes(&self) -> &'static [&'static str] {
+        &[LOCAL_INDEX_FILE, ORIGIN_INDEX_FILE]
     }
 
     // Raises the frame-rate choice in the game's LocalStorage database where its profile asks for it.
-    fn set_frame_rate(&self, profile: &Value, root: &Path) -> Result<(), String> {
+    fn set_frame_rate(&self, profile: &GameProfile, root: &Path) -> Result<(), String> {
         set_frame_rate(profile, root)
     }
 }
@@ -231,15 +234,31 @@ impl Publisher for Kuro {
 // ------------ Download Manifest ------------
 // The file list, CDN mirrors and version of the live channel or of a quality's packs.
 
+// Returns the address of the game's config, the Steam channel's for a linked Steam edition.
+fn game_config_url(profile: &GameProfile) -> Option<String> {
+    let steam = game_profiles::is_steam_edition(profile);
+    game_profiles::endpoint(profile, if steam { Endpoint::SteamGameConfigUrl } else { Endpoint::GameConfigUrl })
+}
+
+// Fetches the game's config from Kuro, trying up to three times, reusing a two-minute copy unless asked fresh.
+async fn game_config(profile: &GameProfile, fresh: bool) -> Result<Arc<Value>, String> {
+    let url = game_config_url(profile).ok_or("no gameConfigUrl for profile")?;
+    if let Some(config) = CONFIG_CACHE.get(&url).filter(|_| !fresh) {
+        return Ok(config);
+    }
+    log::debug!("Fetching game config from: {url}");
+    let config = Arc::new(http::with_retry(|| http::get_json(&url), 3, 1000, "Kuro game config").await?);
+    CONFIG_CACHE.set(&url, Arc::clone(&config));
+    Ok(config)
+}
+
 // Fetches the game config and builds the manifest of the live channel or of a quality's packs.
 pub(super) async fn resolve(
-    profile: &Value,
+    profile: &GameProfile,
     quality: Option<&str>,
-) -> Result<(Manifest, Option<Bundle>, Value), String> {
-    let config_url = game_profiles::endpoint(profile, "gameConfigUrl").ok_or("no gameConfigUrl for profile")?;
+) -> Result<(Manifest, Option<Bundle>, Arc<Value>), String> {
     let name = game_profiles::display_name(profile);
-    let game_config =
-        http::with_retry(|| http::get_json(&config_url), 3, 1000, "Kuro game config").await?;
+    let game_config = game_config(profile, false).await?;
     if is_bundle_config(&game_config) {
         let quality = quality
             .or_else(|| game_profiles::resource_quality_default(profile))
@@ -259,9 +278,7 @@ async fn channel_manifest(name: &str, channel: &Value, label: &str) -> Result<Ma
     }
     let index_file = channel["config"]["indexFile"].as_str().unwrap_or("");
     if index_file.trim().is_empty() {
-        return Err(format!(
-            "{name}: the server returned a configuration without a file list."
-        ));
+        return Err(format!("{name}: the server returned a configuration without a file list."));
     }
     let base_rel = channel["config"]["baseUrl"].as_str().unwrap_or("");
 
@@ -323,11 +340,7 @@ async fn quality_predownload(
 }
 
 // Builds one manifest from all packs of a quality, failing when they use different base folders.
-async fn resolve_bundle(
-    name: &str,
-    game_config: &Value,
-    bundle: &str,
-) -> Result<(Manifest, Option<Bundle>), String> {
+async fn resolve_bundle(name: &str, game_config: &Value, bundle: &str) -> Result<(Manifest, Option<Bundle>), String> {
     let packs = bundle_packs(game_config, bundle).map_err(|e| format!("{name}: {e}."))?;
     let cdns = cdn_urls(game_config);
     if cdns.is_empty() {
@@ -343,9 +356,7 @@ async fn resolve_bundle(
         let pack = &game_config["resourcePacks"][pack_name];
         let index_file = pack["indexFile"].as_str().unwrap_or("").trim();
         if index_file.is_empty() {
-            return Err(format!(
-                "{name}: the {pack_name} pack of the {bundle} quality has no file list."
-            ));
+            return Err(format!("{name}: the {pack_name} pack of the {bundle} quality has no file list."));
         }
         let pack_base = pack["baseUrl"].as_str().unwrap_or("");
         match base_rel {
@@ -370,39 +381,32 @@ async fn resolve_bundle(
             }
         }
     }
-    log::info!(
-        "{name}: {bundle} quality is {} ({} files).",
-        packs.join(" + "),
-        entries.len()
-    );
-    let bundle = Bundle {
-        name: bundle.to_string(),
-        other_indexes: other_quality_indexes(game_config, &packs),
-        packs,
-        cdns,
-    };
+    log::info!("{name}: {bundle} quality is {} ({} files).", packs.join(" + "), entries.len());
+    let bundle =
+        Bundle { name: bundle.to_string(), other_indexes: other_quality_indexes(game_config, &packs), packs, cdns };
     Ok((Manifest { version, entries, mirrors, ..Default::default() }, Some(bundle)))
 }
 
 // Fetches a file list from the first CDN that answers, without an MD5 check.
-async fn fetch_index(
-    name: &str,
-    cdns: &[String],
-    index_file: &str,
-) -> Result<(usize, Value), String> {
+async fn fetch_index(name: &str, cdns: &[String], index_file: &str) -> Result<(usize, Arc<SavedIndex>), String> {
     fetch_checked_index(name, cdns, index_file, None).await
 }
 
-// Fetches a file list from the first CDN that answers, checking its MD5 when one is given.
+// Fetches a file list from the first CDN that answers, checking its MD5 if given, reusing one fetched in two minutes.
 pub(super) async fn fetch_checked_index(
     name: &str,
     cdns: &[String],
     index_file: &str,
     md5: Option<&str>,
-) -> Result<(usize, Value), String> {
+) -> Result<(usize, Arc<SavedIndex>), String> {
     let mut last_error = String::new();
     for (i, cdn_url) in cdns.iter().enumerate() {
         let resource_list_url = combine_url(cdn_url, index_file);
+        let key = format!("{resource_list_url}\n{}", md5.unwrap_or_default().trim());
+        if let Some(kept) = INDEX_CACHE.get(&key) {
+            INDEX_CACHE.remove(&key);
+            return Ok((i, kept));
+        }
         match http::with_retry(
             || async { read_index(&http::get_text(&resource_list_url).await?, md5, &resource_list_url) },
             3,
@@ -411,13 +415,10 @@ pub(super) async fn fetch_checked_index(
         )
         .await
         {
-            Ok(index) => return Ok((i, index)),
+            Ok(index) => return Ok((i, keep_index(key, index))),
             Err(e) => {
                 if i + 1 < cdns.len() {
-                    log::warn!(
-                        "{name}: the file list from {} failed ({e}), trying the next CDN.",
-                        url_host(cdn_url)
-                    );
+                    log::warn!("{name}: the file list from {} failed ({e}), trying the next CDN.", url_host(cdn_url));
                 }
                 last_error = e;
             }
@@ -426,15 +427,26 @@ pub(super) async fn fetch_checked_index(
     Err(last_error)
 }
 
+// Keeps a fetched file list for one more use within two minutes, so an Apply after the update check reuses it.
+fn keep_index(key: String, index: SavedIndex) -> Arc<SavedIndex> {
+    let index = Arc::new(index);
+    INDEX_CACHE.set(&key, Arc::clone(&index));
+    host::spawn(async move {
+        tokio::time::sleep(INDEX_KEPT).await;
+        INDEX_CACHE.remove(&key);
+    });
+    index
+}
+
 // Parses a file list, failing when its MD5 does not match the expected one.
-pub(super) fn read_index(text: &str, md5: Option<&str>, url: &str) -> Result<Value, String> {
+pub(super) fn read_index(text: &str, md5: Option<&str>, url: &str) -> Result<SavedIndex, String> {
     if let Some(want) = md5.map(str::trim).filter(|want| !want.is_empty()) {
         let got = md5_hex(text.as_bytes());
         if !got.eq_ignore_ascii_case(want) {
             return Err(format!("The file list from {url} has MD5 {got}, not {want}."));
         }
     }
-    serde_json::from_str(text).map_err(|e| format!("Invalid JSON from {url}: {e}"))
+    validator::parse_index(text).map_err(|e| format!("Invalid JSON from {url}: {e}"))
 }
 
 // Returns the CDNs with the one that answered first.
@@ -473,22 +485,17 @@ fn channel_version(channel: &Value) -> String {
     channel.get("version").and_then(crate::backend::system::fs_util::json_version).unwrap_or_default()
 }
 
-// Returns the file list's entries under either of its two key names, or none.
-pub(super) fn index_list(index: &Value) -> &[Value] {
-    index
-        .get("resource")
-        .or_else(|| index.get("resources"))
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
-}
-
-// Turns a file list into live manifest entries under the given base URL.
-fn index_entries(index: &Value, base: &str) -> Vec<Entry> {
-    index_list(index).iter().map(|v| Entry::from_json(v, base).live()).collect()
+// Turns a file list into live manifest entries, under the given base URL when a row names no URL of its own.
+fn index_entries(index: &SavedIndex, base: &str) -> Vec<Entry> {
+    let at_base = |entry: &Entry| match entry.url() {
+        "" if !base.is_empty() => Entry::new(entry.path.clone(), entry.size, entry.hash, file_url(base, &entry.path)),
+        _ => entry.clone(),
+    };
+    index.resource.iter().map(|row| at_base(&row.entry).live()).collect()
 }
 
 // Turns a file list into entries, failing when the pack lists no files.
-fn listed_entries(name: &str, pack: &str, index: &Value, base: &str) -> Result<Vec<Entry>, String> {
+fn listed_entries(name: &str, pack: &str, index: &SavedIndex, base: &str) -> Result<Vec<Entry>, String> {
     let entries = index_entries(index, base);
     if entries.is_empty() {
         return Err(format!("{name}: the server returned an empty file list for the {pack} pack."));
@@ -498,9 +505,7 @@ fn listed_entries(name: &str, pack: &str, index: &Value, base: &str) -> Result<V
 
 // Returns the first positive size among the given config keys.
 pub(super) fn config_size_at(config: &Value, keys: &[&str]) -> Option<u64> {
-    keys.iter()
-        .find_map(|key| json_u64(config.get(*key)))
-        .filter(|n| *n > 0)
+    keys.iter().find_map(|key| json_u64(config.get(*key))).filter(|n| *n > 0)
 }
 
 pub(super) struct Headline {
@@ -510,12 +515,8 @@ pub(super) struct Headline {
 }
 
 // Reads the download size, install size and version from the game config alone.
-pub(super) async fn headline(
-    profile: &Value,
-    quality: Option<&str>,
-) -> Result<Headline, String> {
-    let config_url = game_profiles::endpoint(profile, "gameConfigUrl").ok_or("no gameConfigUrl for profile")?;
-    let game_config = http::get_json(&config_url).await?;
+pub(super) async fn headline(profile: &GameProfile, quality: Option<&str>) -> Result<Headline, String> {
+    let game_config = game_config(profile, false).await?;
     if is_bundle_config(&game_config) {
         let bytes = quality
             .or_else(|| game_profiles::resource_quality_default(profile))
@@ -555,19 +556,20 @@ fn zip_config(channel: &Value) -> Option<&Value> {
 }
 
 // Splits the file list into the archives that hold its files, the files each one supplies, and the rest.
-fn archives_for(index: &Value, base: &str, entries: &[Entry]) -> Option<Archives> {
+fn archives_for(index: &SavedIndex, base: &str, entries: &[Entry]) -> Option<Archives> {
     let listed: HashMap<String, &Entry> = entries.iter().map(|entry| (manifest_key(&entry.path), entry)).collect();
-    let offered: HashMap<&str, (u64, Hash)> = index_list(index)
+    let offered: HashMap<&str, (u64, Hash)> = index
+        .resource
         .iter()
-        .filter(|item| item.get("fromFolder").is_none())
-        .filter_map(listed_file)
+        .filter_map(listed_row)
         .filter(|(dest, size, _)| *size > 0 && dest.to_ascii_lowercase().ends_with(ARCHIVE_EXT))
         .filter(|(dest, ..)| !dest.contains(['/', '\\']))
         .map(|(dest, size, hash)| (dest, (size, hash)))
         .collect();
     let (mut parts, mut held, mut taken) = (Vec::new(), HashMap::new(), HashSet::new());
-    for info in index["zipInfos"].as_array().into_iter().flatten() {
-        let Some((name, (size, hash))) = info["dest"].as_str().and_then(|name| Some((name, *offered.get(name)?))) else {
+    for info in &index.zip_infos {
+        let Some((name, (size, hash))) = info["dest"].as_str().and_then(|name| Some((name, *offered.get(name)?)))
+        else {
             continue;
         };
         let files: Vec<Entry> = info["entries"]
@@ -592,9 +594,10 @@ fn archives_for(index: &Value, base: &str, entries: &[Entry]) -> Option<Archives
 
 // Tells whether archives suit the folder: one is there from an earlier try, or at most half the files they hold are.
 fn suits_archives(dir: &Path, archives: &Archives) -> bool {
-    let begun = archives.parts.iter().any(|part| {
-        safe_join(dir, &part.path).is_ok_and(|path| path.is_file() || part_path_for(&path).is_file())
-    });
+    let begun = archives
+        .parts
+        .iter()
+        .any(|part| safe_join(dir, &part.path).is_ok_and(|path| path.is_file() || part_path_for(&path).is_file()));
     let held: Vec<&Entry> = archives.held.values().flatten().collect();
     let present = held.iter().filter(|file| safe_join(dir, &file.path).is_ok_and(|path| path.is_file())).count();
     begun || present * 2 <= held.len()
@@ -637,11 +640,13 @@ async fn with_archives(name: &str, game_config: &Value, manifest: Manifest, dir:
     Manifest { entries: archives.rest, containers, ..manifest }
 }
 
+type ProgressCallback = Arc<dyn Fn(f64) + Send + Sync>;
+
 struct KrZips {
     held: HashMap<String, Vec<Entry>>,
     bytes: u64,
     done: Arc<AtomicU64>,
-    report: Mutex<Option<Arc<dyn Fn(f64) + Send + Sync>>>,
+    report: Mutex<Option<ProgressCallback>>,
 }
 
 impl Unpacker for KrZips {
@@ -731,10 +736,8 @@ fn bundle_packs(game_config: &Value, bundle: &str) -> Result<Vec<String>, String
 
 // Returns the version of the first quality's first pack, or None when no bundle lists one.
 pub(super) fn bundle_config_version(game_config: &Value) -> Option<String> {
-    let first_pack = game_config["bundles"]
-        .as_object()?
-        .values()
-        .find_map(|bundle| bundle["resourcePacks"].get(0)?.as_str())?;
+    let first_pack =
+        game_config["bundles"].as_object()?.values().find_map(|bundle| bundle["resourcePacks"].get(0)?.as_str())?;
     Some(channel_version(&game_config["resourcePacks"][first_pack])).filter(|v| !v.is_empty())
 }
 
@@ -751,17 +754,16 @@ pub(super) fn bundle_bytes(game_config: &Value, bundle: &str) -> Option<(u64, u6
 }
 
 // Returns the quality whose launch arguments Steam's own launch arguments always include.
-fn steam_pinned_quality(profile: &Value) -> Option<String> {
-    let fixed: Vec<&str> = profile.get("steamLaunchArgs")?.as_array()?.iter().filter_map(Value::as_str).collect();
-    profile["resourceQualityArgs"].as_object()?.iter().find_map(|(quality, args)| {
-        let args = args.as_array()?;
-        (!args.is_empty() && args.iter().all(|arg| arg.as_str().is_some_and(|arg| fixed.contains(&arg))))
-            .then(|| quality.clone())
+fn steam_pinned_quality(profile: &GameProfile) -> Option<String> {
+    let fixed = profile.steam_launch_args;
+    profile.resource_quality?.args.iter().find_map(|(quality, args)| {
+        let pinned = !fixed.is_empty() && !args.is_empty() && args.iter().all(|arg| fixed.contains(arg));
+        pinned.then(|| quality.to_string())
     })
 }
 
 // Returns the quality Steam forces when the game launches through a detected Steam copy.
-pub(super) fn steam_quality(app: &App, profile: &Value) -> Option<String> {
+pub(super) fn steam_quality(app: &App, profile: &GameProfile) -> Option<String> {
     let pinned = steam_pinned_quality(profile)?;
     let config = &app.backend().config;
     let profile_id = game_profiles::profile_id(profile);
@@ -776,7 +778,7 @@ pub(super) fn steam_quality(app: &App, profile: &Value) -> Option<String> {
 }
 
 // Returns the quality Steam forces, else the user's choice when valid, else the default.
-pub(super) fn selected_quality(app: &App, profile: &Value) -> Option<String> {
+pub(super) fn selected_quality(app: &App, profile: &GameProfile) -> Option<String> {
     let default = game_profiles::resource_quality_default(profile)?;
     if let Some(quality) = steam_quality(app, profile) {
         return Some(quality);
@@ -784,7 +786,7 @@ pub(super) fn selected_quality(app: &App, profile: &Value) -> Option<String> {
     let key = format!("games.{}.resourceQuality", game_profiles::profile_id(profile));
     let chosen = app.backend().config.get(&key);
     Some(match chosen.as_str() {
-        Some(q) if profile["resourceQualityArgs"].get(q).is_some() => q.to_string(),
+        Some(q) if game_profiles::offers_quality(profile, q) => q.to_string(),
         _ => default.to_string(),
     })
 }
@@ -795,19 +797,19 @@ fn recorded_qualities(install_path: &Path) -> Vec<String> {
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|config| {
-            config["bundles"]
-                .as_object()
-                .map(|bundles| bundles.keys().map(|k| k.to_ascii_lowercase()).collect())
+            config["bundles"].as_object().map(|bundles| bundles.keys().map(|k| k.to_ascii_lowercase()).collect())
         })
         .unwrap_or_default()
 }
 
 // Returns a quality's resource folder from the profile's path template, or None without one.
-fn quality_dir(profile: &Value, install_path: &Path, quality: &str) -> Option<PathBuf> {
-    let parts = profile.get("resourceQualityDir")?.as_array()?;
-    Some(parts.iter().filter_map(Value::as_str).fold(install_path.to_path_buf(), |dir, part| {
-        dir.join(part.replace("{QUALITY}", &bundle_name(quality)))
-    }))
+fn quality_dir(profile: &GameProfile, install_path: &Path, quality: &str) -> Option<PathBuf> {
+    let parts = Some(profile.resource_quality_dir).filter(|parts| !parts.is_empty())?;
+    Some(
+        parts
+            .iter()
+            .fold(install_path.to_path_buf(), |dir, part| dir.join(part.replace("{QUALITY}", &bundle_name(quality)))),
+    )
 }
 
 // Tells whether a folder exists and has anything in it.
@@ -832,26 +834,26 @@ fn folder_is_whole(dir: &Path) -> bool {
 }
 
 // Returns the qualities whose resource folders hold a finished download.
-fn qualities_in_folders(profile: &Value, install_path: &Path) -> Vec<String> {
-    profile["resourceQualityArgs"]
-        .as_object()
+fn qualities_in_folders(profile: &GameProfile, install_path: &Path) -> Vec<String> {
+    profile
+        .resource_quality
         .into_iter()
-        .flat_map(|qualities| qualities.keys())
+        .flat_map(|qualities| qualities.args.iter().map(|(quality, _)| *quality))
         .filter(|q| quality_dir(profile, install_path, q).is_some_and(|dir| folder_is_whole(&dir)))
-        .cloned()
+        .map(str::to_string)
         .collect()
 }
 
 // Returns the qualities on disk, assuming the default for an install with no recorded quality.
-pub(super) fn qualities_on_disk(profile: &Value, install_path: &Path) -> Vec<String> {
+pub(super) fn qualities_on_disk(profile: &GameProfile, install_path: &Path) -> Vec<String> {
     let Some(default) = game_profiles::resource_quality_default(profile) else {
         return Vec::new();
     };
     let recorded: Vec<String> = recorded_qualities(install_path)
         .into_iter()
-        .filter(|q| profile["resourceQualityArgs"].get(q).is_some())
+        .filter(|q| game_profiles::offers_quality(profile, q))
         .collect();
-    if profile.get("resourceQualityDir").is_some() {
+    if !profile.resource_quality_dir.is_empty() {
         let backed: Vec<String> = recorded
             .iter()
             .filter(|q| quality_dir(profile, install_path, q).is_some_and(|dir| folder_has_files(&dir)))
@@ -872,7 +874,7 @@ pub(super) fn qualities_on_disk(profile: &Value, install_path: &Path) -> Vec<Str
 }
 
 // Returns the selected quality when it is on disk, else another quality that is.
-pub(super) fn launch_quality(profile: &Value, install_path: &Path, selected: &str) -> String {
+pub(super) fn launch_quality(profile: &GameProfile, install_path: &Path, selected: &str) -> String {
     installed_quality(profile, install_path, Some(selected)).unwrap_or_else(|| selected.to_string())
 }
 
@@ -893,16 +895,9 @@ pub(super) fn forget_quality_switch(app: &App, profile_id: &str) {
 }
 
 // Returns the preferred quality if it is on disk, else the first one on disk, or None.
-pub(super) fn installed_quality(
-    profile: &Value,
-    install_path: &Path,
-    preferred: Option<&str>,
-) -> Option<String> {
+pub(super) fn installed_quality(profile: &GameProfile, install_path: &Path, preferred: Option<&str>) -> Option<String> {
     let on_disk = qualities_on_disk(profile, install_path);
-    preferred
-        .filter(|p| on_disk.iter().any(|q| q == p))
-        .map(str::to_string)
-        .or_else(|| on_disk.into_iter().next())
+    preferred.filter(|p| on_disk.iter().any(|q| q == p)).map(str::to_string).or_else(|| on_disk.into_iter().next())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -931,7 +926,7 @@ fn other_quality_indexes(game_config: &Value, packs: &[String]) -> Vec<String> {
 }
 
 // Notes a pending switch when the selected quality is not among the ones on disk.
-pub(super) fn note_quality_switch(app: &App, profile: &Value, install_path: &Path) {
+pub(super) fn note_quality_switch(app: &App, profile: &GameProfile, install_path: &Path) {
     let Some(quality) = selected_quality(app, profile) else {
         return;
     };
@@ -1026,10 +1021,7 @@ fn write_pack_records(install_path: &Path, packs: &[String], version: &str) -> R
     for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
         let path = entry.path();
         let stale = path.extension().is_some_and(|ext| ext == "json")
-            && path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| !packs.iter().any(|p| p == stem));
+            && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| !packs.iter().any(|p| p == stem));
         if stale {
             let _ = std::fs::remove_file(&path);
         }
@@ -1038,27 +1030,34 @@ fn write_pack_records(install_path: &Path, packs: &[String], version: &str) -> R
 }
 
 // Returns the numeric app id from the game config URL, or None when it has none.
-pub(super) fn app_id(profile: &Value) -> Option<String> {
-    let url = game_profiles::endpoint(profile, "gameConfigUrl")?;
+pub(super) fn app_id(profile: &GameProfile) -> Option<String> {
+    let url = game_config_url(profile)?;
     url.split('/').find_map(|segment| {
         let (id, key) = segment.split_once('_')?;
-        (!id.is_empty() && !key.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| id.to_string())
+        (!id.is_empty() && !key.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
     })
+}
+
+// Tells whether the game config records another app id than the given one.
+fn from_other_channel(install_path: &Path, app_id: Option<&str>) -> bool {
+    let recorded = std::fs::read_to_string(install_path.join(GAME_CONFIG_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|config| config["appId"].as_str().filter(|id| !id.is_empty()).map(str::to_string));
+    recorded.is_some_and(|recorded| Some(recorded.as_str()) != app_id)
 }
 
 // ------------ Install Preview ------------
 // The download and install size of the selected quality, and which qualities are on disk.
 
 // Returns the preview from the config's sizes, falling back to the full file list.
-pub(super) async fn preview(profile: &Value, quality: Option<&str>) -> Result<Preview, String> {
+pub(super) async fn preview(profile: &GameProfile, quality: Option<&str>) -> Result<Preview, String> {
     let headline = headline(profile, quality).await?;
     if let (Some(download), false) = (headline.download_bytes, headline.version.is_empty()) {
         return Ok(Preview {
             version: headline.version,
             download_bytes: download,
             install_bytes: headline.install_bytes.unwrap_or(download),
-            file_count: 0,
             approximate: false,
             parts: Vec::new(),
         });
@@ -1067,17 +1066,15 @@ pub(super) async fn preview(profile: &Value, quality: Option<&str>) -> Result<Pr
 }
 
 // Returns which qualities are on disk, the one Steam forces and, when asked, each quality's sizes.
-pub(in crate::backend) async fn get_resource_quality(app: &App, args: &[Value]) -> Result<Value, String> {
-    if let Some(refusal) = crate::backend::unknown_game_refusal(args.first().and_then(|v| v.as_str())) {
-        return Ok(refusal);
-    }
-    let game_id = match args.first().and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        Some(id) => id.to_string(),
-        None => app.backend().config.active_game_id(),
-    };
+pub(crate) async fn get_resource_quality(
+    app: &App,
+    game_id: &str,
+    with_sizes: bool,
+) -> Result<ResourceQualities, String> {
+    let game_id = known_or_active(app, game_id)?;
     let profile = game_profiles::profile(&game_id);
-    let Some(qualities) = profile["resourceQualityArgs"].as_object() else {
-        return Ok(ok_with(json!({ "installed": [], "sizes": null, "steamQuality": null })));
+    let Some(qualities) = profile.resource_quality else {
+        return Ok(ResourceQualities::default());
     };
     let key = format!("games.{}.gamePath", game_profiles::profile_id(profile));
     let game_path = app.backend().config.get(&key);
@@ -1087,33 +1084,60 @@ pub(in crate::backend) async fn get_resource_quality(app: &App, args: &[Value]) 
     };
     let steam = steam_quality(app, profile);
 
-    let with_sizes = args.get(1).and_then(Value::as_bool).unwrap_or(false);
     if !with_sizes {
-        return Ok(ok_with(json!({ "installed": installed, "sizes": Value::Null, "steamQuality": steam })));
+        return Ok(ResourceQualities { installed, sizes: HashMap::new(), steam_quality: steam });
     }
 
-    let config_url = game_profiles::endpoint(profile, "gameConfigUrl").unwrap_or_default();
-    let sizes = match http::get_json(&config_url).await {
+    let mut sizes = HashMap::new();
+    match game_config(profile, false).await {
         Ok(config) if is_bundle_config(&config) => {
-            let mut sizes = serde_json::Map::new();
-            for quality in qualities.keys() {
+            for (quality, _) in qualities.args {
                 let bundle = bundle_name(quality);
                 if let Some((download, install)) = bundle_bytes(&config, &bundle) {
-                    sizes.insert(
-                        quality.clone(),
-                        json!({ "downloadBytes": download, "installBytes": install }),
-                    );
+                    let bytes = QualityBytes { download_bytes: download as f64, install_bytes: install as f64 };
+                    sizes.insert(quality.to_string(), bytes);
                 }
             }
-            Value::Object(sizes)
         }
-        Ok(_) => Value::Null,
-        Err(e) => {
-            log::debug!("Resource quality sizes unavailable for {game_id}: {e}");
-            Value::Null
-        }
-    };
-    Ok(ok_with(json!({ "installed": installed, "sizes": sizes, "steamQuality": steam })))
+        Ok(_) => {}
+        Err(e) => log::debug!("Resource quality sizes unavailable for {game_id}: {e}"),
+    }
+    Ok(ResourceQualities { installed, sizes, steam_quality: steam })
+}
+
+// Refuses a game id that names no known game and returns the named game, or the active one for an empty id.
+fn known_or_active(app: &App, game_id: &str) -> Result<String, String> {
+    if let Some(refusal) = crate::backend::unknown_game_refusal(Some(game_id)) {
+        return Err(crate::backend::refusal_text(&refusal));
+    }
+    Ok(if game_id.is_empty() { app.backend().config.active_game_id() } else { game_id.to_string() })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QualityBytes {
+    pub download_bytes: f64,
+    pub install_bytes: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ResourceQualities {
+    pub installed: Vec<String>,
+    pub sizes: HashMap<String, QualityBytes>,
+    pub steam_quality: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QualityFiles {
+    pub present: f64,
+    pub total: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct QualityCheck {
+    pub selected: String,
+    pub launch_with: String,
+    pub on_disk: Vec<String>,
+    pub files: HashMap<String, QualityFiles>,
 }
 
 // ------------ Quality Check ------------
@@ -1148,44 +1172,37 @@ fn count_present(install_path: &Path, entries: &[Entry]) -> (usize, usize) {
 }
 
 // Reports the selected, on-disk and launch quality with each quality's file counts, changing nothing.
-pub(in crate::backend) async fn check_resource_quality(app: &App, args: &[Value]) -> Result<Value, String> {
-    if let Some(refusal) = crate::backend::unknown_game_refusal(args.first().and_then(|v| v.as_str())) {
-        return Ok(refusal);
-    }
-    let game_id = match args.first().and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        Some(id) => id.to_string(),
-        None => app.backend().config.active_game_id(),
-    };
+pub(crate) async fn check_resource_quality(app: &App, game_id: &str) -> Result<QualityCheck, String> {
+    let game_id = known_or_active(app, game_id)?;
     let profile = game_profiles::profile(&game_id);
     let profile_id = game_profiles::profile_id(profile);
     let name = game_profiles::display_name(profile);
     let (Some(qualities), Some(selected)) =
-        (profile["resourceQualityArgs"].as_object(), selected_quality(app, profile))
+        (profile.resource_quality, selected_quality(app, profile))
     else {
-        return Ok(err_response(format!("{name} has no resource quality to check.")));
+        return Err(format!("{name} has no resource quality to check."));
     };
     let game_path = app.backend().config.get(&format!("games.{profile_id}.gamePath"));
     let Some(path) = game_path.as_str().filter(|p| !p.is_empty()).map(PathBuf::from).filter(|p| p.is_dir()) else {
-        return Ok(err_response(format!("{name} isn't installed.")));
+        return Err(format!("{name} isn't installed."));
     };
-    let config_url = game_profiles::endpoint(profile, "gameConfigUrl").unwrap_or_default();
-    let game_config = match http::with_retry(|| http::get_json(&config_url), 3, 1000, "Kuro game config").await {
+    let game_config = match game_config(profile, false).await {
         Ok(config) if is_bundle_config(&config) => config,
-        Ok(_) => return Ok(err_response(format!("{name}'s server offers no resource qualities."))),
-        Err(e) => return Ok(err_response(e)),
+        Ok(_) => return Err(format!("{name}'s server offers no resource qualities.")),
+        Err(e) => return Err(e),
     };
     let cdns = cdn_urls(&game_config);
     let on_disk = qualities_on_disk(profile, &path);
 
-    let mut files = serde_json::Map::new();
-    for quality in qualities.keys() {
-        let there = on_disk.contains(quality)
-            || *quality == selected
-            || quality_dir(profile, &path, quality).is_some_and(|dir| folder_has_files(&dir));
+    let mut files = HashMap::new();
+    for quality in qualities.args.iter().map(|(quality, _)| quality.to_string()) {
+        let there = on_disk.contains(&quality)
+            || quality == selected
+            || quality_dir(profile, &path, &quality).is_some_and(|dir| folder_has_files(&dir));
         if !there {
             continue;
         }
-        let Ok(packs) = exclusive_packs(&game_config, &bundle_name(quality)) else {
+        let Ok(packs) = exclusive_packs(&game_config, &bundle_name(&quality)) else {
             continue;
         };
         let mut entries = Vec::new();
@@ -1196,22 +1213,19 @@ pub(in crate::backend) async fn check_resource_quality(app: &App, args: &[Value]
             }
             match fetch_index(name, &cdns, index_file).await {
                 Ok((_, index)) => entries.extend(index_entries(&index, "")),
-                Err(e) => return Ok(err_response(e)),
+                Err(e) => return Err(e),
             }
         }
         let dir = path.clone();
-        let (present, total) = host::spawn_blocking(move || count_present(&dir, &entries))
-            .await
-            .unwrap_or((0, 0));
-        files.insert(quality.clone(), json!({ "present": present, "total": total }));
+        let (present, total) = host::spawn_blocking(move || count_present(&dir, &entries)).await.unwrap_or((0, 0));
+        files.insert(quality, QualityFiles { present: present as f64, total: total as f64 });
     }
 
     let launch_with = launch_quality(profile, &path, &selected);
     log::info!(
-        "{name}: quality check: selected {selected}, on disk {on_disk:?}, launches at {launch_with}, files {}",
-        Value::Object(files.clone())
+        "{name}: quality check: selected {selected}, on disk {on_disk:?}, launches at {launch_with}, files {files:?}"
     );
-    Ok(ok_with(json!({ "selected": selected, "launchWith": launch_with, "onDisk": on_disk, "files": files })))
+    Ok(QualityCheck { selected, launch_with, on_disk, files })
 }
 
 // ------------ Kuro Local Settings ------------
@@ -1224,7 +1238,7 @@ const FRAME_RATES: [u32; 4] = [30, 45, 60, 120];
 // The menu's frame-rate choice is stored as its index in the list the game offers, as text.
 
 // Sets the game's frame-rate choice to the profile's rate, leaving a database the game has not written yet alone.
-fn set_frame_rate(profile: &Value, root: &Path) -> Result<(), String> {
+fn set_frame_rate(profile: &GameProfile, root: &Path) -> Result<(), String> {
     let Some(index) = game_profiles::frame_rate_setting(profile).and_then(frame_rate_index) else {
         return Ok(());
     };
@@ -1232,17 +1246,17 @@ fn set_frame_rate(profile: &Value, root: &Path) -> Result<(), String> {
     if !database.is_file() {
         return Ok(());
     }
-    let failed = |e: rusqlite::Error| format!("Could not update the Wuthering Waves settings database ({e}).");
-    let connection = rusqlite::Connection::open(&database).map_err(failed)?;
+    let failed = |e: sqlite::Error| format!("Could not update the Wuthering Waves settings database ({e}).");
+    let connection = sqlite::Connection::open(&database).map_err(failed)?;
     connection.busy_timeout(Duration::from_secs(3)).map_err(failed)?;
     let current: Option<String> = connection
-        .query_row("SELECT value FROM LocalStorage WHERE key = ?1", [FRAME_RATE_KEY], |row| row.get(0))
+        .query_row("SELECT value FROM LocalStorage WHERE key = ?1", &[&FRAME_RATE_KEY], |row| row.get(0))
         .ok();
     let wanted = index.to_string();
     match current {
         Some(current) if current.trim().parse::<usize>().is_ok_and(|now| now < index) => {
             connection
-                .execute("UPDATE LocalStorage SET value = ?1 WHERE key = ?2", [wanted.as_str(), FRAME_RATE_KEY])
+                .execute("UPDATE LocalStorage SET value = ?1 WHERE key = ?2", &[&wanted, &FRAME_RATE_KEY])
                 .map_err(failed)?;
             log::info!("[fps] set Wuthering Waves' frame-rate choice to {}", FRAME_RATES[index]);
         }
@@ -1453,11 +1467,17 @@ async fn plan(name: &str, cdns: &[String], packs: &[PackOffer<'_>], manifest: &M
                 let index_file = entry["indexFile"].as_str().unwrap_or_default().trim().to_string();
                 let md5 = entry["indexFileMd5"].as_str().unwrap_or_default().to_string();
                 planned.cleanup.later.push(Offered { index_file, md5 });
-                log::info!("{name}: the {} pack has no patch from {installed}, so it downloads whole files.", pack.name);
+                log::info!(
+                    "{name}: the {} pack has no patch from {installed}, so it downloads whole files.",
+                    pack.name
+                );
                 continue;
             }
             Offer::Nothing => {
-                log::info!("{name}: the {} pack offers nothing from {installed}, so it downloads whole files.", pack.name);
+                log::info!(
+                    "{name}: the {} pack offers nothing from {installed}, so it downloads whole files.",
+                    pack.name
+                );
                 planned.unpatched |= pack.config["patchConfig"].as_array().is_some_and(|offered| !offered.is_empty());
                 continue;
             }
@@ -1467,7 +1487,10 @@ async fn plan(name: &str, cdns: &[String], packs: &[PackOffer<'_>], manifest: &M
         let (cdn, index) = match fetch_checked_index(name, cdns, index_file, md5).await {
             Ok(found) => found,
             Err(e) => {
-                log::warn!("{name}: the {} patch list from {installed} could not be read, so it downloads whole files: {e}", pack.name);
+                log::warn!(
+                    "{name}: the {} patch list from {installed} could not be read, so it downloads whole files: {e}",
+                    pack.name
+                );
                 continue;
             }
         };
@@ -1487,15 +1510,17 @@ async fn plan(name: &str, cdns: &[String], packs: &[PackOffer<'_>], manifest: &M
     planned
 }
 
-// Returns a listed file's MD5, or None when it is missing or not an MD5.
-fn md5_of(value: &Value) -> Option<Hash> {
-    Some(Hash::parse(value["md5"].as_str()?)).filter(|hash| matches!(hash, Hash::Md5(_)))
+// Returns a file list row's path, size and MD5 unless it comes from a folder, or None when any is missing.
+fn listed_row(row: &SavedEntry) -> Option<(&str, u64, Hash)> {
+    let entry = &row.entry;
+    let named = !row.from_folder && !manifest_key(&entry.path).is_empty() && entry.size > 0;
+    (named && matches!(entry.hash, Hash::Md5(_))).then_some((&*entry.path, entry.size, entry.hash))
 }
 
 // Returns a listed file's path, size and MD5, or None when any is missing.
 fn listed_file(value: &Value) -> Option<(&str, u64, Hash)> {
     let dest = value["dest"].as_str().filter(|dest| !manifest_key(dest).is_empty())?;
-    Some((dest, json_u64(value.get("size"))?, md5_of(value)?))
+    Some((dest, json_u64(value.get("size"))?, Hash::md5(value["md5"].as_str()?.trim())?))
 }
 
 // Returns one side of a patch group's files, or None when empty, malformed or repeating a path.
@@ -1503,25 +1528,29 @@ fn group_files(group: &Value, side: &str) -> Option<Vec<(Box<str>, u64, Hash)>> 
     let list = group[side].as_array().filter(|list| !list.is_empty())?;
     let mut seen = HashSet::new();
     list.iter()
-        .map(|file| listed_file(file).filter(|(dest, ..)| seen.insert(manifest_key(dest))).map(|(d, s, h)| (d.into(), s, h)))
+        .map(|file| {
+            listed_file(file).filter(|(dest, ..)| seen.insert(manifest_key(dest))).map(|(d, s, h)| (d.into(), s, h))
+        })
         .collect()
 }
 
 // Builds a delta per group that agrees with the file list and reads no other group's output.
-fn group_deltas(index: &Value, base: &str, entries: &[Entry]) -> (Vec<Delta>, usize) {
+fn group_deltas(index: &SavedIndex, base: &str, entries: &[Entry]) -> (Vec<Delta>, usize) {
     let listed: HashMap<String, &Entry> = entries.iter().map(|entry| (manifest_key(&entry.path), entry)).collect();
-    let patches: HashMap<&str, (u64, Hash)> = index_list(index)
+    let patches: HashMap<&str, (u64, Hash)> = index
+        .resource
         .iter()
-        .filter(|resource| resource.get("fromFolder").is_none())
-        .filter_map(listed_file)
-        .filter(|(dest, size, _)| dest.ends_with(PATCH_EXT) && *size > 0)
+        .filter_map(listed_row)
+        .filter(|(dest, ..)| dest.ends_with(PATCH_EXT))
         .map(|(dest, size, hash)| (dest, (size, hash)))
         .collect();
-    let groups = index["groupInfos"].as_array().map_or(&[][..], Vec::as_slice);
+    let groups = &index.group_infos[..];
     let mut built: Vec<(Vec<String>, Delta)> = Vec::new();
     for group in groups {
         let patch = group["dest"].as_str().and_then(|dest| Some((dest, *patches.get(dest)?)));
-        let (Some((dest, (size, hash))), Some(srcs), Some(dsts)) = (patch, group_files(group, "srcFiles"), group_files(group, "dstFiles")) else {
+        let (Some((dest, (size, hash))), Some(srcs), Some(dsts)) =
+            (patch, group_files(group, "srcFiles"), group_files(group, "dstFiles"))
+        else {
             continue;
         };
         let agrees = dsts.iter().all(|(path, size, hash)| {
@@ -1541,9 +1570,12 @@ fn group_deltas(index: &Value, base: &str, entries: &[Entry]) -> (Vec<Delta>, us
     let independent: Vec<bool> = built
         .iter()
         .enumerate()
-        .map(|(i, (_, delta))| delta.bases.iter().all(|b| writers.get(manifest_key(&b.path).as_str()).is_none_or(|w| *w == i)))
+        .map(|(i, (_, delta))| {
+            delta.bases.iter().all(|b| writers.get(manifest_key(&b.path).as_str()).is_none_or(|w| *w == i))
+        })
         .collect();
-    let deltas: Vec<Delta> = built.into_iter().zip(independent).filter(|(_, ok)| *ok).map(|((_, delta), _)| delta).collect();
+    let deltas: Vec<Delta> =
+        built.into_iter().zip(independent).filter(|(_, ok)| *ok).map(|((_, delta), _)| delta).collect();
     let refused = groups.len() - deltas.len();
     (deltas, refused)
 }
@@ -1553,17 +1585,16 @@ fn group_deltas(index: &Value, base: &str, entries: &[Entry]) -> (Vec<Delta>, us
 // can name the dropped files instead.
 
 // Names the files a patch list deletes, sized from its old files where known.
-fn delete_leftovers(index: &Value) -> Vec<Leftover> {
-    let groups = index["groupInfos"].as_array().into_iter().flatten();
+fn delete_leftovers(index: &SavedIndex) -> Vec<Leftover> {
+    let groups = index.group_infos.iter();
     let sizes: HashMap<String, u64> = groups
         .flat_map(|group| group["srcFiles"].as_array().into_iter().flatten())
         .filter_map(|file| Some((manifest_key(file["dest"].as_str()?), json_u64(file.get("size"))?)))
         .collect();
     let mut seen = HashSet::new();
-    index["deleteFiles"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    index
+        .delete_files
+        .iter()
         .filter_map(|file| file.as_str().or_else(|| file["dest"].as_str()))
         .filter(|path| {
             let key = manifest_key(path);
@@ -1629,7 +1660,10 @@ fn match_files(side: &str, listed: &[KrFile], files: &[PatchFile]) -> Result<Vec
                 .remove(&manifest_key(&kr.path))
                 .ok_or_else(|| format!("the patch's {side} file {} is not in the file list", kr.path))?;
             if files[at].size != kr.size {
-                return Err(format!("the patch's {side} file {} is {} bytes, not {}", kr.path, kr.size, files[at].size));
+                return Err(format!(
+                    "the patch's {side} file {} is {} bytes, not {}",
+                    kr.path, kr.size, files[at].size
+                ));
             }
             Ok(at)
         })
@@ -1652,10 +1686,12 @@ impl Patcher for KrPatch {
     fn apply<'a>(&'a self, job: &'a PatchJob) -> BoxFuture<'a, Result<Patched, String>> {
         Box::pin(async move {
             let job = job.clone();
+            let playing = crate::backend::system::http::shared_transfer().is_playing();
             host::spawn_blocking(move || {
                 let info = krdiff::inspect(&job.patch).map_err(|e| e.to_string())?;
                 let arranged = arrange(&info, &job.bases, &job.outputs)?;
-                let applied = krdiff::apply(&job.patch, &arranged.bases, &arranged.outputs, &job).map_err(|e| e.to_string())?;
+                let apply = || krdiff::apply(&job.patch, &arranged.bases, &arranged.outputs, &job);
+                let applied = peebify_transfer::beside_game(playing, apply).map_err(|e| e.to_string())?;
                 let md5s: Vec<String> = applied.outputs.into_iter().map(|output| output.md5).collect();
                 Ok(Patched::hashed(arranged.hashes(&md5s)))
             })
@@ -1669,10 +1705,13 @@ impl Patcher for KrPatch {
 
 #[cfg(test)]
 mod tests {
+    use crate::backend::system::fs_util::TempDir;
+    use crate::backend::system::sqlite;
+
     use super::*;
 
     // ------------ Kuro Local Settings Tests ------------
-    // The frame-rate index.
+    // The frame-rate index and raising the choice in the game's database.
 
     #[test]
     fn only_an_offered_frame_rate_has_an_index() {
@@ -1680,23 +1719,100 @@ mod tests {
         assert_eq!(frame_rate_index(60), Some(2));
         assert_eq!(frame_rate_index(144), None);
     }
+
+    #[test]
+    fn the_frame_rate_choice_is_only_raised_and_only_over_text() {
+        let dir = TempDir::new("kuro-frame-rate");
+        let root = dir.path();
+        let folder = root.join("Client").join("Saved").join("LocalStorage");
+        let rate = |fps: u32| GameProfile { fps_setting: Some(fps), ..GameProfile::BLANK };
+        let (fast, slow, odd) = (rate(120), rate(60), rate(144));
+        assert_eq!(set_frame_rate(&fast, root), Ok(()), "no db until the game writes one");
+        assert!(!folder.exists());
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = folder.join("LocalStorage.db");
+        let fill = |value_type: &str, value: &str| {
+            let _ = std::fs::remove_file(&db);
+            let conn = sqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE LocalStorage(key text primary key not null, value {value_type} not null); \
+                 INSERT INTO LocalStorage VALUES ('CustomFrameRate', {value}), ('Other', '5');"
+            ))
+            .unwrap();
+        };
+        let read = || -> (String, String) {
+            let conn = sqlite::Connection::open(&db).unwrap();
+            let sql = "SELECT typeof(value), CAST(value AS TEXT) FROM LocalStorage WHERE key = 'CustomFrameRate'";
+            conn.query_row(sql, &[], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+        };
+        fill("text", "'1'");
+        set_frame_rate(&fast, root).unwrap();
+        assert_eq!(read(), ("text".to_string(), "3".to_string()));
+        set_frame_rate(&slow, root).unwrap();
+        assert_eq!(read(), ("text".to_string(), "3".to_string()), "never lowered");
+        fill("text", "'0'");
+        set_frame_rate(&odd, root).unwrap();
+        assert_eq!(read(), ("text".to_string(), "0".to_string()), "a rate the game doesn't offer changes nothing");
+        fill("", "1");
+        set_frame_rate(&fast, root).unwrap();
+        assert_eq!(read(), ("integer".to_string(), "1".to_string()), "a choice not stored as text is left alone");
+        std::fs::write(&db, vec![0x5a; 4096]).unwrap();
+        assert_eq!(set_frame_rate(&fast, root), Ok(()), "a file that isn't a db is left alone");
+        assert_eq!(std::fs::read(&db).unwrap(), vec![0x5a; 4096]);
+    }
 }
 
 #[cfg(test)]
 mod kuro_tests {
-    use peebify_transfer::Sealed;
     use peebify_transfer::krdiff::{Info, KrFile};
+    use peebify_transfer::Sealed;
 
     use crate::backend::downloads::engine::{required_free_bytes, HEADROOM_INSTALL};
     use crate::backend::downloads::manifest::{Base, Hash, Patch, PatchFile};
     use crate::backend::downloads::validator::update_game_config_file;
+    use crate::backend::library::game_profiles::{Choices, Install, KuroFeed};
     use crate::backend::system::fs_util::TempDir;
 
-    use super::{arrange, delete_leftovers, group_deltas, offer, pack_version, same_version, Offer, *};
+    use super::{arrange, offer, pack_version, same_version, Offer, *};
 
     // ------------ Kuro Tests ------------
     // Config parsing, quality bundles, the records a bundle install leaves for the official launcher, patch planning
     // and the files an update leaves behind.
+
+    fn parsed(index: &Value) -> SavedIndex {
+        read_index(&index.to_string(), None, "test").unwrap()
+    }
+
+    fn index_entries(index: &Value, base: &str) -> Vec<Entry> {
+        super::index_entries(&parsed(index), base)
+    }
+
+    fn listed_entries(name: &str, pack: &str, index: &Value, base: &str) -> Result<Vec<Entry>, String> {
+        super::listed_entries(name, pack, &parsed(index), base)
+    }
+
+    fn archives_for(index: &Value, base: &str, entries: &[Entry]) -> Option<Archives> {
+        super::archives_for(&parsed(index), base, entries)
+    }
+
+    fn group_deltas(index: &Value, base: &str, entries: &[Entry]) -> (Vec<Delta>, usize) {
+        super::group_deltas(&parsed(index), base, entries)
+    }
+
+    fn delete_leftovers(index: &Value) -> Vec<Leftover> {
+        super::delete_leftovers(&parsed(index))
+    }
+
+    #[test]
+    fn a_kuro_index_with_both_spellings_or_odd_lists_still_reads_its_files() {
+        let both = parsed(&json!({ "resource": [{ "dest": "a.pak", "size": 1 }], "resources": [], "zipInfos": null }));
+        assert_eq!(both.resource.len(), 1);
+        assert!(both.zip_infos.is_empty());
+        let row = parsed(&json!({ "resource": [{ "dest": "b.pak", "size": "2", "md5": MD5_A, "fromFolder": "z/" }] }));
+        assert!(row.resource[0].from_folder);
+        assert_eq!((row.resource[0].entry.size, row.resource[0].entry.hash), (2, Hash::parse(MD5_A)));
+        assert!(read_index("not json", None, "u").is_err());
+    }
 
     #[test]
     fn kuro_indexes_are_read_under_either_key() {
@@ -1785,15 +1901,34 @@ mod kuro_tests {
     }
 
     #[test]
+    fn a_linked_steam_edition_reads_the_steam_channel_until_it_is_unlinked() {
+        let wuwa = game_profiles::profile("wuwa");
+        let dir = TempDir::new("steam-edition");
+        let marker = dir.path().join("Client").join("Binaries").join("Win64");
+        std::fs::create_dir_all(&marker).unwrap();
+        game_profiles::note_steam_edition("wuwa", &dir.path().to_string_lossy());
+        assert_eq!(app_id(wuwa).as_deref(), Some("50004"));
+        std::fs::write(marker.join("steam_appid.txt"), "3513350").unwrap();
+        game_profiles::note_steam_edition("wuwa", &dir.path().to_string_lossy());
+        assert_eq!(app_id(wuwa).as_deref(), Some("50019"));
+        assert!(game_config_url(wuwa).unwrap().ends_with("/steam/index.json"));
+        game_profiles::note_steam_edition("wuwa", "");
+        assert_eq!(app_id(wuwa).as_deref(), Some("50004"));
+    }
+
+    #[test]
     fn each_kuro_game_records_its_own_app_id() {
-        let wuwa = json!({ "gameConfigUrl": "https://cdn.example.com/launcher/game/G153/50004_obOH/index.json" });
-        let pgr = json!({ "gameConfigUrl": "https://cdn.example.com/launcher/game/G143/50015_LWdk/index.json" });
+        let feed = |game_config_url| GameProfile {
+            install: Install::Kuro(KuroFeed { game_config_url, steam_game_config_url: None }),
+            ..GameProfile::BLANK
+        };
+        let wuwa = feed("https://cdn.example.com/launcher/game/G153/50004_obOH/index.json");
+        let pgr = feed("https://cdn.example.com/launcher/game/G143/50015_LWdk/index.json");
         assert_eq!(app_id(&wuwa).as_deref(), Some("50004"));
         assert_eq!(app_id(&pgr).as_deref(), Some("50015"));
-        assert_eq!(app_id(&json!({ "installMode": "gf2" })), None);
-        assert_eq!(app_id(&json!({ "gameConfigUrl": "https://x.example.com/a/index.json" })), None);
-        let bundled =
-            json!({ "gameConfigUrl": "https://cdn.example.com/launcher/game/50004_P7xc/G153/official/index.json" });
+        assert_eq!(app_id(game_profiles::profile("gf2")), None);
+        assert_eq!(app_id(&feed("https://x.example.com/a/index.json")), None);
+        let bundled = feed("https://cdn.example.com/launcher/game/50004_P7xc/G153/official/index.json");
         assert_eq!(app_id(&bundled).as_deref(), Some("50004"));
         assert_eq!(app_id(game_profiles::profile("wuwa-cn")).as_deref(), Some("10003"));
         assert_eq!(app_id(game_profiles::profile("pgr-cn")).as_deref(), Some("10012"));
@@ -1801,14 +1936,15 @@ mod kuro_tests {
         let dir = TempDir::new("game-config");
         write_config(&Sealed::nothing_written(), dir.path(), " 2.4.0 ", app_id(&pgr).as_deref(), None).unwrap();
         let written: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join(GAME_CONFIG_FILE)).unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(GAME_CONFIG_FILE)).unwrap()).unwrap();
         assert_eq!(written["version"], json!("2.4.0"));
         assert_eq!(written["appId"], json!("50015"));
+        assert!(!from_other_channel(dir.path(), Some("50015")));
+        assert!(from_other_channel(dir.path(), Some("50019")));
+        assert!(!from_other_channel(&dir.path().join("none"), Some("50019")), "an unrecorded install is left alone");
         update_game_config_file(&Sealed::nothing_written(), dir.path(), "3.0").unwrap();
         let written: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join(GAME_CONFIG_FILE)).unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(GAME_CONFIG_FILE)).unwrap()).unwrap();
         assert_eq!(written["version"], json!("3.0"));
         assert!(written.get("appId").is_none());
         assert!(!dir.path().join(format!("{GAME_CONFIG_FILE}.tmp")).exists());
@@ -1856,15 +1992,10 @@ mod kuro_tests {
         std::fs::create_dir_all(&records).unwrap();
         std::fs::write(records.join("hd.json"), "{}").unwrap();
 
-        let sd = Bundle {
-            name: "SD".into(),
-            packs: vec!["common".into(), "sd".into()],
-            ..Bundle::default()
-        };
+        let sd = Bundle { name: "SD".into(), packs: vec!["common".into(), "sd".into()], ..Bundle::default() };
         write_config(&Sealed::nothing_written(), dir.path(), "3.7.0", Some("50004"), Some(&sd)).unwrap();
         let written: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join(GAME_CONFIG_FILE)).unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(GAME_CONFIG_FILE)).unwrap()).unwrap();
         assert_eq!(written["appId"], json!("50004"));
         assert_eq!(written["bundles"]["SD"]["resourcePacks"], json!(["common", "sd"]));
         assert!(written.get("reUseVersion").is_none());
@@ -1874,8 +2005,7 @@ mod kuro_tests {
 
         write_config(&Sealed::nothing_written(), dir.path(), "3.8.0", None, None).unwrap();
         let written: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join(GAME_CONFIG_FILE)).unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(GAME_CONFIG_FILE)).unwrap()).unwrap();
         assert_eq!(written["version"], json!("3.8.0"));
         assert_eq!(written["bundles"]["SD"]["version"], json!("3.8.0"));
     }
@@ -1890,11 +2020,8 @@ mod kuro_tests {
         std::fs::write(dir.path().join(GAME_CONFIG_FILE), r#"{"version":"3.6.1"}"#).unwrap();
         assert_eq!(qualities_on_disk(wuwa, dir.path()), ["hd"]);
 
-        std::fs::write(
-            dir.path().join(GAME_CONFIG_FILE),
-            r#"{"version":"3.7.0","bundles":{"HD":{},"UHD":{}}}"#,
-        )
-        .unwrap();
+        std::fs::write(dir.path().join(GAME_CONFIG_FILE), r#"{"version":"3.7.0","bundles":{"HD":{},"UHD":{}}}"#)
+            .unwrap();
         assert_eq!(installed_quality(wuwa, dir.path(), Some("uhd")).as_deref(), Some("uhd"));
         assert_eq!(installed_quality(wuwa, dir.path(), Some("sd")).as_deref(), Some("hd"));
         assert!(qualities_on_disk(game_profiles::profile("pgr"), dir.path()).is_empty());
@@ -1903,10 +2030,15 @@ mod kuro_tests {
     #[test]
     fn steam_pins_the_quality_its_launch_entry_passes() {
         assert_eq!(steam_pinned_quality(game_profiles::profile("wuwa")), None);
-        let pinned = json!({ "steamLaunchArgs": ["-krqlv=hd"], "resourceQualityArgs": { "hd": ["-krqlv=hd"] } });
+        let steam = |steam_launch_args| GameProfile {
+            steam_launch_args,
+            resource_quality: Some(Choices { args: &[("hd", &["-krqlv=hd"])], default: "hd" }),
+            ..GameProfile::BLANK
+        };
+        let pinned = steam(&["-krqlv=hd"]);
         assert_eq!(steam_pinned_quality(&pinned).as_deref(), Some("hd"));
         assert_eq!(steam_pinned_quality(game_profiles::profile("pgr")), None);
-        let unpinned = json!({ "steamLaunchArgs": ["-dx12"], "resourceQualityArgs": { "hd": ["-krqlv=hd"] } });
+        let unpinned = steam(&["-dx12"]);
         assert_eq!(steam_pinned_quality(&unpinned), None);
     }
 
@@ -2484,7 +2616,7 @@ mod kuro_tests {
         let md5 = crate::backend::system::fs_util::md5_hex(text.as_bytes());
         assert!(read_index(text, Some(&md5.to_uppercase()), "u").is_ok());
         assert!(read_index(text, None, "u").is_ok());
-        assert!(read_index(text, Some(MD5_A), "u").unwrap_err().contains("MD5"));
+        assert!(read_index(text, Some(MD5_A), "u").is_err_and(|e| e.contains("MD5")));
     }
 
     fn kr(path: &str, size: u64) -> KrFile {

@@ -121,7 +121,8 @@ fn replace_folder(text: &str, folder: &str) -> String {
     while let Some(found) = lower[from..].find(&needle) {
         let start = from + found;
         let end = start + needle.len();
-        let whole = text[end..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~')));
+        let whole =
+            text[end..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~')));
         out.push_str(&text[from..start]);
         out.push_str(if whole { PROFILE_TOKEN } else { &text[start..end] });
         from = end;
@@ -258,13 +259,23 @@ mod tests {
         assert_eq!(masked(r"out C:\Users\Alice Wonder\AppData\x.pack"), r"out %USERPROFILE%\AppData\x.pack");
         assert_eq!(masked("out c:/users/alice wonder/AppData"), "out %USERPROFILE%/AppData");
         assert_eq!(masked(r#"{"message":"C:\\Users\\Alice Wonder\\x"}"#), r#"{"message":"%USERPROFILE%\\x"}"#);
-        assert_eq!(masked("file:///C:/Users/Alice%20Wonder/x and file:///c:/USERS/alice wonder/y"), "file:///%USERPROFILE%/x and file:///%USERPROFILE%/y");
+        assert_eq!(
+            masked("file:///C:/Users/Alice%20Wonder/x and file:///c:/USERS/alice wonder/y"),
+            "file:///%USERPROFILE%/x and file:///%USERPROFILE%/y"
+        );
         assert_eq!(masked(r"\\?\C:\Users\Alice Wonder\Games"), r"\\?\%USERPROFILE%\Games");
         assert_eq!(masked(r"short C:\Users\ALICEW~1\AppData"), r"short %USERPROFILE%\AppData");
         assert_eq!(masked(r"end C:\Users\Alice Wonder"), "end %USERPROFILE%");
-        assert_eq!(masked(r"C:\Users\Alice Wonder2\x C:\Users\Alice Wonder.old\y"), r"C:\Users\Alice Wonder2\x C:\Users\Alice Wonder.old\y");
+        assert_eq!(
+            masked(r"C:\Users\Alice Wonder2\x C:\Users\Alice Wonder.old\y"),
+            r"C:\Users\Alice Wonder2\x C:\Users\Alice Wonder.old\y"
+        );
         assert_eq!(masked(r"D:\Games\Wuthering Waves\Client.exe"), r"D:\Games\Wuthering Waves\Client.exe");
-        assert_eq!(masked("Alice Wonder started the game"), "Alice Wonder started the game", "a bare name is left alone");
+        assert_eq!(
+            masked("Alice Wonder started the game"),
+            "Alice Wonder started the game",
+            "a bare name is left alone"
+        );
         assert_eq!(mask_with(r"é C:\Users\Jörg\Spiele é", &folders(&[r"C:\Users\Jörg"])), r"é %USERPROFILE%\Spiele é");
     }
 
@@ -295,7 +306,10 @@ mod tests {
         assert_eq!(failure_of("2026-10-17T23:05:28.123Z helper started\n"), None);
         assert_eq!(failure_of("2026-10-17T23:05:28.123Z failed: \n"), None);
         assert_eq!(failure_of(""), None);
-        assert_eq!(failure_of("failed: written before lines had times\n").as_deref(), Some("written before lines had times"));
+        assert_eq!(
+            failure_of("failed: written before lines had times\n").as_deref(),
+            Some("written before lines had times")
+        );
     }
 
     #[test]

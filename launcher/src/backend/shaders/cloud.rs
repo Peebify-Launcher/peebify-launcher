@@ -12,29 +12,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use flate2::Compression;
 use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
+use flate2::Compression;
 use parking_lot::Mutex;
 use peebify_helpers::shaders::dxbc::Container;
 use peebify_helpers::shaders::pack::{self, Key, Record};
 use peebify_helpers::shaders::rootsig::root_signature_ok;
 use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE, RETRY_AFTER};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::backend::library::game_profiles;
 use crate::backend::shaders::cache::{profile_api, profile_apis};
-use crate::backend::shaders::library::SHARED_FILE;
+use crate::backend::shaders::library::{file_len, SHARED_FILE};
 use crate::backend::shaders::service;
 use crate::backend::shaders::share::{
-    clear_old_parts, download, game_running, listed_index, load_saved, on_sink, reply_of, sync_index, takes_layouts,
+    download, drop_outdated, game_running, listed_index, load_saved, on_sink, reply_of, sync_index, takes_layouts,
     upload, Arrived, Fetched, Saved, Sink, Uploaded,
 };
-use crate::backend::shaders::status::{game_dir, game_enabled, game_path, own_share_flags, share_flags};
-use crate::backend::system::host::{self, App};
+use crate::backend::shaders::status::{game_dir, game_enabled, game_path, share_flags};
+use crate::backend::system::host::{self, App, TypedEvent};
 use crate::backend::system::{http, remote_config};
 
-const EVENT: &str = "shader-cloud";
 const INDEX_LIMIT: u64 = 4 * 1024 * 1024;
 pub(super) const KIND_BLOB: u8 = b'B';
 pub(super) const KIND_ITEM: u8 = b'I';
@@ -213,7 +212,9 @@ pub(super) fn decode_entry(record: &[u8]) -> Result<Entry, Reject> {
         Vec::new()
     } else {
         let keys = match (kind, pack::decode_framed(&raw)) {
-            (KIND_ITEM, Some(item @ (Record::Graphics12(_) | Record::Compute12(_) | Record::State12(_)))) => item.keys(),
+            (KIND_ITEM, Some(item @ (Record::Graphics12(_) | Record::Compute12(_) | Record::State12(_)))) => {
+                item.keys()
+            }
             (KIND_LAYOUT, Some(layout @ Record::Layout11(_))) => layout.keys(),
             _ => return Err(Reject::Item),
         };
@@ -226,22 +227,22 @@ pub(super) fn decode_entry(record: &[u8]) -> Result<Entry, Reject> {
 }
 
 // ------------ Talking To peebify.net ------------
-// An answer is offline, unavailable, paused (a 403), a wait the server asked for (a 429, or a 503 saying how long) or
-// an error in the server's own words; an upload can also find the game's database full or a batch refused.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum State {
+// An answer is offline, unavailable, a wait the server asked for (a 429, or a 503 saying how long) or an error in the
+// server's own words; an upload can also find the game's database full or a batch refused.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum State {
     Synced,
     Checking,
     Offline,
     Unavailable,
+    #[default]
     Off,
-    Paused,
     Waiting,
     Error,
 }
 
 impl State {
-    // Returns the name the page uses for this sharing state.
+    // Returns the sharing state's name for the log.
     fn as_str(self) -> &'static str {
         match self {
             State::Synced => "synced",
@@ -249,41 +250,9 @@ impl State {
             State::Offline => "offline",
             State::Unavailable => "unavailable",
             State::Off => "off",
-            State::Paused => "paused",
             State::Waiting => "waiting",
             State::Error => "error",
         }
-    }
-}
-
-// Returns paused when the user's own sharing is on but switched off from outside, else off.
-fn switched_off((upload, download): (bool, bool)) -> State {
-    if upload || download {
-        State::Paused
-    } else {
-        State::Off
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PausedBy {
-    Policy,
-    Server,
-}
-
-// Returns the log line for what paused sharing, only when it differs from the last one.
-fn paused_line(before: Option<PausedBy>, now: PausedBy) -> Option<&'static str> {
-    (before != Some(now)).then_some(match now {
-        PausedBy::Policy => "peebify.net's launcher policy has shader sharing switched off, so nothing is sent or read",
-        PausedBy::Server => "peebify.net answered that shader sharing is switched off, so nothing is sent or read",
-    })
-}
-
-// Notes what paused sharing and logs it once per change.
-fn tell_paused(by: PausedBy) {
-    let before = CLOUD.lock().paused.replace(by);
-    if let Some(line) = paused_line(before, by) {
-        log::info!("shaders: {line}");
     }
 }
 
@@ -292,7 +261,7 @@ fn wait_after(state: State, partly: bool, failures: usize) -> (i64, usize) {
     match state {
         State::Synced => (SYNC_EVERY_MS, 0),
         State::Error if !partly => (ERROR_LADDER_MS[failures.min(ERROR_LADDER_MS.len() - 1)], failures + 1),
-        State::Error | State::Checking | State::Off | State::Paused | State::Waiting => (SYNC_EVERY_MS, failures),
+        State::Error | State::Checking | State::Off | State::Waiting => (SYNC_EVERY_MS, failures),
         State::Offline => (OFFLINE_RETRY_MS, failures),
         State::Unavailable => (UNAVAILABLE_RETRY_MS, failures),
     }
@@ -302,7 +271,6 @@ fn wait_after(state: State, partly: bool, failures: usize) -> (i64, usize) {
 pub(super) enum Failure {
     Offline(String),
     Unavailable,
-    Off,
     Throttled(Duration),
     Error(String),
 }
@@ -313,7 +281,6 @@ impl Failure {
         match self {
             Failure::Offline(_) => State::Offline,
             Failure::Unavailable => State::Unavailable,
-            Failure::Off => State::Paused,
             Failure::Throttled(_) => State::Waiting,
             Failure::Error(_) => State::Error,
         }
@@ -323,7 +290,6 @@ impl Failure {
 // Turns a server status code into a failure, with any wait the server asked for.
 fn status_failure(code: u16, first_call: bool, wait: Option<Duration>) -> Failure {
     match (code, wait) {
-        (403, _) => Failure::Off,
         (404, _) if first_call => Failure::Unavailable,
         (429, wait) => Failure::Throttled(wait.unwrap_or(UNSAID_WAIT).max(SHORTEST_WAIT)),
         (503, Some(wait)) => Failure::Throttled(wait.max(SHORTEST_WAIT)),
@@ -337,30 +303,21 @@ fn retry_wait(headers: &HeaderMap, now_ms: i64) -> Option<Duration> {
     let text = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     let ms = match text.parse::<i64>() {
         Ok(secs) => secs.saturating_mul(1000),
-        Err(_) => chrono::DateTime::parse_from_rfc2822(text).ok()?.timestamp_millis().saturating_sub(now_ms),
+        Err(_) => jiff::fmt::rfc2822::parse(text).ok()?.timestamp().as_millisecond().saturating_sub(now_ms),
     };
     Some(Duration::from_millis(ms.max(0) as u64).min(LONGEST_WAIT))
 }
 
-#[derive(Default, Debug, PartialEq)]
-struct Said {
-    error: Option<String>,
-    reason: Option<String>,
-}
-
-// Reads the server's error and reason from its JSON reply, dropping links and keeping it short.
-fn said(body: &[u8]) -> Said {
+// Reads the server's error from its JSON reply, dropping links and keeping it short.
+fn said(body: &[u8]) -> Option<String> {
     let reply: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let error = reply["error"].as_str().map(|text| {
-        let words: Vec<&str> = text.split_whitespace().filter(|word| !word.contains("://")).collect();
-        words.join(" ").chars().take(MAX_SAID).collect::<String>()
-    });
-    Said { error: error.filter(|text| !text.is_empty()), reason: reply["reason"].as_str().map(str::to_string) }
+    let words: Vec<&str> = reply["error"].as_str()?.split_whitespace().filter(|word| !word.contains("://")).collect();
+    Some(words.join(" ").chars().take(MAX_SAID).collect::<String>()).filter(|text| !text.is_empty())
 }
 
 // Reads what the server said in a small reply, empty when it can't be read.
-async fn read_said(response: reqwest::Response) -> Said {
-    read_body(response, SAID_LIMIT).await.map(|body| said(&body)).unwrap_or_default()
+async fn read_said(response: reqwest::Response) -> Option<String> {
+    read_body(response, SAID_LIMIT).await.ok().and_then(|body| said(&body))
 }
 
 // Adds the server's own words to an error failure, leaving other failures as they are.
@@ -374,7 +331,7 @@ fn with_said(failure: Failure, said: Option<String>) -> Failure {
 // Turns a failed server answer into a failure, with its wait and its own words.
 pub(super) async fn answer_failure(response: reqwest::Response, first_call: bool) -> Failure {
     let (code, wait) = (response.status().as_u16(), retry_wait(response.headers(), crate::backend::now_ms()));
-    with_said(status_failure(code, first_call, wait), read_said(response).await.error)
+    with_said(status_failure(code, first_call, wait), read_said(response).await)
 }
 
 // Returns offline for connect, timeout or cut-off failures, else an error with the text.
@@ -413,13 +370,9 @@ async fn read_body(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8
     Ok(out)
 }
 
-// Turns a refused upload into a full database, a refused batch, or sharing switched off.
-fn refusal(code: u16, said: Said) -> Result<Uploaded, Failure> {
-    match (code, said.reason.as_deref()) {
-        (403, Some("off")) => Err(Failure::Off),
-        (403, _) => Ok(Uploaded { full: true, said: said.error, ..Uploaded::default() }),
-        _ => Ok(Uploaded { refused: true, said: said.error, ..Uploaded::default() }),
-    }
+// Turns a refused upload into a full database for a 403, else a refused batch.
+fn refusal(code: u16, said: Option<String>) -> Uploaded {
+    Uploaded { full: code == 403, refused: code != 403, said, ..Uploaded::default() }
 }
 
 // Returns the upload address tail, with the game version when one can be labelled.
@@ -476,7 +429,7 @@ impl Server {
         let response = request.body(body).send().await.map_err(reqwest_failure)?;
         match response.status().as_u16() {
             200 => reply_of(&read_body(response, JSON_LIMIT).await?),
-            code @ (400 | 403 | 413) => refusal(code, read_said(response).await),
+            code @ (400 | 403 | 413) => Ok(refusal(code, read_said(response).await)),
             _ => Err(answer_failure(response, false).await),
         }
     }
@@ -488,7 +441,7 @@ impl Server {
 
 // Tells whether the server is holding requests off, or a failed pass's wait hasn't passed yet.
 fn holding_off(state: State, next: Instant, read_hold: Option<Instant>, now: Instant) -> bool {
-    let failed = matches!(state, State::Offline | State::Unavailable | State::Paused | State::Error);
+    let failed = matches!(state, State::Offline | State::Unavailable | State::Error);
     !should_request(now, read_hold) || (failed && now < next)
 }
 
@@ -528,8 +481,7 @@ pub(super) async fn fetch_for_compile(app: &App, game_id: &str, cancel: &AtomicB
     };
     let dir = game_dir(app, game_id);
     let checked = load_saved(&dir).checked_at_ms;
-    let Some(cap) =
-        fetch_plan(download, http::is_online_cached(), held, crate::backend::now_ms(), checked, asked)
+    let Some(cap) = fetch_plan(download, http::is_online_cached(), held, crate::backend::now_ms(), checked, asked)
     else {
         return Arrived::default();
     };
@@ -562,17 +514,24 @@ struct Status {
     error: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CloudView {
+    pub(crate) state: State,
+    pub(crate) retry_at_ms: Option<i64>,
+    pub(crate) have: u64,
+    pub(crate) uploading: bool,
+    pub(crate) error: Option<String>,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Counts {
-    entries: u64,
     have: u64,
-    mine: u64,
 }
 
 impl Counts {
-    // Returns a game's shared counts, keeping what it has and sent within the listed entries.
+    // Returns how many of a game's listed shared shaders it has.
     fn of(saved: &Saved) -> Counts {
-        Counts { entries: saved.entries, have: saved.have.min(saved.entries), mine: saved.mine.min(saved.entries) }
+        Counts { have: saved.have.min(saved.entries) }
     }
 }
 
@@ -580,12 +539,11 @@ struct Cloud {
     status: Status,
     local: HashMap<String, Counts>,
     flags: Option<(bool, bool)>,
-    published: Option<Value>,
+    published: Option<CloudView>,
     next: Instant,
     read_hold: Option<Instant>,
     upload_hold: Option<Instant>,
     failures: usize,
-    paused: Option<PausedBy>,
 }
 
 static CLOUD: LazyLock<Mutex<Cloud>> = LazyLock::new(|| {
@@ -598,41 +556,40 @@ static CLOUD: LazyLock<Mutex<Cloud>> = LazyLock::new(|| {
         read_hold: None,
         upload_hold: None,
         failures: 0,
-        paused: None,
     })
 });
 static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
 // Returns the lock that lets only one sync run for a game at a time.
-fn game_turn(game_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(super) fn game_turn(game_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     Arc::clone(TURNS.lock().entry(game_id.to_string()).or_default())
 }
 
 // Returns the sharing status the page shows, with the shaders held across games.
-fn status_json(cloud: &Cloud) -> Value {
+fn status_view(cloud: &Cloud) -> CloudView {
     let s = &cloud.status;
-    json!({
-        "state": s.state.as_str(),
-        "retryAtMs": s.retry_at_ms,
-        "have": cloud.local.values().map(|c| c.have).sum::<u64>(),
-        "uploading": s.uploading,
-        "error": s.error,
-    })
+    CloudView {
+        state: s.state,
+        retry_at_ms: s.retry_at_ms,
+        have: cloud.local.values().map(|c| c.have).sum::<u64>(),
+        uploading: s.uploading,
+        error: s.error.clone(),
+    }
 }
 
 // Sends the sharing status to the page, only when it changed since last sent.
 fn publish(app: &App) {
-    let payload = {
+    let view = {
         let mut cloud = CLOUD.lock();
-        let payload = status_json(&cloud);
-        if cloud.published.as_ref() == Some(&payload) {
+        let view = status_view(&cloud);
+        if cloud.published.as_ref() == Some(&view) {
             return;
         }
-        cloud.published = Some(payload.clone());
-        payload
+        cloud.published = Some(view.clone());
+        view
     };
-    let _ = app.emit(EVENT, payload);
+    app.emit_typed(TypedEvent::ShaderCloud(Arc::new(view)));
 }
 
 // Notes whether an upload is running and tells the page.
@@ -655,9 +612,6 @@ fn settle(app: &App, state: State, error: Option<String>, partly: bool) {
             }
         };
         cloud.next = at + wait;
-        if state != State::Paused {
-            cloud.paused = None;
-        }
         let status = &mut cloud.status;
         let before = status.state;
         status.state = state;
@@ -679,7 +633,6 @@ async fn init(app: &App) {
     let found = host::spawn_blocking(move || {
         dirs.into_iter()
             .map(|(id, dir)| {
-                clear_old_parts(&dir);
                 let saved = load_saved(&dir);
                 (id, Counts::of(&saved), saved)
             })
@@ -687,7 +640,7 @@ async fn init(app: &App) {
     })
     .await
     .unwrap_or_default();
-    let (flags, own) = (share_flags(app), own_share_flags(app));
+    let flags = share_flags(app);
     {
         let mut cloud = CLOUD.lock();
         for (id, count, _) in &found {
@@ -696,16 +649,13 @@ async fn init(app: &App) {
         let status = &mut cloud.status;
         status.retry_at_ms = Some(crate::backend::now_ms() + FIRST_CHECK.as_millis() as i64);
         status.state = if !flags.0 && !flags.1 {
-            switched_off(own)
+            State::Off
         } else if found.iter().any(|f| f.2.synced_at_ms.is_some()) {
             State::Synced
         } else {
             State::Checking
         };
         cloud.flags = Some(flags);
-    }
-    if CLOUD.lock().status.state == State::Paused {
-        tell_paused(PausedBy::Policy);
     }
     publish(app);
 }
@@ -725,7 +675,7 @@ async fn trim_shared(
     version: Option<String>,
     apis: Vec<String>,
 ) -> bool {
-    if !service(app).job_json(game_id).is_null() {
+    if service(app).job(game_id).is_some() {
         return false;
     }
     let index = Arc::clone(index);
@@ -843,10 +793,28 @@ async fn sync_game(
         return Ok(Arrived::default());
     }
     let index = listed_index(&server, &sink).await?;
-    on_sink(&sink, Sink::scan_packs).await?;
+    let (folder, installed) = (dir.clone(), version.clone());
+    let cleared = on_sink(&sink, move |s| {
+        let installed = installed.as_deref();
+        let cleared = s.saved.outdated(installed).then(|| drop_outdated(&folder, &s.saved, installed));
+        s.scan_packs();
+        cleared
+    })
+    .await?;
+    let download_on = download_on && cleared.is_none();
     let apis = profile_apis(profile, &api);
-    let trimmed = !download_on || trim_shared(app, game_id, &sink, &index, version.clone(), apis).await;
-    let held = download_on && !service(app).job_json(game_id).is_null() && sink.lock().cut();
+    let trimmed = match cleared {
+        Some(Ok(_)) => {
+            log::info!("shaders: {game_id}: only an older version's shaders are shared, so none are fetched yet");
+            true
+        }
+        Some(Err(e)) => {
+            log::warn!("shaders: {game_id}: an older version's shared shaders could not be removed: {e}");
+            false
+        }
+        None => !download_on || trim_shared(app, game_id, &sink, &index, version.clone(), apis).await,
+    };
+    let held = download_on && service(app).job(game_id).is_some() && sink.lock().cut();
     if held {
         log::info!(
             "shaders: {game_id}: shared.pack ends in a cut record that can't be trimmed while a compile reads it, so \
@@ -864,7 +832,9 @@ async fn sync_game(
     let (mut sent_error, mut ended, mut sent_nothing) = (None, None, !upload_on);
     let unmarked = super::recorder::unmarked(game_id);
     if send && unmarked {
-        log::info!("shaders: {game_id}: a recorded session couldn't be marked, so nothing is sent until Peebify starts again");
+        log::info!(
+            "shaders: {game_id}: a recorded session couldn't be marked, so nothing is sent until Peebify starts again"
+        );
     }
     let full = sink.lock().saved.uploads_held(crate::backend::now_ms());
     if send && full {
@@ -932,7 +902,6 @@ fn settle_failure(app: &App, failure: Failure) {
             log::info!("shaders: peebify.net asked Peebify to wait {minutes} min before checking again");
             CLOUD.lock().read_hold = Some(Instant::now() + *wait);
         }
-        Failure::Off => tell_paused(PausedBy::Server),
         _ => {}
     }
     settle(app, failure.state(), None, false);
@@ -943,11 +912,7 @@ async fn pass(app: &App) {
     let (upload, download) = share_flags(app);
     CLOUD.lock().flags = Some((upload, download));
     if !upload && !download {
-        let state = switched_off(own_share_flags(app));
-        if state == State::Paused {
-            tell_paused(PausedBy::Policy);
-        }
-        settle(app, state, None, false);
+        settle(app, State::Off, None, false);
         return;
     }
     if !http::is_online_cached() {
@@ -1012,7 +977,6 @@ async fn wait_for_next() {
             return;
         }
         if tokio::time::timeout(left, WAKE.notified()).await.is_ok() {
-            CLOUD.lock().failures = 0;
             return;
         }
     }
@@ -1029,8 +993,19 @@ pub(in crate::backend) fn online_again(app: &App) {
         (cloud.flags, cloud.status.state == State::Offline)
     };
     if should_wake(known, flags, offline, false, true) {
-        WAKE.notify_one();
+        wake_fresh();
     }
+}
+
+// Wakes the watcher with the error backoff cleared.
+fn wake_fresh() {
+    CLOUD.lock().failures = 0;
+    WAKE.notify_one();
+}
+
+// Tells whether a game session ending may wake the watcher, only when sharing is healthy so errors keep their backoff.
+fn session_wakes(state: State) -> bool {
+    matches!(state, State::Synced | State::Waiting)
 }
 
 // Starts the watcher, which loads the saved counts and runs a pass every so often.
@@ -1049,18 +1024,8 @@ pub(in crate::backend::shaders) fn start(app: App) {
 }
 
 // Returns the sharing status the page shows.
-pub(in crate::backend::shaders) fn status() -> Value {
-    status_json(&CLOUD.lock())
-}
-
-// Returns a game's shared counts for the page, or null before its first check.
-pub(in crate::backend::shaders) fn game_json(dir: &Path) -> Value {
-    let saved = load_saved(dir);
-    if saved.checked_at_ms.is_none() {
-        return Value::Null;
-    }
-    let counts = Counts::of(&saved);
-    json!({ "entries": counts.entries, "have": counts.have, "mine": counts.mine, "foreign": saved.foreign })
+pub(in crate::backend::shaders) fn status() -> CloudView {
+    status_view(&CLOUD.lock())
 }
 
 // Wakes the watcher when the sharing switches changed.
@@ -1075,7 +1040,7 @@ pub(in crate::backend) fn settings_changed(app: &App) {
         changed
     };
     if changed {
-        WAKE.notify_one();
+        wake_fresh();
     }
 }
 
@@ -1083,14 +1048,15 @@ pub(in crate::backend) fn settings_changed(app: &App) {
 pub(in crate::backend::shaders) fn after_session() {
     host::spawn(async {
         tokio::time::sleep(SESSION_SETTLE).await;
-        WAKE.notify_one();
+        if session_wakes(CLOUD.lock().status.state) {
+            WAKE.notify_one();
+        }
     });
 }
 
 // Wakes the watcher for a pass right away.
-pub async fn sync_now() -> Result<Value, String> {
-    WAKE.notify_one();
-    Ok(crate::backend::ok_response())
+pub(crate) fn sync_now() {
+    wake_fresh();
 }
 
 // ------------ Shared Shader Index ------------
@@ -1180,7 +1146,7 @@ pub(super) enum Paged {
 // Tells whether a page ends the list, asks for more after its last entry, or is stuck by not rising.
 pub(super) fn paging(page: &Page, cursor: u32) -> Paged {
     let mut last = None;
-    for n in page.entries.chunks_exact(INDEX_ENTRY).map(|e| u32_at(e, 0)) {
+    for n in page.entries.as_chunks::<INDEX_ENTRY>().0.iter().map(|e| u32_at(e, 0)) {
         if n <= last.unwrap_or(cursor) {
             return Paged::Stuck;
         }
@@ -1225,7 +1191,7 @@ pub(super) fn load_index(dir: &Path) -> std::io::Result<Option<Vec<Listed>>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         read => read?,
     };
-    let index: Vec<Listed> = bytes.chunks_exact(INDEX_ENTRY).map(Listed::parse).collect();
+    let index: Vec<Listed> = bytes.as_chunks::<INDEX_ENTRY>().0.iter().map(|entry| Listed::parse(entry)).collect();
     let rising = index.windows(2).all(|pair| pair[0].n < pair[1].n);
     Ok((rising && index.iter().all(Listed::sound)).then_some(index))
 }
@@ -1233,7 +1199,7 @@ pub(super) fn load_index(dir: &Path) -> std::io::Result<Option<Vec<Listed>>> {
 // Returns the number of the last whole entry in the saved index, or 0 when there is none.
 pub(super) fn last_listed(dir: &Path) -> u32 {
     let path = dir.join(INDEX_FILE);
-    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let len = file_len(&path);
     let whole = len - len % INDEX_ENTRY as u64;
     if whole == 0 {
         return 0;
@@ -1247,7 +1213,7 @@ pub(super) fn last_listed(dir: &Path) -> u32 {
 // Adds entries to the saved index, first dropping any half-written entry at its end.
 pub(super) fn append_index(dir: &Path, entries: &[u8]) -> std::io::Result<()> {
     let path = dir.join(INDEX_FILE);
-    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let len = file_len(&path);
     let mut file = OpenOptions::new().create(true).write(true).truncate(false).open(&path)?;
     file.set_len(len - len % INDEX_ENTRY as u64)?;
     file.seek(SeekFrom::End(0))?;
@@ -1264,7 +1230,7 @@ pub(super) mod tests {
 
     use crate::backend::shaders::share::Fetched;
 
-    use super::{announce, game_turn, should_wake, sync_plan, upload_after, upload_ends_pass, *};
+    use super::{announce, game_turn, session_wakes, should_wake, sync_plan, upload_after, upload_ends_pass, *};
 
     // ------------ Shared Shaders Tests ------------
     // Wire records and their framing and checks, upload refusals, server answers and errors, the sharing switches and
@@ -1384,28 +1350,21 @@ pub(super) mod tests {
         let full = said(
             br#"{"error":"The shared shader database for this game is full.","code":"forbidden","reason":"full"}"#,
         );
-        let held = refusal(403, full).unwrap();
+        let held = refusal(403, full);
         assert!(held.full && !held.refused);
         assert_eq!(held.said.as_deref(), Some("The shared shader database for this game is full."));
-        assert_eq!(
-            refusal(403, said(br#"{"error":"Shader sharing is switched off.","reason":"off"}"#)),
-            Err(Failure::Off)
-        );
-        let unsaid =
-            refusal(403, said(br#"{"error":"The shared shader database for this game is full.","code":"forbidden"}"#));
-        assert!(unsaid.unwrap().full, "an older server's full answer has no reason, and its index read went through");
-        assert!(refusal(403, said(b"")).unwrap().full, "a 403 without a body");
+        assert!(refusal(403, said(b"")).full, "a 403 without a body");
         for code in [400, 413] {
-            let turned = refusal(code, said(br#"{"error":"That upload is not in the right shape."}"#)).unwrap();
+            let turned = refusal(code, said(br#"{"error":"That upload is not in the right shape."}"#));
             assert!(turned.refused && !turned.full, "{code}");
         }
 
         let linked = said(br#"{"error":"Read https://peebify.net/help?token=1 before trying again."}"#);
-        assert_eq!(linked.error.as_deref(), Some("Read before trying again."), "web addresses are left out");
-        assert_eq!(said(&[b'a'; 10]).error, None);
+        assert_eq!(linked.as_deref(), Some("Read before trying again."), "web addresses are left out");
+        assert_eq!(said(&[b'a'; 10]), None);
         let failed = with_said(Failure::Error("the server answered 500".into()), Some("Internal server error.".into()));
         assert_eq!(failed, Failure::Error("the server answered 500: Internal server error.".into()));
-        assert_eq!(with_said(Failure::Off, Some("Shader sharing is switched off.".into())), Failure::Off);
+        assert_eq!(with_said(Failure::Unavailable, Some("Not found.".into())), Failure::Unavailable);
     }
 
     #[test]
@@ -1485,13 +1444,12 @@ pub(super) mod tests {
 
     #[test]
     fn answers_and_errors_become_the_right_state() {
-        assert_eq!(status_failure(403, true, None), Failure::Off);
         assert_eq!(status_failure(404, true, None), Failure::Unavailable);
         assert!(matches!(status_failure(404, false, None), Failure::Error(_)));
         for code in [502, 503, 504, 520, 525, 530] {
             assert_eq!(status_failure(code, false, None).state(), State::Offline, "{code}");
         }
-        for code in [400, 500, 501, 505, 519, 531] {
+        for code in [400, 403, 500, 501, 505, 519, 531] {
             assert_eq!(status_failure(code, true, None).state(), State::Error, "{code}");
         }
         let wait = Duration::from_secs(90);
@@ -1514,35 +1472,32 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn sharing_the_player_switched_off_is_off_and_sharing_peebify_net_switched_off_is_paused() {
-        assert_eq!(switched_off((false, false)), State::Off);
-        assert_eq!(switched_off((true, false)), State::Paused);
-        assert_eq!(switched_off((false, true)), State::Paused);
-        assert_eq!(status_failure(403, true, None).state(), State::Paused, "an index read refused");
-        assert_eq!(State::Paused.as_str(), "paused");
-        assert_eq!(wait_after(State::Paused, false, 2), (SYNC_EVERY_MS, 2));
-    }
-
-    #[test]
-    fn a_pause_by_peebify_net_is_logged_once_with_its_reason_until_it_changes() {
-        let policy = paused_line(None, PausedBy::Policy).unwrap();
-        assert!(policy.contains("policy") && policy.contains("switched off"), "{policy}");
-        assert_eq!(paused_line(Some(PausedBy::Policy), PausedBy::Policy), None, "not again on every pass");
-        let answered = paused_line(Some(PausedBy::Policy), PausedBy::Server).unwrap();
-        assert!(answered.contains("answered"), "{answered}");
-        assert_eq!(paused_line(Some(PausedBy::Server), PausedBy::Server), None);
-    }
-
-    #[test]
-    fn the_watcher_wakes_for_a_policy_change_or_when_the_pc_comes_back_online_after_an_offline_pass() {
+    fn the_watcher_wakes_for_a_sharing_change_or_when_the_pc_comes_back_online_after_an_offline_pass() {
         let on = Some((true, true));
-        assert!(should_wake(on, (false, false), false, true, true), "peebify.net turned sharing off");
+        assert!(should_wake(on, (false, false), false, true, true), "sharing was turned off");
         assert!(should_wake(Some((false, false)), (true, true), false, true, true), "and on again");
         assert!(should_wake(on, (true, true), true, false, true), "back online after an offline pass");
         assert!(!should_wake(on, (true, true), true, true, true), "the server was offline, not the PC");
         assert!(!should_wake(on, (true, true), true, false, false), "still offline");
         assert!(!should_wake(on, (true, true), false, false, true), "online again, but the pass wasn't offline");
         assert!(!should_wake(None, (true, true), false, true, true), "before the first pass");
+    }
+
+    #[test]
+    fn a_game_session_ending_wakes_the_watcher_only_while_sharing_is_healthy() {
+        assert!(session_wakes(State::Synced));
+        assert!(session_wakes(State::Waiting), "the pass checks the server's hold itself");
+        for state in [State::Error, State::Unavailable, State::Offline, State::Checking, State::Off] {
+            assert!(!session_wakes(state), "{state:?} keeps its wait");
+        }
+        let (mut failures, mut waits) = (0, Vec::new());
+        for _ in 0..3 {
+            let (ms, next) = wait_after(State::Error, false, failures);
+            assert!(!session_wakes(State::Error), "no session resets the ladder between errors");
+            waits.push(ms);
+            failures = next;
+        }
+        assert!(waits.windows(2).all(|pair| pair[0] < pair[1]), "the backoff keeps climbing: {waits:?}");
     }
 
     #[test]
@@ -1563,7 +1518,6 @@ pub(super) mod tests {
         assert!(!holding_off(State::Checking, later, None, at));
         assert!(holding_off(State::Offline, later, None, at));
         assert!(holding_off(State::Error, later, None, at));
-        assert!(holding_off(State::Paused, later, None, at));
         assert!(!holding_off(State::Offline, at, None, at + Duration::from_secs(1)), "its retry came");
         assert!(holding_off(State::Synced, later, Some(later), at), "a wait peebify.net asked for");
     }
@@ -1600,12 +1554,12 @@ pub(super) mod tests {
         assert!(upload_after(&Err(Failure::Error("a segment".into()))));
         assert!(!upload_after(&Err(Failure::Offline("cut".into()))));
         assert!(!upload_after(&Err(Failure::Throttled(Duration::from_secs(60)))));
-        assert!(!upload_after(&Err(Failure::Off)));
+        assert!(!upload_after(&Err(Failure::Unavailable)));
     }
 
     #[test]
     fn a_retry_after_is_read_as_seconds_or_a_date_and_kept_within_a_day() {
-        let now = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2026 07:28:00 GMT").unwrap().timestamp_millis();
+        let now = jiff::fmt::rfc2822::parse("Wed, 21 Oct 2026 07:28:00 GMT").unwrap().timestamp().as_millisecond();
         let with = |value: &str| {
             let mut headers = HeaderMap::new();
             headers.insert(RETRY_AFTER, value.parse().unwrap());
@@ -1648,7 +1602,7 @@ pub(super) mod tests {
         assert!(!upload_ends_pass(&status_failure(429, false, None)), "downloads still run");
         assert!(!upload_ends_pass(&Failure::Error("bad".into())));
         assert!(upload_ends_pass(&Failure::Offline("cut".into())));
-        assert!(upload_ends_pass(&Failure::Off));
+        assert!(upload_ends_pass(&Failure::Unavailable));
         assert!(within(INDEX_LIMIT, INDEX_LIMIT - 10, 10));
         assert!(!within(INDEX_LIMIT, INDEX_LIMIT - 10, 11), "an index page longer than the cap is refused");
         assert!(!within(INDEX_LIMIT, 0, u64::MAX));
@@ -1693,7 +1647,13 @@ pub(super) mod tests {
         out
     }
 
-    pub(crate) fn page_in(format: u8, revision: u32, epoch: u32, versions: &[(u16, &str)], entries: &[Listed]) -> Vec<u8> {
+    pub(crate) fn page_in(
+        format: u8,
+        revision: u32,
+        epoch: u32,
+        versions: &[(u16, &str)],
+        entries: &[Listed],
+    ) -> Vec<u8> {
         let mut out = INDEX_MAGIC.to_vec();
         out.push(format);
         out.extend(revision.to_le_bytes());
@@ -1723,7 +1683,8 @@ pub(super) mod tests {
         use crate::backend::shaders::cloud::KIND_LAYOUT;
         let dir = crate::backend::shaders::cloud::tests::temp("index-layouts");
         let layout = Listed { kind: KIND_LAYOUT, ..listed(2, [2; 20], 1, 1, 40, 60, 58) };
-        append_index(&dir, &[entry_bytes(&listed(1, [1; 20], 1, 1, 0, 40, 30)), entry_bytes(&layout)].concat()).unwrap();
+        append_index(&dir, &[entry_bytes(&listed(1, [1; 20], 1, 1, 0, 40, 30)), entry_bytes(&layout)].concat())
+            .unwrap();
         assert_eq!(load_index(&dir).unwrap().map(|index| index.len()), Some(2), "a kind this build reads");
         assert_eq!(layout.cost(), 58, "no blob header in shared.pack");
         let oversized = Listed { n: 3, raw: peebify_helpers::shaders::pack::MAX_LAYOUT_BYTES as u32 + 1, ..layout };
@@ -1741,7 +1702,8 @@ pub(super) mod tests {
             let page = parse_page(&bytes).unwrap();
             assert_eq!((page.revision, page.epoch, page.flags, page.entries.len() / INDEX_ENTRY), (7, epoch, flags, 2));
             assert_eq!(page.versions, vec![(1, "5.0.0".to_string()), (2, "5.1.0".to_string())]);
-            let read: Vec<Listed> = page.entries.chunks_exact(INDEX_ENTRY).map(Listed::parse).collect();
+            let read: Vec<Listed> =
+                page.entries.as_chunks::<INDEX_ENTRY>().0.iter().map(|entry| Listed::parse(entry)).collect();
             assert_eq!(read, entries);
             assert!(parse_page(&bytes[..bytes.len() - 1]).is_none(), "a cut page");
             for cut in 0..bytes.len() - INDEX_ENTRY * 2 - 4 {

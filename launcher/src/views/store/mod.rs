@@ -14,29 +14,45 @@ use peebify_ui::Color;
 use serde_json::{json, Map, Value};
 
 use crate::backend::system::tray;
-use crate::views::actions::{install_ready, is_active_job, warm_install, when_install_ready, GameFilter, PlaytimeRange};
+use crate::views::actions::{
+    install_ready, is_active_job, warm_install, when_install_ready, GameFilter, PlaytimeRange,
+};
 use crate::views::app::{Cx, Screens};
 use crate::views::data::{
     base_of, default_value, game_color, GameId, GraphicsApi, ResourceQuality, SettingsCategory, SETTINGS_DEFAULTS,
 };
 use crate::views::ipc::{
     app_info, apply_active_game, apply_mod_profile, backfill_mod_thumbnails, check_launcher_update, check_mod_updates,
-    copy_captures, create_mod_profile, delete_capture, delete_mod_profile, duplicate_mod_profile, get_config_value,
-    get_customization, get_game_links, get_game_regions, get_launcher_update_state, get_library, get_loader_settings,
-    get_mods_master_enabled, get_mods_status, get_network_status, get_overlay_config, get_overlay_status, get_playtime,
-    get_settings, get_wallpaper_media, get_window_maximized, list_captures, list_mod_profiles, list_mods,
-    rename_mod_profile, save_game_icon, save_library, save_wallpaper, set_config_value, set_favourite,
-    set_mod_profile_members, set_setting, strings, take_whats_new, update_info, updater_auto_install,
-    updater_install_and_restart, AppInfo, ApplyProfileResult, AutoInstall, BuildType, CaptureList, CloudStatus,
-    Customization, FpsUnlockStatus, GameInfo, GameLinks, GameUpdateVersions, LibraryConfig, LibraryRead, LoaderSetting,
-    MediaItem, MediaSlice, ModEntry, ModProfile, ModProfileList, ModProgress, ModSourceKind, ModUpdate, ModsStatus,
-    OverlayConfig, OverlayStatus, PendingInstall, PlaytimeData, ProfileCounts, QueueJob, RemoteMedia, ShaderGameStatus,
-    ShaderJob, ShaderOverview, ShaderPhase, ShaderQueueState, UpdateInfo, UpdatePhase, UpdateSnapshot,
-    VoicePackLanguage, ENDED_PHASES,
+    copy_captures, create_mod_profile, delete_capture, get_config_value, get_customization, get_game_links,
+    get_game_regions, get_launcher_update_state, get_library, get_loader_settings, get_mods_master_enabled,
+    get_network_status, get_overlay_config, get_overlay_status, get_playtime, get_settings, get_wallpaper_media,
+    get_window_maximized, list_captures, list_mod_profiles, list_mods, read_mods_status, save_game_icon, save_library,
+    save_wallpaper, set_config_value, set_favourite, set_mod_profile_members, set_setting, take_whats_new,
+    updater_auto_install, updater_install_and_restart, AppInfo, ApplyProfileResult, AutoInstall, BuildType,
+    CaptureList, CloudStatus, Customization, FpsUnlockStatus, GameInfo, GameLinks, GameUpdateVersions, LibraryConfig,
+    LibraryRead, LoaderSetting, MediaItem, MediaSlice, ModEntry, ModProfile, ModProfileList, ModProgress, ModSourceKind,
+    ModUpdate, ModsStatus, OverlayConfig, OverlayStatus, PendingInstall, PlaytimeData, ProfileCounts, QueueJob,
+    RemoteMedia, ShaderGameStatus, ShaderJob, ShaderOverview, ShaderPhase, ShaderQueueState, UpdateInfo, UpdatePhase,
+    UpdateSnapshot, VoicePackLanguage, ENDED_PHASES,
 };
-use crate::views::shader_data::{listed_rates, next_rates, same_queue, RateHistory};
+use crate::views::ipc::{CaptureEvent, SettingChange, SettingValue};
+use crate::views::shader_data::same_queue;
 use crate::views::text::{now_ms, t, tv, Arg, TimeFormat};
 use crate::views::{assets, text};
+
+mod downloads;
+mod games;
+mod mods;
+mod playtime;
+mod shaders;
+mod updates;
+
+pub use downloads::*;
+pub use games::*;
+pub use mods::*;
+pub use playtime::*;
+pub use shaders::*;
+pub use updates::*;
 
 // ------------ All Stores ------------
 // One per process, shared by every views window, and lent to a turn through `app::with`.
@@ -65,8 +81,8 @@ pub struct Stores {
 }
 
 // ------------ Changed ------------
-// What a turn changed: one bit per store (the launcher update included), plus the loader settings, the FPS unlock state, the language and the shared
-// clock. A screen updates when the bits it reads meet these.
+// What a turn changed: one bit per store (the launcher update included), plus the loader settings, the FPS unlock
+// state, the language and the shared clock. A screen updates when the bits it reads meet these.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changed(u32);
@@ -168,801 +184,6 @@ impl<K: Eq + Hash> Seq<K> {
         }
         newer
     }
-}
-
-// ------------ Game Stores ------------
-// What each game is doing: installed, running or waiting, the live download queue and finished jobs, the shader
-// jobs and overview, and the playtime totals and sessions.
-
-// ------------ Games Store ------------
-// Which games are installed, running, launching, waiting on an install, or have an update available, and what the
-// FPS unlock is doing in each running game.
-
-// ------------ The Store ------------
-// Launching ends once a game runs; a game no longer installed drops its update state. A read of the running games
-// answers for the moment it was asked, so a start or stop heard since then wins over it.
-
-#[derive(Default)]
-pub struct GamesStore {
-    pub running: Vec<GameId>,
-    pub launching: Vec<GameId>,
-    pub launching_via_steam: Vec<GameId>,
-    pub installed: Vec<GameId>,
-    pub pending_installs: HashMap<GameId, PendingInstall>,
-    pub quality_switches: HashMap<GameId, ResourceQuality>,
-    pub updates: Vec<GameId>,
-    pub update_versions: HashMap<GameId, GameUpdateVersions>,
-    pub fps_unlock: HashMap<GameId, FpsUnlockStatus>,
-    running_epoch: u64,
-}
-
-impl GamesStore {
-    // Sets the running games, ending launching for any now running, and tells whether anything changed.
-    pub fn set_running(&mut self, ids: Vec<GameId>) -> bool {
-        let changed = self.running != ids
-            || self.launching.iter().any(|id| ids.contains(id))
-            || self.launching_via_steam.iter().any(|id| ids.contains(id));
-        self.launching.retain(|id| !ids.contains(id));
-        self.launching_via_steam.retain(|id| !ids.contains(id));
-        self.running = ids;
-        changed
-    }
-
-    // Marks a game as launching or not, and whether through Steam, and tells whether that changed.
-    pub fn set_launching(&mut self, id: GameId, launching: bool, via_steam: bool) -> bool {
-        let before = (self.launching.clone(), self.launching_via_steam.clone());
-        if launching {
-            if !self.launching.contains(&id) {
-                self.launching.push(id);
-            }
-        } else {
-            self.launching.retain(|known| *known != id);
-        }
-        if launching && via_steam {
-            if !self.launching_via_steam.contains(&id) {
-                self.launching_via_steam.push(id);
-            }
-        } else {
-            self.launching_via_steam.retain(|known| *known != id);
-        }
-        before != (self.launching.clone(), self.launching_via_steam.clone())
-    }
-
-    // Sets the installed games, dropping the update state of games no longer installed.
-    pub fn set_installed(&mut self, ids: Vec<GameId>) -> bool {
-        let changed = self.installed != ids
-            || self.updates.iter().any(|id| !ids.contains(id))
-            || self.update_versions.keys().any(|id| !ids.contains(id));
-        self.updates.retain(|id| ids.contains(id));
-        self.update_versions.retain(|id, _| ids.contains(id));
-        self.installed = ids;
-        changed
-    }
-
-    // Sets whether a game has an update, keeping known versions until the update goes away.
-    pub fn set_update(&mut self, id: GameId, available: bool, versions: Option<GameUpdateVersions>) -> bool {
-        let before = (self.updates.clone(), self.update_versions.get(&id).cloned());
-        match versions {
-            Some(versions) => {
-                self.update_versions.insert(id, versions);
-            }
-            None if !available => {
-                self.update_versions.remove(&id);
-            }
-            None => {}
-        }
-        if available {
-            if !self.updates.contains(&id) {
-                self.updates.push(id);
-            }
-        } else {
-            self.updates.retain(|known| *known != id);
-        }
-        before != (self.updates.clone(), self.update_versions.get(&id).cloned())
-    }
-
-    // Takes the listed games' installs, pending installs and quality switches, telling if any changed.
-    pub fn apply_listed(&mut self, games: &[GameInfo]) -> bool {
-        let installed: Vec<GameId> = games.iter().filter(|g| g.installed).map(|g| g.id).collect();
-        let pending: HashMap<GameId, PendingInstall> =
-            games.iter().filter_map(|g| Some((g.id, g.pending_install.clone()?))).collect();
-        let switches: HashMap<GameId, ResourceQuality> =
-            games.iter().filter(|g| g.installed).filter_map(|g| Some((g.id, g.quality_switch?))).collect();
-        let mut changed = self.set_installed(installed);
-        changed |= self.pending_installs != pending || self.quality_switches != switches;
-        self.pending_installs = pending;
-        self.quality_switches = switches;
-        changed
-    }
-
-    // Adds a game to the running ones and moves the epoch on so older running reads lose.
-    pub fn started(&mut self, id: GameId) -> bool {
-        self.running_epoch += 1;
-        let mut running = self.running.clone();
-        if !running.contains(&id) {
-            running.push(id);
-        }
-        self.set_running(running)
-    }
-
-    // Takes one game or every game off the running list and drops its FPS unlock state.
-    pub fn stopped(&mut self, id: Option<GameId>) -> bool {
-        self.running_epoch += 1;
-        let running = match id {
-            Some(id) => self.running.iter().copied().filter(|known| *known != id).collect(),
-            None => Vec::new(),
-        };
-        let fps = id.is_some_and(|id| self.fps_unlock.remove(&id).is_some());
-        self.set_running(running) | fps
-    }
-
-    // Takes a game off both the running and launching lists after its launch failed.
-    pub fn launch_failed(&mut self, id: GameId) -> bool {
-        self.running_epoch += 1;
-        let running = self.running.iter().copied().filter(|known| *known != id).collect();
-        self.set_running(running) | self.set_launching(id, false, false)
-    }
-
-    // Returns the running epoch to pass along with a read of the running games.
-    pub fn seed_epoch(&self) -> u64 {
-        self.running_epoch
-    }
-
-    // Takes a read of the running games only if no start or stop was heard since it was asked.
-    pub fn seeded(&mut self, epoch: u64, ids: Vec<GameId>) -> bool {
-        epoch == self.running_epoch && self.set_running(ids)
-    }
-
-    // Keeps a running game's FPS unlock status, ignoring an unknown game.
-    pub fn set_fps_unlock(&mut self, status: FpsUnlockStatus) -> bool {
-        let Ok(id) = status.game_id.parse::<GameId>() else {
-            return false;
-        };
-        let changed = self.fps_unlock.get(&id) != Some(&status);
-        self.fps_unlock.insert(id, status);
-        changed
-    }
-}
-
-// ------------ Changes ------------
-// The writes the events and the launch button make, each marking the games bit (and the FPS bit) when it changed.
-
-// Marks the games as changed when something changed.
-fn mark_games(stores: &mut Stores, changed: bool) {
-    if changed {
-        stores.changed.insert(Changed::GAMES);
-    }
-}
-
-// Records that a game started and marks the games changed.
-pub fn game_started(stores: &mut Stores, id: GameId) {
-    let changed = stores.games.started(id);
-    mark_games(stores, changed);
-}
-
-// Records that a game or every game stopped, marking the FPS unlock changed when it had one.
-pub fn game_stopped(stores: &mut Stores, id: Option<GameId>) {
-    let had_fps = id.is_some_and(|id| stores.games.fps_unlock.contains_key(&id));
-    let changed = stores.games.stopped(id);
-    mark_games(stores, changed);
-    if had_fps {
-        stores.changed.insert(Changed::FPS);
-    }
-}
-
-// Records that a game's launch failed and marks the games changed.
-pub fn launch_failed(stores: &mut Stores, id: GameId) {
-    let changed = stores.games.launch_failed(id);
-    mark_games(stores, changed);
-}
-
-// Marks a game as launching or not and marks the games changed.
-pub fn set_launching(stores: &mut Stores, id: GameId, launching: bool, via_steam: bool) {
-    let changed = stores.games.set_launching(id, launching, via_steam);
-    mark_games(stores, changed);
-}
-
-// Sets whether a game has an update and marks the games changed.
-pub fn set_update(stores: &mut Stores, id: GameId, available: bool, versions: Option<GameUpdateVersions>) {
-    let changed = stores.games.set_update(id, available, versions);
-    mark_games(stores, changed);
-}
-
-// Takes the listed games from the backend and marks the games changed.
-pub fn apply_listed(stores: &mut Stores, games: &[GameInfo]) {
-    let changed = stores.games.apply_listed(games);
-    mark_games(stores, changed);
-}
-
-// Takes a read of the running games unless a newer start or stop already won.
-pub fn seed_running(stores: &mut Stores, epoch: u64, ids: Vec<GameId>) {
-    let changed = stores.games.seeded(epoch, ids);
-    mark_games(stores, changed);
-}
-
-// Keeps a game's FPS unlock status and marks it changed.
-pub fn fps_unlock_status(stores: &mut Stores, status: FpsUnlockStatus) {
-    if stores.games.set_fps_unlock(status) {
-        stores.changed.insert(Changed::FPS);
-    }
-}
-
-// ------------ Queue Store ------------
-// The live download queue as last sent by the backend, minus updates that changed nothing, and the watches that tell
-// whether a job a call asked for has reached the queue.
-
-pub type OnQueued = Box<dyn FnOnce(&mut Cx<'_>, &mut Screens)>;
-
-// Tells whether two queue jobs match in every field a screen shows.
-pub fn job_equals(a: &QueueJob, b: &QueueJob) -> bool {
-    a.id == b.id
-        && a.game_id == b.game_id
-        && a.kind == b.kind
-        && a.base_kind == b.base_kind
-        && a.phase == b.phase
-        && a.total == b.total
-        && a.downloaded == b.downloaded
-        && a.percent == b.percent
-        && a.speed == b.speed
-        && a.network_speed == b.network_speed
-        && a.disk_speed == b.disk_speed
-        && a.eta_secs == b.eta_secs
-        && a.paused == b.paused
-        && a.parked == b.parked
-        && a.waiting_network == b.waiting_network
-        && a.network_parked == b.network_parked
-        && a.held_for_game == b.held_for_game
-        && a.checking == b.checking
-        && a.message == b.message
-        && a.warning == b.warning
-        && a.error == b.error
-        && a.error_code == b.error_code
-        && a.freed_bytes == b.freed_bytes
-        && a.freed_files == b.freed_files
-}
-
-// Tells whether two job lists hold equal jobs in the same order.
-fn jobs_equal(a: &[QueueJob], b: &[QueueJob]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| job_equals(a, b))
-}
-
-// Tells whether the queue holds an unfinished job of the game and one of the given kinds.
-fn ours(jobs: &[QueueJob], game_id: &str, kinds: &[&str]) -> bool {
-    jobs.iter().any(|job| {
-        job.game_id == game_id
-            && kinds.contains(&job.base_kind_or_kind())
-            && !ENDED_PHASES.contains(&job.phase.as_str())
-    })
-}
-
-// ------------ Watches ------------
-// Set before a call that queues a job, taken (handing back its callback) when a job of that game and kind first shows
-// up unfinished. A job already queued when the watch began is not the call's own, so no watch is kept for it.
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WatchId(u64);
-
-struct Watch {
-    id: u64,
-    game_id: String,
-    kinds: &'static [&'static str],
-    taken: bool,
-    on_queued: Option<OnQueued>,
-}
-
-pub struct JobsSet {
-    pub changed: bool,
-    pub queued: Vec<OnQueued>,
-}
-
-#[derive(Default)]
-pub struct QueueStore {
-    pub jobs: Vec<QueueJob>,
-    pub hydrated: bool,
-    watches: Vec<Watch>,
-    made: u64,
-}
-
-impl QueueStore {
-    // Stores a new job list unless it changed nothing, and hands back the callbacks of watches it took.
-    pub fn set_jobs(&mut self, jobs: Vec<QueueJob>) -> JobsSet {
-        if self.hydrated && jobs_equal(&self.jobs, &jobs) {
-            return JobsSet { changed: false, queued: Vec::new() };
-        }
-        self.jobs = jobs;
-        self.hydrated = true;
-        let mut queued = Vec::new();
-        for watch in &mut self.watches {
-            if watch.taken || !ours(&self.jobs, &watch.game_id, watch.kinds) {
-                continue;
-            }
-            watch.taken = true;
-            queued.extend(watch.on_queued.take());
-        }
-        JobsSet { changed: true, queued }
-    }
-
-    // Starts watching for the game's next job of the given kinds, skipped when one is already queued.
-    pub fn watch(&mut self, game_id: &str, kinds: &'static [&'static str], on_queued: Option<OnQueued>) -> WatchId {
-        self.made += 1;
-        let id = WatchId(self.made);
-        if !ours(&self.jobs, game_id, kinds) {
-            self.watches.push(Watch { id: id.0, game_id: game_id.to_string(), kinds, taken: false, on_queued });
-        }
-        id
-    }
-
-    // Tells whether the watched job has reached the queue.
-    pub fn taken(&self, watch: WatchId) -> bool {
-        self.watches.iter().any(|kept| kept.id == watch.0 && kept.taken)
-    }
-
-    // Stops a watch and tells whether its job had reached the queue.
-    pub fn stop(&mut self, watch: WatchId) -> bool {
-        let taken = self.taken(watch);
-        self.watches.retain(|kept| kept.id != watch.0);
-        taken
-    }
-}
-
-// ------------ Download Stores ------------
-// What the Downloads page shows beyond the live queue: the recent speed of each job and the jobs that finished. The
-// queue itself is in the Queue Store above, which the drawer reads too.
-
-// ------------ Speed History ------------
-// The last minute of network and disk write speed per job, sampled every second while any job is active, to draw the
-// two graphs. A paused, waiting or held job samples zero; a queued one is left out.
-
-pub const SPEED_WINDOW: usize = 60;
-const SAMPLE: Duration = Duration::from_millis(1000);
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SpeedSamples {
-    pub network: Vec<f64>,
-    pub disk: Vec<f64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SpeedSample {
-    pub network: f64,
-    pub disk: f64,
-}
-
-// Returns the samples with the next one added, keeping only the last minute.
-fn push_capped(samples: &[f64], next: f64) -> Vec<f64> {
-    let mut out: Vec<f64> = samples.iter().copied().chain(std::iter::once(next)).collect();
-    let extra = out.len().saturating_sub(SPEED_WINDOW);
-    out.drain(..extra);
-    out
-}
-
-// Returns this second's speed per active job, with idle jobs at zero and queued ones left out.
-pub fn job_speeds(jobs: &[QueueJob]) -> Vec<(String, SpeedSample)> {
-    let active = jobs.iter().filter(|job| is_active_job(job) && job.phase != "queued");
-    active
-        .map(|job| {
-            let idle = job.paused || job.waiting_network || job.held_for_game;
-            let sample = if idle {
-                SpeedSample { network: 0.0, disk: 0.0 }
-            } else {
-                SpeedSample { network: job.network_speed.max(0.0), disk: job.disk_speed.max(0.0) }
-            };
-            (job.id.clone(), sample)
-        })
-        .collect()
-}
-
-// ------------ Download History ------------
-// The last few finished, cancelled or failed jobs, newest first, so the Downloads page can still show them. Kept in
-// the interface state file; an entry from an older build loses its unknown fields and an unknown phase is a failure.
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistoryPhase {
-    Done,
-    Cancelled,
-    Error,
-}
-
-impl HistoryPhase {
-    // Returns the phase as it is saved in the history.
-    fn as_str(self) -> &'static str {
-        match self {
-            HistoryPhase::Done => "done",
-            HistoryPhase::Cancelled => "cancelled",
-            HistoryPhase::Error => "error",
-        }
-    }
-
-    // Reads a saved phase, counting any unknown one as a failure.
-    fn of(phase: &str) -> HistoryPhase {
-        match phase {
-            "done" => HistoryPhase::Done,
-            "cancelled" => HistoryPhase::Cancelled,
-            _ => HistoryPhase::Error,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HistoryEntry {
-    pub key: String,
-    pub game_id: String,
-    pub kind: String,
-    pub phase: HistoryPhase,
-    pub error: Option<String>,
-    pub message: Option<String>,
-    pub finished_at: f64,
-    pub freed_bytes: f64,
-}
-
-const HISTORY_KEY: &str = "downloadHistory";
-const MAX_ENTRIES: usize = 20;
-
-// Reads the saved download history, skipping entries that are not objects.
-pub fn history_from(saved: Option<&Value>) -> Vec<HistoryEntry> {
-    let entries = saved.and_then(Value::as_array).into_iter().flatten().filter(|entry| entry.is_object());
-    entries
-        .map(|e| {
-            let text = |name: &str| e.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
-            let maybe = |name: &str| e.get(name).and_then(Value::as_str).map(str::to_string);
-            HistoryEntry {
-                key: text("key"),
-                game_id: text("gameId"),
-                kind: text("kind"),
-                phase: HistoryPhase::of(&text("phase")),
-                error: maybe("error"),
-                message: maybe("message"),
-                finished_at: e.get("finishedAt").and_then(Value::as_f64).unwrap_or(0.0),
-                freed_bytes: e.get("freedBytes").and_then(Value::as_f64).unwrap_or(0.0),
-            }
-        })
-        .collect()
-}
-
-// Turns the history into the value saved in the interface state file.
-pub fn history_value(entries: &[HistoryEntry]) -> Value {
-    let saved = entries.iter().map(|e| {
-        let mut entry = Map::new();
-        entry.insert("key".to_string(), json!(e.key));
-        entry.insert("gameId".to_string(), json!(e.game_id));
-        entry.insert("kind".to_string(), json!(e.kind));
-        entry.insert("phase".to_string(), json!(e.phase.as_str()));
-        entry.insert("error".to_string(), json!(e.error));
-        entry.insert("message".to_string(), json!(e.message));
-        entry.insert("finishedAt".to_string(), json!(e.finished_at));
-        if e.freed_bytes > 0.0 {
-            entry.insert("freedBytes".to_string(), json!(e.freed_bytes));
-        }
-        Value::Object(entry)
-    });
-    Value::Array(saved.collect())
-}
-
-// ------------ The Store ------------
-
-#[derive(Default)]
-pub struct Downloads {
-    pub by_job: HashMap<String, SpeedSamples>,
-    pub history: Vec<HistoryEntry>,
-    sampler: u64,
-    sampling: bool,
-}
-
-impl Downloads {
-    // Loads the download history saved by an earlier run.
-    pub fn restore(&mut self) {
-        self.history = history_from(tray::get(HISTORY_KEY).as_ref());
-    }
-
-    // Adds a sample per job and drops jobs no longer sampled, telling whether anything changed.
-    pub fn sample(&mut self, speeds: &[(String, SpeedSample)]) -> bool {
-        if speeds.is_empty() {
-            let had = !self.by_job.is_empty();
-            self.by_job.clear();
-            return had;
-        }
-        let mut next = HashMap::new();
-        for (id, speed) in speeds {
-            let prev = self.by_job.get(id).cloned().unwrap_or_default();
-            let samples = SpeedSamples {
-                network: push_capped(&prev.network, speed.network),
-                disk: push_capped(&prev.disk, speed.disk),
-            };
-            next.insert(id.clone(), samples);
-        }
-        self.by_job = next;
-        true
-    }
-
-    // Puts an ended job at the top of the history, keeping only the newest twenty.
-    pub fn add(&mut self, job: &QueueJob, now: f64) {
-        let entry = HistoryEntry {
-            key: format!("{}-{}", job.id, now as u64),
-            game_id: job.game_id.clone(),
-            kind: job.kind.clone(),
-            phase: HistoryPhase::of(&job.phase),
-            error: job.error.clone(),
-            message: job.message.clone(),
-            finished_at: now,
-            freed_bytes: if job.phase == "done" { job.freed_bytes.max(0.0) } else { 0.0 },
-        };
-        self.history.insert(0, entry);
-        self.history.truncate(MAX_ENTRIES);
-    }
-}
-
-// ------------ Changes ------------
-// The sampler runs once a second while a job is active and clears the graphs when the last one ends; whoever sees the
-// queue change calls `sync_sampler`.
-
-// Adds an ended job to the history and saves it.
-pub fn add_history(cx: &mut Cx<'_>, job: &QueueJob) {
-    let downloads = &mut cx.stores.downloads;
-    downloads.add(job, now_ms());
-    tray::put(HISTORY_KEY, history_value(&downloads.history));
-    cx.stores.changed.insert(Changed::DOWNLOADS);
-}
-
-// Empties the download history and saves it empty.
-pub fn clear_history(cx: &mut Cx<'_>) {
-    cx.stores.downloads.history.clear();
-    tray::put(HISTORY_KEY, json!([]));
-    cx.stores.changed.insert(Changed::DOWNLOADS);
-}
-
-// Starts the once-a-second sampler while a job is active and clears the graphs once none are.
-pub fn sync_sampler(cx: &mut Cx<'_>) {
-    let active = cx.stores.queue.jobs.iter().any(is_active_job);
-    let downloads = &mut cx.stores.downloads;
-    if active == downloads.sampling {
-        return;
-    }
-    downloads.sampling = active;
-    downloads.sampler += 1;
-    if active {
-        let run = downloads.sampler;
-        cx.after(SAMPLE, move |cx, _| tick(cx, run));
-    } else if downloads.sample(&[]) {
-        cx.stores.changed.insert(Changed::DOWNLOADS);
-    }
-}
-
-// Takes one speed sample and schedules the next, stopping once a newer sampler run took over.
-fn tick(cx: &mut Cx<'_>, run: u64) {
-    if cx.stores.downloads.sampler != run {
-        return;
-    }
-    let speeds = job_speeds(&cx.stores.queue.jobs);
-    if cx.stores.downloads.sample(&speeds) {
-        cx.stores.changed.insert(Changed::DOWNLOADS);
-    }
-    cx.after(SAMPLE, move |cx, _| tick(cx, run));
-}
-
-// ------------ Shader Store ------------
-// The running jobs and their recent speed, the queue, the last overview and the sharing status as the backend reports
-// them, plus the master switch. Every write says whether it changed anything, so Changed::SHADERS is marked only then.
-
-const ENDED: [ShaderPhase; 4] = [ShaderPhase::Idle, ShaderPhase::Done, ShaderPhase::Stopped, ShaderPhase::Error];
-
-// ------------ Unchanged Rows ------------
-// A new overview keeps the old one when nothing but the queue or the sharing status moved (the store holds those
-// apart), and otherwise names the rows that changed so only those redraw.
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Shared {
-    Same,
-    Changed { rows: Vec<String> },
-}
-
-// Tells whether a new overview changed anything beyond the queue and sharing status, and which rows moved.
-pub fn share_unchanged(previous: Option<&ShaderOverview>, next: &ShaderOverview) -> Shared {
-    let Some(previous) = previous else {
-        return Shared::Changed { rows: next.games.iter().map(|g| g.game_id.clone()).collect() };
-    };
-    let rest = |overview: &ShaderOverview| ShaderOverview {
-        games: Vec::new(),
-        queue: ShaderQueueState::default(),
-        cloud: CloudStatus::default(),
-        ..overview.clone()
-    };
-    if next.games == previous.games && rest(next) == rest(previous) {
-        return Shared::Same;
-    }
-    let unchanged = |row: &ShaderGameStatus| previous.games.iter().any(|old| old == row);
-    Shared::Changed { rows: next.games.iter().filter(|row| !unchanged(row)).map(|g| g.game_id.clone()).collect() }
-}
-
-// ------------ The Store ------------
-
-#[derive(Default)]
-pub struct ShaderStore {
-    pub jobs: HashMap<String, ShaderJob>,
-    pub rates: HashMap<String, RateHistory>,
-    pub overview: Option<ShaderOverview>,
-    pub queue: ShaderQueueState,
-    pub queue_rev: u64,
-    pub cloud: Option<CloudStatus>,
-    pub cloud_at: f64,
-}
-
-impl ShaderStore {
-    // Takes a new overview, keeping parts that did not move, and tells whether anything changed.
-    pub fn set_overview(&mut self, overview: ShaderOverview, requested_at: f64) -> bool {
-        let shared = share_unchanged(self.overview.as_ref(), &overview);
-        let queue_moved = !same_queue(&self.queue, &overview.queue);
-        let cloud_moved = self.cloud_at < requested_at && self.cloud.as_ref() != Some(&overview.cloud);
-        if shared == Shared::Same && !queue_moved && !cloud_moved {
-            return false;
-        }
-        if queue_moved {
-            self.queue = overview.queue.clone();
-        }
-        if cloud_moved {
-            self.cloud = Some(overview.cloud.clone());
-        }
-        if shared != Shared::Same {
-            self.overview = Some(overview);
-        }
-        listed_rates(&mut self.rates, &self.queue);
-        true
-    }
-
-    // Stores a new compile queue unless it is the same, and tells whether it moved.
-    pub fn set_queue(&mut self, queue: ShaderQueueState) -> bool {
-        if same_queue(&self.queue, &queue) {
-            return false;
-        }
-        listed_rates(&mut self.rates, &queue);
-        self.queue = queue;
-        true
-    }
-
-    // Stores a queue sent by the backend and counts the event so the page refreshes.
-    pub fn set_queue_from_event(&mut self, queue: ShaderQueueState) -> bool {
-        let moved = self.set_queue(queue);
-        if moved {
-            self.queue_rev += 1;
-        }
-        moved
-    }
-
-    // Stores a sharing status event and tells whether it differed from the last one.
-    pub fn set_cloud(&mut self, cloud: CloudStatus, now_ms: f64) -> bool {
-        self.cloud_at = now_ms;
-        if self.cloud.as_ref() == Some(&cloud) {
-            return false;
-        }
-        self.cloud = Some(cloud);
-        true
-    }
-
-    // Takes a job progress event, dropping the job once it ended, and tells whether anything moved.
-    pub fn apply(&mut self, job: ShaderJob, now_ms: f64) -> bool {
-        let rates_moved = next_rates(&mut self.rates, &job, now_ms);
-        let jobs_moved = if ENDED.contains(&job.phase) {
-            self.jobs.remove(&job.game_id).is_some()
-        } else if self.jobs.get(&job.game_id) == Some(&job) {
-            false
-        } else {
-            self.jobs.insert(job.game_id.clone(), job);
-            true
-        };
-        rates_moved || jobs_moved
-    }
-}
-
-// Tells whether shader pre-compilation is on, which it is unless turned off.
-pub fn master(values: &HashMap<String, String>) -> bool {
-    values.get("shaderPrecompile").map(String::as_str) != Some("false")
-}
-
-// ------------ Playtime Store ------------
-// Playtime totals and sessions from the backend. Refreshes about once a minute while a game runs and a screen that
-// shows it is up.
-
-const LIVE_REFRESH: Duration = Duration::from_secs(60);
-
-// ------------ The Store ------------
-// `epoch` counts full refreshes so charts can replay their entrance; the first read runs once however many ask.
-
-#[derive(Default)]
-pub struct PlaytimeStore {
-    pub data: PlaytimeData,
-    pub hydrated: bool,
-    pub epoch: u32,
-    inflight: bool,
-    watchers: u32,
-    live: Option<u64>,
-    lives: u64,
-}
-
-impl PlaytimeStore {
-    // Stores fresh playtime data and bumps the epoch when charts should replay their entrance.
-    pub fn apply(&mut self, data: PlaytimeData, reset: bool) {
-        self.data = data;
-        self.hydrated = true;
-        if reset {
-            self.epoch += 1;
-        }
-    }
-
-    // Tells whether the live refresh should run: a screen watches, a game runs and power is full.
-    fn live_wanted(&self, running: bool, suspended: bool) -> bool {
-        self.watchers > 0 && running && !suspended
-    }
-}
-
-// Reads playtime from the backend, bumping the epoch when it is a full refresh.
-fn read_playtime(cx: &mut Cx<'_>, reset: bool) {
-    get_playtime(cx, move |cx, _, data| {
-        cx.stores.playtime.apply(data, reset);
-        cx.stores.changed.insert(Changed::PLAYTIME);
-    });
-}
-
-// Reads playtime for the first time, once however many screens ask at once.
-pub fn hydrate_playtime(cx: &mut Cx<'_>) {
-    if std::mem::replace(&mut cx.stores.playtime.inflight, true) {
-        return;
-    }
-    get_playtime(cx, |cx, _, data| {
-        cx.stores.playtime.inflight = false;
-        cx.stores.playtime.apply(data, false);
-        cx.stores.changed.insert(Changed::PLAYTIME);
-    });
-}
-
-// Reads playtime again and lets charts replay their entrance.
-pub fn refresh_playtime(cx: &mut Cx<'_>) {
-    read_playtime(cx, true);
-}
-
-// Reads playtime again quietly, without replaying chart entrances.
-pub fn update(cx: &mut Cx<'_>) {
-    read_playtime(cx, false);
-}
-
-// ------------ Live Refresh ------------
-// While a screen watches, a game runs and power is full, playtime refreshes at once, for each screen that joins, and
-// every minute. Whoever sees the games or power state change calls `sync_live`.
-
-// Adds or removes a watching screen, reading at once when one joins a running live refresh.
-pub fn watch_live(cx: &mut Cx<'_>, on: bool) {
-    let playtime = &mut cx.stores.playtime;
-    let already_live = playtime.live.is_some();
-    playtime.watchers = if on { playtime.watchers + 1 } else { playtime.watchers.saturating_sub(1) };
-    sync_live(cx);
-    if on && already_live && cx.stores.playtime.live.is_some() {
-        update(cx);
-    }
-}
-
-// Starts or stops the minute by minute refresh to match the watchers, running games and power state.
-pub fn sync_live(cx: &mut Cx<'_>) {
-    let (running, suspended) = (!cx.stores.games.running.is_empty(), cx.stores.ui.power_save);
-    let playtime = &mut cx.stores.playtime;
-    let wanted = playtime.live_wanted(running, suspended);
-    if wanted == playtime.live.is_some() {
-        return;
-    }
-    if !wanted {
-        playtime.live = None;
-        return;
-    }
-    playtime.lives += 1;
-    let run = playtime.lives;
-    playtime.live = Some(run);
-    live_tick(cx, run);
-}
-
-// Reads playtime and schedules the next tick, stopping once a newer live run took over.
-fn live_tick(cx: &mut Cx<'_>, run: u64) {
-    if cx.stores.playtime.live != Some(run) {
-        return;
-    }
-    update(cx);
-    cx.after(LIVE_REFRESH, move |cx, _| live_tick(cx, run));
 }
 
 // ------------ Library Stores ------------
@@ -1582,13 +803,37 @@ const LANGUAGE: &str = "language";
 const UI_SCALE: &str = "uiScale";
 
 // Returns the setting key a change event names, or nothing when it names none.
-pub fn changed_setting_key(payload: &Value) -> Option<&str> {
-    payload.get("key").and_then(Value::as_str).filter(|key| !key.is_empty())
+pub fn changed_setting_key(change: &SettingChange) -> Option<&str> {
+    change.key.as_deref().filter(|key| !key.is_empty())
 }
 
 // Tells whether a change event concerns the launcher settings rather than a game's own settings.
-pub fn change_touches_settings(payload: &Value) -> bool {
-    changed_setting_key(payload).is_none_or(|key| !key.contains('.') || key.starts_with("behavior."))
+pub fn change_touches_settings(change: &SettingChange) -> bool {
+    changed_setting_key(change).is_none_or(|key| !key.contains('.') || key.starts_with("behavior."))
+}
+
+// Settings the read derives from other values, or that the backend may clamp or heal on save, so only a read is sure.
+const REREAD_SETTINGS: [&str; 5] =
+    ["animatedWallpaper", "disableAnimations", "updateBehavior", "activeGameId", "overlayDefaults"];
+
+// Reads a change event's setting id and value as the settings read would show them, or none when only a read can tell.
+pub fn changed_setting(change: &SettingChange) -> Option<(&str, String)> {
+    let key = changed_setting_key(change)?;
+    let id = key.strip_prefix("behavior.").unwrap_or(key);
+    let healed = ["download", "shader"].iter().any(|prefix| id.starts_with(prefix));
+    if id.contains('.') || healed || REREAD_SETTINGS.contains(&id) {
+        return None;
+    }
+    let value = change.value.as_ref()?.as_str();
+    (!matches!(value, "" | "null" | "undefined")).then(|| (id, value.to_string()))
+}
+
+// Reads the mods switch a change event carried, or none when it carried no plain on or off.
+fn changed_switch(change: &SettingChange) -> Option<bool> {
+    match change.value.as_ref()? {
+        SettingValue::Flag(on) => Some(*on),
+        SettingValue::Text(text) => text.parse().ok(),
+    }
 }
 
 // ------------ The Store ------------
@@ -1663,6 +908,19 @@ impl SettingsStore {
         true
     }
 
+    // Takes a value a change event carried, unless a write of it is waiting, and says whether it changed.
+    pub fn heard(&mut self, id: &str, value: String) -> bool {
+        if self.hydrating {
+            self.written.insert(id.to_string());
+        }
+        self.confirmed.insert(id.to_string(), value.clone());
+        if self.seq.pending(&id.to_string()) || self.values.get(id) == Some(&value) {
+            return false;
+        }
+        self.values.insert(id.to_string(), value);
+        true
+    }
+
     // Starts a read of the settings, or marks one more run and returns false while one is running.
     pub fn begin_pull(&mut self) -> bool {
         if self.hydrating {
@@ -1731,7 +989,7 @@ fn after(cx: &mut Cx<'_>, was: Before, first_read: bool) {
 
 pub struct Held {
     id: String,
-    value: String,
+    value: SettingValue,
     n: u64,
     rescale: bool,
 }
@@ -1742,19 +1000,19 @@ pub fn rescales(stores: &Stores, id: &str, value: &str) -> bool {
 }
 
 // Shows a setting's new value and saves it to the backend straight away.
-pub fn set(cx: &mut Cx<'_>, id: &str, value: &str) {
+pub fn set(cx: &mut Cx<'_>, id: &str, value: SettingValue) {
     let held = hold(cx, id, value);
     save(cx, held);
 }
 
 // Shows a setting's new value at once and returns it held, not yet saved to the backend.
-pub fn hold(cx: &mut Cx<'_>, id: &str, value: &str) -> Held {
-    let rescale = rescales(cx.stores, id, value);
+pub fn hold(cx: &mut Cx<'_>, id: &str, value: SettingValue) -> Held {
+    let rescale = rescales(cx.stores, id, value.as_str());
     let was = before(cx.stores);
-    let n = cx.stores.settings.begin_write(id, value);
+    let n = cx.stores.settings.begin_write(id, value.as_str());
     cx.stores.changed.insert(Changed::SETTINGS);
     after(cx, was, false);
-    Held { id: id.to_string(), value: value.to_string(), n, rescale }
+    Held { id: id.to_string(), value, n, rescale }
 }
 
 // Saves a held value to the backend, bracing for a rescale first, and rolls back if it fails.
@@ -1763,14 +1021,23 @@ pub fn save(cx: &mut Cx<'_>, held: Held) {
     if rescale {
         assets::brace(cx);
     }
-    let (key, written) = (id.clone(), value.clone());
-    set_setting(cx, &id, &value, move |cx, _, saved| {
+    let (key, written) = (id.clone(), value.as_str().to_string());
+    set_setting(cx, &id, value, move |cx, _, saved| {
         let was = before(cx.stores);
         if cx.stores.settings.settle_write(&key, &written, n, saved) {
             cx.stores.changed.insert(Changed::SETTINGS);
             after(cx, was, false);
         }
     });
+}
+
+// Shows a setting's value a change event carried, applying the language when it moved.
+fn hear_setting(cx: &mut Cx<'_>, id: &str, value: String) {
+    let was = before(cx.stores);
+    if cx.stores.settings.heard(id, value) {
+        cx.stores.changed.insert(Changed::SETTINGS);
+        after(cx, was, false);
+    }
 }
 
 // Reads the settings from the backend, or reruns the running read once it lands.
@@ -1797,14 +1064,20 @@ fn pull(cx: &mut Cx<'_>) {
     });
 }
 
-// Reloads the settings, mods switch, customization or library a backend change event touches.
-pub fn settings_changed(cx: &mut Cx<'_>, payload: &Value) {
-    let key = changed_setting_key(payload).map(str::to_string);
-    if change_touches_settings(payload) {
-        hydrate_settings(cx);
+// Takes the setting a backend change event carried, or reloads the settings, mods switch, customization or library.
+pub fn settings_changed(cx: &mut Cx<'_>, change: &SettingChange) {
+    let key = changed_setting_key(change).map(str::to_string);
+    if change_touches_settings(change) {
+        match changed_setting(change) {
+            Some((id, value)) => hear_setting(cx, id, value),
+            None => hydrate_settings(cx),
+        }
     }
     if matches!(key.as_deref(), None | Some("modsEnabled" | "behavior.modsEnabled")) {
-        hydrate_master_enabled(cx);
+        match changed_switch(change).filter(|_| key.is_some()) {
+            Some(enabled) => set_master_enabled(cx, enabled),
+            None => hydrate_master_enabled(cx),
+        }
     }
     match key.as_deref() {
         None => {
@@ -2034,15 +1307,8 @@ pub fn set_focused(stores: &mut Stores, focused: bool) {
 }
 
 // ------------ Session UI Store ------------
-// Remembers the tab, view, range and game open on the Settings, Shaders, Mods and Playtime pages while running.
-// A link to one game's shaders leaves its id here for the Shaders page to pick.
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ShadersView {
-    #[default]
-    Overview,
-    Options,
-}
+// Remembers the tab, range and game open on the Settings, Mods and Playtime pages while running. A link to one
+// game's shaders leaves its id here for Settings, Games to bring its Shaders group into view.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ModsTab {
@@ -2054,7 +1320,6 @@ pub enum ModsTab {
 pub struct SessionUiStore {
     pub settings_cat: SettingsCategory,
     pub settings_game: GameId,
-    pub shaders_view: ShadersView,
     pub shaders_game: Option<String>,
     pub mods_tab: ModsTab,
     pub playtime_range: PlaytimeRange,
@@ -2062,12 +1327,11 @@ pub struct SessionUiStore {
 }
 
 impl Default for SessionUiStore {
-    // Starts on General settings, the shaders overview, installed mods and a month of every game.
+    // Starts on General settings, installed mods and a month of every game.
     fn default() -> SessionUiStore {
         SessionUiStore {
             settings_cat: SettingsCategory::General,
             settings_game: GameId::ALL[0],
-            shaders_view: ShadersView::Overview,
             shaders_game: None,
             mods_tab: ModsTab::Installed,
             playtime_range: PlaytimeRange::Month,
@@ -2095,15 +1359,11 @@ pub fn set_settings_game(stores: &mut Stores, id: GameId) {
     put_session(stores, |s| &mut s.settings_game, id);
 }
 
-// Remembers whether the Shaders page shows the overview or the options.
-pub fn set_shaders_view(stores: &mut Stores, view: ShadersView) {
-    put_session(stores, |s| &mut s.shaders_view, view);
-}
-
-// Points the Shaders page at one game on its overview.
-pub fn show_shaders_game(stores: &mut Stores, game_id: &str) {
-    put_session(stores, |s| &mut s.shaders_view, ShadersView::Overview);
-    put_session(stores, |s| &mut s.shaders_game, Some(game_id.to_string()));
+// Opens Settings, Games on one game and asks for its Shaders group to be brought into view.
+pub fn show_shaders_game(stores: &mut Stores, id: GameId) {
+    put_session(stores, |s| &mut s.settings_cat, SettingsCategory::Games);
+    put_session(stores, |s| &mut s.settings_game, id);
+    put_session(stores, |s| &mut s.shaders_game, Some(id.as_str().to_string()));
 }
 
 // Remembers whether the Mods page shows installed mods or the browser.
@@ -2145,6 +1405,7 @@ pub struct ConfirmExtra {
 pub enum Modal {
     Confirm(Confirm),
     Install(GameId),
+    WhatsNew { version: String, notes: String },
 }
 
 #[derive(Default)]
@@ -2310,6 +1571,7 @@ pub struct Notifications {
     pub items: Vec<Notification>,
     pub toasts: Vec<Notification>,
     pub open: bool,
+    pub fresh: Vec<u64>,
     made: u64,
     pub rev: u64,
     saved: u64,
@@ -2359,7 +1621,9 @@ impl Notifications {
             key: notice.key,
             target: notice.target,
         };
-        if !self.open {
+        if self.open {
+            self.fresh.push(item.id);
+        } else {
             self.add_toast(item.clone());
         }
         self.items.insert(0, item);
@@ -2411,8 +1675,11 @@ impl Notifications {
         self.set_open(open);
     }
 
-    // Opens or closes the panel, and opening marks every notification read and clears the toasts.
+    // Opens or closes the panel; opening notes which notifications were unread, then marks all read and clears toasts.
     pub fn set_open(&mut self, open: bool) {
+        if open && !self.open {
+            self.fresh = self.items.iter().filter(|item| !item.read).map(|item| item.id).collect();
+        }
         self.open = open;
         if open {
             for item in &mut self.items {
@@ -2454,10 +1721,10 @@ impl Notifications {
             let (Some(kind), Some(title)) = (item["kind"].as_str().and_then(kind_of), item["title"].as_str()) else {
                 continue;
             };
-            let target = item["view"].as_str().and_then(|view| view.parse::<View>().ok()).map(|view| Target {
-                view,
-                game: item["game"].as_str().and_then(|game| game.parse().ok()),
-            });
+            let target = item["view"]
+                .as_str()
+                .and_then(|view| view.parse::<View>().ok())
+                .map(|view| Target { view, game: item["game"].as_str().and_then(|game| game.parse().ok()) });
             let id = self.next_id();
             self.items.push(Notification {
                 id,
@@ -2512,29 +1779,16 @@ pub fn keep_notifications(stores: &mut Stores) {
 
 // ------------ Notification Icons ------------
 // Blue for information, violet for work under way, green when done, amber when it needs a look, red when it failed,
-// each with its own icon so the color is never the only difference; `tint` and `edge` color an unread panel row.
+// each with its own icon so the color is never the only difference. The icon wears the color on a plain tile.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NotifColors {
-    pub bg: Color,
     pub fg: Color,
-    pub tint: Color,
-    pub edge: Color,
 }
 
-// Builds a color from red, green, blue and an opacity.
-const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
-    Color { r, g, b, a }
-}
-
-// Builds an opaque color from a hex value like 0x93c5fd.
-const fn hex(value: u32) -> Color {
-    rgba((value >> 16) as u8, (value >> 8) as u8, value as u8, 1.0)
-}
-
-// Builds a type's badge, icon, row tint and edge colors from one base color.
-const fn colors(r: u8, g: u8, b: u8, fg: u32, edge: f32) -> NotifColors {
-    NotifColors { bg: rgba(r, g, b, 0.18), fg: hex(fg), tint: rgba(r, g, b, 0.07), edge: rgba(r, g, b, edge) }
+// Builds a type's icon color from a hex value like 0x93c5fd.
+const fn colors(value: u32) -> NotifColors {
+    NotifColors { fg: Color { r: (value >> 16) as u8, g: (value >> 8) as u8, b: value as u8, a: 1.0 } }
 }
 
 // Returns the icon drawn for a notification type.
@@ -2548,14 +1802,14 @@ pub fn notif_icon(kind: NotifType) -> &'static [&'static str] {
     }
 }
 
-// Returns the badge, icon, row tint and edge colors of a notification type.
+// Returns the icon color of a notification type.
 pub const fn notif_icon_colors(kind: NotifType) -> NotifColors {
     match kind {
-        NotifType::Info => colors(96, 165, 250, 0x93c5fd, 0.2),
-        NotifType::Progress => colors(167, 139, 250, 0xc4b5fd, 0.2),
-        NotifType::Success => colors(52, 211, 153, 0x6ee7b7, 0.2),
-        NotifType::Warning => colors(250, 204, 21, 0xfcd34d, 0.2),
-        NotifType::Error => colors(239, 68, 68, 0xfca5a5, 0.22),
+        NotifType::Info => colors(0x93c5fd),
+        NotifType::Progress => colors(0xc4b5fd),
+        NotifType::Success => colors(0x6ee7b7),
+        NotifType::Warning => colors(0xfcd34d),
+        NotifType::Error => colors(0xfca5a5),
     }
 }
 
@@ -2578,24 +1832,20 @@ impl Default for RecordPhase {
     }
 }
 
-// Returns the recording phase an overlay record event moves to, or nothing for other events.
-pub fn record_phase(name: &str, payload: &Value) -> Option<RecordPhase> {
-    Some(match name {
-        "overlay-record-starting" => RecordPhase::Starting,
-        "overlay-record-started" => {
-            RecordPhase::Recording { audio_warnings: payload.get("audioWarnings").map(strings).unwrap_or_default() }
+// Returns the recording phase a capture event moves to, or nothing for events that are not about recording.
+pub fn record_phase(event: &CaptureEvent) -> Option<RecordPhase> {
+    Some(match event {
+        CaptureEvent::RecordStarting => RecordPhase::Starting,
+        CaptureEvent::RecordStarted { warnings } => RecordPhase::Recording { audio_warnings: warnings.clone() },
+        CaptureEvent::RecordStopped { reason, .. } => {
+            RecordPhase::Idle { reason: reason.clone().filter(|reason| !reason.is_empty()) }
         }
-        "overlay-record-stopped" => {
-            let reason = payload.get("reason").and_then(Value::as_str).filter(|reason| !reason.is_empty());
-            RecordPhase::Idle { reason: reason.map(str::to_string) }
-        }
-        "overlay-record-cancelled" => RecordPhase::Idle { reason: None },
-        "overlay-record-failed" => RecordPhase::Failed(
-            payload
-                .get("error")
-                .and_then(Value::as_str)
-                .map_or_else(|| t("overlay.captures.recordingFailed"), str::to_string),
-        ),
+        CaptureEvent::RecordCancelled => RecordPhase::Idle { reason: None },
+        CaptureEvent::RecordFailed(error) => RecordPhase::Failed(if error.is_empty() {
+            t("overlay.captures.recordingFailed")
+        } else {
+            error.clone()
+        }),
         _ => return None,
     })
 }
@@ -2628,8 +1878,8 @@ pub fn set_record(stores: &mut Stores, phase: RecordPhase) {
 }
 
 // Moves the recording phase when the event is a record event and ignores the rest.
-pub fn record_event(stores: &mut Stores, name: &str, payload: &Value) {
-    if let Some(phase) = record_phase(name, payload) {
+pub fn record_event(stores: &mut Stores, event: &CaptureEvent) {
+    if let Some(phase) = record_phase(event) {
         set_record(stores, phase);
     }
 }
@@ -2764,16 +2014,20 @@ impl MediaStore {
     }
 
     // Takes the newest list read, or its error, keeping only selections that still exist.
-    pub fn loaded(&mut self, token: u64, list: CaptureList) -> bool {
+    pub fn loaded(&mut self, token: u64, list: Result<CaptureList, String>) -> bool {
         if token != self.list_token {
             return false;
         }
         self.loading = false;
         self.hydrated = true;
-        if !list.ok {
-            self.error = Some(list.error.unwrap_or_else(|| t("ipc.captures.readFailed")));
-            return true;
-        }
+        let list = match list {
+            Ok(list) => list,
+            Err(error) => {
+                let error = Some(error).filter(|error| !error.is_empty());
+                self.error = Some(error.unwrap_or_else(|| t("ipc.captures.readFailed")));
+                return true;
+            }
+        };
         let known: HashSet<&str> = list.items.iter().map(|item| item.path.as_str()).collect();
         self.selected.retain(|path| known.contains(path.as_str()));
         self.items = list.items;
@@ -3004,1070 +2258,6 @@ pub fn edit_media(cx: &mut Cx<'_>, change: impl FnOnce(&mut MediaStore)) {
     cx.stores.changed.insert(Changed::MEDIA);
 }
 
-// ------------ Mods Stores ------------
-// The mods state the Mods page and the drawer share: the installed mods for the current game and its mod profiles,
-// and the risk warning shown wherever mods are turned on.
-
-pub const MOD_RISK_WARNING: &str = "actions.enableMods.riskWarning";
-
-// ------------ Single Flight ------------
-// One request per game at a time: a refresh asked for while one runs waits for it and then runs once more, and an
-// answer that is already out of date is dropped.
-
-#[derive(Default)]
-struct Flights {
-    again: HashMap<String, bool>,
-}
-
-impl Flights {
-    // Starts a request for the game, or marks it to run again and returns false when one already runs.
-    fn begin(&mut self, game: &str) -> bool {
-        match self.again.get_mut(game) {
-            Some(again) => {
-                *again = true;
-                false
-            }
-            None => {
-                self.again.insert(game.to_string(), false);
-                true
-            }
-        }
-    }
-
-    // Ends the game's request and tells whether another was asked for meanwhile.
-    fn finish(&mut self, game: &str) -> bool {
-        self.again.remove(game).unwrap_or(false)
-    }
-
-    // Tells whether another request for the game was asked for while one runs.
-    fn queued(&self, game: &str) -> bool {
-        self.again.get(game).copied().unwrap_or(false)
-    }
-}
-
-// Builds the key that names one mod file install for a game.
-pub fn mod_install_key(game: &str, gb_mod_id: i64, file_id: i64) -> String {
-    format!("{game}:{gb_mod_id}:{file_id}")
-}
-
-// Returns the key of any mod install running for the game, or nothing when none is.
-pub fn active_install_for(installing: &HashSet<String>, game: &str) -> Option<String> {
-    let prefix = format!("{game}:");
-    installing.iter().find(|key| key.starts_with(&prefix)).cloned()
-}
-
-// Tells whether shown install progress is stale because the backend stopped and no install runs here.
-pub fn progress_outlived(
-    progress: Option<&ModProgress>,
-    game: &str,
-    installing: &HashSet<String>,
-    running: Option<bool>,
-) -> bool {
-    progress.is_some_and(|p| p.game_id == game)
-        && running == Some(false)
-        && active_install_for(installing, game).is_none()
-}
-
-// ------------ Mods Store ------------
-// The installed mods for the current game, the master mods switch, install progress and update checks.
-// The drawer also counts mods changed since it opened that still need a reload in the game.
-
-#[derive(Default)]
-pub struct ModsStore {
-    pub status: Option<ModsStatus>,
-    pub master_enabled: bool,
-    pub mods: Vec<ModEntry>,
-    pub mods_error: bool,
-    pub loaded_game: Option<String>,
-    pub requested_game: Option<String>,
-    pub progress: Option<ModProgress>,
-    pub installed_game: Option<String>,
-    pub updates: Vec<ModUpdate>,
-    pub updates_game: Option<String>,
-    pub checking_updates: bool,
-    pub installing: HashSet<String>,
-    pub pending: HashMap<String, u32>,
-    pub reload_keys: HashMap<String, String>,
-    flights: Flights,
-    update_token: u64,
-    reload_keys_requested: HashSet<String>,
-    backfilled: HashSet<String>,
-    auto_checked: HashSet<String>,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct FollowUps {
-    pub backfill: bool,
-    pub check_updates: bool,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Finished {
-    pub applied: bool,
-    pub again: bool,
-}
-
-impl ModsStore {
-    // Marks an install as running and tells whether it was not running already.
-    pub fn begin_install(&mut self, key: &str) -> bool {
-        self.installing.insert(key.to_string())
-    }
-
-    // Marks an install as finished.
-    pub fn end_install(&mut self, key: &str) {
-        self.installing.remove(key);
-    }
-
-    // Makes the game the requested one for profiles and tells whether a fetch should start now.
-    pub fn begin_refresh(&mut self, game: &str) -> bool {
-        self.requested_game = Some(game.to_string());
-        self.flights.begin(game)
-    }
-
-    // Applies a fetched mods list unless a newer request superseded it, and says whether to fetch again.
-    pub fn finish_refresh(
-        &mut self,
-        game: &str,
-        status: ModsStatus,
-        listed: Option<Vec<ModEntry>>,
-    ) -> (Finished, FollowUps) {
-        let stale = self.flights.queued(game) || self.requested_game.as_deref() != Some(game);
-        let again = self.flights.finish(game) && self.requested_game.as_deref() == Some(game);
-        if stale {
-            return (Finished { applied: false, again }, FollowUps::default());
-        }
-        (Finished { applied: true, again }, self.apply_fetched(game, status, listed))
-    }
-
-    // Stores a game's status and mods and says whether a thumbnail backfill or update check is due.
-    pub fn apply_fetched(&mut self, game: &str, status: ModsStatus, listed: Option<Vec<ModEntry>>) -> FollowUps {
-        self.master_enabled = status.master_enabled;
-        self.status = Some(status);
-        self.mods_error = listed.is_none();
-        self.mods = listed.unwrap_or_default();
-        self.loaded_game = Some(game.to_string());
-        let from_gamebanana = |m: &&ModEntry| m.source.kind == ModSourceKind::Gamebanana;
-        let needs_art = self.mods.iter().filter(from_gamebanana).any(|m| m.thumbnail_url.is_none());
-        let backfill = needs_art && self.backfilled.insert(game.to_string());
-        let any_gamebanana = self.mods.iter().any(|m| from_gamebanana(&m));
-        let check_updates = any_gamebanana && self.auto_checked.insert(game.to_string());
-        FollowUps { backfill, check_updates }
-    }
-
-    // Starts a new update check and returns its token, so older answers are ignored.
-    pub fn begin_updates(&mut self) -> u64 {
-        self.update_token += 1;
-        self.checking_updates = true;
-        self.update_token
-    }
-
-    // Stores update results only when they answer the newest check, keeping old ones if the check failed.
-    pub fn updates_checked(&mut self, token: u64, game: &str, updates: Option<Vec<ModUpdate>>) -> bool {
-        if token != self.update_token {
-            return false;
-        }
-        self.checking_updates = false;
-        if let Some(updates) = updates {
-            self.updates = updates;
-            self.updates_game = Some(game.to_string());
-        }
-        true
-    }
-
-    // Removes one mod from the list of available updates.
-    pub fn drop_update(&mut self, mod_id: &str) {
-        self.updates.retain(|update| update.mod_id != mod_id);
-    }
-
-    // Turns the mods in the given folders on or off in the shown list without asking the backend.
-    pub fn set_mods_enabled_local(&mut self, folders: &[String], enabled: bool) {
-        for entry in self.mods.iter_mut().filter(|m| folders.contains(&m.folder_name)) {
-            entry.enabled = enabled;
-        }
-    }
-
-    // Changes a mod's enabled state or folder name in the shown list without asking the backend.
-    pub fn patch_mod_local(&mut self, mod_id: &str, enabled: Option<bool>, folder_name: Option<&str>) {
-        for entry in self.mods.iter_mut().filter(|m| m.mod_id == mod_id) {
-            if let Some(enabled) = enabled {
-                entry.enabled = enabled;
-            }
-            if let Some(folder) = folder_name {
-                entry.folder_name = folder.to_string();
-            }
-        }
-    }
-
-    // Adds to the game's count of mod changes waiting for a reload in the game, ignoring zero.
-    pub fn add_pending(&mut self, game: &str, count: u32) {
-        if count > 0 {
-            *self.pending.entry(game.to_string()).or_insert(0) += count;
-        }
-    }
-
-    // Resets the game's count of mod changes waiting for a reload.
-    pub fn clear_pending(&mut self, game: &str) {
-        self.pending.insert(game.to_string(), 0);
-    }
-
-    // Tells whether the game is the one last asked for.
-    pub fn is_requested(&self, game: &str) -> bool {
-        self.requested_game.as_deref() == Some(game)
-    }
-
-    // Returns the game last asked for, or else the one last loaded.
-    pub fn current_game(&self) -> Option<&str> {
-        self.requested_game.as_deref().or(self.loaded_game.as_deref())
-    }
-}
-
-// ------------ Mods Calls ------------
-// A load reads the status, then the mods only when the game supports them and the master switch is on. After each
-// load: one thumbnail backfill per game when some GameBanana mod has no picture, and one quiet update check per game.
-
-// Marks the mods store as changed for this turn.
-fn mark(cx: &mut Cx<'_>) {
-    cx.stores.changed.insert(Changed::MODS);
-}
-
-// Reads the game's mods status, then its mods only when it supports them and the master switch is on.
-fn fetch_mods(
-    cx: &mut Cx<'_>,
-    id: GameId,
-    then: impl FnOnce(&mut Cx<'_>, &mut Screens, ModsStatus, Option<Vec<ModEntry>>) + 'static,
-) {
-    get_mods_status(cx, id, move |cx, screens, status| {
-        if !(status.supports_mods && status.master_enabled) {
-            return then(cx, screens, status, Some(Vec::new()));
-        }
-        list_mods(cx, id, move |cx, screens, listed| then(cx, screens, status, listed));
-    });
-}
-
-// Runs the thumbnail backfill and the quiet update check a load asked for.
-fn follow_up(cx: &mut Cx<'_>, game: &str, follow: FollowUps) {
-    if follow.backfill {
-        let id = game.to_string();
-        backfill_mod_thumbnails(cx, game, move |cx, _, updated| {
-            if updated > 0.0 {
-                refresh_if_current(cx, &id);
-            }
-        });
-    }
-    if follow.check_updates {
-        check_updates(cx, game, false, |_, _, _| {});
-    }
-}
-
-// Reloads the game's mods, merging overlapping refreshes into one more run, and ignores unknown games.
-pub fn refresh(cx: &mut Cx<'_>, game: &str) {
-    let Ok(id) = game.parse::<GameId>() else {
-        return;
-    };
-    mark(cx);
-    if !cx.stores.mods.begin_refresh(game) {
-        return;
-    }
-    let game = game.to_string();
-    fetch_mods(cx, id, move |cx, _, status, listed| {
-        let (finished, follow) = cx.stores.mods.finish_refresh(&game, status, listed);
-        if finished.applied {
-            mark(cx);
-            follow_up(cx, &game, follow);
-        }
-        if finished.again {
-            refresh(cx, &game);
-        }
-    });
-}
-
-// Reloads the game's mods only when it is the game last asked for.
-pub fn refresh_if_current(cx: &mut Cx<'_>, game: &str) {
-    if cx.stores.mods.is_requested(game) {
-        refresh(cx, game);
-    }
-}
-
-pub struct PreparedMods {
-    pub game: String,
-    pub status: ModsStatus,
-    listed: Option<Vec<ModEntry>>,
-}
-
-// Fetches a game's mods without showing them yet, so a page can commit them when it opens.
-pub fn prepare(cx: &mut Cx<'_>, id: GameId, then: impl FnOnce(&mut Cx<'_>, &mut Screens, PreparedMods) + 'static) {
-    cx.stores.mods.requested_game = Some(id.as_str().to_string());
-    mark(cx);
-    fetch_mods(cx, id, move |cx, screens, status, listed| {
-        then(cx, screens, PreparedMods { game: id.as_str().to_string(), status, listed });
-    });
-}
-
-// Shows prepared mods unless another game has been asked for since.
-pub fn commit(cx: &mut Cx<'_>, prepared: PreparedMods) {
-    if cx.stores.mods.requested_game.as_deref() != Some(prepared.game.as_str()) {
-        return;
-    }
-    let follow = cx.stores.mods.apply_fetched(&prepared.game, prepared.status, prepared.listed);
-    mark(cx);
-    follow_up(cx, &prepared.game, follow);
-}
-
-// Checks the game's GameBanana mods for updates and keeps only the newest check's answer.
-pub fn check_updates(
-    cx: &mut Cx<'_>,
-    game: &str,
-    force: bool,
-    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<Vec<ModUpdate>>) + 'static,
-) {
-    let token = cx.stores.mods.begin_updates();
-    mark(cx);
-    let id = game.to_string();
-    check_mod_updates(cx, game, force, move |cx, screens, updates| {
-        if cx.stores.mods.updates_checked(token, &id, updates.clone()) {
-            mark(cx);
-        }
-        then(cx, screens, updates);
-    });
-}
-
-// Reads the master mods switch from the backend.
-pub fn hydrate_master_enabled(cx: &mut Cx<'_>) {
-    get_mods_master_enabled(cx, |cx, _, enabled| {
-        cx.stores.mods.master_enabled = enabled;
-        mark(cx);
-    });
-}
-
-// Sets the shown mod install progress.
-pub fn set_progress(cx: &mut Cx<'_>, progress: Option<ModProgress>) {
-    cx.stores.mods.progress = progress;
-    mark(cx);
-}
-
-// Takes an install progress event, clearing it when done and reloading the mods of the current game.
-pub fn mod_progress(cx: &mut Cx<'_>, progress: ModProgress) {
-    let done = progress.done && !progress.failed;
-    let game = progress.game_id.clone();
-    if done {
-        cx.stores.mods.installed_game = Some(game.clone());
-    }
-    set_progress(cx, (!progress.done).then_some(progress));
-    if done && cx.stores.mods.current_game() == Some(game.as_str()) {
-        refresh(cx, &game);
-    }
-}
-
-// Applies a change to the mods store and marks it as changed.
-pub fn edit(cx: &mut Cx<'_>, change: impl FnOnce(&mut ModsStore)) {
-    change(&mut cx.stores.mods);
-    mark(cx);
-}
-
-// Reads the game's reload mods shortcut once, trying again later if the loader settings were empty.
-pub fn load_reload_key(cx: &mut Cx<'_>, id: GameId) {
-    let game = id.as_str().to_string();
-    if !cx.stores.mods.reload_keys_requested.insert(game.clone()) {
-        return;
-    }
-    get_loader_settings(cx, Some(id), move |cx, _, read| {
-        if read.rows.is_empty() {
-            cx.stores.mods.reload_keys_requested.remove(&game);
-            return;
-        }
-        let row = read.rows.iter().find(|row| row.id == "reloadMods");
-        let Some(accelerator) =
-            row.and_then(|row| row.accelerator.as_deref()).map(str::trim).filter(|key| !key.is_empty())
-        else {
-            return;
-        };
-        cx.stores.mods.reload_keys.insert(game, accelerator.to_string());
-        mark(cx);
-    });
-}
-
-// Forgets the game's reload shortcut and reads it again if it had been read before.
-pub fn reload_key_changed(cx: &mut Cx<'_>, id: GameId) {
-    let store = &mut cx.stores.mods;
-    let was = store.reload_keys_requested.remove(id.as_str());
-    store.reload_keys.remove(id.as_str());
-    if was {
-        load_reload_key(cx, id);
-    }
-}
-
-// ------------ Mod Profiles Store ------------
-// A game's mod profiles and which one is active, plus create, rename, duplicate, delete and apply. Overlapping
-// refreshes are merged into one request; a rename shows at once and goes back if it fails; one apply at a time.
-
-#[derive(Default)]
-pub struct ProfilesStore {
-    pub profiles: Vec<ModProfile>,
-    pub active_id: String,
-    pub loaded_game: Option<String>,
-    pub requested_game: Option<String>,
-    pub applying: Option<String>,
-    flights: Flights,
-}
-
-impl ProfilesStore {
-    // Tells whether the game's profiles are both loaded and still the ones asked for.
-    fn showing(&self, game: &str) -> bool {
-        self.loaded_game.as_deref() == Some(game) && self.requested_game.as_deref() == Some(game)
-    }
-
-    // Stores the game's profiles and active profile, empty when the read failed.
-    pub fn apply_list(&mut self, game: &str, list: Option<ModProfileList>) {
-        let list = list.unwrap_or_default();
-        self.profiles = list.profiles;
-        self.active_id = list.active_id;
-        self.loaded_game = Some(game.to_string());
-    }
-
-    // Makes the game the requested one for profiles and tells whether a fetch should start now.
-    pub fn begin_refresh(&mut self, game: &str) -> bool {
-        self.requested_game = Some(game.to_string());
-        self.flights.begin(game)
-    }
-
-    // Applies a fetched profile list unless a newer request superseded it, and says whether to fetch again.
-    pub fn finish_refresh(&mut self, game: &str, list: Option<ModProfileList>) -> Finished {
-        let stale = self.flights.queued(game) || self.requested_game.as_deref() != Some(game);
-        let again = self.flights.finish(game) && self.requested_game.as_deref() == Some(game);
-        if !stale {
-            self.apply_list(game, list);
-        }
-        Finished { applied: !stale, again }
-    }
-
-    // Renames a profile in the shown list and returns the list as it was before.
-    pub fn rename_local(&mut self, profile_id: &str, name: &str) -> Vec<ModProfile> {
-        let previous = self.profiles.clone();
-        for profile in self.profiles.iter_mut().filter(|p| p.id == profile_id) {
-            profile.name = name.to_string();
-        }
-        previous
-    }
-
-    // Replaces a profile with its updated members and counts, only while that game's profiles show.
-    pub fn patch_members(&mut self, game: &str, profile_id: &str, updated: ModProfile, counts: ProfileCounts) {
-        if !self.showing(game) {
-            return;
-        }
-        for profile in self.profiles.iter_mut().filter(|p| p.id == profile_id) {
-            let mod_count = counts.mod_count.unwrap_or(updated.mod_ids.len() as f64);
-            let resolved_count = counts.resolved_count.unwrap_or(profile.resolved_count);
-            *profile = ModProfile { mod_count, resolved_count, ..updated.clone() };
-        }
-    }
-}
-
-// Marks the profiles store as changed for this turn.
-fn mark_profiles(cx: &mut Cx<'_>) {
-    cx.stores.changed.insert(Changed::PROFILES);
-}
-
-// Reloads the game's mod profiles, merging overlapping refreshes, and ignores unknown games.
-pub fn refresh_profiles(cx: &mut Cx<'_>, game: &str) {
-    let Ok(id) = game.parse::<GameId>() else {
-        return;
-    };
-    mark_profiles(cx);
-    if !cx.stores.profiles.begin_refresh(game) {
-        return;
-    }
-    let game = game.to_string();
-    list_mod_profiles(cx, id, move |cx, _, list| {
-        let finished = cx.stores.profiles.finish_refresh(&game, list);
-        if finished.applied {
-            mark_profiles(cx);
-        }
-        if finished.again {
-            refresh_profiles(cx, &game);
-        }
-    });
-}
-
-// Reloads the game's mod profiles only when it is the game last asked for.
-pub fn refresh_profiles_if_current(cx: &mut Cx<'_>, game: &str) {
-    if cx.stores.profiles.requested_game.as_deref() == Some(game) {
-        refresh_profiles(cx, game);
-    }
-}
-
-pub struct PreparedProfiles {
-    pub game: String,
-    list: Option<ModProfileList>,
-}
-
-// Fetches a game's mod profiles without showing them yet, so a page can commit them when it opens.
-pub fn prepare_profiles(
-    cx: &mut Cx<'_>,
-    id: GameId,
-    then: impl FnOnce(&mut Cx<'_>, &mut Screens, PreparedProfiles) + 'static,
-) {
-    cx.stores.profiles.requested_game = Some(id.as_str().to_string());
-    mark_profiles(cx);
-    list_mod_profiles(cx, id, move |cx, screens, list| {
-        then(cx, screens, PreparedProfiles { game: id.as_str().to_string(), list });
-    });
-}
-
-// Shows prepared profiles unless another game has been asked for since.
-pub fn commit_profiles(cx: &mut Cx<'_>, prepared: PreparedProfiles) {
-    if cx.stores.profiles.requested_game.as_deref() != Some(prepared.game.as_str()) {
-        return;
-    }
-    cx.stores.profiles.apply_list(&prepared.game, prepared.list);
-    mark_profiles(cx);
-}
-
-// Creates a mod profile and reloads the list when it worked.
-pub fn create_profile(
-    cx: &mut Cx<'_>,
-    id: GameId,
-    name: &str,
-    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<ModProfile>) + 'static,
-) {
-    create_mod_profile(cx, id, name, move |cx, screens, created| {
-        if created.is_some() {
-            refresh_profiles_if_current(cx, id.as_str());
-        }
-        then(cx, screens, created);
-    });
-}
-
-// Renames a profile at once and puts the old name back if the backend refuses.
-pub fn rename_profile(cx: &mut Cx<'_>, id: GameId, profile_id: &str, name: &str) {
-    let previous = cx.stores.profiles.rename_local(profile_id, name);
-    mark_profiles(cx);
-    rename_mod_profile(cx, id, profile_id, name, move |cx, _, ok| {
-        if !ok {
-            cx.stores.profiles.profiles = previous;
-            mark_profiles(cx);
-        }
-    });
-}
-
-// Deletes a mod profile and reloads the list when it worked.
-pub fn remove_profile(cx: &mut Cx<'_>, id: GameId, profile_id: &str) {
-    delete_mod_profile(cx, id, profile_id, move |cx, _, ok| {
-        if ok {
-            refresh_profiles_if_current(cx, id.as_str());
-        }
-    });
-}
-
-// Duplicates a mod profile and reloads the list when it worked.
-pub fn duplicate_profile(cx: &mut Cx<'_>, id: GameId, profile_id: &str) {
-    duplicate_mod_profile(cx, id, profile_id, move |cx, _, copy| {
-        if copy.is_some() {
-            refresh_profiles_if_current(cx, id.as_str());
-        }
-    });
-}
-
-// Applies a mod profile, answering nothing at once when another apply is still running.
-pub fn apply_profile(
-    cx: &mut Cx<'_>,
-    id: GameId,
-    profile_id: &str,
-    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<ApplyProfileResult>) + 'static,
-) {
-    if cx.stores.profiles.applying.is_some() {
-        cx.after(std::time::Duration::ZERO, move |cx, screens| then(cx, screens, None));
-        return;
-    }
-    cx.stores.profiles.applying = Some(profile_id.to_string());
-    mark_profiles(cx);
-    apply_mod_profile(cx, id, profile_id, move |cx, screens, result| {
-        if let Some(result) = result.as_ref().filter(|_| cx.stores.profiles.showing(id.as_str())) {
-            cx.stores.profiles.active_id = result.active_id.clone();
-        }
-        cx.stores.profiles.applying = None;
-        mark_profiles(cx);
-        refresh_profiles_if_current(cx, id.as_str());
-        then(cx, screens, result);
-    });
-}
-
-// Adds and removes a profile's mods, patches the shown profile and reloads the list.
-pub fn set_profile_members(
-    cx: &mut Cx<'_>,
-    id: GameId,
-    profile_id: &str,
-    add: Vec<String>,
-    remove: Vec<String>,
-    then: impl FnOnce(&mut Cx<'_>, &mut Screens, bool) + 'static,
-) {
-    let profile = profile_id.to_string();
-    set_mod_profile_members(cx, id, profile_id, add, remove, move |cx, screens, updated| {
-        let Some((updated, counts)) = updated else {
-            return then(cx, screens, false);
-        };
-        cx.stores.profiles.patch_members(id.as_str(), &profile, updated, counts);
-        mark_profiles(cx);
-        refresh_profiles_if_current(cx, id.as_str());
-        then(cx, screens, true);
-    });
-}
-
-// Reloads the mods and profiles shown when the backend says a game's mods changed.
-pub fn mods_status_changed(cx: &mut Cx<'_>, changed: Option<&str>) {
-    let target =
-        cx.stores.mods.current_game().map_or_else(|| cx.stores.ui.active_game.as_str().to_string(), str::to_string);
-    if changed.is_none_or(|changed| changed == target) {
-        refresh(cx, &target);
-    }
-    let profiles = &cx.stores.profiles;
-    let profiles_target = profiles.requested_game.clone().or_else(|| profiles.loaded_game.clone());
-    if let Some(target) = profiles_target.filter(|target| changed.is_none_or(|changed| changed == target)) {
-        refresh_profiles(cx, &target);
-    }
-}
-
-// ------------ Launcher Update Store ------------
-// The update (or rollback) the backend has downloaded and checked, installing it now or on its own when nothing is
-// running, checking again, and the cards that offer it and its release page.
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Offer {
-    pub info: UpdateInfo,
-    pub is_downgrade: bool,
-}
-
-// ------------ The Store ------------
-// Besides what the Launcher tab shows, the versions held back from installing on their own and those used up.
-// Also the rollback cards closed, and two counters that drop answers made stale by a newer change or announcement.
-
-#[derive(Default)]
-pub struct LauncherUpdateStore {
-    pub status: UpdatePhase,
-    pub offer: Option<Offer>,
-    pub ready_version: Option<String>,
-    pub error: String,
-    pub installing: bool,
-    pub checking: bool,
-    pub auto_restart_version: Option<String>,
-    pub ready_card_version: Option<String>,
-    pub rollback_card_version: Option<String>,
-    pub whats_new: Option<(String, String)>,
-    change_seq: u64,
-    announce_seq: u64,
-    auto_install_in_flight: bool,
-    held: HashSet<String>,
-    exhausted: HashSet<String>,
-    dismissed_rollbacks: HashSet<String>,
-}
-
-// Marks the launcher update as changed.
-fn mark_update(stores: &mut Stores) {
-    stores.changed.insert(Changed::LAUNCHER_UPDATE);
-}
-
-// Tells whether the user chose automatic launcher updates.
-fn auto_behavior(stores: &Stores) -> bool {
-    stores.settings.value("updateBehavior") == "auto"
-}
-
-// Holds a version back from installing on its own and shows its manual install card with the error.
-fn hold_for_manual_install(stores: &mut Stores, version: &str, error: Option<String>) {
-    let update = &mut stores.launcher_update;
-    update.held.insert(version.to_string());
-    update.change_seq += 1;
-    update.status = UpdatePhase::Error;
-    update.error = error
-        .filter(|error| !error.is_empty())
-        .unwrap_or_else(|| tv("stores.launcherUpdate.manualInstall", &[("version", Arg::Text(version.to_string()))]));
-    if update.auto_restart_version.as_deref() == Some(version) {
-        update.auto_restart_version = None;
-    }
-    update.ready_card_version = Some(version.to_string());
-    mark_update(stores);
-}
-
-// Notes that a version's automatic tries are used up, holding it for a manual install once when on auto.
-fn note_exhausted(stores: &mut Stores, version: &str) {
-    if !stores.launcher_update.exhausted.insert(version.to_string()) {
-        return;
-    }
-    if stores.launcher_update.auto_restart_version.as_deref() == Some(version) {
-        dismiss_auto_restart(stores);
-    }
-    if stores.launcher_update.held.contains(version) || !auto_behavior(stores) {
-        return;
-    }
-    hold_for_manual_install(stores, version, None);
-}
-
-// Posts an error notice unless the launcher settings are open and already show it.
-fn notice_unless_shown(stores: &mut Stores, title: String, error: String) {
-    let in_settings =
-        stores.ui.active_view == View::Settings && stores.session.settings_cat == SettingsCategory::Launcher;
-    if in_settings {
-        return;
-    }
-    stores.notifications.push(Notice::new(NotifType::Error, title, error), now_ms());
-    stores.changed.insert(Changed::NOTIFICATIONS);
-}
-
-// Builds the offer for a state read, keeping the current one when it is the same version.
-fn offer_from_snapshot(stores: &Stores, s: &UpdateSnapshot) -> Option<Offer> {
-    let version = s.version.as_ref()?;
-    if let Some(current) = stores.launcher_update.offer.as_ref().filter(|offer| offer.info.version == *version) {
-        return Some(current.clone());
-    }
-    let info = UpdateInfo {
-        version: version.clone(),
-        current_version: stores.ui.app_version.clone(),
-        url: s.url.clone().unwrap_or_default(),
-        is_downgrade: Some(s.is_downgrade),
-        rollback_allowed: s.is_downgrade.then_some(true),
-    };
-    Some(Offer { info, is_downgrade: s.is_downgrade })
-}
-
-// Sets the version that is ready to install, marking a change only when it differs.
-pub fn mark_update_ready(stores: &mut Stores, version: Option<String>) {
-    if stores.launcher_update.ready_version != version {
-        stores.launcher_update.ready_version = version;
-        mark_update(stores);
-    }
-}
-
-// Shows the rollback card for a version unless the user already closed it.
-fn show_rollback(stores: &mut Stores, version: Option<String>) {
-    let next = version.filter(|version| !stores.launcher_update.dismissed_rollbacks.contains(version));
-    if stores.launcher_update.rollback_card_version != next {
-        stores.launcher_update.rollback_card_version = next;
-        mark_update(stores);
-    }
-}
-
-// Tells whether a game, download or mod install is running, so a restart must wait or ask.
-pub fn launcher_busy(stores: &Stores) -> bool {
-    let (games, mods) = (&stores.games, &stores.mods);
-    !games.running.is_empty()
-        || !games.launching.is_empty()
-        || stores.queue.jobs.iter().any(is_active_job)
-        || !mods.installing.is_empty()
-        || mods.progress.is_some()
-}
-
-// Tells whether a version may install on its own: on auto, not held, used up or a downgrade.
-pub fn can_auto_install(stores: &Stores, version: &str) -> bool {
-    let update = &stores.launcher_update;
-    !update.auto_install_in_flight
-        && !update.installing
-        && !update.held.contains(version)
-        && !update.exhausted.contains(version)
-        && !update.offer.as_ref().is_some_and(|offer| offer.is_downgrade)
-        && auto_behavior(stores)
-}
-
-// ------------ Reading the State ------------
-
-// Takes a state read unless a change came since it was asked, keeping a held version's error.
-pub fn hydrated(stores: &mut Stores, seq: u64, snapshot: Option<UpdateSnapshot>) {
-    let Some(s) = snapshot.filter(|_| seq == stores.launcher_update.change_seq) else {
-        return;
-    };
-    let ready = s.state == UpdatePhase::Ready;
-    mark_update_ready(stores, s.version.clone().filter(|_| ready && !s.is_downgrade));
-    show_rollback(stores, s.version.clone().filter(|_| ready && s.is_downgrade));
-    let offer = offer_from_snapshot(stores, &s);
-    let update = &mut stores.launcher_update;
-    let held = s.version.as_ref().is_some_and(|version| update.held.contains(version));
-    update.status = if held && update.status == UpdatePhase::Error { UpdatePhase::Error } else { s.state };
-    if offer.is_none() {
-        update.ready_card_version = None;
-    }
-    update.offer = offer;
-    update.error = match (&s.state, s.error.clone()) {
-        (UpdatePhase::Error, error) => error.unwrap_or_else(|| update.error.clone()),
-        _ if held => update.error.clone(),
-        _ => String::new(),
-    };
-    mark_update(stores);
-    if let Some(version) = s.version.filter(|_| s.auto_exhausted && ready) {
-        note_exhausted(stores, &version);
-    }
-}
-
-// Reads the update state from the backend, then runs the follow-up.
-pub fn hydrate_update(cx: &mut Cx<'_>, then: impl FnOnce(&mut Cx<'_>, &mut Screens) + 'static) {
-    let seq = cx.stores.launcher_update.change_seq;
-    get_launcher_update_state(cx, move |cx, screens, snapshot| {
-        hydrated(cx.stores, seq, snapshot);
-        then(cx, screens);
-    });
-}
-
-// ------------ Installing and Checking ------------
-// Installing now, Check now (Try again after a failure, which installs when an update is already waiting), and the
-// automatic install once nothing is running. A restart while something runs asks first.
-
-// Installs the update and restarts, showing an error notice if it could not start.
-pub fn install(cx: &mut Cx<'_>) {
-    let update = &mut cx.stores.launcher_update;
-    if update.installing {
-        return;
-    }
-    update.change_seq += 1;
-    update.installing = true;
-    update.error.clear();
-    mark_update(cx.stores);
-    updater_install_and_restart(cx, |cx, _, result| {
-        let Err(error) = result else {
-            return;
-        };
-        let update = &mut cx.stores.launcher_update;
-        update.change_seq += 1;
-        update.installing = false;
-        update.status = UpdatePhase::Error;
-        update.error = error.clone();
-        mark_update(cx.stores);
-        if !error.is_empty() {
-            notice_unless_shown(cx.stores, t("stores.launcherUpdate.startFailed"), error);
-        }
-    });
-}
-
-// Checks for a launcher update now, unless one is checking or installing, then reads the state again.
-pub fn check_now(cx: &mut Cx<'_>) {
-    let update = &mut cx.stores.launcher_update;
-    if update.checking || update.installing {
-        return;
-    }
-    update.change_seq += 1;
-    update.checking = true;
-    mark_update(cx.stores);
-    check_launcher_update(cx, |cx, _, result| {
-        let update = &mut cx.stores.launcher_update;
-        update.checking = false;
-        if let Err(error) = result {
-            update.change_seq += 1;
-            update.status = UpdatePhase::Error;
-            update.error = error;
-            mark_update(cx.stores);
-            return;
-        }
-        mark_update(cx.stores);
-        hydrate_update(cx, |_, _| {});
-    });
-}
-
-// Restarts to install when an offer is ready, or checks for an update again.
-pub fn retry(cx: &mut Cx<'_>) {
-    if cx.stores.launcher_update.offer.is_some() {
-        restart_for_update(cx);
-    } else {
-        check_now(cx);
-    }
-}
-
-// Installs the ready update on its own when allowed and idle, holding it for manual install on failure.
-pub fn auto_install(cx: &mut Cx<'_>) {
-    let version = cx.stores.launcher_update.ready_version.clone();
-    let Some(version) = version.filter(|version| can_auto_install(cx.stores, version) && !launcher_busy(cx.stores))
-    else {
-        cx.stores.launcher_update.auto_restart_version = None;
-        mark_update(cx.stores);
-        return;
-    };
-    cx.stores.launcher_update.auto_install_in_flight = true;
-    updater_auto_install(cx, move |cx, _, outcome| {
-        if outcome == AutoInstall::Started {
-            return;
-        }
-        let update = &mut cx.stores.launcher_update;
-        update.auto_restart_version = None;
-        update.auto_install_in_flight = false;
-        mark_update(cx.stores);
-        let error = match outcome {
-            AutoInstall::Deferred { exhausted: false } | AutoInstall::Started => return,
-            AutoInstall::Deferred { exhausted: true } => {
-                cx.stores.launcher_update.exhausted.insert(version.clone());
-                None
-            }
-            AutoInstall::Failed(error) => error,
-        };
-        hold_for_manual_install(cx.stores, &version, error);
-    });
-}
-
-// Shows the automatic restart countdown for a version once a fresh read confirms it is still due.
-pub fn announce_auto_restart(cx: &mut Cx<'_>, version: &str) {
-    let update = &cx.stores.launcher_update;
-    if update.auto_restart_version.as_deref() == Some(version) || !can_auto_install(cx.stores, version) {
-        return;
-    }
-    cx.stores.launcher_update.announce_seq += 1;
-    let (seq, version) = (cx.stores.launcher_update.announce_seq, version.to_string());
-    get_launcher_update_state(cx, move |cx, _, snapshot| {
-        let stores = &mut *cx.stores;
-        if seq != stores.launcher_update.announce_seq {
-            return;
-        }
-        if snapshot.is_some_and(|s| s.auto_exhausted && s.version.as_deref() == Some(version.as_str())) {
-            note_exhausted(stores, &version);
-            return;
-        }
-        let update = &stores.launcher_update;
-        let shown = update.auto_restart_version.as_deref() == Some(version.as_str());
-        if shown || !can_auto_install(stores, &version) || update.ready_version.as_deref() != Some(version.as_str()) {
-            return;
-        }
-        if launcher_busy(stores) {
-            return;
-        }
-        stores.launcher_update.auto_restart_version = Some(version);
-        mark_update(stores);
-    });
-}
-
-// Cancels the automatic restart and holds that version back from installing on its own.
-pub fn postpone_auto_restart(stores: &mut Stores) {
-    let update = &mut stores.launcher_update;
-    update.announce_seq += 1;
-    if let Some(version) = update.auto_restart_version.take() {
-        update.held.insert(version);
-    }
-    mark_update(stores);
-}
-
-// Hides the automatic restart countdown and drops any pending announcement.
-pub fn dismiss_auto_restart(stores: &mut Stores) {
-    stores.launcher_update.announce_seq += 1;
-    stores.launcher_update.auto_restart_version = None;
-    mark_update(stores);
-}
-
-// Closes the update ready card.
-pub fn dismiss_ready_card(stores: &mut Stores) {
-    stores.launcher_update.ready_card_version = None;
-    mark_update(stores);
-}
-
-// Reads what is new in this version, once after an update, for the update banner's card.
-pub fn hydrate_whats_new(cx: &mut Cx<'_>) {
-    take_whats_new(cx, |cx, _, note| {
-        if note.is_some() {
-            cx.stores.launcher_update.whats_new = note;
-            mark_update(cx.stores);
-        }
-    });
-}
-
-// Closes the card that shows what is new in this version.
-pub fn dismiss_whats_new(stores: &mut Stores) {
-    stores.launcher_update.whats_new = None;
-    mark_update(stores);
-}
-
-// Closes the rollback card and remembers it stays closed for that version.
-pub fn dismiss_rollback_card(stores: &mut Stores) {
-    let update = &mut stores.launcher_update;
-    if let Some(version) = update.rollback_card_version.take() {
-        update.dismissed_rollbacks.insert(version);
-    }
-    mark_update(stores);
-}
-
-// Installs the update now, asking first when a game, download or mod install is running.
-pub fn restart_for_update(cx: &mut Cx<'_>) {
-    if cx.stores.launcher_update.installing {
-        return;
-    }
-    if !launcher_busy(cx.stores) {
-        install(cx);
-        return;
-    }
-    let confirm = Confirm {
-        title: t("stores.launcherUpdate.restart.title"),
-        message: t("stores.launcherUpdate.restart.message"),
-        confirm_label: Some(t("stores.launcherUpdate.restart.confirm")),
-        cancel_label: None,
-        danger: false,
-        on_confirm: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| install(cx)),
-    };
-    open_confirm(cx.stores, confirm);
-}
-
-// Starts the automatic update when allowed and idle, at once in power save or after a countdown.
-pub fn try_auto_update(cx: &mut Cx<'_>) {
-    let Some(version) = cx.stores.launcher_update.ready_version.clone() else {
-        return;
-    };
-    if launcher_busy(cx.stores) || !can_auto_install(cx.stores, &version) {
-        return;
-    }
-    if cx.stores.ui.power_save {
-        auto_install(cx);
-    } else {
-        announce_auto_restart(cx, &version);
-    }
-}
-
-// ------------ Events ------------
-// An announced update becomes the offer (a rollback only while rollbacks are allowed) and is installed on its own or
-// put up on its card; a withdrawn one clears every card and its notices.
-
-// Makes an announced update the offer and sets the cards, keeping a held version's error.
-pub fn offered(stores: &mut Stores, info: UpdateInfo) {
-    let is_downgrade = info.is_downgrade == Some(true);
-    let restartable = !is_downgrade || info.rollback_allowed != Some(false);
-    let version = info.version.clone();
-    stores.launcher_update.change_seq += 1;
-    mark_update_ready(stores, (!is_downgrade).then(|| version.clone()));
-    show_rollback(stores, (is_downgrade && restartable).then(|| version.clone()));
-    let update = &mut stores.launcher_update;
-    let held = update.held.contains(&version);
-    update.offer = Some(Offer { info, is_downgrade });
-    if !(held && update.status == UpdatePhase::Error) {
-        update.status = if restartable { UpdatePhase::Ready } else { UpdatePhase::Idle };
-    }
-    if !held {
-        update.error.clear();
-    }
-    mark_update(stores);
-}
-
-// Takes an update announcement, installing it on its own when on auto or showing its card otherwise.
-pub fn update_available(cx: &mut Cx<'_>, payload: &Value) {
-    let info = update_info(payload);
-    if info.is_downgrade != Some(true) {
-        mark_update_ready(cx.stores, Some(info.version.clone()));
-        if auto_behavior(cx.stores) {
-            try_auto_update(cx);
-        } else {
-            cx.stores.launcher_update.ready_card_version = Some(info.version.clone());
-        }
-    }
-    offered(cx.stores, info);
-}
-
-// Clears a withdrawn update's offer, cards and ready notices.
-pub fn discarded(stores: &mut Stores) {
-    let update = &mut stores.launcher_update;
-    update.change_seq += 1;
-    update.announce_seq += 1;
-    update.offer = None;
-    update.status = UpdatePhase::Idle;
-    update.error.clear();
-    update.auto_restart_version = None;
-    update.ready_card_version = None;
-    update.rollback_card_version = None;
-    mark_update_ready(stores, None);
-    mark_update(stores);
-}
-
-// Clears a withdrawn update, then reads the update state again.
-pub fn update_discarded(cx: &mut Cx<'_>) {
-    discarded(cx.stores);
-    hydrate_update(cx, |_, _| {});
-}
-
 // ------------ Tests ------------
 
 #[cfg(test)]
@@ -4246,7 +2436,13 @@ mod tests {
 
     #[test]
     fn a_listed_game_carries_its_pending_install_and_its_quality_switch_only_when_installed() {
-        let info = |id, installed, switch| GameInfo { id, installed, pending_install: None, quality_switch: switch };
+        let info = |id, installed, switch| GameInfo {
+            id,
+            installed,
+            pending_install: None,
+            unfinished: false,
+            quality_switch: switch,
+        };
         let pending = PendingInstall { path: "D:/Games".to_string(), version_type: "default".to_string() };
         let games = [
             info(GameId::Wuwa, true, Some(ResourceQuality::Uhd)),
@@ -4258,6 +2454,20 @@ mod tests {
         assert_eq!(store.pending_installs.get(&GameId::Zzz), Some(&pending));
         assert_eq!(store.quality_switches.len(), 1);
         assert!(!store.apply_listed(&games));
+    }
+
+    #[test]
+    fn a_half_written_game_is_listed_until_it_is_finished_or_gone() {
+        let info = |installed, unfinished| {
+            [GameInfo { id: GameId::Wuwa, installed, pending_install: None, unfinished, quality_switch: None }]
+        };
+        let mut store = GamesStore::default();
+        store.apply_listed(&info(true, false));
+        assert!(store.apply_listed(&info(true, true)), "a mark alone is a change");
+        assert_eq!(store.unfinished, [GameId::Wuwa]);
+        assert!(!store.apply_listed(&info(true, true)));
+        store.apply_listed(&info(false, true));
+        assert!(store.unfinished.is_empty());
     }
 
     // ------------ Queue Store Tests ------------
@@ -4278,11 +2488,11 @@ mod tests {
     #[test]
     fn the_first_list_always_lands_and_an_equal_one_changes_nothing() {
         let mut store = QueueStore::default();
-        assert!(store.set_jobs(Vec::new()).changed);
+        assert!(store.set_jobs(&[]).changed);
         assert!(store.hydrated);
-        assert!(!store.set_jobs(Vec::new()).changed);
-        assert!(store.set_jobs(vec![job("wuwa", "update", "queued")]).changed);
-        assert!(!store.set_jobs(vec![job("wuwa", "update", "queued")]).changed);
+        assert!(!store.set_jobs(&[]).changed);
+        assert!(store.set_jobs(&[job("wuwa", "update", "queued")]).changed);
+        assert!(!store.set_jobs(&[job("wuwa", "update", "queued")]).changed);
     }
 
     #[test]
@@ -4323,10 +2533,10 @@ mod tests {
         let mut store = QueueStore::default();
         let watch = store.watch("genshin", &["install", "update"], Some(Box::new(|_, _| {})));
         assert!(!store.taken(watch));
-        assert!(store.set_jobs(vec![job("genshin", "cleanup", "queued")]).queued.is_empty());
-        assert_eq!(store.set_jobs(vec![job("genshin", "update", "queued")]).queued.len(), 1);
+        assert!(store.set_jobs(&[job("genshin", "cleanup", "queued")]).queued.is_empty());
+        assert_eq!(store.set_jobs(&[job("genshin", "update", "queued")]).queued.len(), 1);
         assert!(store.taken(watch));
-        assert!(store.set_jobs(vec![job("genshin", "update", "downloading")]).queued.is_empty());
+        assert!(store.set_jobs(&[job("genshin", "update", "downloading")]).queued.is_empty());
         assert!(store.stop(watch));
         assert!(!store.taken(watch));
     }
@@ -4335,31 +2545,8 @@ mod tests {
     fn an_ended_job_or_another_game_does_not_take_a_watch() {
         let mut store = QueueStore::default();
         let watch = store.watch("genshin", &["move"], None);
-        store.set_jobs(vec![job("genshin", "move", "done"), job("hsr", "move", "moving")]);
+        store.set_jobs(&[job("genshin", "move", "done"), job("hsr", "move", "moving")]);
         assert!(!store.stop(watch));
-    }
-
-    // ------------ Playtime Store Tests ------------
-    // A refresh bumps the epoch and an update does not, and the live refresh needs a watcher, a running game and a
-    // window that is not saving power.
-
-    #[test]
-    fn a_refresh_bumps_the_epoch_and_an_update_does_not() {
-        let mut store = PlaytimeStore::default();
-        store.apply(PlaytimeData::default(), false);
-        assert!(store.hydrated && store.epoch == 0);
-        store.apply(PlaytimeData::default(), true);
-        assert_eq!(store.epoch, 1);
-    }
-
-    #[test]
-    fn the_live_refresh_needs_a_watcher_a_running_game_and_full_power() {
-        let mut store = PlaytimeStore::default();
-        assert!(!store.live_wanted(true, false));
-        store.watchers = 1;
-        assert!(store.live_wanted(true, false));
-        assert!(!store.live_wanted(false, false));
-        assert!(!store.live_wanted(true, true));
     }
 
     // ------------ Library Store Tests ------------
@@ -4741,15 +2928,56 @@ mod tests {
         assert_eq!(store.value("timeFormat"), default_value("timeFormat").unwrap_or_default());
     }
 
+    fn change(key: Option<&str>, value: Option<SettingValue>) -> SettingChange {
+        SettingChange { key: key.map(str::to_string), value }
+    }
+
+    fn text(word: &str) -> Option<SettingValue> {
+        Some(SettingValue::Text(word.to_string()))
+    }
+
     #[test]
     fn a_change_touches_the_settings_for_plain_and_behavior_keys_and_an_empty_payload() {
-        assert!(change_touches_settings(&Value::Null));
-        assert!(change_touches_settings(&json!({ "key": "" })));
-        assert!(change_touches_settings(&json!({ "key": "language" })));
-        assert!(change_touches_settings(&json!({ "key": "behavior.modsEnabled" })));
-        assert!(!change_touches_settings(&json!({ "key": "games.wuwa.launchArgs" })));
-        assert_eq!(changed_setting_key(&json!({ "key": "language" })), Some("language"));
-        assert_eq!(changed_setting_key(&json!({ "key": 3 })), None);
+        assert!(change_touches_settings(&change(None, None)));
+        assert!(change_touches_settings(&change(Some(""), None)));
+        assert!(change_touches_settings(&change(Some("language"), None)));
+        assert!(change_touches_settings(&change(Some("behavior.modsEnabled"), None)));
+        assert!(!change_touches_settings(&change(Some("games.wuwa.launchArgs"), None)));
+        assert_eq!(changed_setting_key(&change(Some("language"), None)), Some("language"));
+        assert_eq!(changed_setting_key(&change(Some(""), None)), None);
+    }
+
+    #[test]
+    fn a_change_event_carries_its_value_unless_only_a_read_can_tell_it() {
+        let heard = |key: &str, value| changed_setting(&change(Some(key), value)).map(|(id, v)| (id.to_string(), v));
+        assert_eq!(heard("language", text("de")), Some(("language".into(), "de".into())));
+        let mods = Some(("modsEnabled".to_string(), "true".to_string()));
+        assert_eq!(heard("behavior.modsEnabled", Some(SettingValue::Flag(true))), mods);
+        assert_eq!(heard("overlayCaptureFolder", None), None);
+        assert_eq!(heard("language", text("")), None);
+        assert_eq!(heard("language", text("null")), None);
+        assert_eq!(heard("downloadSpeedLimit", text("99999")), None);
+        assert_eq!(heard("animatedWallpaper", text("true")), None);
+        assert_eq!(heard("games.wuwa.shaderRecord", Some(SettingValue::Flag(false))), None);
+        assert_eq!(changed_switch(&change(Some("modsEnabled"), text("true"))), Some(true));
+        assert_eq!(changed_switch(&change(Some("modsEnabled"), Some(SettingValue::Flag(false)))), Some(false));
+        assert_eq!(changed_switch(&change(Some("modsEnabled"), text("odd"))), None);
+        assert_eq!(changed_switch(&change(Some("modsEnabled"), None)), None);
+    }
+
+    #[test]
+    fn a_heard_value_shows_at_once_but_never_undoes_a_waiting_write_or_loses_to_an_older_read() {
+        let mut store = SettingsStore::default();
+        assert!(store.heard(KEY, "24".into()));
+        assert!(!store.heard(KEY, "24".into()));
+        let n = store.begin_write(KEY, "12");
+        assert!(!store.heard(KEY, "24".into()));
+        store.settle_write(KEY, "12", n, true);
+        assert_eq!(shown(&store), "12");
+        assert!(store.begin_pull());
+        assert!(store.heard(KEY, "24".into()));
+        store.pulled(remote("12"));
+        assert_eq!(shown(&store), "24");
     }
 
     #[test]
@@ -4823,10 +3051,10 @@ mod tests {
     // The defaults the web opens with, and a write marks the session bit only when it changes something.
 
     #[test]
-    fn opens_on_general_overview_installed_and_a_month_of_every_game() {
+    fn opens_on_general_installed_and_a_month_of_every_game() {
         let session = SessionUiStore::default();
         assert_eq!(session.settings_cat, SettingsCategory::General);
-        assert_eq!((session.shaders_view, session.mods_tab), (ShadersView::Overview, ModsTab::Installed));
+        assert_eq!((session.shaders_game, session.mods_tab), (None, ModsTab::Installed));
         assert_eq!((session.playtime_range, session.playtime_game), (PlaytimeRange::Month, GameFilter::All));
     }
 
@@ -4839,14 +3067,13 @@ mod tests {
         set_playtime_game(&mut stores, GameFilter::Game(GameId::Zzz));
         set_settings_cat(&mut stores, SettingsCategory::Launcher);
         set_settings_game(&mut stores, GameId::Hsr);
-        set_shaders_view(&mut stores, ShadersView::Options);
         set_playtime_range(&mut stores, PlaytimeRange::All);
         assert!(stores.changed.meets(Changed::SESSION));
         assert_eq!(stores.session.mods_tab, ModsTab::Browse);
-        show_shaders_game(&mut stores, "zzz");
+        show_shaders_game(&mut stores, GameId::Zzz);
         assert_eq!(
-            (stores.session.shaders_view, stores.session.shaders_game.as_deref()),
-            (ShadersView::Overview, Some("zzz"))
+            (stores.session.settings_cat, stores.session.settings_game, stores.session.shaders_game.as_deref()),
+            (SettingsCategory::Games, GameId::Zzz, Some("zzz"))
         );
     }
 
@@ -5072,12 +3299,34 @@ mod tests {
                 assert_ne!(notif_icon(*kind), notif_icon(*other));
             }
         }
-        let info = notif_icon_colors(NotifType::Info);
-        assert_eq!(info.bg, Color { r: 96, g: 165, b: 250, a: 0.18 });
-        assert_eq!(info.fg, Color { r: 0x93, g: 0xc5, b: 0xfd, a: 1.0 });
-        assert_eq!(info.edge.a, 0.2);
-        let error = notif_icon_colors(NotifType::Error);
-        assert_eq!((error.tint, error.edge.a), (Color { r: 239, g: 68, b: 68, a: 0.07 }, 0.22));
+        assert_eq!(notif_icon_colors(NotifType::Info).fg, Color { r: 0x93, g: 0xc5, b: 0xfd, a: 1.0 });
+        assert_eq!(notif_icon_colors(NotifType::Error).fg, Color { r: 0xfc, g: 0xa5, b: 0xa5, a: 1.0 });
+    }
+
+    #[test]
+    fn opening_the_panel_keeps_which_notices_were_new() {
+        let mut notes = Notifications::default();
+        let notice = |title: &str| Notice::new(NotifType::Info, title.to_string(), String::new());
+        notes.push(notice("old"), 1.0);
+        notes.set_open(true);
+        notes.set_open(false);
+        notes.push(notice("new"), 2.0);
+        notes.set_open(true);
+        let new = notes.items[0].id;
+        assert_eq!(notes.fresh, vec![new]);
+        assert!(notes.items.iter().all(|item| item.read));
+        notes.push(notice("while open"), 3.0);
+        assert_eq!(notes.fresh, vec![new, notes.items[0].id]);
+        notes.set_open(true);
+        assert_eq!(notes.fresh.len(), 2);
+    }
+
+    #[test]
+    fn the_whats_new_notice_opens_the_notes_only_when_there_are_some() {
+        let notice = whats_new_notice("5.4.5".to_string(), "## New\n- Faster".to_string());
+        assert_eq!((notice.kind, notice.key.as_deref()), (NotifType::Info, Some("whats-new")));
+        assert!(notice.action.is_some());
+        assert!(whats_new_notice("5.4.5".to_string(), "  ".to_string()).action.is_none());
     }
 
     // ------------ Overlay Store Tests ------------
@@ -5086,37 +3335,43 @@ mod tests {
 
     #[test]
     fn each_record_event_moves_the_phase() {
-        let phase = |name: &str, payload: Value| record_phase(name, &payload);
-        assert_eq!(phase("overlay-record-starting", json!({ "gameId": "wuwa" })), Some(RecordPhase::Starting));
-        let warned = phase("overlay-record-started", json!({ "path": "a.mp4", "audioWarnings": ["Mic missing."] }));
+        let phase = |event: CaptureEvent| record_phase(&event);
+        let stopped = |reason: Option<&str>| CaptureEvent::RecordStopped {
+            path: "a.mp4".to_string(),
+            duration_ms: 1_000,
+            reason: reason.map(str::to_string),
+            item: None,
+        };
+        assert_eq!(phase(CaptureEvent::RecordStarting), Some(RecordPhase::Starting));
+        let warned = phase(CaptureEvent::RecordStarted { warnings: vec!["Mic missing.".to_string()] });
         assert_eq!(warned, Some(RecordPhase::Recording { audio_warnings: vec!["Mic missing.".to_string()] }));
         assert_eq!(
-            phase("overlay-record-started", Value::Null),
+            phase(CaptureEvent::RecordStarted { warnings: Vec::new() }),
             Some(RecordPhase::Recording { audio_warnings: Vec::new() })
         );
-        assert_eq!(phase("overlay-record-stopped", json!({ "reason": null })), Some(RecordPhase::default()));
-        assert_eq!(phase("overlay-record-stopped", json!({ "reason": "" })), Some(RecordPhase::default()));
+        assert_eq!(phase(stopped(None)), Some(RecordPhase::default()));
+        assert_eq!(phase(stopped(Some(""))), Some(RecordPhase::default()));
         assert_eq!(
-            phase("overlay-record-stopped", json!({ "path": "a.mp4", "reason": "The disk is full." })),
+            phase(stopped(Some("The disk is full."))),
             Some(RecordPhase::Idle { reason: Some("The disk is full.".to_string()) })
         );
-        assert_eq!(phase("overlay-record-cancelled", json!({ "reason": "ignored" })), Some(RecordPhase::default()));
+        assert_eq!(phase(CaptureEvent::RecordCancelled), Some(RecordPhase::default()));
         assert_eq!(
-            phase("overlay-record-failed", json!({ "error": "Encoder lost." })),
+            phase(CaptureEvent::RecordFailed("Encoder lost.".to_string())),
             Some(RecordPhase::Failed("Encoder lost.".to_string()))
         );
         assert_eq!(
-            phase("overlay-record-failed", Value::Null),
+            phase(CaptureEvent::RecordFailed(String::new())),
             Some(RecordPhase::Failed(t("overlay.captures.recordingFailed")))
         );
-        assert_eq!(phase("overlay-capture", Value::Null), None);
+        assert_eq!(phase(CaptureEvent::Saved { path: "a.png".to_string(), item: None }), None);
     }
 
     #[test]
     fn writes_mark_their_bit_only_when_they_change_something() {
         let mut stores = Stores::default();
         set_shown(&mut stores, false);
-        record_event(&mut stores, "overlay-record-stopped", &Value::Null);
+        record_event(&mut stores, &CaptureEvent::RecordCancelled);
         set_config(&mut stores, None);
         assert!(!stores.changed.meets(Changed::OVERLAY));
         set_shown(&mut stores, true);
@@ -5183,8 +3438,7 @@ mod tests {
     fn shows_the_error_instead_of_loading_forever_when_the_backend_call_fails() {
         let mut store = MediaStore::default();
         let token = store.begin_load();
-        let failed = CaptureList { ok: false, error: Some("Backend gone.".to_string()), ..CaptureList::default() };
-        assert!(store.loaded(token, failed));
+        assert!(store.loaded(token, Err("Backend gone.".to_string())));
         assert!(store.hydrated && !store.loading);
         assert_eq!(store.error.as_deref(), Some("Backend gone."));
     }
@@ -5208,9 +3462,9 @@ mod tests {
             read_only: false,
         };
         let folder = "C:/Shots".to_string();
-        let list = CaptureList { ok: true, items: vec![item("a.png")], folder, error: None, truncated: false };
-        assert!(!store.loaded(old, list.clone()));
-        assert!(store.loaded(new, list));
+        let list = CaptureList { items: vec![item("a.png")], folder, truncated: false };
+        assert!(!store.loaded(old, Ok(list.clone())));
+        assert!(store.loaded(new, Ok(list)));
         assert_eq!(store.selected.iter().collect::<Vec<_>>(), ["a.png"]);
         store.set_kind(KindFilter::Clip);
         assert!(store.selected.is_empty());
@@ -5320,6 +3574,15 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_status_read_keeps_the_last_status_of_the_same_game() {
+        let mut store = ModsStore::default();
+        assert!(!store.known_status("wuwa").supports_mods);
+        store.apply_fetched("wuwa", status(), Some(vec![entry("a")]));
+        assert!(store.known_status("wuwa").supports_mods);
+        assert!(!store.known_status("zzz").supports_mods);
+    }
+
+    #[test]
     fn only_the_newest_update_check_lands() {
         let mut store = ModsStore::default();
         let old = store.begin_updates();
@@ -5381,15 +3644,13 @@ mod tests {
         let emptied = ProfileCounts { mod_count: Some(3.0), resolved_count: Some(0.0) };
         store.patch_members("zzz", "p1", updated, emptied);
         assert_eq!((store.profiles[0].mod_count, store.profiles[0].resolved_count), (3.0, 0.0));
-        let before = store.rename_local("p1", "Main");
-        assert_eq!((before[0].name.as_str(), store.profiles[0].name.as_str()), ("", "Main"));
     }
 
     #[test]
     fn local_patches_change_only_the_named_mods() {
         let mut store = ModsStore::default();
         store.mods = vec![entry("a"), entry("b")];
-        store.set_mods_enabled_local(&["a".to_string()], false);
+        store.patch_mod_local("a", Some(false), None);
         store.patch_mod_local("b", None, Some("B2"));
         assert_eq!((store.mods[0].enabled, store.mods[1].folder_name.as_str()), (false, "B2"));
         store.add_pending("wuwa", 0);
@@ -5399,531 +3660,5 @@ mod tests {
         assert_eq!(store.pending["wuwa"], 3);
         store.clear_pending("wuwa");
         assert_eq!(store.pending["wuwa"], 0);
-    }
-}
-
-#[cfg(test)]
-mod launcher_update_store_tests {
-    use crate::views::ipc::QueueJob;
-
-    use super::*;
-
-    // ------------ Launcher Update Store Tests ------------
-    // When the launcher counts as busy, when an update may install on its own, holding a version for a manual install,
-    // stale reads, the offer an event makes and the cards it puts up.
-
-    fn info(version: &str) -> UpdateInfo {
-        UpdateInfo { version: version.to_string(), ..UpdateInfo::default() }
-    }
-
-    fn behaving(behavior: &str) -> Stores {
-        let mut stores = Stores::default();
-        stores.settings.values.insert("updateBehavior".to_string(), behavior.to_string());
-        stores
-    }
-
-    fn snapshot(state: UpdatePhase, version: &str) -> UpdateSnapshot {
-        UpdateSnapshot { state, version: Some(version.to_string()), ..UpdateSnapshot::default() }
-    }
-
-    #[test]
-    fn the_launcher_is_busy_while_anything_runs() {
-        let mut stores = Stores::default();
-        assert!(!launcher_busy(&stores));
-        stores.games.launching.push(crate::views::data::GameId::Wuwa);
-        assert!(launcher_busy(&stores));
-        stores.games.launching.clear();
-        let job = QueueJob { phase: "downloading".to_string(), ..QueueJob::default() };
-        stores.queue.set_jobs(vec![job]);
-        assert!(launcher_busy(&stores));
-        stores.queue.set_jobs(vec![QueueJob { phase: "done".to_string(), ..QueueJob::default() }]);
-        assert!(!launcher_busy(&stores));
-        stores.mods.installing.insert("wuwa:1:2".to_string());
-        assert!(launcher_busy(&stores));
-    }
-
-    #[test]
-    fn an_update_installs_on_its_own_only_when_set_to_auto_and_not_held_exhausted_or_a_rollback() {
-        let mut stores = behaving("notify");
-        assert!(!can_auto_install(&stores, "5.3.3"));
-        stores.settings.values.insert("updateBehavior".to_string(), "auto".to_string());
-        assert!(can_auto_install(&stores, "5.3.3"));
-        stores.launcher_update.held.insert("5.3.3".to_string());
-        assert!(!can_auto_install(&stores, "5.3.3"));
-        assert!(can_auto_install(&stores, "5.3.4"));
-        stores.launcher_update.offer = Some(Offer { info: info("5.3.1"), is_downgrade: true });
-        assert!(!can_auto_install(&stores, "5.3.4"));
-    }
-
-    #[test]
-    fn a_held_version_shows_the_manual_install_card_and_ends_its_countdown() {
-        let mut stores = behaving("auto");
-        stores.launcher_update.auto_restart_version = Some("5.3.3".to_string());
-        hold_for_manual_install(&mut stores, "5.3.3", Some(String::new()));
-        let update = &stores.launcher_update;
-        assert_eq!(update.status, UpdatePhase::Error);
-        let manual = tv("stores.launcherUpdate.manualInstall", &[("version", Arg::Text("5.3.3".to_string()))]);
-        assert_eq!(update.error, manual);
-        assert_eq!((update.auto_restart_version.clone(), update.ready_card_version.as_deref()), (None, Some("5.3.3")));
-        assert!(!can_auto_install(&stores, "5.3.3"));
-    }
-
-    #[test]
-    fn used_up_attempts_hold_the_version_only_once_and_only_on_auto() {
-        let mut stores = behaving("notify");
-        note_exhausted(&mut stores, "5.3.3");
-        assert!(stores.launcher_update.ready_card_version.is_none());
-        let mut stores = behaving("auto");
-        note_exhausted(&mut stores, "5.3.3");
-        assert_eq!(stores.launcher_update.ready_card_version.as_deref(), Some("5.3.3"));
-        stores.launcher_update.ready_card_version = None;
-        note_exhausted(&mut stores, "5.3.3");
-        assert!(stores.launcher_update.ready_card_version.is_none());
-    }
-
-    #[test]
-    fn a_state_read_made_before_a_change_is_dropped() {
-        let mut stores = Stores::default();
-        let seq = stores.launcher_update.change_seq;
-        offered(&mut stores, info("5.3.3"));
-        hydrated(&mut stores, seq, Some(snapshot(UpdatePhase::Idle, "5.3.3")));
-        assert_eq!(stores.launcher_update.status, UpdatePhase::Ready);
-        let seq = stores.launcher_update.change_seq;
-        let failed = UpdateSnapshot { error: Some("Bad sig.".to_string()), ..snapshot(UpdatePhase::Error, "5.3.3") };
-        hydrated(&mut stores, seq, Some(failed));
-        let update = &stores.launcher_update;
-        assert_eq!((update.status, update.error.as_str()), (UpdatePhase::Error, "Bad sig."));
-    }
-
-    #[test]
-    fn a_ready_state_marks_the_version_and_a_ready_rollback_shows_its_card() {
-        let mut stores = Stores::default();
-        stores.ui.app_version = "5.3.2".to_string();
-        let ready =
-            UpdateSnapshot { url: Some("https://github.com/x".to_string()), ..snapshot(UpdatePhase::Ready, "5.3.3") };
-        hydrated(&mut stores, 0, Some(ready));
-        let offer = stores.launcher_update.offer.clone().unwrap();
-        assert_eq!((offer.info.current_version.as_str(), offer.info.url.as_str()), ("5.3.2", "https://github.com/x"));
-        assert_eq!(stores.launcher_update.ready_version.as_deref(), Some("5.3.3"));
-        let seq = stores.launcher_update.change_seq;
-        hydrated(
-            &mut stores,
-            seq,
-            Some(UpdateSnapshot { is_downgrade: true, ..snapshot(UpdatePhase::Ready, "5.3.1") }),
-        );
-        assert_eq!(stores.launcher_update.ready_version, None);
-        assert_eq!(stores.launcher_update.rollback_card_version.as_deref(), Some("5.3.1"));
-        dismiss_rollback_card(&mut stores);
-        show_rollback(&mut stores, Some("5.3.1".to_string()));
-        assert!(stores.launcher_update.rollback_card_version.is_none());
-    }
-
-    #[test]
-    fn an_announced_update_or_rollback_puts_up_its_card_and_a_withdrawn_one_clears_them() {
-        let mut stores = Stores::default();
-        offered(&mut stores, UpdateInfo { is_downgrade: Some(true), rollback_allowed: Some(true), ..info("5.3.1") });
-        assert_eq!(stores.launcher_update.status, UpdatePhase::Ready);
-        assert_eq!(stores.launcher_update.rollback_card_version.as_deref(), Some("5.3.1"));
-        discarded(&mut stores);
-        let update = &stores.launcher_update;
-        assert!(update.offer.is_none() && update.rollback_card_version.is_none() && update.status == UpdatePhase::Idle);
-    }
-
-    #[test]
-    fn a_held_version_keeps_its_error_through_a_new_announcement() {
-        let mut stores = behaving("auto");
-        hold_for_manual_install(&mut stores, "5.3.3", Some("Locked.".to_string()));
-        offered(&mut stores, info("5.3.3"));
-        assert_eq!(
-            (stores.launcher_update.status, stores.launcher_update.error.as_str()),
-            (UpdatePhase::Error, "Locked.")
-        );
-    }
-}
-
-#[cfg(test)]
-mod downloads_store_tests {
-    use super::*;
-
-    // ------------ Download Stores Tests ------------
-    // The speed window, which jobs are sampled, and history entries saved without old fields.
-
-    fn job(id: &str, phase: &str, change: impl FnOnce(&mut QueueJob)) -> QueueJob {
-        let mut job = QueueJob {
-            id: id.to_string(),
-            game_id: "hsr".to_string(),
-            kind: "update".to_string(),
-            phase: phase.to_string(),
-            network_speed: 5.0,
-            disk_speed: 3.0,
-            ..QueueJob::default()
-        };
-        change(&mut job);
-        job
-    }
-
-    #[test]
-    fn loads_an_old_entry_that_still_carries_total() {
-        let saved = json!([{
-            "key": "job-1-1700000000000", "gameId": "genshin", "kind": "install", "phase": "done", "error": null,
-            "message": null, "finishedAt": 1_700_000_000_000_u64, "total": 123_456_789,
-        }]);
-        let expected = HistoryEntry {
-            key: "job-1-1700000000000".to_string(),
-            game_id: "genshin".to_string(),
-            kind: "install".to_string(),
-            phase: HistoryPhase::Done,
-            error: None,
-            message: None,
-            finished_at: 1_700_000_000_000.0,
-            freed_bytes: 0.0,
-        };
-        assert_eq!(history_from(Some(&saved)), vec![expected]);
-        assert_eq!(history_from(Some(&json!([{ "phase": "exploded" }])))[0].phase, HistoryPhase::Error);
-        assert!(history_from(Some(&json!("junk"))).is_empty());
-    }
-
-    #[test]
-    fn does_not_save_total_again_when_a_new_entry_is_added() {
-        let mut downloads = Downloads::default();
-        downloads.history =
-            history_from(Some(&json!([{ "key": "a", "gameId": "genshin", "phase": "done", "total": 9 }])));
-        downloads.add(&job("job-2", "error", |j| j.error = Some("disk full".to_string())), 1_700_000_000_500.0);
-        let saved = history_value(&downloads.history);
-        let saved = saved.as_array().unwrap();
-        assert_eq!(saved.len(), 2);
-        assert_eq!((saved[0]["gameId"].as_str(), saved[0]["phase"].as_str()), (Some("hsr"), Some("error")));
-        assert_eq!(saved[0]["error"], json!("disk full"));
-        assert!(saved.iter().all(|entry| entry.get("total").is_none()));
-    }
-
-    #[test]
-    fn keeps_the_space_a_finished_job_freed() {
-        let mut downloads = Downloads::default();
-        downloads.add(&job("a", "done", |j| j.freed_bytes = 4096.0), 1.0);
-        downloads.add(&job("b", "error", |j| j.freed_bytes = 4096.0), 2.0);
-        let saved = history_value(&downloads.history);
-        assert_eq!((saved[1]["freedBytes"].as_f64(), saved[0].get("freedBytes")), (Some(4096.0), None));
-        assert_eq!(history_from(Some(&saved)), downloads.history);
-    }
-
-    #[test]
-    fn keeps_the_newest_twenty_entries() {
-        let mut downloads = Downloads::default();
-        for at in 0..25 {
-            downloads.add(&job(&format!("j{at}"), "done", |_| {}), f64::from(at));
-        }
-        assert_eq!(downloads.history.len(), 20);
-        assert_eq!(downloads.history[0].key, "j24-24");
-    }
-
-    #[test]
-    fn samples_active_jobs_with_idle_ones_at_zero_and_skips_queued_and_ended_ones() {
-        let jobs = [
-            job("a", "downloading", |_| {}),
-            job("b", "downloading", |j| j.held_for_game = true),
-            job("c", "queued", |_| {}),
-            job("d", "done", |_| {}),
-            job("e", "downloading", |j| j.network_speed = -4.0),
-        ];
-        let speeds = job_speeds(&jobs);
-        let ids: Vec<&str> = speeds.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, ["a", "b", "e"]);
-        assert_eq!(speeds[0].1, SpeedSample { network: 5.0, disk: 3.0 });
-        assert_eq!(speeds[1].1, SpeedSample { network: 0.0, disk: 0.0 });
-        assert_eq!(speeds[2].1.network, 0.0);
-    }
-
-    #[test]
-    fn keeps_a_minute_of_samples_per_job_and_drops_jobs_no_longer_sampled() {
-        let mut downloads = Downloads::default();
-        for at in 0..70 {
-            downloads.sample(&[("a".to_string(), SpeedSample { network: f64::from(at), disk: 1.0 })]);
-        }
-        let a = &downloads.by_job["a"];
-        assert_eq!((a.network.len(), a.network[0], a.network[59]), (SPEED_WINDOW, 10.0, 69.0));
-        downloads.sample(&[("b".to_string(), SpeedSample { network: 1.0, disk: 1.0 })]);
-        assert_eq!(downloads.by_job.keys().collect::<Vec<_>>(), ["b"]);
-        assert!(downloads.sample(&[]));
-        assert!(!downloads.sample(&[]));
-    }
-}
-
-#[cfg(test)]
-mod shader_store_tests {
-    use crate::views::ipc::{
-        CloudState, ShaderCache, ShaderCoverage, ShaderEngine, ShaderGpu, ShaderJobKind, ShaderMemory, ShaderQueueItem,
-        ShaderQueueSource, ShaderStatusCode, ShaderThreads, ShaderVendor, ShaderWaitingFor,
-    };
-    use crate::views::shader_data::is_scanning;
-
-    use super::*;
-
-    // ------------ Shader Store Tests ------------
-    // Unchanged rows, the sharing status against older overviews, the queue from overviews, events and local reorders,
-    // and the progress events with their speed history.
-
-    fn game(game_id: &str, pending: f64) -> ShaderGameStatus {
-        ShaderGameStatus {
-            game_id: game_id.into(),
-            engine: Some(ShaderEngine::Unity),
-            supported: true,
-            ready: pending > 0.0,
-            status: ShaderStatusCode::Compiled,
-            api: "dx11".into(),
-            enabled: true,
-            shaders: 10.0,
-            items: 8.0,
-            pending,
-            compiled: 8.0 - pending,
-            coverage: ShaderCoverage::Files,
-            recordable: true,
-            ..ShaderGameStatus::default()
-        }
-    }
-
-    fn cloud(state: CloudState, have: f64) -> CloudStatus {
-        CloudStatus { state, have, ..CloudStatus::default() }
-    }
-
-    fn queue_of(ids: &[&str], running: bool) -> ShaderQueueState {
-        let items = ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| ShaderQueueItem {
-                game_id: id.to_string(),
-                source: ShaderQueueSource::Manual,
-                running: running && i == 0,
-                waiting_for: match (running, i) {
-                    (true, 0) => None,
-                    (true, _) => Some(ShaderWaitingFor::Turn),
-                    _ => Some(ShaderWaitingFor::Start),
-                },
-                ..ShaderQueueItem::default()
-            })
-            .collect();
-        ShaderQueueState {
-            started: running,
-            head: running.then(|| ids[0].to_string()),
-            items,
-            ..ShaderQueueState::default()
-        }
-    }
-
-    fn overview(
-        games: Vec<ShaderGameStatus>,
-        used: f64,
-        queue: ShaderQueueState,
-        status: CloudStatus,
-    ) -> ShaderOverview {
-        ShaderOverview {
-            gpu: Some(ShaderGpu { vendor: ShaderVendor::Nvidia, name: "GPU".into(), driver_version: "1".into() }),
-            cache: ShaderCache { used_bytes: used, free_bytes: Some(5.0), can_change: true, ..ShaderCache::default() },
-            threads: ShaderThreads { auto: 6.0, max: 8.0, ..ShaderThreads::default() },
-            memory: ShaderMemory { auto: 6.0, max: 30.0, ram_gb: 32.0 },
-            queue,
-            games,
-            cloud: status,
-            ..ShaderOverview::default()
-        }
-    }
-
-    fn plain(games: Vec<ShaderGameStatus>, used: f64) -> ShaderOverview {
-        overview(games, used, ShaderQueueState::default(), cloud(CloudState::Synced, 5.0))
-    }
-
-    fn job(game_id: &str, phase: ShaderPhase) -> ShaderJob {
-        ShaderJob { game_id: game_id.into(), phase, ..ShaderJob::default() }
-    }
-
-    // ------------ shareUnchanged ------------
-
-    #[test]
-    fn keeps_the_very_same_overview_when_nothing_changed() {
-        let before = plain(vec![game("a", 0.0), game("b", 0.0)], 100.0);
-        assert_eq!(share_unchanged(Some(&before), &plain(vec![game("a", 0.0), game("b", 0.0)], 100.0)), Shared::Same);
-    }
-
-    #[test]
-    fn names_only_the_rows_that_changed_so_only_the_changed_row_redraws() {
-        let before = plain(vec![game("a", 0.0), game("b", 0.0)], 100.0);
-        let after = plain(vec![game("a", 0.0), game("b", 4.0)], 100.0);
-        assert_eq!(share_unchanged(Some(&before), &after), Shared::Changed { rows: vec!["b".into()] });
-        let mut store = ShaderStore::default();
-        store.set_overview(before, 1.0);
-        assert!(store.set_overview(after, 2.0));
-        assert_eq!(store.overview.as_ref().map(|o| o.games[1].pending), Some(4.0));
-    }
-
-    #[test]
-    fn keeps_every_row_when_only_the_summary_changed() {
-        let before = plain(vec![game("a", 0.0)], 100.0);
-        let after = plain(vec![game("a", 0.0)], 200.0);
-        assert_eq!(share_unchanged(Some(&before), &after), Shared::Changed { rows: Vec::new() });
-        let mut store = ShaderStore::default();
-        store.set_overview(before, 1.0);
-        assert!(store.set_overview(after, 2.0));
-        assert_eq!(store.overview.as_ref().map(|o| o.cache.used_bytes), Some(200.0));
-    }
-
-    #[test]
-    fn takes_the_first_overview_as_it_is() {
-        let first = plain(vec![game("a", 0.0)], 100.0);
-        assert_eq!(share_unchanged(None, &first), Shared::Changed { rows: vec!["a".into()] });
-        let mut store = ShaderStore::default();
-        assert!(store.set_overview(first.clone(), 1.0));
-        assert_eq!(store.overview, Some(first));
-    }
-
-    #[test]
-    fn keeps_the_overview_when_only_the_queue_or_the_sharing_status_changed() {
-        let before = plain(vec![game("a", 0.0)], 100.0);
-        let queued = overview(vec![game("a", 0.0)], 100.0, queue_of(&["a"], true), cloud(CloudState::Synced, 5.0));
-        assert_eq!(share_unchanged(Some(&before), &queued), Shared::Same);
-        let checking =
-            overview(vec![game("a", 0.0)], 100.0, ShaderQueueState::default(), cloud(CloudState::Checking, 5.0));
-        assert_eq!(share_unchanged(Some(&before), &checking), Shared::Same);
-        let reordered = plain(vec![game("b", 0.0), game("a", 0.0)], 100.0);
-        let two = plain(vec![game("a", 0.0), game("b", 0.0)], 100.0);
-        assert_eq!(share_unchanged(Some(&two), &reordered), Shared::Changed { rows: Vec::new() });
-    }
-
-    // ------------ Sharing Status ------------
-
-    #[test]
-    fn takes_the_status_from_the_overview() {
-        let mut store = ShaderStore::default();
-        store.set_overview(plain(vec![game("a", 0.0)], 100.0), 10.0);
-        assert_eq!(store.cloud.map(|c| c.state), Some(CloudState::Synced));
-    }
-
-    #[test]
-    fn lets_a_newer_event_win_over_an_overview_asked_for_before_it() {
-        let mut store = ShaderStore::default();
-        store.set_overview(plain(vec![game("a", 0.0)], 100.0), 10.0);
-        store.set_cloud(cloud(CloudState::Checking, 5.0), 50.0);
-        let event_at = store.cloud_at;
-        store.set_overview(plain(vec![game("a", 0.0)], 200.0), event_at - 1.0);
-        assert_eq!(store.cloud.as_ref().map(|c| c.state), Some(CloudState::Checking));
-        let newer = overview(vec![game("a", 0.0)], 300.0, ShaderQueueState::default(), cloud(CloudState::Synced, 9.0));
-        store.set_overview(newer, event_at + 1.0);
-        assert_eq!(store.cloud.map(|c| c.have), Some(9.0));
-    }
-
-    #[test]
-    fn keeps_the_same_status_when_an_event_changes_nothing() {
-        let mut store = ShaderStore::default();
-        assert!(store.set_cloud(cloud(CloudState::Synced, 5.0), 1.0));
-        assert!(!store.set_cloud(cloud(CloudState::Synced, 5.0), 2.0));
-        assert_eq!(store.cloud_at, 2.0);
-    }
-
-    #[test]
-    fn leaves_the_overview_and_its_rows_alone_on_an_event() {
-        let mut store = ShaderStore::default();
-        store.set_overview(plain(vec![game("a", 0.0)], 100.0), 10.0);
-        let before = store.overview.clone();
-        let offline = CloudStatus { retry_at_ms: Some(5000.0), ..cloud(CloudState::Offline, 5.0) };
-        assert!(store.set_cloud(offline, 20.0));
-        assert_eq!(store.overview, before);
-        assert_eq!(store.cloud.map(|c| c.state), Some(CloudState::Offline));
-    }
-
-    // ------------ setOverview ------------
-
-    #[test]
-    fn takes_the_queue_from_the_overview_without_counting_it_as_an_event() {
-        let mut store = ShaderStore::default();
-        let queued = overview(vec![game("a", 0.0)], 100.0, queue_of(&["a"], false), cloud(CloudState::Synced, 5.0));
-        store.set_overview(queued, 1.0);
-        assert_eq!(store.queue.items.iter().map(|i| i.game_id.as_str()).collect::<Vec<_>>(), ["a"]);
-        assert_eq!(store.queue_rev, 0);
-    }
-
-    #[test]
-    fn keeps_the_same_queue_when_the_overview_carries_the_same_queue() {
-        let mut store = ShaderStore::default();
-        let at = |used| overview(vec![game("a", 0.0)], used, queue_of(&["a"], false), cloud(CloudState::Synced, 5.0));
-        store.set_overview(at(100.0), 1.0);
-        let first = store.queue.clone();
-        assert!(store.set_overview(at(200.0), 2.0));
-        assert_eq!(store.queue, first);
-        assert!(!store.set_overview(at(200.0), 3.0));
-    }
-
-    // ------------ Queue Events ------------
-
-    #[test]
-    fn stores_the_queue_and_counts_the_event_so_the_page_refreshes() {
-        let mut store = ShaderStore::default();
-        assert!(store.set_queue_from_event(queue_of(&["a", "b"], true)));
-        assert!(store.queue.started);
-        assert_eq!(store.queue.items.len(), 2);
-        assert_eq!(store.queue_rev, 1);
-    }
-
-    #[test]
-    fn ignores_an_event_that_changes_nothing() {
-        let mut store = ShaderStore::default();
-        store.set_queue_from_event(queue_of(&["a"], false));
-        let before = store.queue.clone();
-        assert!(!store.set_queue_from_event(queue_of(&["a"], false)));
-        assert_eq!(store.queue, before);
-        assert_eq!(store.queue_rev, 1);
-    }
-
-    #[test]
-    fn applies_a_local_reorder_without_counting_it_as_an_event() {
-        let mut store = ShaderStore::default();
-        store.set_queue_from_event(queue_of(&["a", "b"], false));
-        assert!(store.set_queue(queue_of(&["b", "a"], false)));
-        assert_eq!(store.queue.items.iter().map(|i| i.game_id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
-        assert_eq!(store.queue_rev, 1);
-    }
-
-    // ------------ Progress Events ------------
-
-    #[test]
-    fn keeps_a_running_job_and_drops_it_once_it_ended() {
-        let mut store = ShaderStore::default();
-        assert!(store.apply(ShaderJob { done: 5.0, total: 10.0, ..job("a", ShaderPhase::Compiling) }, 0.0));
-        assert_eq!(store.jobs["a"].done, 5.0);
-        assert!(!store.apply(ShaderJob { done: 5.0, total: 10.0, ..job("a", ShaderPhase::Compiling) }, 1.0));
-        assert!(store.apply(job("a", ShaderPhase::Done), 2.0));
-        assert!(!store.jobs.contains_key("a"));
-        assert!(!store.apply(job("a", ShaderPhase::Done), 3.0));
-    }
-
-    #[test]
-    fn keeps_a_scan_job_apart_from_the_compile_of_another_game() {
-        let mut store = ShaderStore::default();
-        store.apply(ShaderJob { kind: ShaderJobKind::Scan, ..job("a", ShaderPhase::Scanning) }, 0.0);
-        store.apply(job("b", ShaderPhase::Scanning), 0.0);
-        assert!(store.queue.items.is_empty());
-        assert_eq!([store.jobs["a"].kind, store.jobs["b"].kind], [ShaderJobKind::Scan, ShaderJobKind::Compile]);
-        assert_eq!([is_scanning(store.jobs.get("a")), is_scanning(store.jobs.get("b"))], [true, false]);
-    }
-
-    #[test]
-    fn remembers_how_fast_a_compile_runs_while_its_game_is_queued_and_forgets_it_once_the_game_leaves() {
-        let mut store = ShaderStore::default();
-        let speed = |store: &ShaderStore| store.rates.get("a").map(|rates| rates.values.clone());
-        store.set_queue_from_event(queue_of(&["a"], true));
-        store.apply(ShaderJob { rate: 120.0, ..job("a", ShaderPhase::Compiling) }, 0.0);
-        assert_eq!(speed(&store), Some(vec![120.0]));
-        store.apply(job("a", ShaderPhase::Stopped), 10.0);
-        assert_eq!(speed(&store), Some(vec![120.0]));
-        store.set_queue_from_event(queue_of(&["a", "b"], false));
-        assert_eq!(speed(&store), Some(vec![120.0]));
-        store.set_queue_from_event(queue_of(&["b"], false));
-        assert_eq!(speed(&store), None);
-    }
-
-    #[test]
-    fn the_master_switch_is_on_unless_it_was_turned_off() {
-        let values = |value: &str| HashMap::from([("shaderPrecompile".to_string(), value.to_string())]);
-        assert!(master(&HashMap::new()));
-        assert!(master(&values("true")));
-        assert!(!master(&values("false")));
     }
 }

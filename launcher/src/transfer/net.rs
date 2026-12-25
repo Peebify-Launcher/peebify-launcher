@@ -3,13 +3,14 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
 use crate::files::{JobHooks, CANCELLED};
+use crate::fsx::{FailureKind, TransferError};
 use crate::runtime::TransferRuntime;
 
 const MAX_RETRY_DELAY_MS: u64 = 30_000;
@@ -86,6 +87,16 @@ pub fn describe(error: &reqwest::Error) -> String {
     join_causes(error.to_string(), &causes(error))
 }
 
+// Turns a request that could not be sent or answered into a network error worded with its causes.
+pub fn request_error(error: &reqwest::Error) -> TransferError {
+    TransferError::network(format!("Request error: {}", describe(error)))
+}
+
+// Turns a response body that broke off into a network error worded with its causes.
+pub fn stream_error(error: &reqwest::Error) -> TransferError {
+    TransferError::network(format!("Stream error: {}", describe(error)))
+}
+
 // Describes a request error with only its innermost cause.
 pub fn describe_short(error: &reqwest::Error) -> String {
     let inner: Vec<String> = causes(error).pop().into_iter().collect();
@@ -97,11 +108,7 @@ pub fn note_protocol(url: &str, version: reqwest::Version) {
     static SEEN: OnceLock<parking_lot::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
     let host = url_host(url);
     let key = format!("{host} {version:?}");
-    if SEEN
-        .get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new()))
-        .lock()
-        .insert(key)
-    {
+    if SEEN.get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new())).lock().insert(key) {
         log::info!("transfer: {host} answered over {version:?}");
     }
 }
@@ -121,29 +128,27 @@ pub fn retry_delay(attempt: u32, base_ms: u64) -> Duration {
 
 // Returns an exponential delay for an attempt with random jitter, capped at the given maximum.
 pub fn backoff(attempt: u32, base_ms: u64, max_ms: u64) -> Duration {
-    let exp = base_ms
-        .saturating_mul(1u64 << attempt.saturating_sub(1).min(10))
-        .min(max_ms);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
+    let exp = base_ms.saturating_mul(1u64 << attempt.saturating_sub(1).min(10)).min(max_ms);
+    let nanos =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     let jitter = 0.5 + f64::from(nanos % 1000) / 1000.0;
     Duration::from_millis((exp as f64 * jitter) as u64)
 }
 
-// Reads the HTTP status code out of an error message, if it names one.
+// Reads the HTTP status that starts an error which reaches Peebify only as text, from the HTTP helpers.
 pub fn http_status(error: &str) -> Option<u16> {
-    let rest = error
-        .strip_prefix("HTTP Error: ")
-        .or_else(|| error.strip_prefix("HTTP "))?;
-    rest.split_whitespace().next()?.parse().ok()
+    let rest = error.strip_prefix("HTTP Error: ").or_else(|| error.strip_prefix("HTTP "))?;
+    rest.split_whitespace().next()?.parse().ok().filter(|code| (100..600).contains(code))
 }
 
-// Returns a 4xx status from an error that retrying will not fix, leaving out timeouts and rate limits.
+// Tells whether an HTTP status is a 4xx that retrying will not fix, leaving out timeouts and rate limits.
+pub fn is_permanent_client_status(code: u16) -> bool {
+    (400..500).contains(&code) && !matches!(code, 408 | 425 | 429)
+}
+
+// Returns the permanent 4xx status that starts an error which reaches Peebify only as text, from the HTTP helpers.
 pub fn permanent_client_status(error: &str) -> Option<u16> {
-    let code = http_status(error)?;
-    ((400..500).contains(&code) && !matches!(code, 408 | 425 | 429)).then_some(code)
+    http_status(error).filter(|code| is_permanent_client_status(*code))
 }
 
 // Returns the host and port of a URL, using the scheme's default port when none is given.
@@ -159,10 +164,7 @@ pub fn host_and_port(url: &str) -> Option<(String, u16)> {
 
 // Tells whether a TCP connection to the host opens within three seconds.
 pub async fn connects(host: &str, port: u16) -> bool {
-    matches!(
-        tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect((host, port))).await,
-        Ok(Ok(_))
-    )
+    matches!(tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect((host, port))).await, Ok(Ok(_)))
 }
 
 pub struct OutageGate {
@@ -180,10 +182,7 @@ impl Default for OutageGate {
 impl OutageGate {
     // Creates a gate with nobody waiting, usable in a static.
     pub const fn new() -> Self {
-        Self {
-            held: tokio::sync::Mutex::const_new(()),
-            epoch: AtomicU64::new(0),
-        }
+        Self { held: tokio::sync::Mutex::const_new(()), epoch: AtomicU64::new(0) }
     }
 
     // Runs the wait for the first caller only and returns none to callers that queued behind it.
@@ -200,6 +199,11 @@ impl OutageGate {
         let out = wait().await;
         self.epoch.fetch_add(1, Ordering::SeqCst);
         Some(out)
+    }
+
+    // Tells whether some caller is currently waiting out an outage.
+    pub fn is_waiting(&self) -> bool {
+        self.held.try_lock().is_err()
     }
 }
 
@@ -239,7 +243,12 @@ impl NetWait {
     }
 
     // Waits out a lost connection, letting only one stream wait while the others queue behind it.
-    pub(crate) async fn wait(&self, rt: &TransferRuntime, hooks: &dyn JobHooks, url: &str) -> Result<(), String> {
+    pub(crate) async fn wait(
+        &self,
+        rt: &TransferRuntime,
+        hooks: &dyn JobHooks,
+        url: &str,
+    ) -> Result<(), TransferError> {
         let waited = rt
             .outage
             .single_flight(|| async {
@@ -251,13 +260,13 @@ impl NetWait {
             .await;
         match waited {
             Some(outcome) => outcome,
-            None if hooks.gate().is_cancelled() => Err(CANCELLED.to_string()),
+            None if hooks.gate().is_cancelled() => Err(TransferError::cancelled(CANCELLED)),
             None => Ok(()),
         }
     }
 
     // Polls until the server is reachable again, moving to another source or parking once the outage runs too long.
-    async fn wait_inner(&self, rt: &TransferRuntime, hooks: &dyn JobHooks, url: &str) -> Result<(), String> {
+    async fn wait_inner(&self, rt: &TransferRuntime, hooks: &dyn JobHooks, url: &str) -> Result<(), TransferError> {
         log::warn!("Download paused, waiting for the internet connection to return.");
         let host = url_host(url);
         let mut rounds = 0u32;
@@ -295,11 +304,17 @@ impl NetWait {
                 return Ok(());
             }
         }
-        Err(CANCELLED.to_string())
+        Err(TransferError::cancelled(CANCELLED))
     }
 
     // Parks the job until its own server answers a light probe, checking every fifteen seconds until cancelled.
-    async fn park(&self, rt: &TransferRuntime, hooks: &dyn JobHooks, url: &str, host: &str) -> Result<(), String> {
+    async fn park(
+        &self,
+        rt: &TransferRuntime,
+        hooks: &dyn JobHooks,
+        url: &str,
+        host: &str,
+    ) -> Result<(), TransferError> {
         log::warn!("The download is parked until {host} can be reached again.");
         hooks.network_parked(true);
         let back = loop {
@@ -316,7 +331,7 @@ impl NetWait {
         };
         hooks.network_parked(false);
         if !back {
-            return Err(CANCELLED.to_string());
+            return Err(TransferError::cancelled(CANCELLED));
         }
         log::info!("{host} answers again, so the parked download resumes.");
         self.clear(url);
@@ -330,21 +345,15 @@ pub(crate) async fn next_attempt(
     hooks: &dyn JobHooks,
     net_wait: &NetWait,
     url: &str,
-    error: String,
+    error: TransferError,
     epoch: u64,
     attempt: &mut u32,
-) -> Result<(), String> {
-    use crate::files::is_host_outage;
-    use crate::fsx::{classify, FailureKind};
-
+) -> Result<(), TransferError> {
     if hooks.gate().is_cancelled() {
-        return Err(CANCELLED.to_string());
+        return Err(TransferError::cancelled(CANCELLED));
     }
-    if permanent_client_status(&error).is_some() {
+    if error.permanent_status().is_some() {
         return if hooks.on_refused(url) { Ok(()) } else { Err(error) };
-    }
-    if is_host_outage(&error) {
-        return if hooks.on_outage(url) { Ok(()) } else { Err(error) };
     }
     if hooks.gate().is_stopped() {
         hooks.gate().wait_while_stopped().await;
@@ -360,37 +369,32 @@ pub(crate) async fn next_attempt(
     if is_protocol_error(&error) {
         rt.prefer_multiplexed(&host);
     }
-    if classify(&error) == FailureKind::Network && !hooks.can_reach(url).await {
-        return match net_wait.wait(rt, hooks, url).await {
-            Err(waited) if is_host_outage(&waited) && hooks.on_outage(url) => Ok(()),
-            outcome => outcome,
-        };
+    if error.kind == FailureKind::Network && !hooks.can_reach(url).await {
+        return net_wait.wait(rt, hooks, url).await;
     }
     *attempt += 1;
     if *attempt >= rt.config.max_retries {
         return Err(error);
     }
-    log::warn!(
-        "A request to {host} failed (attempt {attempt}/{}): {error}, retrying.",
-        rt.config.max_retries
-    );
+    log::warn!("A request to {host} failed (attempt {attempt}/{}): {error}, retrying.", rt.config.max_retries);
     tokio::time::sleep(retry_delay(*attempt, rt.config.retry_base_ms)).await;
     Ok(())
 }
 
 // Tells whether an error means the server is pushing back and wants fewer connections.
-pub(crate) fn pushes_back(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    error.starts_with("HTTP Error: 429")
-        || error.starts_with("HTTP Error: 503")
-        || lower.contains("connection refused")
-        || lower.contains("connection reset")
+pub(crate) fn pushes_back(error: &TransferError) -> bool {
+    matches!(error.status, Some(429 | 503)) || network_cause(error, &["connection refused", "connection reset"])
 }
 
 // Tells whether an error shows the server speaks a different HTTP version than the one tried.
-pub(crate) fn is_protocol_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("invalid http version") || lower.contains("received http/2")
+pub(crate) fn is_protocol_error(error: &TransferError) -> bool {
+    network_cause(error, &["invalid http version", "received http/2"])
+}
+
+// Tells whether a network error names one of the causes, read from the HTTP client's own wording, which has no type.
+fn network_cause(error: &TransferError, causes: &[&str]) -> bool {
+    let lower = error.message.to_ascii_lowercase();
+    error.kind == FailureKind::Network && causes.iter().any(|cause| lower.contains(cause))
 }
 
 // ------------ Tests ------------
@@ -425,6 +429,11 @@ mod tests {
         ] {
             assert_eq!(permanent_client_status(error), None, "{error}");
         }
+        for (code, permanent) in [(403, true), (404, true), (410, true), (408, false), (429, false), (503, false)] {
+            let error = TransferError::http(code, format!("HTTP Error: {code} for URL https://cdn.example.com/a.pak"));
+            assert_eq!(error.permanent_status().is_some(), permanent, "{code}");
+        }
+        assert_eq!(TransferError::from("HTTP 404 for https://cdn.example.com/a.pak").permanent_status(), None);
     }
 
     #[test]
@@ -445,22 +454,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_typed_status_or_a_network_cause_reads_as_push_back() {
+        assert!(pushes_back(&TransferError::http(429, "HTTP Error: 429 for URL https://cdn/a.pak")));
+        assert!(pushes_back(&TransferError::http(503, "HTTP Error: 503 for URL https://cdn/a.pak")));
+        assert!(!pushes_back(&TransferError::http(404, "HTTP Error: 404 for URL https://cdn/connection reset/a")));
+        assert!(pushes_back(&TransferError::network("Request error: connection refused")));
+        let path = TransferError::from("Could not create D:\\HTTP Error: 503\\connection reset");
+        assert!(!pushes_back(&path) && !is_protocol_error(&path));
+        assert!(is_protocol_error(&TransferError::network("Request error: invalid HTTP version parsed")));
+        assert_eq!(http_status("HTTP 2 for x"), None);
+    }
+
+    #[test]
     fn causes_are_appended_once_and_never_read_as_a_cancel() {
-        let causes = vec![
-            "client error (Connect)".to_string(),
-            "dns error".to_string(),
-            "dns error".to_string(),
-        ];
+        let causes = vec!["client error (Connect)".to_string(), "dns error".to_string(), "dns error".to_string()];
         assert_eq!(
             join_causes("error sending request".to_string(), &causes),
             "error sending request: client error (Connect): dns error"
         );
         let canceled = std::io::Error::other("operation was canceled");
         let text = join_causes("error sending request".to_string(), &[cause_text(&canceled)]);
-        assert_eq!(
-            crate::fsx::classify(&format!("Request error: {text}")),
-            crate::fsx::FailureKind::Network
-        );
+        assert!(!text.contains("cancel"), "{text}");
+        assert_eq!(crate::fsx::classify_text(&format!("Request error: {text}")), FailureKind::Network);
     }
 
     #[test]
@@ -495,10 +510,7 @@ mod tests {
             host_and_port("https://autopatch.example.com/a/b.pak"),
             Some(("autopatch.example.com".to_string(), 443))
         );
-        assert_eq!(
-            host_and_port("http://127.0.0.1:3010/x"),
-            Some(("127.0.0.1".to_string(), 3010))
-        );
+        assert_eq!(host_and_port("http://127.0.0.1:3010/x"), Some(("127.0.0.1".to_string(), 3010)));
         assert_eq!(host_and_port("http://[::1]/x"), Some(("::1".to_string(), 80)));
         assert_eq!(host_and_port("not a url"), None);
     }
@@ -551,9 +563,7 @@ mod tests {
         let wait = NetWait::default();
         let host = "cdn.example.com";
         assert_eq!(wait.down_for(host), Duration::ZERO);
-        wait.down_since
-            .lock()
-            .insert(host.to_string(), Instant::now() - Duration::from_secs(600));
+        wait.down_since.lock().insert(host.to_string(), Instant::now() - Duration::from_secs(600));
         assert!(wait.down_for(host) >= Duration::from_secs(600));
         assert_eq!(wait.down_for("other.example.com"), Duration::ZERO);
         wait.clear("https://cdn.example.com/a.pak");

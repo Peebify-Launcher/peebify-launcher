@@ -2,29 +2,37 @@
 // Owns launcher-config.json in the app data folder: every setting, each game's path and playtime, and the library. It
 // loads it safely, saves with a small delay and keeps backups; the defaults and the window's commands follow below.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use serde_json::{json, Map, Value};
 
 use crate::backend::library::file_ops;
-use crate::backend::library::game_profiles::{self, GAME_IDS};
+use crate::backend::library::game_profiles::{self, GameProfile, GAME_IDS};
+use crate::backend::library::steam;
 use crate::backend::system::fs_util::dialog::{open_folder, open_url, pick_file, pick_folder, Pick};
 use crate::backend::system::host::{self, App};
 use crate::backend::system::{fs_util, platform};
-use crate::backend::{
-    active_game_id, arg_str, backend, err_response, known_profile_or_error, ok_response, ok_with, wrap_result,
-};
+use crate::backend::{active_game_id, backend, known_profile_or_error, refusal_text};
 
 pub(in crate::backend) const CONFIG_FILE: &str = "launcher-config.json";
 const SAVE_DEBOUNCE_MS: u64 = 100;
+const SAVE_RETRY_FIRST: Duration = Duration::from_secs(2);
+const SAVE_RETRY_MAX: Duration = Duration::from_secs(60);
 const READ_ATTEMPTS: u32 = 3;
 const READ_RETRY_MS: u64 = 200;
 
 // ------------ Safe Reading and Writing ------------
 // Reads the file with retries, sets a broken one aside, restores the newest good copy, and writes through temp files so a crash cannot leave half a config.
+
+// Gives the wait before the next save retry, doubling up to a minute.
+fn next_retry(wait: Duration) -> Duration {
+    wait.saturating_mul(2).min(SAVE_RETRY_MAX)
+}
 
 // Returns the path beside a file with an extra suffix, such as its tmp or bak copy.
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -36,9 +44,7 @@ fn read_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut attempt = 1;
     loop {
         match std::fs::read(path) {
-            Err(e)
-                if attempt < READ_ATTEMPTS && matches!(e.raw_os_error(), Some(32) | Some(33)) =>
-            {
+            Err(e) if attempt < READ_ATTEMPTS && matches!(e.raw_os_error(), Some(32) | Some(33)) => {
                 log::warn!(
                     "[config] {} is held by another program ({e}), retry {attempt}/{READ_ATTEMPTS}",
                     path.display()
@@ -122,26 +128,24 @@ fn set_aside(path: &Path, read: &[u8]) -> std::io::Result<Option<PathBuf>> {
 // Updates the last good copy of the config on a background thread, only touching it when unchanged.
 fn keep_last_good_copy(path: &Path, bytes: Vec<u8>) -> Option<std::thread::JoinHandle<()>> {
     let bak = sibling(path, "bak");
-    let spawned = std::thread::Builder::new()
-        .name("config-backup".into())
-        .spawn(move || {
-            if std::fs::read(&bak).is_ok_and(|held| held == bytes) {
-                let touched = std::fs::File::options()
-                    .write(true)
-                    .open(&bak)
-                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-                if let Err(e) = touched {
-                    log::warn!("[config] Could not refresh the last good copy of the config: {e}");
-                }
-                return;
+    let spawned = std::thread::Builder::new().name("config-backup".into()).spawn(move || {
+        if std::fs::read(&bak).is_ok_and(|held| held == bytes) {
+            let touched = std::fs::File::options()
+                .write(true)
+                .open(&bak)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            if let Err(e) = touched {
+                log::warn!("[config] Could not refresh the last good copy of the config: {e}");
             }
-            let tmp = sibling(&bak, "tmp");
-            let result = write_synced(&tmp, &bytes).and_then(|()| rename_with_retry(&tmp, &bak));
-            if let Err(e) = result {
-                let _ = std::fs::remove_file(&tmp);
-                log::warn!("[config] Could not keep a last good copy of the config: {e}");
-            }
-        });
+            return;
+        }
+        let tmp = sibling(&bak, "tmp");
+        let result = write_synced(&tmp, &bytes).and_then(|()| rename_with_retry(&tmp, &bak));
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            log::warn!("[config] Could not keep a last good copy of the config: {e}");
+        }
+    });
     match spawned {
         Ok(handle) => Some(handle),
         Err(e) => {
@@ -208,20 +212,52 @@ fn restore_newest_copy(path: &Path, problem: &str) -> Option<Value> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfigNotice {
+    pub warning: bool,
+    pub title: String,
+    pub text: String,
+    pub save_blocked: bool,
+}
+
 // ------------ Config Store ------------
 // The live config the rest of the backend reads and writes by dotted key, like behavior.modsEnabled. Changes are saved in the background.
 pub struct LauncherConfig {
+    me: Weak<LauncherConfig>,
     path: PathBuf,
     user_data: PathBuf,
     data: RwLock<Value>,
     dirty: AtomicBool,
     save_pending: AtomicBool,
+    retry_pending: AtomicBool,
     read_failed: AtomicBool,
     read_failed_warned: AtomicBool,
     read_failed_kept: AtomicBool,
     save_lock: Mutex<()>,
     recovery: Option<Recovery>,
     backup: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+const LEFT_INSTALLED: u64 = 1 << 30;
+
+// Tells whether an install that fails its check is only damaged: Peebify's to repair, with most files still there.
+fn repairable(profile: &GameProfile, path: &Path) -> bool {
+    game_profiles::is_managed(profile)
+        && !game_profiles::is_unfinished_fresh_install(path, path)
+        && !steam::left_behind(path, profile)
+        && fs_util::holds_bytes(path, LEFT_INSTALLED)
+}
+
+// Returns the start notice for old data that could not be brought over, with why.
+fn old_data_notice(reason: &str) -> ConfigNotice {
+    ConfigNotice {
+        warning: true,
+        title: "Your data couldn't be opened".to_string(),
+        text: format!(
+            "Peebify couldn't bring over the data from your earlier version, so it started empty. Nothing was deleted. Reason: {reason}. Restart Peebify to try again. Changes you make now won't be kept."
+        ),
+        save_blocked: true,
+    }
 }
 
 impl LauncherConfig {
@@ -246,14 +282,9 @@ impl LauncherConfig {
                 }
                 Err(e) => {
                     let kept = set_aside(&path, &bytes);
-                    let restored = restore_newest_copy(
-                        &path,
-                        &format!("Config was corrupt ({e}); {}", kept_note(&kept)),
-                    );
-                    recovery = Some(Recovery {
-                        issue: LoadIssue::Damaged,
-                        restored: restored.is_some(),
-                    });
+                    let restored =
+                        restore_newest_copy(&path, &format!("Config was corrupt ({e}); {}", kept_note(&kept)));
+                    recovery = Some(Recovery { issue: LoadIssue::Damaged, restored: restored.is_some() });
                     if let Some(v) = restored {
                         existing = v;
                     }
@@ -262,17 +293,10 @@ impl LauncherConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => match newest_good_copy(&path) {
                 Some((suffix, v)) => {
                     existing = v;
-                    recovery = Some(Recovery {
-                        issue: LoadIssue::Missing,
-                        restored: true,
-                    });
-                    log::warn!(
-                        "[config] No config found, but its .{suffix} copy was; restored from that copy."
-                    );
+                    recovery = Some(Recovery { issue: LoadIssue::Missing, restored: true });
+                    log::warn!("[config] No config found, but its .{suffix} copy was; restored from that copy.");
                 }
-                None => log::info!(
-                    "[config] No existing config found — starting from defaults (first run)."
-                ),
+                None => log::info!("[config] No existing config found — starting from defaults (first run)."),
             },
             Err(e) => {
                 unreadable = true;
@@ -282,10 +306,7 @@ impl LauncherConfig {
                         "Failed to read existing config ({e}); it is left alone and changes in this session are not saved"
                     ),
                 );
-                recovery = Some(Recovery {
-                    issue: LoadIssue::Unreadable,
-                    restored: restored.is_some(),
-                });
+                recovery = Some(Recovery { issue: LoadIssue::Unreadable, restored: restored.is_some() });
                 if let Some(v) = restored {
                     existing = v;
                 }
@@ -305,12 +326,14 @@ impl LauncherConfig {
 
         let needs_save = recovery.is_some() || has_bom || merged != existing;
 
-        let cfg = Arc::new(Self {
+        let cfg = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             path,
             user_data: user_data.to_path_buf(),
             data: RwLock::new(merged),
             dirty: AtomicBool::new(false),
             save_pending: AtomicBool::new(false),
+            retry_pending: AtomicBool::new(false),
             read_failed: AtomicBool::new(unreadable),
             read_failed_warned: AtomicBool::new(false),
             read_failed_kept: AtomicBool::new(false),
@@ -338,17 +361,14 @@ impl LauncherConfig {
     }
 
     // Returns the notice to show at startup when the config was restored, reset or can't be saved.
-    pub fn startup_notice(&self) -> Option<Value> {
+    pub fn startup_notice(&self) -> Option<ConfigNotice> {
         let recovery = self.recovery?;
-        let loaded = if recovery.restored {
-            "the last good copy was loaded"
-        } else {
-            "Peebify started with default settings"
-        };
+        let loaded =
+            if recovery.restored { "the last good copy was loaded" } else { "Peebify started with default settings" };
         let save_blocked = self.read_failed.load(Ordering::SeqCst);
-        let (kind, title, text) = if save_blocked {
+        let (warning, title, text) = if save_blocked {
             (
-                "warning",
+                true,
                 "Settings can't be saved",
                 format!(
                     "Peebify couldn't open its settings file, most likely because another program is using it, so {loaded}. Changes you make now won't be saved. Close that program and restart Peebify."
@@ -362,7 +382,7 @@ impl LauncherConfig {
             };
             if recovery.restored {
                 (
-                    "info",
+                    false,
                     "Settings restored from a backup",
                     format!(
                         "Peebify's settings file {problem}, so {loaded}. Changes from your last session may be missing."
@@ -370,7 +390,7 @@ impl LauncherConfig {
                 )
             } else {
                 (
-                    "warning",
+                    true,
                     "Settings were reset",
                     format!(
                         "Peebify's settings file {problem} and no backup of it could be used, so your settings were reset."
@@ -378,10 +398,10 @@ impl LauncherConfig {
                 )
             }
         };
-        Some(json!({ "type": kind, "title": title, "text": text, "saveBlocked": save_blocked }))
+        Some(ConfigNotice { warning, title: title.to_string(), text, save_blocked })
     }
 
-    // Clears or fixes install paths that are no longer valid, keeping those on unreachable drives or mid-move.
+    // Clears or fixes invalid install paths, keeping those on unreachable drives, mid-move or that a repair can fix.
     pub fn sanitize_installed_paths_deferred(self: &Arc<Self>) -> bool {
         let mut changed = false;
         for id in GAME_IDS {
@@ -394,14 +414,17 @@ impl LauncherConfig {
                 continue;
             }
             if !volume_reachable(&game_path) {
-                log::warn!(
-                    "[config] Install drive for {id} is not reachable, keeping the path: {game_path}"
-                );
+                log::warn!("[config] Install drive for {id} is not reachable, keeping the path: {game_path}");
                 continue;
             }
             let profile = game_profiles::profile(id);
             let validation = game_profiles::validate_game_path_for_profile(&game_path, profile);
-            if !validation.is_valid {
+            if !validation.is_valid && repairable(profile, Path::new(&game_path)) {
+                log::warn!(
+                    "[config] Keeping the install path for {id}, whose files are still there for a repair ({}): {game_path}",
+                    validation.error.as_deref().unwrap_or("not a valid install")
+                );
+            } else if !validation.is_valid {
                 log::info!(
                     "[config] Clearing invalid install path for {id} ({}): {game_path}",
                     validation.error.as_deref().unwrap_or("not a valid install")
@@ -458,6 +481,9 @@ impl LauncherConfig {
             }
             set_path(&mut data, key, value);
         }
+        if let Some(id) = key.strip_prefix("games.").and_then(|rest| rest.strip_suffix(".gamePath")) {
+            game_profiles::note_steam_edition(id, self.get(key).as_str().unwrap_or_default());
+        }
         self.schedule_save();
         true
     }
@@ -472,19 +498,55 @@ impl LauncherConfig {
         host::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(SAVE_DEBOUNCE_MS)).await;
             me.save_pending.store(false, Ordering::SeqCst);
-            match host::spawn_blocking(move || me.save_now()).await {
+            let saver = Arc::clone(&me);
+            match host::spawn_blocking(move || saver.save_now()).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => log::error!("[config] debounced save failed: {e}"),
-                Err(e) => log::error!("[config] debounced save did not run: {e}"),
+                Ok(Err(e)) => {
+                    log::error!("[config] debounced save failed: {e}");
+                    me.retry_save();
+                }
+                Err(e) => {
+                    log::error!("[config] debounced save did not run: {e}");
+                    me.retry_save();
+                }
             }
         });
     }
 
-    // Saves pending changes right away, logging a failure.
+    // Saves pending changes right away, logging a failure and trying again later.
     pub fn flush(&self) {
         if let Err(e) = self.save_now() {
             log::error!("[config] flush failed: {e}");
+            self.retry_save();
         }
+    }
+
+    // Tries a failed save again in the background, waiting longer after each failure, until it goes through.
+    fn retry_save(&self) {
+        if self.retry_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.me.clone();
+        host::spawn(async move {
+            let mut wait = SAVE_RETRY_FIRST;
+            loop {
+                tokio::time::sleep(wait).await;
+                let Some(config) = me.upgrade() else {
+                    return;
+                };
+                let saver = Arc::clone(&config);
+                let saved = matches!(host::spawn_blocking(move || saver.save_now()).await, Ok(Ok(())));
+                if saved || !config.dirty.load(Ordering::SeqCst) {
+                    config.retry_pending.store(false, Ordering::SeqCst);
+                    if saved {
+                        log::info!("[config] saved after an earlier save failed");
+                    }
+                    return;
+                }
+                log::warn!("[config] save still failing, trying again in {} s", next_retry(wait).as_secs());
+                wait = next_retry(wait);
+            }
+        });
     }
 
     // Saves pending changes now, holding the save lock.
@@ -507,9 +569,32 @@ impl LauncherConfig {
             return Ok(());
         }
 
-        let text = serde_json::to_string(&*self.data.read())
-            .map_err(|e| format!("serialize failed: {e}"))?;
+        let text = serde_json::to_string(&*self.data.read()).map_err(|e| format!("serialize failed: {e}"))?;
 
+        self.persist(&text)
+    }
+
+    // Commits related changes together and shows them only once the file is replaced, readers going on meanwhile.
+    pub(in crate::backend) fn commit<T>(
+        &self,
+        change: impl FnOnce(&mut Value) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = self.save_lock.lock();
+        if self.read_failed.load(Ordering::SeqCst) {
+            return Err("Settings could not be read. Restore them before trying again.".into());
+        }
+        let data = self.data.upgradable_read();
+        let mut next = data.clone();
+        let result = change(&mut next)?;
+        let text = serde_json::to_string(&next).map_err(|e| format!("serialize failed: {e}"))?;
+        self.persist(&text)?;
+        *RwLockUpgradableReadGuard::upgrade(data) = next;
+        self.dirty.store(false, Ordering::SeqCst);
+        Ok(result)
+    }
+
+    // Replaces the settings file through a synced temporary copy while the caller holds the save lock.
+    fn persist(&self, text: &str) -> Result<(), String> {
         let restore_dirty = |e: String| {
             self.dirty.store(true, Ordering::SeqCst);
             e
@@ -575,7 +660,7 @@ impl LauncherConfig {
     }
 
     // Waits for the background update of the last good copy to finish.
-    fn wait_for_backup(&self) {
+    pub(in crate::backend) fn wait_for_backup(&self) {
         if let Some(handle) = self.backup.lock().take() {
             let _ = handle.join();
         }
@@ -592,10 +677,7 @@ impl LauncherConfig {
             let old = self.data.read();
             let mut fresh = default_config();
             for id in GAME_IDS {
-                if let Some(path) = old["games"][id]["gamePath"]
-                    .as_str()
-                    .filter(|p| !p.is_empty())
-                {
+                if let Some(path) = old["games"][id]["gamePath"].as_str().filter(|p| !p.is_empty()) {
                     fresh["games"][id]["gamePath"] = json!(path);
                 }
             }
@@ -630,9 +712,7 @@ impl LauncherConfig {
         self.dirty.store(true, Ordering::SeqCst);
         self.save_locked()?;
 
-        log::info!(
-            "[config] Configuration data wiped successfully, install locations were kept"
-        );
+        log::info!("[config] Configuration data wiped successfully, install locations were kept");
         Ok(())
     }
 }
@@ -653,9 +733,7 @@ fn set_path(root: &mut Value, key: &str, value: Value) {
         let Some(map) = cur.as_object_mut() else {
             return;
         };
-        let entry = map
-            .entry((*k).to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
+        let entry = map.entry((*k).to_string()).or_insert_with(|| Value::Object(Map::new()));
         if !entry.is_object() {
             *entry = Value::Object(Map::new());
         }
@@ -684,44 +762,97 @@ fn config_key_readable(key: &str) -> bool {
     key != "account" && !key.starts_with("account.")
 }
 
-// Answers the window's request for one config key or a list of keys, refusing account keys.
-pub(in crate::backend) async fn get_config(app: &App, args: &[Value]) -> Result<Value, String> {
-    if let Some(key) = arg_str(args, 0) {
+// Answers the window's read of one config key, refusing account keys.
+pub(crate) fn config_value(app: &App, key: &str) -> Result<Value, String> {
+    if key.is_empty() {
+        return Err("Name the config keys to read.".to_string());
+    }
+    if !config_key_readable(key) {
+        return Err(format!("'{key}' cannot be read by the interface"));
+    }
+    Ok(backend(app).config.get(key))
+}
+
+// Answers the window's read of several config keys at once, refusing empty and account keys.
+pub(crate) fn config_values(app: &App, keys: &[String]) -> Result<Map<String, Value>, String> {
+    let config = &backend(app).config;
+    let mut values = Map::new();
+    for key in keys {
+        if key.is_empty() {
+            return Err("Config keys must be non-empty strings".to_string());
+        }
         if !config_key_readable(key) {
-            return Ok(err_response(format!("'{key}' cannot be read by the interface")));
+            return Err(format!("'{key}' cannot be read by the interface"));
         }
-        return Ok(ok_with(json!({ "value": backend(app).config.get(key) })));
+        values.insert(key.clone(), config.get(key));
     }
-    if let Some(keys) = args.first().and_then(Value::as_array) {
-        let config = &backend(app).config;
-        let mut values = Map::new();
-        for key in keys {
-            let Some(key) = key.as_str().filter(|k| !k.is_empty()) else {
-                return Ok(err_response("Config keys must be non-empty strings"));
-            };
-            if !config_key_readable(key) {
-                return Ok(err_response(format!("'{key}' cannot be read by the interface")));
+    Ok(values)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingInstall {
+    pub path: String,
+    pub version_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GameEntry {
+    pub game_id: &'static str,
+    pub installed: bool,
+    pub pending_install: Option<PendingInstall>,
+    pub update_incomplete: bool,
+    pub quality_switch: Option<String>,
+    pub resource_quality: Option<String>,
+}
+
+// Tells whether a config value counts as set: true, a non-zero number, non-empty text, or any list or object.
+pub(crate) fn is_set(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(on) => *on,
+        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+// Writes a config value out as text, keeping text as it is.
+fn as_text(value: &Value) -> String {
+    value.as_str().map_or_else(|| value.to_string(), str::to_string)
+}
+
+// Lists every game's installed state, unfinished install or update, chosen quality and any quality switch left waiting.
+pub(crate) fn game_infos(app: &App) -> Vec<GameEntry> {
+    let config = &backend(app).config;
+    GAME_IDS
+        .iter()
+        .map(|id| {
+            let field = |name: &str| config.get(&format!("games.{id}.{name}"));
+            let pending = field("pendingInstall");
+            let version_type = |pending: &Value| pending.get("versionType").filter(|v| is_set(v)).map(as_text);
+            let pending_install = pending.get("path").filter(|path| is_set(path)).map(|path| PendingInstall {
+                path: as_text(path),
+                version_type: version_type(&pending).unwrap_or_else(|| "default".into()),
+            });
+            GameEntry {
+                game_id: id,
+                installed: is_set(&field("gamePath")),
+                pending_install,
+                update_incomplete: field("updateIncomplete") == Value::Bool(true),
+                quality_switch: field("qualitySwitch").as_str().map(str::to_string),
+                resource_quality: field("resourceQuality").as_str().map(str::to_string),
             }
-            values.insert(key.to_string(), config.get(key));
-        }
-        return Ok(ok_with(json!({ "values": values })));
-    }
-    Ok(err_response("Name the config keys to read."))
+        })
+        .collect()
 }
 
 // Reads a content tag list from a config value, or none when it isn't a list.
 pub(crate) fn parse_content_tags(value: &Value) -> Option<Vec<String>> {
     let list = value.as_array()?;
-    Some(
-        list.iter()
-            .filter_map(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect(),
-    )
+    Some(list.iter().filter_map(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).collect())
 }
 
-// Applies each game's saved voice pack language, content tags and download server to its profile.
+// Applies each game's saved voice pack language, content tags, download server and edition to its profile.
 pub(crate) fn apply_game_packs(config: &LauncherConfig) {
     for id in GAME_IDS {
         if let Value::String(lang) = config.get(&format!("games.{id}.voicePackLanguage")) {
@@ -732,6 +863,8 @@ pub(crate) fn apply_game_packs(config: &LauncherConfig) {
         }
         let tags = config.get(&format!("games.{id}.contentTags"));
         game_profiles::set_content_tags(id, parse_content_tags(&tags));
+        let game_path = config.get(&format!("games.{id}.gamePath"));
+        game_profiles::note_steam_edition(id, game_path.as_str().unwrap_or_default());
     }
 }
 
@@ -751,9 +884,7 @@ impl ValueKind {
         match self {
             ValueKind::Bool => value.is_boolean(),
             ValueKind::Str => value.is_string(),
-            ValueKind::StrArray => value
-                .as_array()
-                .is_some_and(|list| list.iter().all(Value::is_string)),
+            ValueKind::StrArray => value.as_array().is_some_and(|list| list.iter().all(Value::is_string)),
             ValueKind::StrArrayOrNull => value.is_null() || ValueKind::StrArray.accepts(value),
         }
     }
@@ -766,23 +897,18 @@ const WRITABLE_KEYS: &[(&str, ValueKind)] = &[
 ];
 
 const WRITABLE_GAME_KEYS: &[(&str, ValueKind)] = &[
-    ("afterExit", ValueKind::Str),
     ("autoUpdate", ValueKind::Bool),
     ("autoUpdateOnStartup", ValueKind::Bool),
     ("autoUpdateSchedule", ValueKind::Str),
-    ("beforeLaunch", ValueKind::Str),
-    ("borderless", ValueKind::Bool),
     ("contentTags", ValueKind::StrArrayOrNull),
     ("customLauncherArgs", ValueKind::Str),
     ("graphicsApi", ValueKind::Str),
-    ("highPriority", ValueKind::Bool),
     ("instantReplay", ValueKind::Bool),
     ("launchArgs", ValueKind::Str),
-    ("launchEnv", ValueKind::Str),
     ("launchViaSteam", ValueKind::Bool),
-    ("overlay", ValueKind::Bool),
+    ("modGameSettings", ValueKind::Bool),
+    ("modNoWoundedFx", ValueKind::Bool),
     ("playtimeColor", ValueKind::Str),
-    ("resolution", ValueKind::Str),
     ("resourceQuality", ValueKind::Str),
     ("serverRegion", ValueKind::Str),
     ("shaderPrecompile", ValueKind::Bool),
@@ -794,11 +920,7 @@ const WRITABLE_GAME_KEYS: &[(&str, ValueKind)] = &[
 // Checks that the window may write this key with a value of the right type.
 fn renderer_may_write(key: &str, value: &Value) -> Result<(), String> {
     if let Some((_, kind)) = WRITABLE_KEYS.iter().find(|(k, _)| *k == key) {
-        return if kind.accepts(value) {
-            Ok(())
-        } else {
-            Err(format!("the value for '{key}' has the wrong type"))
-        };
+        return if kind.accepts(value) { Ok(()) } else { Err(format!("the value for '{key}' has the wrong type")) };
     }
 
     if let Some(rest) = key.strip_prefix("games.") {
@@ -851,57 +973,35 @@ fn library_change_needs_sync(key: &str, previous: &Value, value: &Value) -> bool
         return previous != value;
     }
     let ids = |list: &Value| -> std::collections::BTreeSet<String> {
-        list.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect()
+        list.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
     };
     ids(previous) != ids(value)
 }
 
 // Applies a config write from the window after checking it, then wakes what depends on that key.
-pub(in crate::backend) async fn set_config(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(key) = args
-        .first()
-        .and_then(|v| v.as_str())
-        .filter(|k| !k.is_empty())
-    else {
-        return Ok(err_response("Failed to set config value"));
-    };
-    let value = args.get(1).cloned().unwrap_or(Value::Null);
-
+pub(crate) async fn set_config(app: &App, key: String, value: Value) -> Result<(), String> {
+    let key = key.as_str();
+    if key.is_empty() {
+        return Err("Failed to set config value".to_string());
+    }
     if let Err(reason) = renderer_may_write(key, &value) {
         log::warn!("[config] Rejected a set-config write: {reason}");
-        return Ok(err_response(format!(
-            "Failed to set config value: {reason}"
-        )));
+        return Err(format!("Failed to set config value: {reason}"));
     }
-    if let Some(id) = key
-        .strip_prefix("games.")
-        .and_then(|rest| rest.strip_suffix(".voicePackLanguage"))
-    {
+    if let Some(id) = key.strip_prefix("games.").and_then(|rest| rest.strip_suffix(".voicePackLanguage")) {
         super::super::library::game_profiles::set_audio_language(id, value.as_str().unwrap_or_default());
         crate::backend::downloads::install::invalidate_preview(id);
     }
     if let Some(id) = key.strip_prefix("games.").and_then(|rest| rest.strip_suffix(".serverRegion")) {
-        if let Err(reason) = server_region_may_change(app, id) {
-            return Ok(err_response(reason));
-        }
+        server_region_may_change(app, id)?;
         super::super::library::game_profiles::set_server_region(id, value.as_str().unwrap_or_default());
         crate::backend::downloads::install::invalidate_preview(id);
     }
-    if let Some(id) = key
-        .strip_prefix("games.")
-        .and_then(|rest| rest.strip_suffix(".contentTags"))
-    {
+    if let Some(id) = key.strip_prefix("games.").and_then(|rest| rest.strip_suffix(".contentTags")) {
         super::super::library::game_profiles::set_content_tags(id, parse_content_tags(&value));
         crate::backend::downloads::install::invalidate_preview(id);
     }
-    let previous = key
-        .starts_with("library.")
-        .then(|| backend(app).config.get(key));
+    let previous = key.starts_with("library.").then(|| backend(app).config.get(key));
     set_config_value(app, key, value.clone());
     let shown = value.as_str().map_or_else(|| value.to_string(), str::to_string);
     log::info!("[settings] {key} = {}", setting_log_value(&shown));
@@ -919,50 +1019,88 @@ pub(in crate::backend) async fn set_config(app: &App, args: &[Value]) -> Result<
     if let Some((id, "shaderTraversal")) = game_key.filter(|_| value == Value::Bool(true)) {
         crate::backend::shaders::recorder::accept_now(app, id);
     }
-    if let Some((id, leaf @ ("overlay" | "instantReplay"))) = game_key {
-        backend(app).overlay.on_game_setting_changed(id, leaf);
+    if let Some((id, "instantReplay")) = game_key {
+        backend(app).overlay.on_replay_changed(id);
     }
     let game_key = game_key.map(|(_, name)| name);
-    let shader_key =
-        matches!(game_key, Some("shaderPrecompile" | "graphicsApi" | "modsEnabled"));
+    let shader_key = matches!(game_key, Some("shaderPrecompile" | "graphicsApi" | "modsEnabled"));
     if key == "behavior.modsEnabled" || shader_key {
         backend(app).shaders.settings_changed();
     }
     if key == "behavior.modsEnabled" {
         crate::backend::mods::xxmi_tools::wake();
+        crate::backend::mods::refresh_pak_mods(app, crate::backend::mods::pak_games());
     }
     if previous.is_some_and(|previous| library_change_needs_sync(key, &previous, &value)) {
         backend(app).wallpaper.wake("after a library change");
     }
-    let _ = app.emit("settings-changed", json!({ "key": key, "value": value }));
-    Ok(ok_response())
+    announce_setting(app, Some(key), SettingValue::of(&value));
+    Ok(())
 }
 
-// Returns the launcher's version to the window.
-pub(in crate::backend) async fn get_app_version(_app: &App) -> Result<Value, String> {
-    Ok(ok_with(json!({
-        "version": host::VERSION
-    })))
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SettingValue {
+    Flag(bool),
+    Text(String),
+}
+
+impl SettingValue {
+    // Reads a stored value as a flag or text, or nothing for any other kind of value.
+    pub(crate) fn of(value: &Value) -> Option<SettingValue> {
+        match value {
+            Value::Bool(on) => Some(SettingValue::Flag(*on)),
+            Value::String(text) => Some(SettingValue::Text(text.clone())),
+            _ => None,
+        }
+    }
+
+    // Gives the value in the form the config file keeps it.
+    fn stored(&self) -> Value {
+        match self {
+            SettingValue::Flag(on) => Value::Bool(*on),
+            SettingValue::Text(text) => Value::String(text.clone()),
+        }
+    }
+
+    // Gives the value as one word: true or false for a flag, the text itself otherwise.
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            SettingValue::Flag(true) => "true",
+            SettingValue::Flag(false) => "false",
+            SettingValue::Text(text) => text,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SettingChange {
+    pub key: Option<String>,
+    pub value: Option<SettingValue>,
+}
+
+// Tells the window a setting changed, with its new value when it is a flag or text, or that any of them may have.
+pub(crate) fn announce_setting(app: &App, key: Option<&str>, value: Option<SettingValue>) {
+    let change = SettingChange { key: key.map(str::to_string), value };
+    app.emit_typed(host::TypedEvent::SettingsChanged(Arc::new(change)));
 }
 
 // ------------ Game Selection and Paths ------------
 // Switching the active game, browsing for or auto-detecting an install folder, and choosing a custom launcher.
 
 // Switches the active game and fetches its wallpaper when it isn't cached yet.
-pub(in crate::backend) async fn set_active_game(app: &App, args: &[Value]) -> Result<Value, String> {
-    let requested = args.first().and_then(|v| v.as_str()).unwrap_or("");
-    if let Some(refusal) = crate::backend::unknown_game_refusal(Some(requested)) {
-        return Ok(refusal);
+pub(crate) async fn set_active_game(app: &App, requested: String) -> Result<(), String> {
+    if let Some(refusal) = crate::backend::unknown_game_refusal(Some(&requested)) {
+        return Err(refusal_text(&refusal));
     }
-    let profile = game_profiles::profile(requested);
+    let profile = game_profiles::profile(&requested);
     let id = game_profiles::profile_id(profile).to_string();
     set_config_value(app, "behavior.activeGameId", json!(id));
     backend(app).wallpaper.wake_if_uncached(&id);
-    Ok(ok_with(json!({ "activeGameId": id })))
+    Ok(())
 }
 
 // Returns the folder a game path picker opens in, from the current path or a default install folder.
-pub(in crate::backend) fn browse_start_dir(app: &App, profile: &Value) -> Option<String> {
+pub(in crate::backend) fn browse_start_dir(app: &App, profile: &GameProfile) -> Option<String> {
     let key = format!("games.{}.gamePath", game_profiles::profile_id(profile));
     let current = backend(app).config.get(&key);
     let current_parent = current
@@ -982,20 +1120,17 @@ pub(in crate::backend) fn browse_start_dir(app: &App, profile: &Value) -> Option
 }
 
 // Refuses to locate a game while it has a download, repair, move or uninstall running or queued.
-fn refuse_locate_beside_job(app: &App, profile: &Value) -> Option<Value> {
+fn refuse_locate_beside_job(app: &App, profile: &GameProfile) -> Result<(), String> {
     let id = game_profiles::profile_id(profile);
     if !backend(app).engine.queue.has_job_for(id) && !file_ops::is_uninstalling(id) {
-        return None;
+        return Ok(());
     }
     log::info!("Refusing to locate {id} because it has an operation running or queued.");
-    Some(err_response(format!(
-        "Finish or cancel {}'s current download, repair or move first.",
-        game_profiles::display_name(profile)
-    )))
+    Err(format!("Finish or cancel {}'s current download, repair or move first.", game_profiles::display_name(profile)))
 }
 
 // Saves a located install path and clears any pending install and its install markers.
-fn adopt_located_path(app: &App, profile: &Value, resolved: &str, picked: Option<&str>) {
+fn adopt_located_path(app: &App, profile: &GameProfile, resolved: &str, picked: Option<&str>) {
     let id = game_profiles::profile_id(profile);
     set_config_value(app, &format!("games.{id}.gamePath"), json!(resolved));
     crate::backend::downloads::commands::clear_pending_install(app, id);
@@ -1005,186 +1140,144 @@ fn adopt_located_path(app: &App, profile: &Value, resolved: &str, picked: Option
     }
 }
 
-// Lets the user pick a game's install folder, checks it and saves the resolved path.
-pub(in crate::backend) async fn browse_game_path(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match known_profile_or_error(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
-    if let Some(refusal) = refuse_locate_beside_job(app, profile) {
-        return Ok(refusal);
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Picked {
+    Chosen(String),
+    Cancelled,
+}
 
-    let selected = pick_folder(
-        Pick {
-            title: format!("Select {} Installation Folder", game_profiles::display_name(profile)),
-            default_path: browse_start_dir(app, profile),
-            ..Pick::default()
-        },
-    )
+// Lets the user pick a game's install folder, checks it and saves the resolved path.
+pub(crate) async fn browse_game_path(app: &App, game_id: String) -> Result<Picked, String> {
+    let profile = known_profile_or_error(app, Some(&game_id)).map_err(|refusal| refusal_text(&refusal))?;
+    refuse_locate_beside_job(app, profile)?;
+
+    let selected = pick_folder(Pick {
+        title: format!("Select {} Installation Folder", game_profiles::display_name(profile)),
+        default_path: browse_start_dir(app, profile),
+        ..Pick::default()
+    })
     .await?;
     let Some(selected) = selected else {
-        return Ok(cancelled_pick());
+        return Ok(Picked::Cancelled);
     };
 
     let selected_for_walk = selected.clone();
-    let validation = host::spawn_blocking(move || {
-        game_profiles::validate_game_path_for_profile(&selected_for_walk, profile)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let validation =
+        host::spawn_blocking(move || game_profiles::validate_game_path_for_profile(&selected_for_walk, profile))
+            .await
+            .map_err(|e| e.to_string())?;
 
     if validation.is_valid {
-        if let Some(refusal) = refuse_locate_beside_job(app, profile) {
-            return Ok(refusal);
-        }
+        refuse_locate_beside_job(app, profile)?;
         let resolved = validation.resolved_path.unwrap_or_else(|| selected.clone());
         adopt_located_path(app, profile, &resolved, Some(&selected));
+        steam::take_over(app, profile).await;
+        let key = format!("games.{}.gamePath", game_profiles::profile_id(profile));
+        let resolved = backend(app).config.get(&key).as_str().unwrap_or(&resolved).to_string();
         game_profiles::resolve_audio_language(app, profile, Path::new(&resolved), None).await;
-        Ok(ok_with(json!({ "path": resolved })))
+        Ok(Picked::Chosen(resolved))
     } else {
-        Ok(err_response(
-            validation.error.as_deref().unwrap_or("Invalid game path"),
-        ))
+        Err(validation.error.unwrap_or_else(|| "Invalid game path".to_string()))
     }
 }
 
 const LAUNCHER_EXTENSIONS: [&str; 3] = ["exe", "bat", "cmd"];
 
-// Returns the answer the window gets when the user cancels a picker.
-fn cancelled_pick() -> Value {
-    json!({ "success": false, "cancelled": true })
-}
-
 // Lets the user pick a program that starts the game, or clears the custom launcher.
-pub(in crate::backend) async fn set_custom_launcher(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(game_id) = args.first().and_then(Value::as_str) else {
-        return Ok(err_response("No game was given."));
-    };
-    if !game_profiles::is_known_game_id(game_id) {
-        return Ok(err_response(format!("'{game_id}' is not a known game.")));
+pub(crate) async fn set_custom_launcher(app: &App, game_id: String, pick: bool) -> Result<Picked, String> {
+    if game_id.is_empty() {
+        return Err("No game was given.".to_string());
+    }
+    if !game_profiles::is_known_game_id(&game_id) {
+        return Err(format!("'{game_id}' is not a known game."));
     }
     let key = format!("games.{game_id}.customLauncher");
 
-    if args.get(1).and_then(Value::as_str) != Some("pick") {
+    if !pick {
         set_config_value(app, &key, Value::String(String::new()));
         log::info!("[config] the custom launcher for {game_id} was cleared");
-        return Ok(ok_with(json!({ "path": "" })));
+        return Ok(Picked::Chosen(String::new()));
     }
 
-    let picked = pick_file(
-        Pick {
-            title: "Choose the program that starts the game".into(),
-            filters: &[("Program", &LAUNCHER_EXTENSIONS)],
-            ..Pick::default()
-        },
-    )
+    let picked = pick_file(Pick {
+        title: "Choose the program that starts the game".into(),
+        filters: &[("Program", &LAUNCHER_EXTENSIONS)],
+        ..Pick::default()
+    })
     .await?;
     let Some(path) = picked else {
-        return Ok(cancelled_pick());
+        return Ok(Picked::Cancelled);
     };
 
     let candidate = Path::new(&path);
     if !candidate
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            LAUNCHER_EXTENSIONS
-                .iter()
-                .any(|ok| e.eq_ignore_ascii_case(ok))
-        })
+        .is_some_and(|e| LAUNCHER_EXTENSIONS.iter().any(|ok| e.eq_ignore_ascii_case(ok)))
     {
-        return Ok(err_response("Pick a program: an .exe, .bat or .cmd file."));
+        return Err("Pick a program: an .exe, .bat or .cmd file.".to_string());
     }
     if !candidate.is_file() {
-        return Ok(err_response(format!("There is no file at {path}.")));
+        return Err(format!("There is no file at {path}."));
     }
 
     set_config_value(app, &key, Value::String(path.clone()));
     log::info!("[config] the custom launcher for {game_id} is now {path}");
-    Ok(ok_with(json!({ "path": path })))
+    Ok(Picked::Chosen(path))
 }
 
-// Looks for the game in Peebify's default install folders and saves it when found.
-pub(in crate::backend) async fn detect_default_game_path(
-    app: &App,
-    args: &[Value],
-) -> Result<Value, String> {
-    let profile = match known_profile_or_error(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
-    if let Some(refusal) = refuse_locate_beside_job(app, profile) {
-        return Ok(refusal);
-    }
+// Looks for the game in Peebify's default install folders and saves it when found, giving its path.
+pub(crate) async fn detect_default_game_path(app: &App, game_id: String) -> Result<String, String> {
+    let profile = known_profile_or_error(app, Some(&game_id)).map_err(|refusal| refusal_text(&refusal))?;
+    refuse_locate_beside_job(app, profile)?;
 
     let (found, unfinished) = host::spawn_blocking(move || {
         let found = game_profiles::install_in_default_dirs(profile);
         let unfinished = found.is_none()
             && game_profiles::default_install_dirs(profile)
                 .iter()
-                .any(|(_, dir)| {
-                    dir.is_dir() && game_profiles::is_unfinished_fresh_install(dir, dir)
-                });
+                .any(|(_, dir)| dir.is_dir() && game_profiles::is_unfinished_fresh_install(dir, dir));
         (found, unfinished)
     })
     .await
     .map_err(|e| e.to_string())?;
 
     if let Some(resolved) = found {
-        if let Some(refusal) = refuse_locate_beside_job(app, profile) {
-            return Ok(refusal);
-        }
+        refuse_locate_beside_job(app, profile)?;
         adopt_located_path(app, profile, &resolved, None);
         game_profiles::resolve_audio_language(app, profile, Path::new(&resolved), None).await;
-        return Ok(ok_with(json!({ "path": resolved })));
+        return Ok(resolved);
     }
     if unfinished {
-        return Ok(err_response(
-            "The install at Peebify's default location never finished. Install the game again to pick up where it stopped.",
-        ));
+        return Err(
+            "The install at Peebify's default location never finished. Install the game again to pick up where it stopped."
+                .to_string(),
+        );
     }
-    Ok(err_response(
-        "Nothing installed at Peebify's default install location.",
-    ))
+    Err("Nothing installed at Peebify's default install location.".to_string())
 }
 
 // ------------ Behavior Settings ------------
 // Reads and saves the general launcher settings, merging in only what changed.
 
-// Returns the general settings as flat text values, with the startup config notice.
-pub(in crate::backend) async fn get_settings(app: &App) -> Result<Value, String> {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Settings {
+    pub values: HashMap<String, SettingValue>,
+    pub notice: Option<ConfigNotice>,
+}
+
+// Returns the general settings as flags and text the way the window shows them, with the startup config notice.
+pub(crate) fn get_settings(app: &App) -> Settings {
     let behavior = backend(app).config.get("behavior");
-    let mut flat = Map::new();
+    let mut values = HashMap::new();
     if let Some(b) = behavior.as_object() {
-        for (k, v) in b {
-            let s = match v {
-                Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            flat.insert(k.clone(), json!(s));
-        }
-        let truthy = |v: Option<&Value>| match v {
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) != 0.0,
-            Some(Value::String(s)) => !s.is_empty(),
-            _ => false,
-        };
-        flat.insert(
-            "animatedWallpaper".to_string(),
-            json!(if truthy(b.get("disableAnimations")) {
-                "false"
-            } else {
-                "true"
-            }),
-        );
-        super::updater::settings_view(b, &mut flat);
+        values.extend(b.iter().filter_map(|(k, v)| Some((k.clone(), SettingValue::of(v)?))));
+        let disabled = b.get("disableAnimations").is_some_and(is_set);
+        values.insert("animatedWallpaper".to_string(), SettingValue::Flag(!disabled));
+        super::updater::settings_view(b, &mut values);
     }
-    Ok(ok_with(json!({
-        "settings": Value::Object(flat),
-        "configNotice": backend(app).config.startup_notice(),
-    })))
+    let unread = super::host::old_data_unread().map(old_data_notice);
+    Settings { values, notice: unread.or_else(|| backend(app).config.startup_notice()) }
 }
 
 const BACKEND_OWNED_BEHAVIOR: [&str; 4] = ["modsPath", "overlayCaptureFolder", "activeGameId", "overlayDefaults"];
@@ -1194,65 +1287,49 @@ fn setting_may_write(key: &str) -> Result<(), String> {
     if key.is_empty() || key.contains('.') {
         return Err(format!("'{key}' is not a setting id"));
     }
-    if BACKEND_OWNED_BEHAVIOR.contains(&key)
-        || crate::backend::overlay::HOTKEYS.iter().any(|(id, _, _)| *id == key)
-    {
+    if BACKEND_OWNED_BEHAVIOR.contains(&key) || crate::backend::overlay::HOTKEYS.iter().any(|(id, _, _)| *id == key) {
         return Err(format!("'{key}' has its own control and cannot be set directly"));
     }
     Ok(())
 }
 
-// Turns a setting id and text value into the stored behavior changes.
-fn setting_delta(key: &str, value: &str) -> Map<String, Value> {
-    if let Some(delta) = super::updater::setting_delta(key, value) {
+// Turns a setting id and its value into the stored behavior changes.
+fn setting_delta(key: &str, value: &SettingValue) -> Map<String, Value> {
+    if let Some(delta) = super::updater::setting_delta(key, value.as_str()) {
         return delta;
     }
     let mut delta = Map::new();
     match key {
         "animatedWallpaper" => {
-            delta.insert("disableAnimations".to_string(), json!(value != "true"));
-        }
-        _ if value == "true" || value == "false" => {
-            delta.insert(key.to_string(), json!(value == "true"));
+            delta.insert("disableAnimations".to_string(), json!(*value != SettingValue::Flag(true)));
         }
         _ => {
-            delta.insert(key.to_string(), json!(value));
+            delta.insert(key.to_string(), value.stored());
         }
     }
     delta
 }
 
-// Saves one general setting from the window and wakes what depends on it.
-pub(in crate::backend) async fn set_setting(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(key) = args
-        .first()
-        .and_then(|v| v.as_str())
-        .filter(|k| !k.is_empty())
-    else {
-        return Ok(err_response("Missing setting id"));
-    };
-    let value = args
-        .get(1)
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
+// Checks a setting, saves it and applies what depends on it.
+pub(crate) async fn save_setting(app: &App, key: String, value: SettingValue) -> Result<(), String> {
+    let key = key.as_str();
+    if key.is_empty() {
+        return Err("Missing setting id".to_string());
+    }
     if let Err(reason) = setting_may_write(key) {
         log::warn!("[config] Rejected a set-setting write: {reason}");
-        return Ok(err_response(format!("Failed to save the setting: {reason}")));
+        return Err(format!("Failed to save the setting: {reason}"));
     }
 
-    let saved = save_behavior_settings(app, &[Value::Object(setting_delta(key, &value))]).await?;
-    if saved.get("success") != Some(&Value::Bool(true)) {
-        return Ok(saved);
-    }
-    log::info!("[settings] {key} = {}", setting_log_value(&value));
-    if key == "animatedWallpaper" && value == "true" {
+    save_behavior_settings(app, &setting_delta(key, &value)).await?;
+    log::info!("[settings] {key} = {}", setting_log_value(value.as_str()));
+    let on = value == SettingValue::Flag(true);
+    if key == "animatedWallpaper" && on {
         backend(app).wallpaper.wake("after animated wallpapers were turned on");
     }
-    if key == "peebifyContent" && value == "true" {
+    if key == "peebifyContent" && on {
         backend(app).wallpaper.wake("after Peebify online content was turned on");
-        crate::backend::system::remote_config::spawn_refresh(app);
+        super::remote_config::content_turned_on();
     }
     if key == "peebifyContent" {
         super::remote_config::follow_content(app);
@@ -1270,14 +1347,14 @@ pub(in crate::backend) async fn set_setting(app: &App, args: &[Value]) -> Result
         backend(app).shaders.settings_changed();
     }
     if key == "checkForUpdates" || key == "allowRollback" {
-        super::updater::setting_changed(app, key, &value);
+        super::updater::setting_changed(app, key, value.as_str());
     }
     if key.starts_with("download") {
         let behavior = backend(app).config.get("behavior");
         super::http::shared_transfer().apply_settings(transfer_settings(&behavior));
     }
-    let _ = app.emit("settings-changed", json!({ "key": key, "value": value }));
-    Ok(saved)
+    announce_setting(app, Some(key), Some(value));
+    Ok(())
 }
 
 // Merges changes into the behavior settings and tells whether remembering the window was just turned on.
@@ -1290,40 +1367,21 @@ fn merge_behavior(behavior: &mut Value, delta: &Map<String, Value>) -> bool {
     let mut wrapper = json!({ "behavior": Value::Object(updated) });
     sanitize_behavior(&mut wrapper);
     *behavior = wrapper["behavior"].take();
-    delta.get("rememberWindowState") == Some(&Value::Bool(true))
-        && current["rememberWindowState"] != Value::Bool(true)
+    delta.get("rememberWindowState") == Some(&Value::Bool(true)) && current["rememberWindowState"] != Value::Bool(true)
 }
 
 // Saves changed behavior settings, updating start with Windows first and failing if that can't be changed.
-async fn save_behavior_settings(
-    app: &App,
-    args: &[Value],
-) -> Result<Value, String> {
-    let Some(new_behavior) = args.first().and_then(|v| v.as_object()) else {
-        return Ok(err_response("Invalid behavior settings payload"));
-    };
-
+async fn save_behavior_settings(app: &App, new_behavior: &Map<String, Value>) -> Result<(), String> {
     let before = backend(app).config.get("behavior");
 
-    let mut note = None;
     if let Some(new_boot) = new_behavior.get("startOnBoot") {
         if *new_boot != before["startOnBoot"] {
             let enable = new_boot.as_bool().unwrap_or(false);
-            match platform::manage_windows_startup(enable).await {
-                Ok(partial) => {
-                    log::info!(
-                        "[config] Start on boot {}",
-                        if enable { "enabled" } else { "disabled" }
-                    );
-                    note = partial;
-                }
-                Err(e) => {
-                    log::error!("[config] Failed to manage startup methods: {e}");
-                    return Ok(err_response(format!(
-                        "Could not update \"start on boot\": {e}"
-                    )));
-                }
+            if let Err(e) = platform::manage_windows_startup(enable).await {
+                log::error!("[config] Failed to manage startup methods: {e}");
+                return Err(format!("Could not update \"start on boot\": {e}"));
             }
+            log::info!("[config] Start on boot {}", if enable { "enabled" } else { "disabled" });
         }
     }
 
@@ -1338,17 +1396,14 @@ async fn save_behavior_settings(
     if new_behavior.contains_key("modsEnabled") || new_behavior.contains_key("modsPath") {
         crate::backend::mods::xxmi_tools::wake();
     }
+    if new_behavior.contains_key("modsEnabled") {
+        crate::backend::mods::refresh_pak_mods(app, crate::backend::mods::pak_games());
+    }
     if crate::backend::library::discord::settings_changed(&before, &backend(app).config.get("behavior")) {
         crate::backend::library::discord::refresh(app);
     }
 
-    match note {
-        Some(text) => Ok(ok_with(json!({
-            "warningTitle": "Start with Windows",
-            "warning": text,
-        }))),
-        None => Ok(ok_response()),
-    }
+    Ok(())
 }
 
 // ------------ Config Defaults ------------
@@ -1382,23 +1437,12 @@ fn default_media_slice() -> Value {
 
 // Returns the default media slice for every known game, keyed by game id.
 fn per_game_media() -> Value {
-    Value::Object(
-        GAME_IDS
-            .iter()
-            .map(|id| (id.to_string(), default_media_slice()))
-            .collect(),
-    )
+    Value::Object(GAME_IDS.iter().map(|id| (id.to_string(), default_media_slice())).collect())
 }
 
 // Gives the default graphics API for a game that offers a choice, or None when it offers none.
-fn graphics_api_default(profile: &Value) -> Option<&str> {
-    profile.get("graphicsApiArgs")?;
-    Some(
-        profile
-            .get("graphicsApiDefault")
-            .and_then(Value::as_str)
-            .unwrap_or("dx11"),
-    )
+fn graphics_api_default(profile: &GameProfile) -> Option<&'static str> {
+    profile.graphics_api.map(|choices| choices.default)
 }
 
 // Builds a fresh game entry with only the settings its profile supports.
@@ -1412,7 +1456,7 @@ fn default_game(id: &str) -> Value {
     if let Some(quality) = game_profiles::resource_quality_default(profile) {
         game.insert("resourceQuality".into(), json!(quality));
     }
-    if profile.get("steamAppId").is_some() {
+    if profile.steam_app_id.is_some() {
         game.insert("launchViaSteam".into(), json!(true));
     }
     if game_profiles::mod_config(profile).is_some() {
@@ -1421,7 +1465,7 @@ fn default_game(id: &str) -> Value {
     for (key, value) in crate::backend::mods::game_settings::defaults(profile) {
         game.insert(key.into(), value);
     }
-    if profile.get("fpsUnlock") == Some(&Value::Bool(true)) || profile.get("fpsSetting").is_some() {
+    if profile.fps_unlock || profile.fps_setting.is_some() {
         game.insert("fpsUnlock".into(), json!(false));
         game.insert("fpsUnlockTarget".into(), json!(120));
         game.insert("fpsUnlockPowerSave".into(), json!(false));
@@ -1433,10 +1477,7 @@ fn default_game(id: &str) -> Value {
 
 // Builds the whole fresh config: every game, the window, behavior, media and library.
 fn default_config() -> Value {
-    let games: Map<String, Value> = GAME_IDS
-        .iter()
-        .map(|id| (id.to_string(), default_game(id)))
-        .collect();
+    let games: Map<String, Value> = GAME_IDS.iter().map(|id| (id.to_string(), default_game(id))).collect();
     json!({
         "games": games,
         "window": {
@@ -1487,11 +1528,6 @@ fn default_behavior() -> Value {
         "shaderBackground": "idle",
         "shaderShareDownload": true,
         "shaderShareUpload": true,
-        "shaderThreads": "0",
-        "shaderBackgroundThreads": "0",
-        "shaderCompileMemory": "0",
-        "shaderRecordLimit": "1024",
-        "shaderRayTracing": true,
 
         "modsEnabled": false,
         "modsPath": "",
@@ -1584,9 +1620,7 @@ fn move_old_overlay_defaults(behavior: &mut serde_json::Map<String, Value>) {
 // Puts back every behavior setting that is missing or of the wrong type, then heals the grouped ones.
 pub fn sanitize_behavior(merged: &mut Value) {
     let defaults = default_behavior();
-    let defaults_map = defaults
-        .as_object()
-        .expect("behavior defaults are an object");
+    let defaults_map = defaults.as_object().expect("behavior defaults are an object");
 
     if !merged["behavior"].is_object() {
         merged["behavior"] = defaults.clone();
@@ -1623,20 +1657,12 @@ pub fn sanitize_behavior(merged: &mut Value) {
     heal_shader_settings(behavior);
     super::updater::heal_update_settings(behavior);
 
-    if behavior
-        .get("activeGameId")
-        .and_then(Value::as_str)
-        .is_some_and(|id| !game_profiles::is_known_game_id(id))
-    {
-        behavior.insert(
-            "activeGameId".to_string(),
-            json!(game_profiles::DEFAULT_GAME_ID),
-        );
+    if behavior.get("activeGameId").and_then(Value::as_str).is_some_and(|id| !game_profiles::is_known_game_id(id)) {
+        behavior.insert("activeGameId".to_string(), json!(game_profiles::DEFAULT_GAME_ID));
     }
 }
 
 const MAX_SPEED_LIMIT_MB: u64 = 10_000;
-const MAX_RECORD_LIMIT_MB: u32 = 65_536;
 
 // Clamps the speed limit and connection count and resets an unknown while-gaming mode to off.
 fn heal_download_settings(behavior: &mut serde_json::Map<String, Value>) {
@@ -1650,37 +1676,13 @@ fn heal_download_settings(behavior: &mut serde_json::Map<String, Value>) {
     };
     clamp("downloadSpeedLimit", MAX_SPEED_LIMIT_MB);
     clamp("downloadConnections", peebify_transfer::runtime::MAX_CONNECTIONS as u64);
-    if !matches!(
-        behavior.get("downloadWhileGaming").and_then(Value::as_str),
-        Some("off" | "slow" | "pause")
-    ) {
+    if !matches!(behavior.get("downloadWhileGaming").and_then(Value::as_str), Some("off" | "slow" | "pause")) {
         behavior.insert("downloadWhileGaming".to_string(), json!("off"));
     }
 }
 
-// Clamps the shader thread, memory and record limit settings and resets unknown shader modes.
+// Resets unknown shader modes.
 fn heal_shader_settings(behavior: &mut serde_json::Map<String, Value>) {
-    for key in ["shaderThreads", "shaderBackgroundThreads"] {
-        let value = behavior
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        behavior.insert(key.to_string(), json!(value.to_string()));
-    }
-    let most = crate::backend::shaders::warm::max_memory_gb(crate::backend::shaders::warm::ram_gb());
-    let memory = behavior
-        .get("shaderCompileMemory")
-        .and_then(Value::as_str)
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map_or(0, |gb| {
-            if gb == 0 {
-                0
-            } else {
-                gb.clamp(crate::backend::shaders::warm::MIN_COMPILE_MEMORY_GB, most)
-            }
-        });
-    behavior.insert("shaderCompileMemory".to_string(), json!(memory.to_string()));
     let valid = behavior
         .get("shaderBackground")
         .and_then(Value::as_str)
@@ -1695,32 +1697,17 @@ fn heal_shader_settings(behavior: &mut serde_json::Map<String, Value>) {
     if !valid {
         behavior.insert("shaderBeforeLaunch".to_string(), json!("always"));
     }
-    let limit = behavior
-        .get("shaderRecordLimit")
-        .and_then(Value::as_str)
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|mb| *mb <= MAX_RECORD_LIMIT_MB)
-        .unwrap_or(crate::backend::shaders::status::DEFAULT_RECORD_LIMIT_MB);
-    behavior.insert("shaderRecordLimit".to_string(), json!(limit.to_string()));
 }
 
 // Reads the download settings into the transfer core's settings, treating unreadable numbers as zero.
 pub fn transfer_settings(behavior: &Value) -> peebify_transfer::Settings {
-    let number = |key: &str| {
-        behavior
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-    };
+    let number =
+        |key: &str| behavior.get(key).and_then(Value::as_str).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
     peebify_transfer::Settings {
         speed_limit: number("downloadSpeedLimit").saturating_mul(1_000_000),
         connections: number("downloadConnections") as usize,
         while_gaming: peebify_transfer::WhileGaming::parse(
-            behavior
-                .get("downloadWhileGaming")
-                .and_then(Value::as_str)
-                .unwrap_or("off"),
+            behavior.get("downloadWhileGaming").and_then(Value::as_str).unwrap_or("off"),
         ),
     }
 }
@@ -1742,7 +1729,7 @@ fn heal_games(merged: &mut Value) {
 
 // Repairs each game's graphics API, resource quality and mods switch, removing any its profile lacks.
 fn heal_game_settings(merged: &mut Value) {
-    type Rule = (&'static str, fn(&Value) -> Option<Value>, fn(&Value, &Value) -> bool);
+    type Rule = (&'static str, fn(&GameProfile) -> Option<Value>, fn(&GameProfile, &Value) -> bool);
     const RULES: [Rule; 3] = [
         (
             "graphicsApi",
@@ -1752,7 +1739,7 @@ fn heal_game_settings(merged: &mut Value) {
         (
             "resourceQuality",
             |profile| game_profiles::resource_quality_default(profile).map(|quality| json!(quality)),
-            |profile, saved| saved.as_str().is_some_and(|q| profile["resourceQualityArgs"].get(q).is_some()),
+            |profile, saved| saved.as_str().is_some_and(|q| game_profiles::offers_quality(profile, q)),
         ),
         (
             "modsEnabled",
@@ -1810,8 +1797,7 @@ fn heal_media_slice(section: &mut Value, id: &str) {
 // Custom wallpapers and game icons picked from disk, trusting only files actually picked in the dialog; opening the
 // logs folder and external links; and wiping launcher data.
 
-const WALLPAPER_EXTENSIONS: [&str; 9] =
-    ["mp4", "webm", "mov", "m4v", "png", "jpg", "jpeg", "webp", "gif"];
+const WALLPAPER_EXTENSIONS: [&str; 9] = ["mp4", "webm", "mov", "m4v", "png", "jpg", "jpeg", "webp", "gif"];
 const ICON_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 
 // Returns the file extensions allowed for wallpapers or for game icons.
@@ -1859,27 +1845,26 @@ fn custom_media_path_ok(section: &str, path: &Path) -> bool {
         && path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| {
-                media_extensions(section)
-                    .iter()
-                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-            })
+            .is_some_and(|ext| media_extensions(section).iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
 }
 
-// Parses a saved media slice into its clean stored form and the custom file it points to, if any.
-fn parse_media_slice(section: &str, slice: &Value) -> Result<(Value, Option<PathBuf>), String> {
-    let label = media_label(section);
-    match slice.get("type").and_then(Value::as_str) {
-        Some("default") => Ok((json!({ "type": "default", "path": null }), None)),
-        Some("custom") => {
-            let raw = slice.get("path").and_then(Value::as_str).unwrap_or_default();
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MediaChoice {
+    Default,
+    Custom(String),
+}
+
+// Turns a wallpaper or icon choice into its stored form and the custom file it points to, if any.
+fn stored_media(section: &str, choice: &MediaChoice) -> Result<(Value, Option<PathBuf>), String> {
+    match choice {
+        MediaChoice::Default => Ok((json!({ "type": "default", "path": null }), None)),
+        MediaChoice::Custom(raw) => {
             let path = PathBuf::from(raw);
             if !custom_media_path_ok(section, &path) {
-                return Err(format!("That file can't be used as a {label}."));
+                return Err(format!("That file can't be used as a {}.", media_label(section)));
             }
             Ok((json!({ "type": "custom", "path": raw }), Some(path)))
         }
-        _ => Err(format!("The {label} setting was not understood.")),
     }
 }
 
@@ -1891,62 +1876,43 @@ fn media_dialog_filters(section: &str) -> &'static [(&'static str, &'static [&'s
             ("Images", &["png", "jpg", "jpeg", "webp", "gif"]),
             ("Videos", &["mp4", "webm", "mov", "m4v"]),
         ],
-        _ => &[
-            ("All icons", &ICON_EXTENSIONS),
-            ("Images", &["png", "jpg", "jpeg"]),
-            ("Animated", &["gif", "webp"]),
-        ],
+        _ => &[("All icons", &ICON_EXTENSIONS), ("Images", &["png", "jpg", "jpeg"]), ("Animated", &["gif", "webp"])],
     }
 }
 
-// Opens the file dialog for a custom wallpaper or icon and remembers the file picked.
-pub(in crate::backend) async fn select_media_file(_app: &App, section: &str) -> Result<Value, String> {
+// Opens the file dialog for a custom wallpaper or icon and remembers the file picked, or nothing when cancelled.
+pub(crate) async fn select_media_file(section: &'static str) -> Result<Option<String>, String> {
     let title = if section == "wallpaper" { "Select Custom Wallpaper" } else { "Select Custom Game Icon" };
-    let picked = pick_file(
-        Pick {
-            title: title.into(),
-            filters: media_dialog_filters(section),
-            ..Pick::default()
-        },
-    )
-    .await?;
-    let Some(path) = picked else {
-        return Ok(cancelled_pick());
-    };
-    remember_picked_media(section, &path);
-    Ok(ok_with(json!({ "path": path })))
+    let picked =
+        pick_file(Pick { title: title.into(), filters: media_dialog_filters(section), ..Pick::default() }).await?;
+    if let Some(path) = &picked {
+        remember_picked_media(section, path);
+    }
+    Ok(picked)
 }
 
 // Saves one game's wallpaper or icon choice, refusing custom files not picked in the dialog.
-pub(in crate::backend) async fn save_media_slice(app: &App, args: &[Value], section: &str) -> Result<Value, String> {
+pub(crate) async fn save_media(
+    app: &App,
+    section: &'static str,
+    game_id: String,
+    choice: MediaChoice,
+) -> Result<(), String> {
     let label = media_label(section);
-    let payload = args.first().cloned().unwrap_or(Value::Null);
-    if !payload.is_object() {
-        return Ok(err_response(format!("The {label} setting was not understood.")));
-    }
-
-    let game_id = match payload.get("gameId") {
-        None | Some(Value::Null) => active_game_id(app),
-        Some(Value::String(id)) if id.is_empty() => active_game_id(app),
-        Some(Value::String(id)) if game_profiles::is_known_game_id(id) => id.clone(),
-        Some(other) => {
-            log::warn!(
-                "[config] Rejected a {section} save for an unknown game: {}",
-                setting_log_value(&other.to_string())
-            );
-            return Ok(err_response("That is not a known game."));
+    let game_id = match game_id {
+        id if id.is_empty() => active_game_id(app),
+        id if game_profiles::is_known_game_id(&id) => id,
+        other => {
+            log::warn!("[config] Rejected a {section} save for an unknown game: {}", setting_log_value(&other));
+            return Err("That is not a known game.".to_string());
         }
     };
 
-    let slice_config = match payload.get("config") {
-        Some(c) if !c.is_null() => c,
-        _ => &payload,
-    };
-    let (slice_config, file) = match parse_media_slice(section, slice_config) {
+    let (slice_config, file) = match stored_media(section, &choice) {
         Ok(parsed) => parsed,
         Err(reason) => {
             log::warn!("[config] Rejected a {section} save for {game_id}: {reason}");
-            return Ok(err_response(reason));
+            return Err(reason);
         }
     };
     if let Some(file) = &file {
@@ -1956,7 +1922,7 @@ pub(in crate::backend) async fn save_media_slice(app: &App, args: &[Value], sect
                 "[config] Rejected a {section} save for {game_id}: {} was not picked",
                 setting_log_value(&file.display().to_string())
             );
-            return Ok(err_response(format!("Choose the {label} with the file picker.")));
+            return Err(format!("Choose the {label} with the file picker."));
         }
     }
 
@@ -1968,7 +1934,7 @@ pub(in crate::backend) async fn save_media_slice(app: &App, args: &[Value], sect
     slices.insert(game_id, slice_config);
     set_config_value(app, section, Value::Object(slices));
 
-    Ok(ok_response())
+    Ok(())
 }
 
 // ------------ Logs, Folders and Links ------------
@@ -1985,33 +1951,22 @@ fn newest_launch_log(dir: &Path) -> Option<std::path::PathBuf> {
         .map(|name| dir.join(name))
 }
 
-// Opens Explorer with the file selected and tells whether Explorer started.
+// Opens Explorer with the file selected and tells whether it opened.
 fn reveal_in_explorer(file: &Path) -> bool {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{}\"", file.to_string_lossy()))
-        .spawn()
-        .is_ok()
+    super::process::reveal(file).inspect_err(|e| log::warn!("[config] Could not show {}: {e}", file.display())).is_ok()
 }
 
 // Flushes the log and opens the logs folder with the newest launch log selected.
-pub(in crate::backend) async fn open_logs_folder(app: &App) -> Result<Value, String> {
+pub(crate) async fn open_logs_folder(app: &App) -> Result<(), String> {
     super::logger::flush();
     let logs_dir = backend(app).logs_dir.clone();
     let _ = std::fs::create_dir_all(&logs_dir);
-    let logs_str = logs_dir.to_string_lossy().to_string();
 
     if newest_launch_log(&logs_dir).is_some_and(|current| reveal_in_explorer(&current)) {
-        return Ok(ok_with(json!({ "path": logs_str })));
+        return Ok(());
     }
 
-    match open_folder(&logs_dir) {
-        Ok(()) => Ok(ok_with(json!({ "path": logs_str }))),
-        Err(e) => {
-            log::error!("[config] Failed to open logs folder: {e}");
-            Ok(err_response(e))
-        }
-    }
+    open_folder(&logs_dir).inspect_err(|e| log::error!("[config] Failed to open logs folder: {e}"))
 }
 
 // ------------ Diagnostics ------------
@@ -2065,16 +2020,13 @@ fn diagnostics_path(dir: &Path, date: &str, taken: impl Fn(&Path) -> bool) -> Pa
     if !taken(&first) {
         return first;
     }
-    (2..)
-        .map(|n| dir.join(format!("peebify-diagnostics-{date}-{n}.zip")))
-        .find(|path| !taken(path))
-        .unwrap_or(first)
+    (2..).map(|n| dir.join(format!("peebify-diagnostics-{date}-{n}.zip"))).find(|path| !taken(path)).unwrap_or(first)
 }
 
 // Packs named files into a zip, each deflated, and returns its bytes.
 fn zip_files(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     use std::io::Write;
-    let (time, date) = dos_time(chrono::Local::now().naive_local());
+    let (time, date) = dos_time(jiff::ZonedDateTime::now().datetime());
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, bytes) in files {
@@ -2123,11 +2075,10 @@ fn zip_files(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
 }
 
 // Returns a local time as the zip format's two-second time and its date.
-fn dos_time(at: chrono::NaiveDateTime) -> (u16, u16) {
-    use chrono::{Datelike, Timelike};
-    let time = (at.hour() << 11) | (at.minute() << 5) | (at.second() / 2);
-    let date = ((at.year().clamp(1980, 2107) - 1980) as u32) << 9 | (at.month() << 5) | at.day();
-    (time as u16, date as u16)
+fn dos_time(at: jiff::civil::DateTime) -> (u16, u16) {
+    let time = ((at.hour() as u16) << 11) | ((at.minute() as u16) << 5) | (at.second() as u16 / 2);
+    let date = ((at.year().clamp(1980, 2107) - 1980) as u16) << 9 | ((at.month() as u16) << 5) | at.day() as u16;
+    (time, date)
 }
 
 // Reads the listed files with the user folder hidden and adds about.txt, skipping files that can't be read.
@@ -2144,18 +2095,18 @@ fn diagnostics_contents(files: Vec<(String, PathBuf)>, about: String) -> Vec<(St
 }
 
 // Writes the diagnostics zip into the Downloads folder and shows it selected in Explorer.
-pub(in crate::backend) async fn save_diagnostics(app: &App) -> Result<Value, String> {
+pub(crate) async fn save_diagnostics(app: &App) -> Result<(), String> {
     super::logger::flush();
     let state = backend(app);
     let (logs_dir, shaders_dir) = (state.logs_dir.clone(), state.user_data.join("shaders"));
     let gpu = state.shaders.gpu();
     let about = diagnostics_about(gpu.as_ref().map(|gpu| (gpu.name.as_str(), gpu.driver_version.as_str())));
-    let Some(folder) = host::downloads_dir().or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)) else {
-        return Ok(err_response("Windows did not say where the Downloads folder is."));
+    let Some(folder) = host::downloads_dir().or_else(host::profile_dir) else {
+        return Err("Windows did not say where the Downloads folder is.".to_string());
     };
     let written = host::spawn_blocking(move || {
         let zip = zip_files(&diagnostics_contents(diagnostics_files(&logs_dir, &shaders_dir), about))?;
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let date = jiff::ZonedDateTime::now().date().to_string();
         let path = diagnostics_path(&folder, &date, Path::exists);
         std::fs::write(&path, zip).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok::<PathBuf, String>(path)
@@ -2167,46 +2118,35 @@ pub(in crate::backend) async fn save_diagnostics(app: &App) -> Result<Value, Str
         Ok(path) => {
             log::info!("[config] Saved diagnostics to {}", path.display());
             reveal_in_explorer(&path);
-            Ok(ok_with(json!({ "path": path.to_string_lossy() })))
+            Ok(())
         }
         Err(e) => {
             log::error!("[config] Could not save diagnostics: {e}");
-            Ok(err_response(e))
+            Err(e)
         }
     }
 }
 
-const WIPE_BUSY_MSG: &str =
-    "Finish or cancel the running download or uninstall before clearing launcher data.";
+const WIPE_BUSY_MSG: &str = "Finish or cancel the running download or uninstall before clearing launcher data.";
 
 // Clears all launcher data and restarts, refusing while a job is running or a game is open.
-pub(in crate::backend) async fn wipe_launcher_data(app: &App) -> Result<Value, String> {
-    let uninstalling = game_profiles::GAME_IDS
-        .iter()
-        .any(|id| file_ops::is_uninstalling(id));
-    if backend(app).engine.queue.is_busy()
-        || uninstalling
-        || crate::backend::mods::gamebanana::any_in_flight()
-    {
-        return Ok(err_response(WIPE_BUSY_MSG));
+pub(crate) async fn wipe_launcher_data(app: &App) -> Result<(), String> {
+    let uninstalling = game_profiles::GAME_IDS.iter().any(|id| file_ops::is_uninstalling(id));
+    if backend(app).engine.queue.is_busy() || uninstalling || crate::backend::mods::gamebanana::any_in_flight() {
+        return Err(WIPE_BUSY_MSG.to_string());
     }
     if let Some((game_id, _)) = backend(app).game.running_game() {
-        return Ok(err_response(format!(
+        return Err(format!(
             "Close {} before clearing launcher data.",
             game_profiles::display_name(game_profiles::profile(&game_id))
-        )));
+        ));
     }
 
     let partials: Vec<(&'static str, std::path::PathBuf)> = {
         let config = &backend(app).config;
         game_profiles::GAME_IDS
             .iter()
-            .filter(|id| {
-                config
-                    .get(&format!("games.{id}.gamePath"))
-                    .as_str()
-                    .is_none_or(str::is_empty)
-            })
+            .filter(|id| config.get(&format!("games.{id}.gamePath")).as_str().is_none_or(str::is_empty))
             .filter_map(|id| {
                 config
                     .get(&format!("games.{id}.pendingInstall.path"))
@@ -2229,35 +2169,29 @@ pub(in crate::backend) async fn wipe_launcher_data(app: &App) -> Result<Value, S
     }
 
     match platform::manage_windows_startup(false).await {
-        Ok(note) => {
-            log::info!("[config] Cleaned up startup methods during data wipe");
-            if let Some(note) = note {
-                log::warn!("[config] {note}");
-            }
-        }
+        Ok(()) => log::info!("[config] Cleaned up startup methods during data wipe"),
         Err(e) => log::warn!("[config] Could not clean up startup methods during wipe: {e}"),
     }
 
     if let Err(e) = backend(app).config.wipe() {
         log::error!("[config] Failed to wipe launcher data: {e}");
-        return Ok(err_response(e));
+        return Err(e);
     }
     super::tray::wipe();
-    crate::backend::downloads::queue::wipe_saved();
+    crate::backend::downloads::queue::wipe_saved(app);
 
     super::process::release_bound_helpers();
     super::logger::end_session("restart after the data wipe");
     super::window::restart();
-    Ok(ok_response())
+    Ok(())
 }
 
 // Opens an external link in the default browser, refusing an empty one.
-pub(in crate::backend) async fn open_external_url(args: &[Value]) -> Result<Value, String> {
-    let url = args.first().and_then(|v| v.as_str()).unwrap_or("");
+pub(crate) async fn open_external_url(url: String) -> Result<(), String> {
     if url.trim().is_empty() {
-        return Ok(err_response("Invalid URL provided."));
+        return Err("Invalid URL provided.".to_string());
     }
-    Ok(wrap_result(&format!("Failed to open external URL: {url}"), open_url(url)))
+    open_url(&url).inspect_err(|e| log::error!("Failed to open external URL: {url}: {e}"))
 }
 
 // ------------ Tests ------------
@@ -2284,11 +2218,10 @@ mod tests {
             ("games.pgr.autoUpdate", json!(true)),
             ("games.pgr.autoUpdateOnStartup", json!(false)),
             ("games.pgr.autoUpdateSchedule", json!("daily")),
+            ("games.genshin.modGameSettings", json!(false)),
+            ("games.wuwa.modNoWoundedFx", json!(true)),
         ] {
-            assert!(
-                renderer_may_write(key, &value).is_ok(),
-                "the interface writes {key} but the allowlist rejects it"
-            );
+            assert!(renderer_may_write(key, &value).is_ok(), "the interface writes {key} but the allowlist rejects it");
         }
     }
 
@@ -2302,18 +2235,13 @@ mod tests {
             ("deviceId", json!("spoofed")),
             ("games.wuwa.pendingInstall", json!({})),
         ] {
-            assert!(
-                renderer_may_write(key, &value).is_err(),
-                "{key} must not be renderer-writable"
-            );
+            assert!(renderer_may_write(key, &value).is_err(), "{key} must not be renderer-writable");
         }
     }
 
     #[test]
     fn a_whole_subtree_cannot_be_written_in_one_go() {
-        assert!(
-            renderer_may_write("games", &json!({ "wuwa": { "gamePath": r"C:\Windows" } })).is_err()
-        );
+        assert!(renderer_may_write("games", &json!({ "wuwa": { "gamePath": r"C:\Windows" } })).is_err());
         assert!(renderer_may_write("behavior", &json!({ "modsEnabled": true })).is_err());
         assert!(renderer_may_write("library", &json!({ "visible": [] })).is_err());
     }
@@ -2350,11 +2278,6 @@ mod tests {
             "shaderBackground",
             "shaderShareDownload",
             "shaderShareUpload",
-            "shaderThreads",
-            "shaderBackgroundThreads",
-            "shaderCompileMemory",
-            "shaderRecordLimit",
-            "shaderRayTracing",
         ] {
             assert!(setting_may_write(key).is_ok(), "the interface writes {key}");
         }
@@ -2430,26 +2353,9 @@ mod tests {
         assert_eq!(behavior["downloadConnections"], json!("0"));
         assert_eq!(behavior["downloadWhileGaming"], json!("off"));
 
-        let mut merged = json!({ "behavior": { "shaderThreads": "64" }});
-        sanitize_behavior(&mut merged);
-        assert_eq!(merged["behavior"]["shaderThreads"], json!("64"), "kept for a PC with more threads");
-        let mut merged = json!({ "behavior": { "shaderThreads": "many", "shaderBackgroundThreads": " 500 " }});
-        sanitize_behavior(&mut merged);
-        assert_eq!(merged["behavior"]["shaderThreads"], json!("0"));
-        assert_eq!(merged["behavior"]["shaderBackgroundThreads"], json!("500"));
-        let most = crate::backend::shaders::warm::max_memory_gb(crate::backend::shaders::warm::ram_gb());
-        for (saved, healed) in [("1", "2".to_string()), ("500", most.to_string()), ("abc", "0".into()), ("0", "0".into())] {
-            let mut merged = json!({ "behavior": { "shaderCompileMemory": saved }});
-            sanitize_behavior(&mut merged);
-            assert_eq!(merged["behavior"]["shaderCompileMemory"], json!(healed), "{saved}");
-        }
-
-        for (saved, healed) in [
-            (json!(true), "idle"),
-            (json!(false), "off"),
-            (json!("ask"), "ask"),
-            (json!("sometimes"), "idle"),
-        ] {
+        for (saved, healed) in
+            [(json!(true), "idle"), (json!(false), "off"), (json!("ask"), "ask"), (json!("sometimes"), "idle")]
+        {
             let mut merged = json!({ "behavior": { "shaderBackground": saved }});
             sanitize_behavior(&mut merged);
             assert_eq!(merged["behavior"]["shaderBackground"], json!(healed));
@@ -2464,11 +2370,6 @@ mod tests {
             let mut merged = json!({ "behavior": { "shaderBeforeLaunch": saved }});
             sanitize_behavior(&mut merged);
             assert_eq!(merged["behavior"]["shaderBeforeLaunch"], json!(healed));
-        }
-        for (saved, healed) in [("2048", "2048"), ("0", "0"), ("lots", "1024"), ("99999999", "1024")] {
-            let mut merged = json!({ "behavior": { "shaderRecordLimit": saved }});
-            sanitize_behavior(&mut merged);
-            assert_eq!(merged["behavior"]["shaderRecordLimit"], json!(healed));
         }
 
         let settings = transfer_settings(&json!({
@@ -2575,58 +2476,46 @@ mod tests {
 
     #[test]
     fn a_default_slice_is_stored_without_a_path_or_extra_fields() {
-        let (slice, file) = parse_media_slice(
-            "wallpaper",
-            &json!({ "type": "default", "path": r"C:\x.png", "junk": [1, 2, 3] }),
-        )
-        .unwrap();
+        let (slice, file) = stored_media("wallpaper", &MediaChoice::Default).unwrap();
         assert_eq!(slice, json!({ "type": "default", "path": null }));
         assert_eq!(file, None);
     }
 
     #[test]
     fn a_custom_slice_keeps_only_its_type_and_path() {
-        let (slice, file) = parse_media_slice(
-            "wallpaper",
-            &json!({ "type": "custom", "path": r"D:\Walls\Night.MP4", "extra": { "big": "x" } }),
-        )
-        .unwrap();
+        let (slice, file) = stored_media("wallpaper", &MediaChoice::Custom(r"D:\Walls\Night.MP4".into())).unwrap();
         assert_eq!(slice, json!({ "type": "custom", "path": r"D:\Walls\Night.MP4" }));
         assert_eq!(file, Some(PathBuf::from(r"D:\Walls\Night.MP4")));
-        assert!(
-            parse_media_slice("gameIcons", &json!({ "type": "custom", "path": r"C:\i\icon.WebP" }))
-                .is_ok()
-        );
+        assert!(stored_media("gameIcons", &MediaChoice::Custom(r"C:\i\icon.WebP".into())).is_ok());
     }
 
     #[test]
     fn custom_paths_must_be_absolute_and_a_type_their_picker_offers() {
         for (section, path) in [
-            ("wallpaper", json!("")),
-            ("wallpaper", json!("wall.png")),
-            ("wallpaper", json!(r"C:\Users\me\.ssh\id_rsa")),
-            ("wallpaper", json!(r"C:\Users\me\notes.txt")),
-            ("gameIcons", json!(r"C:\clips\intro.mp4")),
-            ("gameIcons", json!(7)),
-            ("gameIcons", Value::Null),
+            ("wallpaper", ""),
+            ("wallpaper", "wall.png"),
+            ("wallpaper", r"C:\Users\me\.ssh\id_rsa"),
+            ("wallpaper", r"C:\Users\me\notes.txt"),
+            ("gameIcons", r"C:\clips\intro.mp4"),
         ] {
-            let slice = json!({ "type": "custom", "path": path });
-            assert!(parse_media_slice(section, &slice).is_err(), "{section} {slice}");
+            assert!(stored_media(section, &MediaChoice::Custom(path.into())).is_err(), "{section} {path}");
         }
-        assert!(parse_media_slice("wallpaper", &json!({ "type": "custom" })).is_err());
     }
 
     #[test]
-    fn unknown_slice_shapes_are_refused() {
-        for slice in [
-            json!({}),
-            json!({ "type": "remote", "path": null }),
-            json!({ "type": 1 }),
-            json!("custom"),
-            Value::Null,
-        ] {
-            assert!(parse_media_slice("gameIcons", &slice).is_err(), "{slice}");
-        }
+    fn settings_read_back_as_flags_and_text_and_save_as_the_config_keeps_them() {
+        assert_eq!(SettingValue::of(&json!(true)), Some(SettingValue::Flag(true)));
+        assert_eq!(SettingValue::of(&json!("90")), Some(SettingValue::Text("90".into())));
+        assert_eq!(SettingValue::of(&json!(2)), None);
+        assert_eq!(SettingValue::Flag(false).as_str(), "false");
+        let delta = setting_delta("osNotifications", &SettingValue::Flag(false));
+        assert_eq!(delta["osNotifications"], json!(false));
+        let text = setting_delta("overlayShotQuality", &SettingValue::Text("true".into()));
+        assert_eq!(text["overlayShotQuality"], json!("true"), "text stays text even when it reads true");
+        let calm = setting_delta("animatedWallpaper", &SettingValue::Flag(false));
+        assert_eq!(calm["disableAnimations"], json!(true));
+        let update = setting_delta("updateBehavior", &SettingValue::Text("auto".into()));
+        assert_eq!(update["updateBehavior"], json!("auto-install"));
     }
 
     #[test]
@@ -2650,10 +2539,7 @@ mod config_tests {
     // missing drive or an unfinished move, and the window's game table.
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "peebify-config-test-{name}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("peebify-config-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -2699,8 +2585,7 @@ mod config_tests {
         serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
     }
 
-    const GOOD: &str =
-        r#"{"deviceId":"abcd1234","library":{"visible":["wuwa"],"setupComplete":true}}"#;
+    const GOOD: &str = r#"{"deviceId":"abcd1234","library":{"visible":["wuwa"],"setupComplete":true}}"#;
 
     #[test]
     fn a_config_that_is_not_utf8_is_set_aside_restored_and_saved_again() {
@@ -2717,7 +2602,7 @@ mod config_tests {
         let kept = corrupt_copies(&dir);
         assert_eq!(kept.len(), 1);
         assert_eq!(std::fs::read(&kept[0]).unwrap(), damaged);
-        assert_eq!(cfg.startup_notice().unwrap()["type"], json!("info"));
+        assert_eq!(cfg.startup_notice().unwrap().warning, false);
 
         drop(cfg);
         assert!(LauncherConfig::load(&dir).startup_notice().is_none());
@@ -2759,6 +2644,32 @@ mod config_tests {
     }
 
     #[test]
+    fn a_failed_save_is_tried_again_until_it_goes_through() {
+        assert_eq!(next_retry(SAVE_RETRY_FIRST), SAVE_RETRY_FIRST * 2);
+        assert_eq!(next_retry(SAVE_RETRY_MAX), SAVE_RETRY_MAX);
+
+        let dir = scratch("save-retry");
+        let cfg = LauncherConfig::load(&dir);
+        cfg.flush();
+        let blocker = sibling(&dir.join(CONFIG_FILE), "tmp");
+        std::fs::create_dir_all(blocker.join("held")).unwrap();
+        set_path(&mut cfg.data.write(), "window.width", json!(4321));
+        cfg.dirty.store(true, Ordering::SeqCst);
+        cfg.flush();
+        assert_ne!(on_disk(&dir, CONFIG_FILE)["window"]["width"], json!(4321));
+        assert!(cfg.retry_pending.load(Ordering::SeqCst));
+
+        std::fs::remove_dir_all(&blocker).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while on_disk(&dir, CONFIG_FILE)["window"]["width"] != json!(4321) {
+            assert!(std::time::Instant::now() < deadline, "the failed save was never tried again");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_missing_config_is_restored_from_its_backup_instead_of_replacing_it() {
         let dir = scratch("missing");
         std::fs::write(dir.join(CONFIG_FILE), GOOD).unwrap();
@@ -2768,14 +2679,8 @@ mod config_tests {
         let cfg = LauncherConfig::load(&dir);
         assert_eq!(cfg.get("library.visible"), json!(["wuwa"]));
         assert_eq!(on_disk(&dir, CONFIG_FILE)["deviceId"], json!("abcd1234"));
-        assert_eq!(
-            on_disk(&dir, &format!("{CONFIG_FILE}.bak"))["deviceId"],
-            json!("abcd1234")
-        );
-        assert_eq!(
-            cfg.startup_notice().unwrap()["title"],
-            json!("Settings restored from a backup")
-        );
+        assert_eq!(on_disk(&dir, &format!("{CONFIG_FILE}.bak"))["deviceId"], json!("abcd1234"));
+        assert_eq!(cfg.startup_notice().unwrap().title, "Settings restored from a backup");
 
         drop(cfg);
         let cfg = LauncherConfig::load(&dir);
@@ -2792,12 +2697,7 @@ mod config_tests {
         std::fs::write(sibling(&path, "tmp"), r#"{"deviceId":"from-tmp"}"#).unwrap();
         let age = |suffix: &str, secs: u64| {
             let when = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
-            std::fs::File::options()
-                .write(true)
-                .open(sibling(&path, suffix))
-                .unwrap()
-                .set_modified(when)
-                .unwrap();
+            std::fs::File::options().write(true).open(sibling(&path, suffix)).unwrap().set_modified(when).unwrap();
         };
         age("tmp", 3600);
         assert_eq!(newest_good_copy(&path).unwrap().0, "bak");
@@ -2811,16 +2711,11 @@ mod config_tests {
     #[cfg(windows)]
     fn hold(path: &Path) -> std::fs::File {
         use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(path)
-            .unwrap()
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
     }
 
     #[cfg(windows)]
-    const NEWER: &str =
-        r#"{"deviceId":"abcd1234","library":{"visible":["zzz"],"setupComplete":true}}"#;
+    const NEWER: &str = r#"{"deviceId":"abcd1234","library":{"visible":["zzz"],"setupComplete":true}}"#;
 
     #[cfg(windows)]
     fn load_while_held(name: &str) -> (PathBuf, Arc<LauncherConfig>) {
@@ -2833,8 +2728,8 @@ mod config_tests {
         let cfg = LauncherConfig::load(&dir);
         assert_eq!(cfg.get("library.visible"), json!(["wuwa"]));
         assert!(cfg.read_failed.load(Ordering::SeqCst));
-        assert_eq!(cfg.startup_notice().unwrap()["type"], json!("warning"));
-        assert_eq!(cfg.startup_notice().unwrap()["saveBlocked"], json!(true));
+        assert_eq!(cfg.startup_notice().unwrap().warning, true);
+        assert_eq!(cfg.startup_notice().unwrap().save_blocked, true);
         cfg.flush();
         drop(holder);
         assert_eq!(std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(), NEWER);
@@ -2852,7 +2747,7 @@ mod config_tests {
         assert!(cfg.read_failed_kept.load(Ordering::SeqCst));
         assert_eq!(std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(), NEWER);
         assert!(corrupt_copies(&dir).is_empty());
-        assert_eq!(cfg.startup_notice().unwrap()["type"], json!("warning"));
+        assert_eq!(cfg.startup_notice().unwrap().warning, true);
 
         std::fs::write(dir.join(CONFIG_FILE), "{\"deviceId\":").unwrap();
         cfg.flush();
@@ -2876,8 +2771,8 @@ mod config_tests {
         let cfg = LauncherConfig::load(&dir);
         assert_eq!(cfg.get("library.setupComplete"), json!(false));
         assert!(cfg.read_failed.load(Ordering::SeqCst));
-        assert_eq!(cfg.startup_notice().unwrap()["type"], json!("warning"));
-        assert_eq!(cfg.startup_notice().unwrap()["saveBlocked"], json!(true));
+        assert_eq!(cfg.startup_notice().unwrap().warning, true);
+        assert_eq!(cfg.startup_notice().unwrap().save_blocked, true);
 
         drop(holder);
         set_path(&mut cfg.data.write(), "library.setupComplete", json!(true));
@@ -2888,10 +2783,7 @@ mod config_tests {
         std::fs::write(dir.join(CONFIG_FILE), "{\"deviceId\":").unwrap();
         cfg.flush();
         assert!(cfg.read_failed.load(Ordering::SeqCst));
-        assert_eq!(
-            std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(),
-            "{\"deviceId\":"
-        );
+        assert_eq!(std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(), "{\"deviceId\":");
         assert!(corrupt_copies(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2905,8 +2797,8 @@ mod config_tests {
         assert!(!cfg.read_failed.load(Ordering::SeqCst));
         assert_eq!(on_disk(&dir, CONFIG_FILE)["library"]["visible"], json!(["wuwa"]));
         assert!(corrupt_copies(&dir).is_empty());
-        assert_eq!(cfg.startup_notice().unwrap()["type"], json!("info"));
-        assert_eq!(cfg.startup_notice().unwrap()["saveBlocked"], json!(false));
+        assert_eq!(cfg.startup_notice().unwrap().warning, false);
+        assert_eq!(cfg.startup_notice().unwrap().save_blocked, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2922,6 +2814,39 @@ mod config_tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "{\"deviceId\":");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_commits_do_not_leak_into_memory_or_the_next_save() {
+        let dir = scratch("checked-save");
+        let cfg = LauncherConfig::load(&dir);
+        cfg.commit(|v| {
+            v["games"]["wuwa"]["gamePath"] = json!("old");
+            v["games"]["wuwa"]["pendingMove"] = json!({"from":"old","to":"new"});
+            Ok(())
+        })
+        .unwrap();
+        let tmp = dir.join(format!("{CONFIG_FILE}.tmp"));
+        std::fs::create_dir(&tmp).unwrap();
+        let change = |v: &mut Value| {
+            v["games"]["wuwa"]["gamePath"] = json!("new");
+            v["games"]["wuwa"]["pendingMove"]["stage"] = json!("committed");
+            Ok(())
+        };
+        assert!(cfg.commit(change).is_err());
+        std::fs::remove_dir(tmp).unwrap();
+        cfg.flush();
+        assert_eq!(cfg.get("games.wuwa.gamePath"), "old");
+        assert_eq!(on_disk(&dir, CONFIG_FILE)["games"]["wuwa"]["gamePath"], "old");
+        cfg.read_failed.store(true, Ordering::SeqCst);
+        assert!(cfg.commit(change).is_err());
+        cfg.read_failed.store(false, Ordering::SeqCst);
+        cfg.commit(change).unwrap();
+        let reopened = LauncherConfig::load(&dir);
+        assert_eq!(reopened.get("games.wuwa.gamePath"), "new");
+        assert_eq!(reopened.get("games.wuwa.pendingMove.stage"), "committed");
+        reopened.wait_for_backup();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2943,8 +2868,7 @@ mod config_tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        let on_disk: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap()).unwrap();
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap()).unwrap();
         assert_eq!(on_disk["window"]["width"], cfg.get("window.width"));
         assert!(!dir.join(format!("{CONFIG_FILE}.tmp")).exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -3043,8 +2967,7 @@ mod config_tests {
         let cfg = LauncherConfig::load(&dir);
         cfg.wipe().unwrap();
 
-        let on_disk: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap()).unwrap();
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap()).unwrap();
         assert_eq!(on_disk["games"]["wuwa"]["gamePath"], json!("D:/Games/Wuthering Waves"));
         assert_eq!(on_disk["games"]["wuwa"]["playtime"]["totalPlaytime"], json!(0));
         assert_eq!(on_disk["library"]["setupComplete"], json!(false));
@@ -3056,10 +2979,7 @@ mod config_tests {
 
     #[test]
     fn an_install_on_a_missing_drive_is_kept() {
-        let Some(letter) = (b'F'..=b'Z')
-            .rev()
-            .map(char::from)
-            .find(|l| std::fs::metadata(format!("{l}:\\")).is_err())
+        let Some(letter) = (b'F'..=b'Z').rev().map(char::from).find(|l| std::fs::metadata(format!("{l}:\\")).is_err())
         else {
             return;
         };
@@ -3080,11 +3000,7 @@ mod config_tests {
         let from = dir.join("old").to_string_lossy().into_owned();
         let to = dir.join("new").to_string_lossy().into_owned();
         set_path(&mut cfg.data.write(), "games.wuwa.gamePath", json!(from));
-        set_path(
-            &mut cfg.data.write(),
-            "games.wuwa.pendingMove",
-            json!({ "from": from, "to": to }),
-        );
+        set_path(&mut cfg.data.write(), "games.wuwa.pendingMove", json!({ "from": from, "to": to }));
         assert!(!cfg.sanitize_installed_paths_deferred());
         assert_eq!(cfg.get("games.wuwa.gamePath"), json!(from));
 
@@ -3092,6 +3008,60 @@ mod config_tests {
         assert!(cfg.sanitize_installed_paths_deferred());
         assert_eq!(cfg.get("games.wuwa.gamePath"), json!(""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_game_that_only_lost_its_exe_stays_installed_and_leftovers_do_not() {
+        let dir = scratch("lost-exe");
+        let cfg = LauncherConfig::load(&dir);
+        let game = dir.join("Wuthering Waves");
+        std::fs::create_dir_all(game.join("Client")).unwrap();
+        let kept = game.to_string_lossy().into_owned();
+        let data = std::fs::File::create(game.join("Client").join("data.pak")).unwrap();
+        data.set_len(LEFT_INSTALLED).unwrap();
+        set_path(&mut cfg.data.write(), "games.wuwa.gamePath", json!(kept));
+        let changed = cfg.sanitize_installed_paths_deferred();
+        data.set_len(1).unwrap();
+        assert_eq!((changed, cfg.get("games.wuwa.gamePath")), (false, json!(kept)));
+        assert!(cfg.sanitize_installed_paths_deferred(), "a few leftover files are no game");
+        assert_eq!(cfg.get("games.wuwa.gamePath"), json!(""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_steam_or_an_unfinished_install_left_is_not_a_damaged_game() {
+        let dir = super::super::fs_util::TempDir::new("not-damaged");
+        let steamapps = dir.path().join("steamapps");
+        let game = steamapps.join("common").join("Wuthering Waves");
+        std::fs::create_dir_all(&game).unwrap();
+        let data = std::fs::File::create(game.join("data.pak")).unwrap();
+        data.set_len(LEFT_INSTALLED).unwrap();
+        let wuwa = game_profiles::profile("wuwa");
+        assert!(!repairable(wuwa, &game), "it was uninstalled in Steam");
+        std::fs::write(steamapps.join("appmanifest_3513350.acf"), r#""installdir" "Wuthering Waves""#).unwrap();
+        assert!(repairable(wuwa, &game));
+        std::fs::write(game.join(".peebify-install"), r#"{"ownedDir": true}"#).unwrap();
+        assert!(!repairable(wuwa, &game), "its first install never finished");
+    }
+
+    #[test]
+    fn the_game_list_tells_which_games_are_half_written() {
+        let dir = super::super::fs_util::TempDir::new("half-written");
+        let app = App::new();
+        let config = LauncherConfig::load(dir.path());
+        config.set("games.wuwa.updateIncomplete", json!(true));
+        app.set_backend(crate::backend::BackendState::assemble(&app, dir.path().to_path_buf(), config));
+        let marked: Vec<&str> =
+            game_infos(&app).iter().filter(|entry| entry.update_incomplete).map(|entry| entry.game_id).collect();
+        assert_eq!(marked, ["wuwa"]);
+    }
+
+    #[test]
+    fn old_data_that_could_not_be_opened_is_told_with_the_reason() {
+        let notice = old_data_notice("the drive is full");
+        assert!(notice.warning && notice.save_blocked, "it opens the dialog");
+        assert!(notice.text.contains("the drive is full"), "{}", notice.text);
+        assert!(notice.text.contains("Nothing was deleted"), "{}", notice.text);
     }
 
     #[test]
@@ -3114,10 +3084,10 @@ mod config_tests {
             );
             assert_eq!(
                 game.voice_pack_choice,
-                game_profiles::install_mode(profile) == Some("sophon"),
+                game_profiles::InstallMode::of(profile) == game_profiles::InstallMode::Sophon,
                 "{id} voice_pack_choice"
             );
-            let unlocks = profile.get("fpsUnlock") == Some(&Value::Bool(true)) || profile.get("fpsSetting").is_some();
+            let unlocks = profile.fps_unlock || profile.fps_setting.is_some();
             assert_eq!(game.fps_unlock, unlocks, "{id} fps_unlock");
         }
         let mut expected: Vec<String> = GAME_IDS.iter().map(|id| id.to_string()).collect();
@@ -3129,7 +3099,7 @@ mod config_tests {
     #[test]
     fn install_folder_names_match_the_install_modal() {
         use crate::views::dialogs::folder_name_for;
-        let rust_folder = |profile: &Value| -> String {
+        let rust_folder = |profile: &GameProfile| -> String {
             let dirs = crate::backend::library::game_profiles::default_install_dirs(profile);
             let (_, dir) = dirs.last().unwrap();
             dir.file_name().unwrap().to_string_lossy().to_string()
@@ -3142,7 +3112,7 @@ mod config_tests {
         }
 
         for name in [" Odd<Game>: Part/2\u{5c}Final|Cut?* ", "A \"Quoted\" Title", "Plain Name"] {
-            let profile = json!({ "displayName": name });
+            let profile = GameProfile { display_name: name, ..GameProfile::BLANK };
             assert_eq!(rust_folder(&profile), folder_name_for(name), "{name}");
         }
     }
@@ -3218,7 +3188,7 @@ mod config_tests {
         let taken = [first.clone(), dir.join("peebify-diagnostics-2026-12-07-2.zip")];
         let third = diagnostics_path(dir, "2026-12-07", |path| taken.iter().any(|t| t == path));
         assert_eq!(third, dir.join("peebify-diagnostics-2026-12-07-3.zip"));
-        let at = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap().and_hms_opt(13, 45, 31).unwrap();
+        let at = jiff::civil::datetime(2026, 12, 7, 13, 45, 31, 0);
         assert_eq!(dos_time(at), ((13 << 11) | (45 << 5) | 15, ((2026 - 1980) << 9) | (12 << 5) | 7));
     }
 }

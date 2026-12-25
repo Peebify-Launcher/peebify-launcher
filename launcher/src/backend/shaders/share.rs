@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 use peebify_helpers::shaders::pack::{self, Key, Record, Session, SESSION_OTHER_GPU};
-use peebify_transfer::fsx::replace_retrying;
+use peebify_transfer::fsx::{replace_retrying, retry_while_locked};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,12 +26,13 @@ use crate::backend::shaders::cloud::{
 };
 use crate::backend::shaders::gpu::Caps;
 use crate::backend::shaders::library::{
-    mtime_ms, pack_keys, pack_scan, write_atomic, writer_tmp, LIBRARY_FILE, RECORDING_FILE, SHARED_FILE,
+    count_path, mtime_ms, pack_keys, pack_scan, write_atomic, writer_tmp, LIBRARY_FILE, RECORDING_FILE, SHARED_FILE,
 };
 use crate::backend::shaders::recorder::opted_in;
 use crate::backend::shaders::status::{
     game_enabled, load_crashed, load_keys, load_state, share_flags, shared_on, CRASHED_FILE, WARMED_FILE,
 };
+use crate::backend::system::fs_util::is_version_newer;
 use crate::backend::system::host::{self, App};
 use crate::backend::system::http;
 
@@ -40,9 +41,6 @@ use crate::backend::system::http;
 // records, following the copy of each game's shared index, and trims shared.pack back to what still matters.
 
 const SAVED_FILE: &str = "shared.json";
-pub(super) const OLD_SENT_FILE: &str = "shared-sent.bin";
-const OLD_PART_PREFIX: &str = "shared-";
-const OLD_PART_SUFFIX: &str = ".part";
 const COMMIT_BYTES: usize = 4 * 1024 * 1024;
 const SHARED_BUDGET: u64 = 512 * 1024 * 1024;
 const ITEM_SHARE: u64 = 4;
@@ -87,6 +85,12 @@ impl Saved {
         let label = label?;
         self.versions.iter().find(|(_, l)| l == label).map(|(id, _)| *id)
     }
+
+    // Tells whether every version the index names is older than the installed one.
+    pub(super) fn outdated(&self, installed: Option<&str>) -> bool {
+        let older = |label: &str| installed.is_some_and(|installed| is_version_newer(installed, label));
+        !self.versions.is_empty() && self.versions.iter().all(|(_, label)| older(label))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -126,27 +130,13 @@ fn idle(fresh: bool, now: &IdleStamp, last: Option<&IdleStamp>) -> bool {
 
 // Reads the game's shared.json, or a fresh record when it is missing or damaged.
 pub(super) fn load_saved(dir: &Path) -> Saved {
-    std::fs::read(dir.join(SAVED_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    std::fs::read(dir.join(SAVED_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 // Writes the game's shared.json in one step, ignoring a failure.
 fn save_saved(dir: &Path, saved: &Saved) {
     if let Ok(bytes) = serde_json::to_vec_pretty(saved) {
         let _ = write_atomic(&dir.join(SAVED_FILE), &bytes);
-    }
-}
-
-// Deletes the sent list and part files an older build kept beside shared.json.
-pub(super) fn clear_old_parts(dir: &Path) {
-    let _ = std::fs::remove_file(dir.join(OLD_SENT_FILE));
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(OLD_PART_PREFIX) && name.ends_with(OLD_PART_SUFFIX) {
-            let _ = std::fs::remove_file(entry.path());
-        }
     }
 }
 
@@ -197,7 +187,7 @@ fn closure<'a>(
     let (mut chosen, mut taken, mut used) = (Vec::new(), HashSet::new(), 0u64);
     for (_, _, refs) in order {
         let lacking: Option<Vec<Listed>> =
-            refs.iter().filter(|r| !have(*r) && !taken.contains(*r)).map(|r| listed.get(r).map(|e| **e)).collect();
+            refs.iter().filter(|r| !have(r) && !taken.contains(*r)).map(|r| listed.get(r).map(|e| **e)).collect();
         let Some(lacking) = lacking else {
             continue;
         };
@@ -242,7 +232,9 @@ fn runs(mut chosen: Vec<Listed>) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::new();
     for e in chosen {
         match out.last_mut() {
-            Some(run) if run.segment == e.segment && e.at as u64 <= run.to + MERGE_GAP && e.end() - run.from <= MAX_RUN => {
+            Some(run)
+                if run.segment == e.segment && e.at as u64 <= run.to + MERGE_GAP && e.end() - run.from <= MAX_RUN =>
+            {
                 run.to = run.to.max(e.end());
                 run.keys.insert(e.key);
             }
@@ -296,7 +288,9 @@ struct Held {
 
 type HeldScan = Arc<(HashMap<Key, Held>, u64)>;
 
-static HELD: LazyLock<Mutex<HashMap<PathBuf, ((u64, i64), HeldScan)>>> = LazyLock::new(Default::default);
+type HeldCache = HashMap<PathBuf, ((u64, i64), HeldScan)>;
+
+static HELD: LazyLock<Mutex<HeldCache>> = LazyLock::new(Default::default);
 
 // Returns what shared.pack holds, reusing the last scan while the file is unchanged.
 fn read_held(path: &Path) -> HeldScan {
@@ -346,7 +340,9 @@ fn known_of(held: &HashMap<Key, Held>, recorded: &HashSet<Key>, library: &HashSe
     held.keys().chain(recorded).chain(library).copied().collect()
 }
 
-static SET_ASIDE: LazyLock<Mutex<HashMap<PathBuf, ((u64, i64), HashSet<Key>)>>> = LazyLock::new(Default::default);
+type ExcludedKeys = HashMap<PathBuf, ((u64, i64), HashSet<Key>)>;
+
+static SET_ASIDE: LazyLock<Mutex<ExcludedKeys>> = LazyLock::new(Default::default);
 
 #[derive(Default)]
 pub(super) struct Sink {
@@ -613,7 +609,9 @@ impl Sink {
 // ------------ Downloading ------------
 // The index comes up to date, then each round's entries are read in as few ranged requests as possible and whole
 // records are saved as they stream in. A read that doesn't split into whole records isn't asked for again this run.
-static BROKEN: LazyLock<Mutex<HashSet<(String, u32, u64, u64)>>> = LazyLock::new(Default::default);
+type BrokenFile = (String, u32, u64, u64);
+
+static BROKEN: LazyLock<Mutex<HashSet<BrokenFile>>> = LazyLock::new(Default::default);
 
 // Runs work on the game's sink on a blocking thread.
 pub(super) async fn on_sink<T: Send + 'static>(
@@ -621,9 +619,7 @@ pub(super) async fn on_sink<T: Send + 'static>(
     work: impl FnOnce(&mut Sink) -> T + Send + 'static,
 ) -> Result<T, Failure> {
     let sink = Arc::clone(sink);
-    host::spawn_blocking(move || work(&mut sink.lock()))
-        .await
-        .map_err(|e| Failure::Error(e.to_string()))
+    host::spawn_blocking(move || work(&mut sink.lock())).await.map_err(|e| Failure::Error(e.to_string()))
 }
 
 // Brings the saved shared index up to date page by page and tells whether anything new came.
@@ -642,7 +638,9 @@ pub(super) async fn sync_index(server: &Server, sink: &Arc<Mutex<Sink>>) -> Resu
                 BROKEN.lock().retain(|place| place.0 != server.game);
                 (fresh, restarted) = (true, true);
             }
-            Paged::Stuck | Paged::Restarted => return Err(Failure::Error("the shared shader index did not move".into())),
+            Paged::Stuck | Paged::Restarted => {
+                return Err(Failure::Error("the shared shader index did not move".into()))
+            }
         }
     }
 }
@@ -838,7 +836,10 @@ pub(super) async fn download(
                 return first_error.map_or(Ok(Fetched { finished: false, chosen }), Err);
             }
             if broken(&server.game, &run) {
-                log::debug!("shaders: {}: a segment read that didn't split into whole entries is left out", server.game);
+                log::debug!(
+                    "shaders: {}: a segment read that didn't split into whole entries is left out",
+                    server.game
+                );
                 continue;
             }
             carry_on(&server.game, fetch_run(server, sink, run).await, &mut first_error)?;
@@ -862,6 +863,20 @@ pub(in crate::backend::shaders) struct Trimmed {
 // Tells whether shared.pack is worth rewriting, after a restart, unlisted entries or 32 MiB left out.
 fn needs_compaction(restarted: bool, unlisted: usize, left_out: u64) -> bool {
     restarted || unlisted > 0 || left_out >= COMPACT_SLACK
+}
+
+// Removes shared.pack while all that is shared is for an older game version, telling whether there was one to remove.
+pub(super) fn drop_outdated(dir: &Path, saved: &Saved, installed: Option<&str>) -> std::io::Result<bool> {
+    if !saved.outdated(installed) {
+        return Ok(false);
+    }
+    let path = dir.join(SHARED_FILE);
+    match retry_while_locked(|| std::fs::remove_file(&path)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        removed => removed?,
+    }
+    let _ = std::fs::remove_file(count_path(&path));
+    Ok(true)
 }
 
 // Reads one shader's bytes from shared.pack, or nothing when too large or unreadable.
@@ -900,7 +915,8 @@ fn write_kept(path: &Path, tmp: &Path, keep: &HashSet<Key>) -> std::io::Result<(
                 let key = pack::sha1_of(&raw);
                 match pack::decode_framed(&raw) {
                     Some(
-                        item @ (Record::Graphics12(_) | Record::Compute12(_) | Record::State12(_) | Record::Layout11(_)),
+                        item
+                        @ (Record::Graphics12(_) | Record::Compute12(_) | Record::State12(_) | Record::Layout11(_)),
                     ) if keep.contains(&key) && !held.contains_key(&key) => {
                         let pipeline = !matches!(item, Record::Layout11(_));
                         let entry = Held { item: pipeline, cost: disk_cost(true, raw.len() as u64), refs: item.keys() };
@@ -1036,10 +1052,11 @@ impl Sink {
 const UPLOAD_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const UPLOAD_BATCH_RECORDS: usize = 2048;
 const UPLOAD_BATCH_RAW: usize = 64 * 1024 * 1024;
-pub(super) const REFUSED_FILE: &str = "shared-refused.bin";
+pub(super) const REFUSED_FILE: &str = "shared-held.bin";
+const OLD_REFUSED_FILE: &str = "shared-refused.bin";
 const REFUSED_ENTRY: usize = 28;
 pub(super) const REFUSED_FOR_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-const MAX_REFUSED: usize = 20_000;
+const MAX_REFUSED: usize = 50_000;
 
 static TOLD_UNSENT: LazyLock<Mutex<HashMap<String, &'static str>>> = LazyLock::new(Default::default);
 
@@ -1221,7 +1238,7 @@ fn choose_unsent(
     first
 }
 
-// Lists what this recording holds that the server lacks, leaving out last week's refusals.
+// Lists what this recording holds that the server lacks, leaving out last week's refusals, with every recorded key.
 fn unsent(
     recording: &Path,
     index: &[Listed],
@@ -1230,16 +1247,17 @@ fn unsent(
     refused: &Refused,
     stored: impl Fn(&Key) -> bool,
     in_library: impl Fn(&Key) -> bool,
-) -> Vec<Local> {
+) -> (Vec<Local>, Vec<Key>) {
     let listed: HashSet<Key> = index.iter().map(|e| e.key).collect();
     let (mut local, held) = read_local(recording, takes);
+    let recorded: Vec<Key> = local.iter().map(Local::key).collect();
     local.retain(|entry| !refused.holds(&entry.key()));
-    choose_unsent(local, &held, stored, in_library, &listed, label, takes.file_refs)
+    (choose_unsent(local, &held, stored, in_library, &listed, label, takes.file_refs), recorded)
 }
 
 // ------------ Refused Entries ------------
-// What peebify.net turned away, kept for 7 days in shared-refused.bin (a 20-byte key and an 8-byte time apiece), at
-// most 20,000 with the oldest dropped first, and written only when the list changed.
+// What peebify.net turned away or holds for a second sender, for 7 days in shared-held.bin (a 20-byte key and an 8-byte
+// time apiece, at most 50,000). An older build's list is dropped, as peebify.net now lists what it held.
 #[derive(Default, Debug)]
 struct Refused {
     keys: HashMap<Key, i64>,
@@ -1247,11 +1265,14 @@ struct Refused {
 }
 
 impl Refused {
-    // Reads the refused list from disk, dropping entries older than a week.
+    // Reads the refused list from disk, dropping entries older than a week and the list an older build kept.
     fn load(dir: &Path, now: i64) -> Refused {
+        let _ = std::fs::remove_file(dir.join(OLD_REFUSED_FILE));
         let bytes = std::fs::read(dir.join(REFUSED_FILE)).unwrap_or_default();
         let entries = bytes
-            .chunks_exact(REFUSED_ENTRY)
+            .as_chunks::<REFUSED_ENTRY>()
+            .0
+            .iter()
             .map(|entry| (key_at(entry, 0), i64::from_le_bytes(entry[20..].try_into().expect("8 bytes"))));
         let keys: HashMap<Key, i64> =
             entries.filter(|(_, at)| (0..REFUSED_FOR_MS).contains(&now.saturating_sub(*at))).collect();
@@ -1355,8 +1376,8 @@ fn batch_keys(body: &[u8]) -> Vec<(u8, Key)> {
 }
 
 // ------------ Sending ------------
-// Uploads wait while a game runs and stop once sharing is turned off. A full database holds the game's uploads for a
-// day; what the server refuses is remembered, and later batches leave out the items that name a refused shader.
+// Uploads wait while a game runs and stop once sharing is off. A full database holds uploads for a day; what the
+// server refuses or holds for a second sender waits a week, and items naming a refused shader stay out of later ones.
 #[derive(Default, Clone, Debug, PartialEq)]
 pub(super) struct Uploaded {
     pub(super) chosen: usize,
@@ -1365,6 +1386,7 @@ pub(super) struct Uploaded {
     pub(super) waiting: u64,
     pub(super) rejected: u64,
     pub(super) rejected_keys: Vec<Key>,
+    pub(super) waiting_keys: Vec<Key>,
     pub(super) full: bool,
     pub(super) refused: bool,
     pub(super) said: Option<String>,
@@ -1378,7 +1400,7 @@ fn turned_away(batch: &[(u8, Key)], sent: &Uploaded) -> Vec<Key> {
     blobs.map(|(_, key)| *key).collect()
 }
 
-// Reads the server's upload answer into its counts and the keys it rejected.
+// Reads the server's upload answer into its counts and the keys it rejected or holds for a second sender.
 pub(super) fn reply_of(body: &[u8]) -> Result<Uploaded, Failure> {
     let reply: Value = serde_json::from_slice(body)
         .map_err(|e| Failure::Error(format!("the server's answer could not be read: {e}")))?;
@@ -1387,13 +1409,16 @@ pub(super) fn reply_of(body: &[u8]) -> Result<Uploaded, Failure> {
         let mut key = [0u8; 20];
         hex::decode_to_slice(text, &mut key).ok().map(|()| key)
     };
-    let refused = reply["rejectedKeys"].as_array().into_iter().flatten();
+    let keys = |name: &str| -> Vec<Key> {
+        reply[name].as_array().into_iter().flatten().filter_map(|k| k.as_str().and_then(key)).collect()
+    };
     Ok(Uploaded {
         accepted: count("accepted"),
         duplicates: count("duplicates"),
         waiting: count("waiting"),
         rejected: count("rejected"),
-        rejected_keys: refused.filter_map(|k| k.as_str().and_then(key)).collect(),
+        rejected_keys: keys("rejectedKeys"),
+        waiting_keys: keys("waitingKeys"),
         ..Uploaded::default()
     })
 }
@@ -1414,12 +1439,12 @@ fn in_words(said: Option<&str>) -> String {
 }
 
 // Gives the reason for the log when nothing recorded on this PC qualifies to be sent.
-fn why_unsent(local: &[Local], opted_in: bool, known: impl Fn(&Key) -> bool) -> &'static str {
-    match local {
+fn why_unsent(recorded: &[Key], opted_in: bool, known: impl Fn(&Key) -> bool) -> &'static str {
+    match recorded {
         [] if !opted_in => "recording is off for this game",
         [] => "nothing is recorded yet",
-        _ if local.iter().all(|entry| known(&entry.key())) => "all of it is already on peebify.net",
-        _ => "none of it qualifies (another game version, a session with layers or another GPU, or refused this week)",
+        _ if recorded.iter().all(|key| known(key)) => "all of it is already on peebify.net",
+        _ => "none of it qualifies (another game version, a session with layers or another GPU, or on hold this week)",
     }
 }
 
@@ -1458,10 +1483,11 @@ pub(super) async fn upload(
     let (mine, mut refused, why) = on_sink(sink, move |s| {
         let refused = Refused::load(&folder, crate::backend::now_ms());
         let takes = Takes::of(s.flags);
-        let mine = unsent(&path, &listed, &wanted, takes, &refused, |key| s.stored(key), |key| s.in_library(key));
+        let (mine, recorded) =
+            unsent(&path, &listed, &wanted, takes, &refused, |key| s.stored(key), |key| s.in_library(key));
         let why = mine.is_empty().then(|| {
             let known: HashSet<Key> = listed.iter().map(|e| e.key).collect();
-            why_unsent(&read_local(&path, takes).0, opted, |key| s.stored(key) || known.contains(key))
+            why_unsent(&recorded, opted, |key| s.stored(key) || known.contains(key))
         });
         (mine, refused, why)
     })
@@ -1510,7 +1536,9 @@ pub(super) async fn upload(
                 }
                 Ok(sent) if sent.refused => {
                     let (game, count, said) = (&server.game, keys.len(), in_words(sent.said.as_deref()));
-                    log::warn!("shaders: {game}: peebify.net refused a batch of {count}{said}; it isn't sent for a week");
+                    log::warn!(
+                        "shaders: {game}: peebify.net refused a batch of {count}{said}; it isn't sent for a week"
+                    );
                     failed.extend(turned_away(&keys, &sent));
                     refused.add(keys.into_iter().map(|(_, key)| key), crate::backend::now_ms());
                 }
@@ -1521,6 +1549,7 @@ pub(super) async fn upload(
                     total.rejected += sent.rejected;
                     failed.extend(turned_away(&keys, &sent));
                     refused.add(sent.rejected_keys, crate::backend::now_ms());
+                    refused.add(sent.waiting_keys, crate::backend::now_ms());
                 }
                 Err(failure) => break Err(failure),
             }
@@ -1532,7 +1561,9 @@ pub(super) async fn upload(
     }
     if !failed.is_empty() {
         let (game, count) = (&server.game, failed.len());
-        log::info!("shaders: {game}: {count} recorded shaders couldn't be read back, checked or sent, so their pipelines stay");
+        log::info!(
+            "shaders: {game}: {count} recorded shaders couldn't be read back, checked or sent, so their pipelines stay"
+        );
     }
     set_uploading(app, false);
     save_refused(server, dir, refused).await;
@@ -1557,9 +1588,10 @@ pub(super) mod tests {
 
     use crate::backend::shaders::cloud::tests::{container, entry_bytes, key_of, listed, page_bytes, page_in, temp};
     use crate::backend::shaders::cloud::{
-        encode_entry, game_json, gzip, parse_page, wire, Entry, FLAG_FILE_REFS, FLAG_STATE_OBJECTS, HEAD, INDEX_ENTRY,
+        encode_entry, gzip, parse_page, wire, Entry, FLAG_FILE_REFS, FLAG_STATE_OBJECTS, HEAD, INDEX_ENTRY,
         MAX_BODY_BYTES, PACK_OVERHEAD,
     };
+    use crate::backend::shaders::library::Library;
 
     use super::{needs_compaction, rewrite, REFUSED_FILE, REFUSED_FOR_MS, *};
 
@@ -2198,25 +2230,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn old_partial_segment_copies_are_cleared_and_an_old_shared_json_still_reads() {
+    fn an_old_shared_json_still_reads() {
         let dir = temp("parts");
-        std::fs::write(dir.join("shared-000001.part"), b"old").unwrap();
-        std::fs::write(dir.join(OLD_SENT_FILE), [1u8; 20]).unwrap();
         std::fs::write(
             dir.join(SAVED_FILE),
             br#"{"etag":"W/\"r9\"","revision":9,"received":{"1":3},"entries":9,"have":9}"#,
         )
         .unwrap();
         let sink = scanned(&dir);
-        assert!(
-            dir.join("shared-000001.part").exists(),
-            "a sharing pass doesn't look for old files; startup does, once"
-        );
         assert_eq!((sink.saved.revision, sink.saved.cursor, sink.saved.entries), (9, 0, 9));
-        clear_old_parts(&dir);
-        assert!(!dir.join("shared-000001.part").exists());
-        assert!(!dir.join(OLD_SENT_FILE).exists(), "the server's index decides what is sent, not a local list");
-        assert!(dir.join(SAVED_FILE).exists());
         assert_eq!(load_saved(&dir).revision, 9);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2302,6 +2324,32 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn shared_shaders_go_only_while_every_version_shared_is_older_than_the_installed_one() {
+        let dir = temp("outdated");
+        let of = |labels: &[&str]| Saved {
+            versions: labels.iter().enumerate().map(|(id, label)| (id as u16 + 1, label.to_string())).collect(),
+            ..Saved::default()
+        };
+        shared_pack(&dir, &[b"DXBC-old"], &[]);
+        for (labels, installed) in [
+            (&["4.0.0"][..], Some("4.0.0")),
+            (&["3.8.0", "4.0.0"], Some("4.0.0")),
+            (&["4.0.0"], Some("3.8.0")),
+            (&["3.8.0"], None),
+            (&[], Some("4.0.0")),
+        ] {
+            assert!(!drop_outdated(&dir, &of(labels), installed).unwrap(), "{labels:?} with {installed:?} installed");
+        }
+        assert!(dir.join(SHARED_FILE).exists());
+        assert_eq!(Library::pack_shaders(&dir, SHARED_FILE), 1);
+        assert!(count_path(&dir.join(SHARED_FILE)).exists());
+        assert!(drop_outdated(&dir, &of(&["3.7.1", "3.8.0"]), Some("4.0.0")).unwrap());
+        assert!(!dir.join(SHARED_FILE).exists() && !count_path(&dir.join(SHARED_FILE)).exists());
+        assert!(!drop_outdated(&dir, &of(&["3.8.0"]), Some("4.0.0")).unwrap(), "there is none left to remove");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_failed_read_lets_the_next_one_go_and_a_lost_connection_ends_the_download() {
         let mut first = None;
         assert_eq!(carry_on("bd2", Err(Failure::Error("broken".into())), &mut first), Ok(()));
@@ -2377,7 +2425,7 @@ pub(super) mod tests {
         assert!(sink.round(Round::Refs, &index, None).is_empty(), "not even the root signature both of them list");
         assert_eq!(sink.arrival().items, 0);
         sink.settle(&index, 1, true, None);
-        assert_eq!(game_json(&dir)["foreign"], 2);
+        assert_eq!(load_saved(&dir).foreign, 2);
 
         let mut library = pack::header();
         library.extend(pack::encode(&Record::Blob { key: ko, bytes: &own }));
@@ -2388,7 +2436,7 @@ pub(super) mod tests {
         sink.take(&wanted, &encode_entry(KIND_BLOB, &root, &[])).unwrap();
         assert_eq!(sink.arrival().items, 1, "and it arrives once its root signature is here");
         sink.settle(&index, 2, true, None);
-        assert_eq!(game_json(&dir)["foreign"], 1, "the other version's pipeline is still counted apart");
+        assert_eq!(load_saved(&dir).foreign, 1, "the other version's pipeline is still counted apart");
         assert!(sink.round(Round::Items, &index, None).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2533,7 +2581,7 @@ mod upload_tests {
     use crate::backend::shaders::library::LIBRARY_FILE;
 
     use super::tests::{compute, scanned};
-    use super::{OLD_SENT_FILE, *};
+    use super::*;
 
     // ------------ Shared Shader Uploads Tests ------------
     // What goes up and in what order: blobs before the items that use them, clean sessions of the installed version,
@@ -2550,7 +2598,7 @@ mod upload_tests {
         stored: impl Fn(&Key) -> bool,
         in_library: impl Fn(&Key) -> bool,
     ) -> Vec<Key> {
-        unsent(path, index, label, takes, &Refused::default(), stored, in_library).iter().map(Local::key).collect()
+        unsent(path, index, label, takes, &Refused::default(), stored, in_library).0.iter().map(Local::key).collect()
     }
 
     fn sent(body: &[u8]) -> Vec<Key> {
@@ -2582,13 +2630,12 @@ mod upload_tests {
         let mut library = pack::header();
         library.extend(pack::encode(&Record::Blob { key: ke, bytes: &e }));
         std::fs::write(dir.join(LIBRARY_FILE), &library).unwrap();
-        std::fs::write(dir.join(OLD_SENT_FILE), kb).unwrap();
         let index = [listed(1, kc, 0, 1, 0, 1, 1), listed(2, kf, 0, 1, 1, 1, 1)];
 
         let sink = scanned(&dir);
         let path = dir.join(RECORDING_FILE);
-        let list =
-            unsent(&path, &index, "1.0", NOW, &Refused::default(), |key| sink.stored(key), |key| sink.in_library(key));
+        let (stored, in_library) = (|key: &Key| sink.stored(key), |key: &Key| sink.in_library(key));
+        let list = unsent(&path, &index, "1.0", NOW, &Refused::default(), stored, in_library).0;
         let keys: Vec<Key> = list.iter().map(Local::key).collect();
         assert_eq!(
             keys,
@@ -2656,7 +2703,7 @@ mod upload_tests {
         assert_eq!(now, vec![ka, kb, kr, key_of(&pack::encode(&object)), shared], "with the blobs it names");
         let (body, _) = build_batch(
             &path,
-            &unsent(&path, &[], "1.0", NOW, &Refused::default(), |_| false, |_| false),
+            &unsent(&path, &[], "1.0", NOW, &Refused::default(), |_| false, |_| false).0,
             0,
             &mut HashSet::new(),
         );
@@ -2787,7 +2834,7 @@ mod upload_tests {
         let path = dir.join(RECORDING_FILE);
         let index = [listed(1, kv, 0, 1, 0, 10, vs.len() as u32)];
         std::fs::write(&path, recording(SESSION_OTHER_GPU)).unwrap();
-        let list = unsent(&path, &index, "1.0", NOW, &Refused::default(), |_| false, |_| false);
+        let list = unsent(&path, &index, "1.0", NOW, &Refused::default(), |_| false, |_| false).0;
         let keys: Vec<Key> = list.iter().map(Local::key).collect();
         assert_eq!(keys, vec![key_of(&laid)], "the layout of a shader the index lists");
         let (body, _) = build_batch(&path, &list, 0, &mut HashSet::new());
@@ -2835,7 +2882,7 @@ mod upload_tests {
         assert!(before.iter().all(|l| l.kind() == KIND_BLOB), "an older server never gets a layout");
         let listed = [listed(1, key_of(&vs), 0, 1, 0, 10, vs.len() as u32)];
         assert_eq!(keys_of(&path, &listed, "1.0", NOW, |_| false, |_| false), vec![key_of(&raw)]);
-        let list = unsent(&path, &listed, "1.0", NOW, &Refused::default(), |_| false, |_| false);
+        let list = unsent(&path, &listed, "1.0", NOW, &Refused::default(), |_| false, |_| false).0;
         let (body, _) = build_batch(&path, &list, 0, &mut HashSet::new());
         assert_eq!(batch_keys(&body), vec![(KIND_LAYOUT, key_of(&raw))], "checked the way the server checks it");
         let with = keys_of(&path, &[], "1.0", NOW, |_| false, |_| false);
@@ -2923,7 +2970,7 @@ mod upload_tests {
         }
         let path = dir.join(RECORDING_FILE);
         std::fs::write(&path, &recording).unwrap();
-        let list = unsent(&path, &[], "1.0", NOW, &Refused::default(), |_| false, |_| false);
+        let list = unsent(&path, &[], "1.0", NOW, &Refused::default(), |_| false, |_| false).0;
         let keys: Vec<Key> = list.iter().map(Local::key).collect();
         let item_keys = [&uses_a, &uses_b, &uses_packed].map(|item| key_of(&pack::encode(item)));
         assert_eq!(keys, [vec![ka, kb, kp], item_keys.to_vec()].concat());
@@ -2946,8 +2993,10 @@ mod upload_tests {
     fn what_peebify_net_refused_stays_for_a_week_kept_compactly_with_the_oldest_dropped_past_the_cap() {
         let dir = temp("upload-refused");
         let day = 24 * 60 * 60 * 1000;
+        std::fs::write(dir.join(OLD_REFUSED_FILE), [[7u8; 20].as_slice(), &[0; 8]].concat()).unwrap();
         let mut refused = Refused::load(&dir, 0);
-        assert!(!refused.changed && refused.keys.is_empty());
+        assert!(!refused.changed && refused.keys.is_empty(), "what an older build held goes again");
+        assert!(!dir.join(OLD_REFUSED_FILE).exists());
         refused.save(&dir).unwrap();
         assert!(!dir.join(REFUSED_FILE).exists(), "nothing changed, nothing written");
         refused.add([[1u8; 20], [2u8; 20]], 10 * day);
@@ -2966,11 +3015,14 @@ mod upload_tests {
         assert!(!dir.join(REFUSED_FILE).exists(), "an empty list leaves no file");
 
         let mut full = Refused::default();
-        full.add((0..MAX_REFUSED as u32).map(|n| {
-            let mut key = [0u8; 20];
-            key[..4].copy_from_slice(&n.to_le_bytes());
-            key
-        }), day);
+        full.add(
+            (0..MAX_REFUSED as u32).map(|n| {
+                let mut key = [0u8; 20];
+                key[..4].copy_from_slice(&n.to_le_bytes());
+                key
+            }),
+            day,
+        );
         full.add([[9u8; 20]], 2 * day);
         assert_eq!(full.keys.len(), MAX_REFUSED);
         assert!(full.holds(&[9; 20]) && !full.holds(&[0; 20]), "the oldest goes first");
@@ -2994,7 +3046,7 @@ mod upload_tests {
         std::fs::write(&path, &recording).unwrap();
         let mut refused = Refused::default();
         refused.add([ka, key_of(&pack::encode(&uses_b))], 0);
-        let list = unsent(&path, &[], "1.0", NOW, &refused, |_| false, |_| false);
+        let list = unsent(&path, &[], "1.0", NOW, &refused, |_| false, |_| false).0;
         assert_eq!(list.iter().map(Local::key).collect::<Vec<_>>(), vec![kb]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3009,6 +3061,9 @@ mod upload_tests {
         let text = format!(r#"{{"accepted":0,"rejected":2,"rejectedKeys":["{}","not a key"]}}"#, hex::encode(key));
         let named = reply_of(text.as_bytes()).unwrap();
         assert_eq!((named.rejected, named.rejected_keys), (2, vec![key]));
+        assert!(named.waiting_keys.is_empty(), "an older server names no waiting keys");
+        let text = format!(r#"{{"accepted":0,"waiting":1,"waitingKeys":["{}"]}}"#, hex::encode(key));
+        assert_eq!(reply_of(text.as_bytes()).unwrap().waiting_keys, vec![key]);
         assert!(matches!(reply_of(b"not json"), Err(Failure::Error(_))));
     }
 
@@ -3026,10 +3081,9 @@ mod upload_tests {
 
     #[test]
     fn an_upload_with_nothing_to_send_says_why_once_until_the_reason_changes() {
-        let blob = |b: u8| Local::Blob { key: [b; 20], at: 0, len: 4, session: None };
         assert_eq!(why_unsent(&[], false, |_| false), "recording is off for this game");
         assert_eq!(why_unsent(&[], true, |_| false), "nothing is recorded yet");
-        let recorded = [blob(1), blob(2)];
+        let recorded = [[1; 20], [2; 20]];
         assert_eq!(why_unsent(&recorded, true, |_| true), "all of it is already on peebify.net");
         assert!(why_unsent(&recorded, true, |key| key[0] == 1).starts_with("none of it qualifies"));
         let mut told = HashMap::new();

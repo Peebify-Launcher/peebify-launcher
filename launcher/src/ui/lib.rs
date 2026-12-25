@@ -4,6 +4,10 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(all(test, feature = "bench-alloc"))]
+#[path = "../allocations.rs"]
+mod allocations;
+
 pub mod access;
 pub mod clip;
 pub mod clipboard;
@@ -28,7 +32,6 @@ pub mod motion;
 pub mod pacer;
 pub mod path;
 pub mod player;
-pub mod probe;
 pub mod procedure;
 pub mod runs;
 pub mod scene;

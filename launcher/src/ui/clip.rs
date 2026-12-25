@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Composition::{
     CompositionBrush, CompositionClip, CompositionMappingMode, CompositionMaskBrush, CompositionObject,
     CompositionPropertySet, CompositionStretch, CompositionVisualSurface, Compositor, ContainerVisual, SpriteVisual,
     Visual,
 };
-use windows::core::{Interface, Result, HSTRING};
 use windows_numerics::Vector2;
 
 use crate::compose::Compose;
@@ -481,7 +481,7 @@ fn refresh(c: &Compose, clipped: &mut Clipped) -> Result<()> {
 
 // ------------ The Canvas's Calls ------------
 // What the composed canvas routes here (a geometric clip, a mask, and the progress and radius values), what the
-// scroll file asks (a viewport clip with its fading edges), a node let go, and moving values posed at a given instant.
+// scroll file asks (a viewport clip with its fading edges), and a node let go.
 
 // Sets a node's clip, routing a mask to the mask call and resetting a changed circle's radius.
 pub(crate) fn apply(c: &mut Compose, id: NodeId, clip: &Clip) {
@@ -521,25 +521,6 @@ pub(crate) fn frame(c: &mut Compose, id: NodeId, fade: Option<Fill>) {
 pub(crate) fn discard(c: &mut Compose, id: NodeId) {
     let clipped = take(c, id);
     drop_one(&clipped);
-}
-
-// Freezes every moving clip value where it stands at an instant and redraws it still.
-pub(crate) fn pose(c: &mut Compose, now: Instant) {
-    let moving: Vec<NodeId> =
-        c.kept::<Clips>().nodes.values().filter(|clipped| clipped.set.is_some()).map(|clipped| clipped.id).collect();
-    for id in moving {
-        let mut clipped = take(c, id);
-        clipped.values.radius = Driven::new(clipped.values.radius.at(now));
-        clipped.values.progress = Driven::new(clipped.values.progress.at(now));
-        clipped.clocks.clear();
-        if let Some(set) = clipped.set.take() {
-            for name in [RADIUS, PROGRESS] {
-                let _ = set.StopAnimation(&HSTRING::from(name));
-            }
-        }
-        noted("posed", refresh(c, &mut clipped));
-        give(c, clipped);
-    }
 }
 
 // Moves a clip's progress or radius, returning false for any other property.
@@ -643,9 +624,9 @@ pub(crate) fn mirror_discard(c: &mut Compose, id: NodeId) {
 mod tests {
     use std::time::Duration;
 
-    use crate::Curve;
     use crate::motion::Timed;
     use crate::spring::Spring;
+    use crate::Curve;
 
     use super::*;
 

@@ -1,28 +1,29 @@
-// ------------ Install Dialog ------------
-// The install dialog's two panes: the game's art, size and disk on the left, and the region, folder, quality,
-// voice and pack options with the actions, or a Steam guide, on the right.
+// ------------ Dialogs ------------
+// The install dialog's two panes (the game's art, size and disk; the region, folder, quality, voice and pack options
+// or a Steam guide), and the what's new dialog after them.
 
 use std::collections::HashMap;
 
-use peebify_ui::Color;
 use peebify_ui::event::{Access, Cursor, Event, Focus, Hit, Input, Role};
 use peebify_ui::image::ImageLook;
 use peebify_ui::look::{
-    Align, BoxLook, Clip, Columns, Content, Corners, Dim, Direction, Display, Edges, Fill, Position, Shadow, Style,
+    Align, Border, BoxLook, Clip, Columns, Content, Corners, Dim, Direction, Display, Edges, Fill, Position, Shadow,
+    Sides, Style,
 };
 use peebify_ui::runs::{Run, Trim};
 use peebify_ui::scene::{NodeId, Property, Scene};
 use peebify_ui::text::{Font, LineHeight, TextLook};
+use peebify_ui::Color;
 use serde_json::json;
 
 use crate::views::actions::{
-    check_linked_install, linked_unchecked_text, load_quality, peek_install, preload_install, quality_state,
-    refresh_install, region_select, GameActions, InstallSnapshot,
+    check_linked_install, install_disk_fresh, linked_unchecked_text, load_quality, peek_install, preload_install,
+    quality_state, refresh_install, region_select, GameActions, InstallSnapshot,
 };
 use crate::views::app::{self, Cx, Screens};
 use crate::views::assets::{
-    css, icon_fallback, ALERT_TRIANGLE, EXTERNAL_LINK, FOLDER_OPEN, FOLDER_SEARCH, HARD_DRIVE, HOVER_MS, LOADER_2,
-    SCAN_SEARCH,
+    css, icon_fallback, ALERT_TRIANGLE, CHEVRON_RIGHT, EXTERNAL_LINK, FOLDER_OPEN, FOLDER_SEARCH, HARD_DRIVE, HOVER_MS,
+    LOADER_2, SCAN_SEARCH, X,
 };
 use crate::views::data::{base_of, game, is_managed, regions_of, GameId, ResourceQuality};
 use crate::views::ipc::{
@@ -31,12 +32,14 @@ use crate::views::ipc::{
     ContentPackList, DiskSpace, InstallPreview, InstallPreviewResult, LocateResult, QualitySize, ResourceQualityInfo,
     VoicePackLanguage, DEFAULT_RESOURCE_QUALITY, DEFAULT_VOICE_PACK, RESOURCE_QUALITY_OPTIONS, VOICE_PACK_OPTIONS,
 };
-use crate::views::menus::{one_line, Hint, HintProps, Select, SelectProps, WRAPPED};
-use crate::views::store::{self, Changed, ConfigSection, Modal, Notice, NotifType, Stores};
+use crate::views::menus::{
+    one_line, Hint, HintProps, IconButton, IconButtonProps, Placement, Select, SelectProps, WRAPPED,
+};
+use crate::views::store::{self, notif_icon_colors, Changed, ConfigSection, Modal, Notice, NotifType, Stores};
 use crate::views::text::{fmt_bytes, now_ms, t, tv, Arg};
 use crate::views::widgets::{
-    activated, flow, label, lit, pad, plant_icon, plate, pressable, pulse, ActionButton, ButtonProps, Icon, Ink,
-    SegmentProps, SegmentedControl, Toggle, ToggleProps, Variant,
+    activated, flow, ink_to, label, lit, pad, plant_icon, plate, pressable, pulse, ActionButton, ButtonProps,
+    FormattedProps, FormattedText, Icon, Ink, SegmentProps, SegmentedControl, Toggle, ToggleProps,
 };
 use crate::views::{assets, black, pill, white, ACCENT_A, ACCENT_B, CLEAR, DANGER, DANGER_SOFT, RADIUS_UI, WARNING};
 
@@ -279,7 +282,7 @@ impl InstallModalBody {
         let action = ActionButton::plant(cx, footer, ButtonProps::default());
         let mut dialog = InstallModalBody { node, title, parent, id, side, region, pane, cancel, action, state };
         dialog.redraw(cx);
-        if let Some(path) = seed_path {
+        if let Some(path) = seed_path.filter(|_| !install_disk_fresh(cx.ui, id)) {
             get_disk_space(cx, Some(&path), move |cx, screens, disk| {
                 if let Some(body) = body(screens, id) {
                     body.disk(cx, disk);
@@ -354,9 +357,7 @@ impl InstallModalBody {
             select.remove(cx);
         }
         self.side.remove(cx);
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Starts the download, shows the entry in its game's sidebar place and closes, or locates a Steam game's install.
@@ -814,14 +815,13 @@ impl InstallModalBody {
                 select.set(cx, props);
             }
         }
-        let accent = ButtonProps { variant: Variant::Accent, ..ButtonProps::default() };
         let action = if is_managed(id) {
             let state = &self.state;
             let icon = state.starting.then_some(Icon { shape: LOADER_2, size: 14.0, spin: true });
             let disabled = state.path.is_empty() || state.loading || state.starting || state.deep();
-            ButtonProps { label: t("common.install"), icon, disabled, ..accent }
+            ButtonProps { label: t("common.install"), icon, disabled, ..ButtonProps::default() }
         } else {
-            ButtonProps { label: t("install.locateInstall"), ..accent }
+            ButtonProps { label: t("install.locateInstall"), ..ButtonProps::default() }
         };
         self.action.set(cx, action);
         self.cancel.set(cx, ButtonProps { label: t("common.cancel"), ..ButtonProps::default() });
@@ -1535,11 +1535,9 @@ impl InstallSide {
         }
     }
 
-    // Takes the shortcut's keys off the screen.
+    // Takes the pane off the screen.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            scene.remove(self.node);
-        }
+        cx.drop_node(self.node);
     }
 
     // Draws the version line and the summary again, dimming the summary while sizes refresh.
@@ -1831,11 +1829,306 @@ pub fn draw_card(scene: &mut Scene, card: &mut QualityCard, look: CardLook) {
     card.drawn = Some(look);
 }
 
+// ------------ What's New Dialog ------------
+// The notes of the version just installed, opened from its notice: each heading in a narrow left column, coloured by
+// what it says, with its lines beside it. All versions opens the releases page.
+
+const RELEASES_PAGE: &str = "https://github.com/Peebify-Launcher/peebify-launcher-lite/releases";
+const NOTE_COLUMN: f32 = 76.0;
+const NOTE_LEADING: LineHeight = LineHeight::Times(1.5);
+const LINK_INK: Ink = Ink { rest: white(0.65), hover: white(1.0) };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeafKind {
+    Leaf,
+    Heading,
+    Subtext,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NoteLeaf {
+    kind: LeafKind,
+    text: String,
+    children: Vec<String>,
+}
+
+// Gives the text after leading spaces, or nothing when no space followed.
+fn spaced(after: &str) -> Option<&str> {
+    let rest = after.trim_start();
+    (rest.len() < after.len()).then_some(rest)
+}
+
+// Tells whether a line is a heading or small print and gives its text without the mark.
+fn marked(line: &str) -> Option<(LeafKind, &str)> {
+    let rest = line.trim_start();
+    let hashes = rest.len() - rest.trim_start_matches('#').len();
+    let heading = spaced(&rest[hashes..]).filter(|_| (1..=6).contains(&hashes));
+    let small = || rest.strip_prefix("-#").and_then(spaced);
+    heading.map(|text| (LeafKind::Heading, text)).or_else(|| small().map(|text| (LeafKind::Subtext, text)))
+}
+
+// Strips a bullet or list number and its space from a line, leaving other text alone.
+fn without_bullet(text: &str) -> &str {
+    let marks = text.trim_start_matches(['-', '*', '•', '–', '—']);
+    let digits = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let after = match digits.strip_prefix(['.', ')']) {
+        _ if marks.len() < text.len() => Some(marks),
+        Some(after) if digits.len() < text.len() => Some(after),
+        _ => None,
+    };
+    after.and_then(spaced).unwrap_or(text)
+}
+
+// Splits release notes, as Discord writes them, into headings, small print and bullet lines with their sub-lines.
+fn note_leaves(notes: &str) -> Vec<NoteLeaf> {
+    let mut out: Vec<NoteLeaf> = Vec::new();
+    let leaf = |kind, text: &str| NoteLeaf { kind, text: text.to_string(), children: Vec::new() };
+    for raw in notes.split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if let Some((kind, text)) = marked(raw) {
+            if !text.trim().is_empty() {
+                out.push(leaf(kind, text.trim()));
+            }
+            continue;
+        }
+        let text = without_bullet(raw.trim());
+        let indented = raw.starts_with("  ") || raw.starts_with('\t');
+        match out.last_mut() {
+            _ if text.is_empty() => {}
+            Some(parent) if indented && parent.kind == LeafKind::Leaf => parent.children.push(text.to_string()),
+            _ => out.push(leaf(LeafKind::Leaf, text)),
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WhatsNewProps {
+    pub version: String,
+    pub notes: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NoteGroup {
+    heading: Option<String>,
+    lines: Vec<NoteLeaf>,
+}
+
+// Gathers the note lines under the heading above them; lines before any heading form a group without one.
+fn note_groups(notes: &str) -> Vec<NoteGroup> {
+    let mut groups: Vec<NoteGroup> = Vec::new();
+    for leaf in note_leaves(notes) {
+        match (leaf.kind, groups.last_mut()) {
+            (LeafKind::Heading, _) => groups.push(NoteGroup { heading: Some(leaf.text), lines: Vec::new() }),
+            (_, Some(group)) => group.lines.push(leaf),
+            (_, None) => groups.push(NoteGroup { heading: None, lines: vec![leaf] }),
+        }
+    }
+    groups
+}
+
+// Returns a heading's colour: green for what is new, blue for what changed, amber for fixes, soft white otherwise.
+fn heading_ink(heading: &str) -> Color {
+    let lower = heading.to_lowercase();
+    let word = lower.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let starts = |names: &[&str]| names.iter().any(|name| word.starts_with(name));
+    if starts(&["new", "add"]) {
+        notif_icon_colors(NotifType::Success).fg
+    } else if starts(&["change", "improv"]) {
+        notif_icon_colors(NotifType::Info).fg
+    } else if starts(&["fix", "bug"]) {
+        notif_icon_colors(NotifType::Warning).fg
+    } else {
+        white(0.85)
+    }
+}
+
+pub struct WhatsNewBody {
+    pub node: NodeId,
+    pub title: NodeId,
+    close: IconButton,
+    texts: Vec<FormattedText>,
+    versions: NodeId,
+    done: ActionButton,
+}
+
+// Returns the dialog's close cross, quiet until hovered.
+fn whats_new_close() -> IconButtonProps {
+    IconButtonProps {
+        label: t("common.close"),
+        placement: Placement::Bottom,
+        icon: Some(Icon { shape: X, size: 15.0, spin: false }),
+        ..IconButtonProps::default()
+    }
+}
+
+// Adds a column group with the given style, returning it.
+fn stack(scene: &mut Scene, parent: NodeId, style: Style) -> NodeId {
+    let node = scene.add(parent, Content::Group);
+    scene.set_style(node, Style { direction: Direction::Column, ..style });
+    node
+}
+
+impl WhatsNewBody {
+    // Plants the heading, the notes in their groups and the footer with All versions and Done.
+    pub fn plant(cx: &mut Cx, parent: NodeId, props: WhatsNewProps) -> WhatsNewBody {
+        let mut planted = Vec::new();
+        let (node, head, title, foot, versions) = match cx.scene() {
+            Some(scene) => {
+                let node = stack(scene, parent, flow());
+                let head = scene.add(node, Content::Group);
+                let between = Style {
+                    justify: Align::Between,
+                    align: Align::Start,
+                    padding: Edges { top: 22.0, right: 18.0, bottom: 18.0, left: 24.0 },
+                    ..flow()
+                };
+                scene.set_style(head, between);
+                let words = stack(scene, head, Style { gap: (0.0, 2.0), ..flow() });
+                let mut eyebrow = label(&t("layout.whatsNew.eyebrow"), super::sans(10.5, 600), white(0.55));
+                (eyebrow.upper, eyebrow.tracking_em) = (true, 0.08);
+                scene.add(words, Content::Text(eyebrow));
+                let named = [("version", Arg::Text(props.version.clone()))];
+                let heading = tv("layout.whatsNew.dialogTitle", &named);
+                let mut look = label(&heading, super::display(18.0, 600), white(1.0));
+                look.wrap = Some(WRAPS);
+                let title = scene.add(words, Content::Text(look));
+                scene.set_access(title, Access::new(Role::Heading(2), &heading));
+                let room = Edges { top: 0.0, right: 24.0, bottom: 22.0, left: 24.0 };
+                let body = stack(scene, node, Style { gap: (0.0, 20.0), padding: room, ..flow() });
+                Self::plant_groups(scene, body, &props.notes, &mut planted);
+                let sides = Sides { top: true, right: false, bottom: false, left: false };
+                let border = Some(Border { width: 1.0, color: white(0.07), sides, dashed: false });
+                let foot = scene.add(node, Content::Box(BoxLook { border, ..BoxLook::default() }));
+                let row = Style { justify: Align::Between, align: Align::Center, padding: pad(24.0, 14.0), ..flow() };
+                scene.set_style(foot, row);
+                let versions = scene.add(foot, Content::Group);
+                let link = Style { align: Align::Center, gap: (4.0, 0.0), padding: pad(0.0, 8.0), ..flow() };
+                scene.set_style(versions, link);
+                scene.set_input(versions, pressable(Focus::Stop, false));
+                scene.set_access(versions, Access::new(Role::Link, &t("layout.whatsNew.allVersions")));
+                let words = label(&t("layout.whatsNew.allVersions"), super::sans(12.0, 600), white(1.0));
+                scene.add(versions, Content::Text(words));
+                plant_icon(scene, versions, Icon { shape: CHEVRON_RIGHT, size: 13.0, spin: false }, white(1.0));
+                ink_to(scene, versions, LINK_INK, false);
+                (node, head, title, foot, versions)
+            }
+            None => (parent, parent, parent, parent, parent),
+        };
+        let close = IconButton::plant(cx, head, whats_new_close());
+        let mut texts = Vec::new();
+        for (holder, first, props) in planted {
+            let text = FormattedText::plant(cx, holder, props);
+            if let (true, Some(scene)) = (first, cx.scene()) {
+                scene.reorder(text.node, 0);
+            }
+            texts.push(text);
+        }
+        let done = ActionButton::plant(cx, foot, ButtonProps { label: t("common.done"), ..ButtonProps::default() });
+        WhatsNewBody { node, title, close, texts, versions, done }
+    }
+
+    // Lays out each group: its heading in the left column and its lines, with their sub-lines, beside it.
+    fn plant_groups(scene: &mut Scene, body: NodeId, notes: &str, planted: &mut Vec<(NodeId, bool, FormattedProps)>) {
+        let groups = note_groups(notes);
+        let line = |text: &str, size: f32, color: Color| FormattedProps {
+            text: text.to_string(),
+            font: super::sans(size, 400),
+            color,
+            line_height: NOTE_LEADING,
+        };
+        if groups.is_empty() {
+            planted.push((body, false, line(&t("layout.whatsNew.noNotes"), 13.0, white(0.65))));
+            return;
+        }
+        let min = (Dim::Px(0.0), Dim::Auto);
+        let indent = Edges { left: 14.0, ..Edges::all(0.0) };
+        for group in groups {
+            let row = scene.add(body, Content::Group);
+            scene.set_style(row, Style { align: Align::Start, ..flow() });
+            if let Some(heading) = &group.heading {
+                let mut look = label(heading, super::sans(12.0, 600), heading_ink(heading));
+                (look.wrap, look.line_height) = (Some(WRAPS), LineHeight::Times(19.5 / 12.0));
+                let cell = scene.add(row, Content::Text(look));
+                scene.set_style(cell, Style { size: (Dim::Px(NOTE_COLUMN), Dim::Auto), shrink: 0.0, ..flow() });
+                scene.set_access(cell, Access::new(Role::Heading(3), heading));
+            }
+            let list = stack(scene, row, Style { gap: (0.0, 8.0), grow: 1.0, basis: Dim::Pct(0.0), min, ..flow() });
+            for leaf in &group.lines {
+                let item = stack(scene, list, Style { gap: (0.0, 4.0), ..flow() });
+                let props = match leaf.kind {
+                    LeafKind::Subtext => line(&leaf.text, 12.0, white(0.5)),
+                    _ => line(&leaf.text, 13.0, white(0.85)),
+                };
+                planted.push((item, true, props));
+                if leaf.children.is_empty() {
+                    continue;
+                }
+                let sub = stack(scene, item, Style { gap: (0.0, 4.0), padding: indent, ..flow() });
+                for child in &leaf.children {
+                    planted.push((sub, false, line(child, 12.5, white(0.65))));
+                }
+            }
+        }
+    }
+
+    // Returns the Done button, which takes the focus when the dialog opens.
+    pub fn first(&self) -> Option<NodeId> {
+        Some(self.done.node)
+    }
+
+    // Handles the links in the notes, the close cross, Done and All versions, telling when the dialog should close.
+    pub fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<()> {
+        if let Event::Hover { node, on } = event {
+            if *node == self.versions {
+                if let Some(scene) = cx.scene() {
+                    ink_to(scene, self.versions, LINK_INK, *on);
+                }
+            }
+        }
+        if self.close.event(cx, event).is_some() || self.done.event(cx, event).is_some() {
+            return Some(());
+        }
+        if activated(cx, self.versions, event) {
+            open_external(cx, RELEASES_PAGE);
+            return Some(());
+        }
+        for text in &mut self.texts {
+            if text.event(cx, event).is_some() {
+                break;
+            }
+        }
+        None
+    }
+
+    // Removes the dialog's widgets and its body from the scene.
+    pub fn remove(self, cx: &mut Cx) {
+        self.close.remove(cx);
+        cx.drop_node(self.node);
+    }
+}
+
 // ------------ Tests ------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notes_group_under_their_headings_coloured_by_what_they_say() {
+        let groups = note_groups("- Early\n## New\n- Faster\n  - Much faster\n-# Small print\n## Fixed\n- The tray");
+        assert_eq!(groups.len(), 3);
+        assert_eq!((groups[0].heading.as_deref(), groups[0].lines.len()), (None, 1));
+        assert_eq!(groups[1].lines[0].children, ["Much faster"]);
+        assert_eq!(groups[1].lines[1].kind, LeafKind::Subtext);
+        assert_eq!(heading_ink("✨ New"), notif_icon_colors(NotifType::Success).fg);
+        assert_eq!(heading_ink("Bug fixes"), notif_icon_colors(NotifType::Warning).fg);
+        assert_eq!(heading_ink("Improvements"), notif_icon_colors(NotifType::Info).fg);
+        assert_eq!(heading_ink("Known issues"), white(0.85));
+    }
 
     // ------------ Install Dialog Side Tests ------------
     // Checks the space maths and wording, the pictures warmed at the pane's size, and the placeholder heights. Also
@@ -1922,7 +2215,10 @@ mod tests {
         ];
         for look in &looks {
             let style = details_style(look);
-            assert_eq!((style.size, style.wrap, style.display), ((Dim::Auto, Dim::Px(DETAILS_LINE)), false, Display::Flex));
+            assert_eq!(
+                (style.size, style.wrap, style.display),
+                ((Dim::Auto, Dim::Px(DETAILS_LINE)), false, Display::Flex)
+            );
         }
         assert_eq!(details_style(&DetailsLook::Hidden).display, Display::None);
         let words = details_words(every);
@@ -1960,7 +2256,7 @@ mod tests {
 
 #[cfg(test)]
 mod install_modal_body_tests {
-    use crate::views::ipc::InstallPreviewPart;
+    use crate::backend::downloads::install::PreviewPart as InstallPreviewPart;
 
     use super::*;
 
@@ -2053,7 +2349,7 @@ mod install_modal_body_tests {
         assert!(!warm.loading && !warm.pending() && !warm.deep());
         assert!(matches!(packs_look(GameId::Nte, &warm), PacksLook::List(rows) if rows.len() == 4));
         assert!(matches!(details_look(&warm), DetailsLook::Line { failed: false, .. }));
-        assert_eq!(side_props(GameId::Nte, &warm).pending, false);
+        assert!(!side_props(GameId::Nte, &warm).pending);
         let cold = State::seeded(None, true);
         assert!(cold.loading && cold.pending());
         assert_eq!(details_look(&cold), DetailsLook::Pending);

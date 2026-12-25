@@ -7,33 +7,32 @@ use std::ffi::c_void;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use peebify_helpers::shaders::pack::{Key, Record};
 use peebify_helpers::shaders::pe;
 use peebify_helpers::shaders::warm_states::{Reason, State};
-use serde_json::Value;
 use tokio::task::JoinHandle;
 use windows_sys::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
-use crate::backend::library::game_profiles::{self, Engine};
+use crate::backend::library::game_profiles::{self, Engine, GameProfile};
 use crate::backend::shaders::cache::{created_ms, folder, is_directx, profile_api, Folder, SHARE_ALL};
 use crate::backend::shaders::cloud::{fetch_for_compile, game_version};
 use crate::backend::shaders::gpu::{self, Caps, Vendor};
 use crate::backend::shaders::jobs::{Code, Failure, Outcome, ScanCounts, Source};
 use crate::backend::shaders::library::{self, Library, ScanReport, SHARED_FILE};
 use crate::backend::shaders::plan::{
-    self, extend_units, keep_plan, pack_stamps, plan_stamp, planned_units, save_plan, sweep_covered, to_compile_covered,
-    trim_to_plan, PlanBudget, PlanStop, PlanTarget, LEARN_BEFORE_LAUNCH,
+    self, extend_units, keep_plan, pack_stamps, plan_stamp, planned_units, save_plan, sweep_covered,
+    to_compile_covered, trim_to_plan, PlanBudget, PlanStop, PlanTarget, LEARN_BEFORE_LAUNCH,
 };
 use crate::backend::shaders::status::{
-    failed_identity, failure_mark, game_dir, has_file_reader, kept_stamp, known_driver, load_failed, load_state,
-    load_warmed, ray_tracing_on, record_leg, same_target, save_failed, save_warmed, scan_found, shared_on,
-    target_identity, update_state, with_ags, Counts, FailedKeys, GameState, Print, PsoFile, ScanRecord, Support,
-    Unsupported, CRASHED_FILE, FAILED_FILE, WARMED_FILE,
+    failed_identity, failure_mark, game_dir, has_file_reader, keep_version, kept_stamp, known_driver, load_failed,
+    load_state, load_warmed, record_leg, same_target, save_failed, save_warmed, scan_found, shared_on, target_identity,
+    update_state, with_ags, Counts, FailedKeys, GameState, Print, PsoFile, ScanRecord, Support, Unsupported,
+    CRASHED_FILE, FAILED_FILE, WARMED_FILE,
 };
 use crate::backend::shaders::warm::{
     self, add_leg, after_run, blame, crashed_for, ending, gave_up, hex, leading, measured, memory_budget_mb, order_leg,
@@ -60,16 +59,9 @@ impl ShaderService {
     pub(super) async fn locate(&self, game_id: &str) -> Result<(PathBuf, PathBuf, String), Unsupported> {
         let profile = game_profiles::profile(game_id);
         let state = self.app.backend();
-        let root = state
-            .game
-            .resolve_install_root(game_id, profile)
-            .await
-            .ok_or(Unsupported::NotInstalled)?;
+        let root = state.game.resolve_install_root(game_id, profile).await.ok_or(Unsupported::NotInstalled)?;
         let exe = client_exe(&root, profile).ok_or(Unsupported::NotInstalled)?;
-        let exe_name = exe
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .ok_or(Unsupported::NotInstalled)?;
+        let exe_name = exe.file_name().map(|n| n.to_string_lossy().to_string()).ok_or(Unsupported::NotInstalled)?;
         Ok((root, exe, exe_name))
     }
 
@@ -159,14 +151,13 @@ impl ShaderService {
         let gpu = self.gpu();
         let driver = gpu.as_ref().map(|gpu| known_driver(gpu, &state)).unwrap_or_default();
         let vendor = gpu.as_ref().map_or(gpu::Vendor::Other, |gpu| gpu.vendor);
-        let exe_name = gpu.as_ref().map_or_else(
-            || on_disk.clone(),
-            |gpu| super::amd::warm_name(gpu.caps(), &state, &root, game_id, &on_disk),
-        );
+        let exe_name = gpu
+            .as_ref()
+            .map_or_else(|| on_disk.clone(), |gpu| super::amd::warm_name(gpu.caps(), &state, &root, game_id, &on_disk));
         let identity = with_ags(target_identity(&driver, &exe_name, &api), &state.warmed_ags);
         let (files, version) = (state.shader_files, game_version(&self.app, game_id));
         let service = Arc::clone(self);
-        let (scan_dir, scan_cancel, traced) = (dir.clone(), Arc::clone(cancel), ray_tracing_on(&self.app));
+        let (scan_dir, scan_cancel, traced) = (dir.clone(), Arc::clone(cancel), true);
         let scanned = host::spawn_blocking(move || {
             at_background_priority(true, || {
                 let before = Print::before(&exe, Some(&data_dir), files, version);
@@ -238,9 +229,10 @@ impl ShaderService {
         let service = Arc::clone(self);
         let (dir, scan_cancel, api) = (target.dir.clone(), Arc::clone(cancel), target.api.clone());
         let (exe, vendor, read_dir) = (target.exe.clone(), target.gpu.vendor, data_dir.clone());
-        let (background, traced) = (!prelaunch, target.ray_tracing);
+        let (background, traced, id) = (!prelaunch, target.ray_tracing, game_id.to_string());
         let scanned = host::spawn_blocking(move || {
             at_background_priority(background, || {
+                keep_version(&id, &dir, version.as_deref());
                 let before = Print::before(&exe, read_dir.as_deref(), files, version);
                 let packs = pack_stamps(&dir);
                 let (library, report) = refresh_library(&dir, read_dir.as_deref(), &scan_cancel, &service)?;
@@ -423,7 +415,7 @@ impl ShaderService {
         if cancel.load(Ordering::Acquire) {
             return Outcome::Stopped;
         }
-        let (speeds, threads) = (self.speeds(), threads_for(&self.app, self.is_background()));
+        let (speeds, threads) = (self.speeds(), threads_for(self.is_background()));
         let rate = rate_for(&state, &target.api, &target.gpu, &speeds, threads);
         if quick && rate.is_none_or(|rate| pending.len() as f64 / rate > QUICK_LIMIT_SECS) {
             return Outcome::Deferred;
@@ -485,7 +477,7 @@ impl ShaderService {
             tries.for_total(total);
             let prelaunch = self.inner.lock().active.as_ref().is_some_and(|a| a.prelaunch);
             let background = self.is_background();
-            let threads = threads_for(&self.app, background);
+            let threads = threads_for(background);
             let eased = tries.eased(threads);
             let expected = rate_for(&state, &target.api, &target.gpu, &speeds, threads);
             if let Some(active) = self.inner.lock().active.as_mut() {
@@ -507,7 +499,7 @@ impl ShaderService {
                 background,
                 threads,
                 eased,
-                memory_mb: memory_budget_mb(&self.app, background),
+                memory_mb: memory_budget_mb(),
                 cache_before: Arc::clone(&cache_before),
                 known_keys: state.cache_keys.clone(),
                 sdk_version,
@@ -521,7 +513,7 @@ impl ShaderService {
                         .and_then(|()| save_compiled(&state, marked));
                 }
             };
-            let mut end = match warm::warm(&**self, run, &mut checkpoint).await {
+            let mut end = match warm::warm(self, run, &mut checkpoint).await {
                 Ok(v) => v,
                 Err(e) => break Outcome::Failed(e),
             };
@@ -566,7 +558,7 @@ impl ShaderService {
             let mark = failure_mark(&target.gpu.driver_id, &state.print);
             let secs = state.secs_partial + end.seconds;
             let into = if evicts { &mut partial } else { &mut warmed };
-            let leg = settle_leg(&mut state, into, &mut failed, &written, &end, mark, blamed, || grown);
+            let leg = settle_leg(&mut state, into, &mut failed, (&written, &end), mark, blamed, || grown);
             count_starved(&mut state, leg, starved);
             marked |= writes_mark(leg, &state);
             if evicts {
@@ -727,7 +719,13 @@ fn add_created(state: &mut GameState, warmed: &mut HashSet<Key>, created: Vec<Ke
 }
 
 // Starts the compiled set over when the driver evicted older files, and keeps it all once a run completes.
-fn settle_partial(warmed: &mut HashSet<Key>, partial: &mut HashSet<Key>, this_run: Vec<Key>, vanished: bool, done: bool) {
+fn settle_partial(
+    warmed: &mut HashSet<Key>,
+    partial: &mut HashSet<Key>,
+    this_run: Vec<Key>,
+    vanished: bool,
+    done: bool,
+) {
     if vanished {
         warmed.clear();
         partial.clear();
@@ -827,7 +825,8 @@ impl ShaderService {
 // Copies only the fields a compile writes onto the state read fresh, leaving what others saved meanwhile.
 pub(super) fn take_compile_fields(fresh: &mut GameState, compiled: &GameState, marked: bool) {
     (fresh.driver, fresh.driver_label) = (compiled.driver.clone(), compiled.driver_label.clone());
-    (fresh.exe, fresh.warmed_ags, fresh.api) = (compiled.exe.clone(), compiled.warmed_ags.clone(), compiled.api.clone());
+    (fresh.exe, fresh.warmed_ags, fresh.api) =
+        (compiled.exe.clone(), compiled.warmed_ags.clone(), compiled.api.clone());
     (fresh.left_out, fresh.recorded_only, fresh.plan_stamp) =
         (compiled.left_out, compiled.recorded_only, compiled.plan_stamp.clone());
     (fresh.shaders, fresh.shader_files, fresh.scan) =
@@ -1122,8 +1121,7 @@ fn settle_leg(
     state: &mut GameState,
     warmed: &mut HashSet<Key>,
     failed: &mut FailedKeys,
-    written: &[Key],
-    end: &WarmEnd,
+    (written, end): (&[Key], &WarmEnd),
     mark: String,
     blamed: usize,
     grown: impl FnOnce() -> u64,
@@ -1187,7 +1185,7 @@ const EXE_OPTIONS: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image F
 // under stage/1 to stage/9 when locked; NVIDIA's segment-heap and AMD's NT-heap builds are told apart byte for byte.
 
 // Finds the game's client exe beside its launch target, else under its install root.
-pub(super) fn client_exe(root: &Path, profile: &Value) -> Option<PathBuf> {
+pub(super) fn client_exe(root: &Path, profile: &GameProfile) -> Option<PathBuf> {
     let name = game_profiles::client_process_name(profile);
     let (launch, _) = game_profiles::resolve_launch(root, profile);
     if let Some(dir) = launch.parent() {
@@ -1205,11 +1203,7 @@ fn file_named(dir: &Path, name: &str) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| {
-            p.is_file()
-                && p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
-        })
+        .find(|p| p.is_file() && p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)))
 }
 
 // Returns where a staging slot puts the compiler, mirroring the install's path unless that is too long.
@@ -1219,12 +1213,8 @@ fn stage_path(target: &Target, slot: usize) -> PathBuf {
         n => target.dir.join("stage").join(n.to_string()),
     };
     let folder = target.root.file_name().map(PathBuf::from).unwrap_or_default();
-    let inside = target
-        .exe
-        .parent()
-        .and_then(|p| p.strip_prefix(&target.root).ok())
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+    let inside =
+        target.exe.parent().and_then(|p| p.strip_prefix(&target.root).ok()).map(Path::to_path_buf).unwrap_or_default();
     let mirrored = stage.join(folder).join(inside).join(&target.exe_name);
     if mirrored.as_os_str().len() <= MAX_STAGE_PATH {
         mirrored
@@ -1275,11 +1265,13 @@ fn first_staged(target: &Target, mut place: impl FnMut(&Path) -> std::io::Result
 
 // Tells whether the staged folder holds the same name in a different letter case.
 fn recased(staged: &Path) -> bool {
-    let (Some(dir), Some(name)) = (staged.parent(), staged.file_name().map(|n| n.to_string_lossy().into_owned())) else {
+    let (Some(dir), Some(name)) = (staged.parent(), staged.file_name().map(|n| n.to_string_lossy().into_owned()))
+    else {
         return false;
     };
     let other_case = |found: String| found != name && found.eq_ignore_ascii_case(&name);
-    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| other_case(e.file_name().to_string_lossy().into())))
+    std::fs::read_dir(dir)
+        .is_ok_and(|entries| entries.flatten().any(|e| other_case(e.file_name().to_string_lossy().into())))
 }
 
 // Returns a file's size and modified time, or nothing when it cannot be read.
@@ -1354,9 +1346,8 @@ fn agility_runtime(exe: &Path, exe_name: &str, dest: Option<&Path>) -> u32 {
 // Joins a relative path to the exe folder, or nothing when it would leave that folder.
 fn safe_relative(exe_dir: &Path, path: &str) -> Option<PathBuf> {
     let relative = Path::new(path);
-    let bad = relative
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir));
+    let bad =
+        relative.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir));
     (!relative.as_os_str().is_empty() && !bad).then(|| exe_dir.join(relative))
 }
 
@@ -1374,13 +1365,19 @@ fn copy_agility(folder: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dest)?;
     let mut staged_core = false;
     for name in AGILITY_FILES {
-        let source = folder.join(name);
+        let (source, staged) = (folder.join(name), dest.join(name));
         match std::fs::metadata(&source) {
             Ok(meta) if meta.is_file() && meta.len() <= MAX_AGILITY_BYTES => {
-                place(&source, &dest.join(name), None, false)?;
+                place(&source, &staged, None, false)?;
+                if !signed_by_microsoft(&staged) {
+                    let _ = std::fs::remove_dir_all(dest);
+                    return Err(std::io::Error::other(format!("{name} does not carry Microsoft's signature")));
+                }
                 staged_core |= name == "D3D12Core.dll";
             }
-            _ => {}
+            _ => {
+                let _ = std::fs::remove_file(&staged);
+            }
         }
     }
     if staged_core {
@@ -1388,6 +1385,74 @@ fn copy_agility(folder: &Path, dest: &Path) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::other("D3D12Core.dll is missing or too large"))
     }
+}
+
+// Tells whether a file carries a valid embedded signature whose chain ends in a Microsoft root, checked offline.
+fn signed_by_microsoft(path: &Path) -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Security::WinTrust::{
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO,
+        WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
+        WTD_UI_NONE,
+    };
+
+    let wide = crate::backend::system::process::wide_path(path);
+    let mut file = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: wide.as_ptr(),
+        ..Default::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+        ..Default::default()
+    };
+    data.Anonymous.pFile = &mut file;
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let mut verify = |data: &mut WINTRUST_DATA| unsafe {
+        WinVerifyTrust(INVALID_HANDLE_VALUE as _, &mut action, (data as *mut WINTRUST_DATA).cast())
+    };
+    let microsoft = verify(&mut data) == 0 && microsoft_root(data.hWVTStateData);
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    verify(&mut data);
+    microsoft
+}
+
+// Tells whether the first signer's chain in a verified signature ends in a Microsoft product or application root.
+fn microsoft_root(state: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::Security::Cryptography::{
+        CertVerifyCertificateChainPolicy, CERT_CHAIN_POLICY_MICROSOFT_ROOT, CERT_CHAIN_POLICY_PARA,
+        CERT_CHAIN_POLICY_STATUS, MICROSOFT_ROOT_CERT_CHAIN_POLICY_CHECK_APPLICATION_ROOT_FLAG,
+    };
+    use windows_sys::Win32::Security::WinTrust::{WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData};
+
+    let provider = unsafe { WTHelperProvDataFromStateData(state) };
+    let signer = match provider.is_null() {
+        true => std::ptr::null_mut(),
+        false => unsafe { WTHelperGetProvSignerFromChain(provider, 0, 0, 0) },
+    };
+    let Some(chain) = (!signer.is_null()).then(|| unsafe { (*signer).pChainContext }).filter(|chain| !chain.is_null())
+    else {
+        return false;
+    };
+    [0, MICROSOFT_ROOT_CERT_CHAIN_POLICY_CHECK_APPLICATION_ROOT_FLAG].into_iter().any(|flags| {
+        let para = CERT_CHAIN_POLICY_PARA {
+            cbSize: std::mem::size_of::<CERT_CHAIN_POLICY_PARA>() as u32,
+            dwFlags: flags,
+            ..Default::default()
+        };
+        let mut status = CERT_CHAIN_POLICY_STATUS {
+            cbSize: std::mem::size_of::<CERT_CHAIN_POLICY_STATUS>() as u32,
+            ..Default::default()
+        };
+        let policy = CERT_CHAIN_POLICY_MICROSOFT_ROOT;
+        let checked = unsafe { CertVerifyCertificateChainPolicy(policy, chain, &para, &mut status) };
+        checked != 0 && status.dwError == 0
+    })
 }
 
 // ------------ A Copy Closed As It Started ------------
@@ -1462,7 +1527,13 @@ pub(super) fn holders(path: &Path) -> Option<Vec<usize>> {
         let mut io = [0usize; 2];
         let length = u32::try_from(list.len() * std::mem::size_of::<usize>()).ok()?;
         let status = unsafe {
-            NtQueryInformationFile(file.as_raw_handle(), io.as_mut_ptr(), list.as_mut_ptr().cast(), length, PROCESS_IDS_USING_FILE)
+            NtQueryInformationFile(
+                file.as_raw_handle(),
+                io.as_mut_ptr(),
+                list.as_mut_ptr().cast(),
+                length,
+                PROCESS_IDS_USING_FILE,
+            )
         };
         if status == STATUS_INFO_LENGTH_MISMATCH && slots < MAX_HOLDERS {
             slots = (slots * 4).min(MAX_HOLDERS);
@@ -1763,7 +1834,7 @@ mod tests {
         assert_eq!((sorted.counts.items, sorted.counts.unbuilt), (4, 3), "the finished line reads as before");
         let (mut state, mut warmed, mut failed) = (GameState::default(), HashSet::new(), FailedKeys::default());
         let only = end(vec![CREATED, UNBUILT, unsupported, unsupported], Complete);
-        settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 4), &only, "d|p".into(), 0, || 9);
+        settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 4), &only), "d|p".into(), 0, || 9);
         assert_eq!((failed.unbuilt.len(), failed.unsupported.len()), (1, 2));
     }
 
@@ -1777,7 +1848,7 @@ mod tests {
         let mut leg = WarmEnd { durable: 2, ..end(vec![CREATED; 4], Complete) };
         assert_eq!(note_unsaved("game", &mut leg), vec![2, 3]);
         let (mut state, mut warmed, mut failed) = (GameState::default(), HashSet::new(), FailedKeys::default());
-        let done = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 4), &leg, "d|p".into(), 0, || 9);
+        let done = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 4), &leg), "d|p".into(), 0, || 9);
         assert_eq!((done, warmed.len()), (LegEnd::Done, 2), "the rest stay to compile");
     }
 
@@ -1786,11 +1857,11 @@ mod tests {
         let mut state = GameState { created: Some(0), ..GameState::default() };
         let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
         let first = end(states(&[(REFUSED, 40), (WAITING, 80)]), Stopped);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 120), &first, "d|p".into(), 0, || 9);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 120), &first), "d|p".into(), 0, || 9);
         assert_eq!(leg, LegEnd::Stopped);
         assert_eq!((warmed.len(), failed.refused.len(), state.created), (0, 40, Some(0)), "a resume skips them");
         let second = end(states(&[(REFUSED, 80)]), Complete);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(40, 80), &second, "d|p".into(), 0, || 9);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(40, 80), &second), "d|p".into(), 0, || 9);
         assert_eq!(leg, LegEnd::Refused);
         assert!(warmed.is_empty(), "nothing is marked compiled");
         assert_eq!(failed.refused.len(), 120, "and none of it is tried again on this driver");
@@ -1806,10 +1877,10 @@ mod tests {
         let mut state = GameState { created: Some(0), failed_at: Some("d|p".into()), ..GameState::default() };
         let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
         let first = end(states(&[(CREATED, 30), (REFUSED, 10)]), Stopped);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 40), &first, "d|p".into(), 0, || 9);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 40), &first), "d|p".into(), 0, || 9);
         assert_eq!((leg, state.created, state.failed_at.clone()), (LegEnd::Stopped, Some(30), None));
         let second = end(states(&[(REFUSED, 80)]), Complete);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(40, 80), &second, "d|p".into(), 0, || 9);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(40, 80), &second), "d|p".into(), 0, || 9);
         assert_eq!(leg, LegEnd::Done, "all refused, but an earlier leg created pipelines");
         assert_eq!((warmed.len(), failed.refused.len(), state.created), (30, 90, Some(30)));
         assert_eq!(state.last, Some(counts(30, 90, 0)), "the counts of both legs");
@@ -1817,7 +1888,7 @@ mod tests {
         let mut partly = GameState { created: Some(0), ..GameState::default() };
         let (mut some, mut failed) = (HashSet::new(), FailedKeys::default());
         let only = end(states(&[(CREATED, 30), (REFUSED, 15), (UNBUILT, 5)]), Complete);
-        let leg = settle_leg(&mut partly, &mut some, &mut failed, &keys(0, 50), &only, "d|p".into(), 0, || 9);
+        let leg = settle_leg(&mut partly, &mut some, &mut failed, (&keys(0, 50), &only), "d|p".into(), 0, || 9);
         assert_eq!((some.len(), failed.refused.len(), failed.unbuilt.len()), (30, 15, 5), "only created items count");
         assert_eq!((leg, partly.created, partly.cache_bytes), (LegEnd::Done, Some(30), Some(9)));
     }
@@ -1827,13 +1898,13 @@ mod tests {
         let mut state = GameState { created: Some(0), ..GameState::default() };
         let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
         let crashed = end(states(&[(CREATED, 12), (RUNNING, 4), (WAITING, 34)]), Crashed);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 50), &crashed, "d|p".into(), 1, || 9);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 50), &crashed), "d|p".into(), 1, || 9);
         assert_eq!((leg, warmed.len(), state.created), (LegEnd::Crashed, 12, Some(12)));
         assert_eq!((state.counts_partial.crashed, state.secs_partial), (1, 0.0), "no time for a crash");
         let mut hung = GameState { created: Some(0), ..GameState::default() };
         let (mut made, mut kept_out) = (HashSet::new(), FailedKeys::default());
         let hang = end(states(&[(CREATED, 3), (State::Hung as u8, 9), (State::Left as u8, 8)]), Hang);
-        let leg = settle_leg(&mut hung, &mut made, &mut kept_out, &keys(0, 20), &hang, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut hung, &mut made, &mut kept_out, (&keys(0, 20), &hang), "d|p".into(), 0, || 0);
         assert_eq!((leg, made.len(), hung.counts_partial.hung), (LegEnd::Crashed, 3, 9));
         assert_eq!(kept_out, FailedKeys::default(), "hung items are kept out of compiled and failed alike");
         assert_eq!(hung.secs_partial, 10.0, "a hung run still compiled for its time");
@@ -1843,8 +1914,7 @@ mod tests {
             &mut legacy,
             &mut HashSet::new(),
             &mut FailedKeys::default(),
-            &keys(0, 5),
-            &clean,
+            (&keys(0, 5), &clean),
             "d|p".into(),
             0,
             || 0,
@@ -1857,7 +1927,7 @@ mod tests {
         let mut state = GameState { created: Some(0), ..GameState::default() };
         let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
         let stuck = end(states(&[(CREATED, 25), (REFUSED, 5), (RUNNING, 3), (WAITING, 17)]), Killed);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 50), &stuck, "d|p".into(), 0, || 9);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 50), &stuck), "d|p".into(), 0, || 9);
         assert_eq!((leg, warmed.len(), state.created), (LegEnd::Killed, 25, Some(25)));
         assert_eq!(
             (failed.refused.len(), state.counts_partial.crashed),
@@ -1873,13 +1943,13 @@ mod tests {
         let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
         let starved = State::Starved as u8;
         let grown = end(states(&[(CREATED, 2), (starved, 1), (RUNNING, 1), (WAITING, 4)]), Ended::Memory);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 8), &grown, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 8), &grown), "d|p".into(), 0, || 0);
         count_starved(&mut state, leg, 1);
         assert_eq!((leg, state.counts_partial.crashed, state.counts_partial.items), (LegEnd::Crashed, 1, 3));
         assert_eq!(failed, FailedKeys::default(), "it is neither refused nor kept out next time");
         let mut only = GameState { created: Some(0), ..GameState::default() };
         let alone = end(vec![starved; 3], Complete);
-        let leg = settle_leg(&mut only, &mut warmed, &mut failed, &keys(10, 3), &alone, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut only, &mut warmed, &mut failed, (&keys(10, 3), &alone), "d|p".into(), 0, || 0);
         count_starved(&mut only, leg, 3);
         assert_eq!((leg, only.failed_at.clone()), (LegEnd::Done, None), "a PC short of memory is not a refusal");
         assert_eq!(only.last.map(|last| (last.items, last.created, last.crashed)), Some((3, 0, 3)));
@@ -1898,7 +1968,7 @@ mod tests {
         assert_eq!(state.created, Some(6), "running and waiting items don't count yet");
         let finished = end(states(&[(CREATED, 3), (REFUSED, 1)]), Complete);
         let mut failed = FailedKeys::default();
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &written, &finished, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&written, &finished), "d|p".into(), 0, || 0);
         assert_eq!((leg, state.created, warmed.len()), (LegEnd::Done, Some(7), 7));
         assert_eq!(state.last.map(|last| last.created), Some(3), "the leg still counts all it created");
         let mut first = GameState::default();
@@ -1912,7 +1982,7 @@ mod tests {
         let mut warmed: HashSet<Key> = keys(0, 2).into_iter().collect();
         let (mut partial, mut failed) = (HashSet::new(), FailedKeys::default());
         let stopped = end(states(&[(CREATED, 3), (WAITING, 2)]), Stopped);
-        let leg = settle_leg(&mut state, &mut partial, &mut failed, &keys(10, 5), &stopped, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut state, &mut partial, &mut failed, (&keys(10, 5), &stopped), "d|p".into(), 0, || 0);
         assert_eq!(
             (leg, warmed.len(), partial.len()),
             (LegEnd::Stopped, 2, 3),
@@ -1921,7 +1991,7 @@ mod tests {
         let finished = end(states(&[(CREATED, 2)]), Complete);
         let last = keys(13, 2);
         assert_eq!(
-            settle_leg(&mut state, &mut partial, &mut failed, &last, &finished, "d|p".into(), 0, || 0),
+            settle_leg(&mut state, &mut partial, &mut failed, (&last, &finished), "d|p".into(), 0, || 0),
             LegEnd::Done
         );
         let (mut kept, mut waiting) = (warmed.clone(), partial.clone());
@@ -1966,7 +2036,7 @@ mod tests {
         let mut state = GameState { created: Some(0), ..GameState::default() };
         let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
         let lost = end(states(&[(CREATED, 8), (SUSPECT, 16), (LEFT, 26)]), Removed);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 50), &lost, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 50), &lost), "d|p".into(), 0, || 0);
         assert_eq!((leg, warmed.len(), state.counts_partial.refused), (LegEnd::Crashed, 8, 0));
         assert_eq!(failed, FailedKeys::default(), "nothing in the lost batch is kept out for good");
         let order: Vec<usize> = (8..50).collect();
@@ -2125,12 +2195,12 @@ mod tests {
         };
         let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
         let refused = end(states(&[(REFUSED, 10)]), Complete);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 10), &refused, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 10), &refused), "d|p".into(), 0, || 0);
         marked |= writes_mark(leg, &state);
         save(&state, marked);
         assert_eq!((leg, load_state(&dir).failed_at.as_deref()), (LegEnd::Refused, Some("d|p")));
         let created = end(states(&[(CREATED, 5)]), Complete);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(10, 5), &created, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(10, 5), &created), "d|p".into(), 0, || 0);
         marked |= writes_mark(leg, &state);
         save(&state, marked);
         assert_eq!((leg, load_state(&dir).failed_at), (LegEnd::Done, None), "the compile succeeded in the end");
@@ -2156,12 +2226,12 @@ mod tests {
         save(&state, marked);
         assert_eq!(load_state(&dir).failed_at, None, "a game update forgot it before the compile judged its target");
         let stopped = end(states(&[(WAITING, 10)]), Stopped);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 10), &stopped, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 10), &stopped), "d|p".into(), 0, || 0);
         marked |= writes_mark(leg, &state);
         save(&state, marked);
         assert_eq!(load_state(&dir).failed_at, None, "a leg that judged nothing leaves it forgotten");
         let refused = end(states(&[(REFUSED, 10)]), Complete);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 10), &refused, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(0, 10), &refused), "d|p".into(), 0, || 0);
         marked |= writes_mark(leg, &state);
         save(&state, marked);
         assert_eq!(
@@ -2173,7 +2243,7 @@ mod tests {
         seed();
         let (mut state, mut marked) = (load_state(&dir), false);
         let created = end(states(&[(CREATED, 5)]), Complete);
-        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(20, 5), &created, "d|p".into(), 0, || 0);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, (&keys(20, 5), &created), "d|p".into(), 0, || 0);
         marked |= writes_mark(leg, &state);
         save(&state, marked);
         assert_eq!(load_state(&dir).failed_at, None, "a compile that created pipelines clears the mark it loaded");
@@ -2305,7 +2375,8 @@ mod tests {
         assert!(!recased(&dir.join("client-win64-shipping.exe")));
         assert!(recased(&dir.join("Client-Win64-Shipping.exe")));
         place(&source, &dir.join("Client-Win64-Shipping.exe"), None, true).unwrap();
-        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
+        let names: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
         assert!(names.contains(&"Client-Win64-Shipping.exe".to_string()), "{names:?}");
         assert!(!names.contains(&"client-win64-shipping.exe".to_string()), "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2320,12 +2391,40 @@ mod tests {
             Some(exe.join("D3D12")),
             "the exe's own relative path wins when its folder has the core"
         );
-        assert_eq!(agility_folder(exe, Some("C:\\elsewhere"), all), Some(exe.join("D3D12")), "an absolute path is refused");
-        assert_eq!(agility_folder(exe, Some("..\\..\\steal"), all), Some(exe.join("D3D12")), "a parent escape is refused");
+        assert_eq!(
+            agility_folder(exe, Some("C:\\elsewhere"), all),
+            Some(exe.join("D3D12")),
+            "an absolute path is refused"
+        );
+        assert_eq!(
+            agility_folder(exe, Some("..\\..\\steal"), all),
+            Some(exe.join("D3D12")),
+            "a parent escape is refused"
+        );
         assert_eq!(agility_folder(exe, None, |dir| dir.ends_with("x64")), Some(exe.join("D3D12").join("x64")));
         assert_eq!(agility_folder(exe, Some("..\\no"), |_| false), None, "no folder holds the core");
         assert_eq!(safe_relative(exe, "sub\\D3D12"), Some(exe.join("sub").join("D3D12")));
         assert_eq!(safe_relative(exe, ""), None);
+    }
+
+    #[test]
+    fn only_a_whole_microsoft_signed_runtime_is_staged() {
+        let dir = fs_util::TempDir::new("agility-signature");
+        let (folder, dest) = (dir.path().join("game"), dir.path().join("stage"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("D3D12Core.dll"), b"MZ a library no one signed").unwrap();
+        assert!(!signed_by_microsoft(&folder.join("D3D12Core.dll")));
+        assert!(copy_agility(&folder, &dest).is_err());
+        assert!(!dest.join("D3D12Core.dll").exists(), "a refused runtime is never left beside the compiler");
+        let signed = host::windows_dir().join("System32").join("vcruntime140.dll");
+        let Ok(mut bytes) = std::fs::read(&signed) else {
+            return;
+        };
+        assert!(signed_by_microsoft(&signed), "{} carries Microsoft's own signature", signed.display());
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xFF;
+        std::fs::write(folder.join("D3D12Core.dll"), &bytes).unwrap();
+        assert!(!signed_by_microsoft(&folder.join("D3D12Core.dll")), "a changed byte breaks the signature");
     }
 
     #[test]

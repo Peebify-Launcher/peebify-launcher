@@ -1,15 +1,16 @@
 // ------------ Mod Loader Protocol ------------
-// What the launcher and the mod loader job agree on: command line options and their parsing, hook or inject mode,
-// the ready and stop event names and the exit codes with a plain English reason for each.
+// What the launcher and peebify-mods.exe agree on: command line options and their parsing, hook or inject mode, the
+// ready and stop event names, exit codes with a plain English reason, and matching a module's path without case.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub use crate::common::{parse_sha256, sha256_hex};
 use crate::common::checksum_argument;
+pub use crate::common::{parse_sha256, sha256_hex};
 
-pub const EXE_NAME: &str = crate::common::ELEVATED_EXE;
+pub const EXE_NAME: &str = "peebify-mods.exe";
 
+pub const TOOLS_MENU: &str = "Mods > More > Advanced";
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_BAD_ARGUMENTS: i32 = 2;
 pub const EXIT_DLL_LOAD: i32 = 3;
@@ -61,13 +62,13 @@ pub fn describe_exit(code: i32) -> String {
     match code {
         EXIT_OK => "the mod loader finished".to_string(),
         EXIT_BAD_ARGUMENTS => "the mod loader was started with bad arguments".to_string(),
-        EXIT_DLL_LOAD => "3dmloader.dll could not be loaded. Security software may have blocked it. Delete it from the mod tools folder (shown under Mods > Setup) and launch again to get a fresh copy.".to_string(),
-        EXIT_DLL_EXPORTS => "3dmloader.dll is too old for this Peebify. Delete it from the mod tools folder (shown under Mods > Setup) and launch again to get the current one.".to_string(),
+        EXIT_DLL_LOAD => format!("3dmloader.dll could not be loaded. Security software may have blocked it. Delete it from the mod tools folder (shown under {TOOLS_MENU}) and launch again to get a fresh copy."),
+        EXIT_DLL_EXPORTS => format!("3dmloader.dll is too old for this Peebify. Delete it from the mod tools folder (shown under {TOOLS_MENU}) and launch again to get the current one."),
         EXIT_MODULE_CHECK => "the mod library is missing or was changed after Peebify checked it. Security software may be interfering. Launch the game again and Peebify puts a fresh copy back.".to_string(),
         EXIT_ALREADY_RUNNING => "another mod loader is already running. Close the other game or loader first.".to_string(),
         EXIT_HOOK_FAILED => "Windows refused to install the mod hook. The loader log has the detail.".to_string(),
-        EXIT_HOOK_MODULE_LOAD => "the mod library (d3d11.dll) could not be loaded to set up the hook. Security software may have blocked it. Delete it from the mod tools folder (shown under Mods > Setup) and launch again to get a fresh copy.".to_string(),
-        EXIT_HOOK_FOREIGN_MODULE => "the d3d11.dll in the mod tools folder is not a 3DMigoto build, so it cannot be hooked. Delete it from the mod tools folder (shown under Mods > Setup) and launch again to get a fresh copy.".to_string(),
+        EXIT_HOOK_MODULE_LOAD => format!("the mod library (d3d11.dll) could not be loaded to set up the hook. Security software may have blocked it. Delete it from the mod tools folder (shown under {TOOLS_MENU}) and launch again to get a fresh copy."),
+        EXIT_HOOK_FOREIGN_MODULE => format!("the d3d11.dll in the mod tools folder is not a 3DMigoto build, so it cannot be hooked. Delete it from the mod tools folder (shown under {TOOLS_MENU}) and launch again to get a fresh copy."),
         EXIT_TARGET_TIMEOUT => "the game never started, so there was nothing to load mods into.".to_string(),
         EXIT_STOPPED => "the mod loader was stopped before the game started.".to_string(),
         EXIT_NOT_MAPPED => "the game started but never picked up the mod library.".to_string(),
@@ -161,11 +162,7 @@ pub fn parse_options(arguments: &[String]) -> Result<Options, String> {
 
     let mut arguments = arguments.iter().cloned();
     while let Some(argument) = arguments.next() {
-        let mut value = || {
-            arguments
-                .next()
-                .ok_or_else(|| format!("{argument} needs a value"))
-        };
+        let mut value = || arguments.next().ok_or_else(|| format!("{argument} needs a value"));
         match argument.as_str() {
             "--dll" => dll = Some(PathBuf::from(value()?)),
             "--dll-sha256" => dll_sha256 = Some(checksum_argument(value()?)?),
@@ -234,21 +231,12 @@ pub struct TargetWatch {
 impl TargetWatch {
     // Starts watching the game, counting the first process as seen from now.
     pub fn new(grace: Duration, first: u32, now: Instant) -> TargetWatch {
-        TargetWatch {
-            grace,
-            seen: vec![(first, now)],
-            gone_since: None,
-        }
+        TargetWatch { grace, seen: vec![(first, now)], gone_since: None }
     }
 
     // Updates the watch with the running game pids and reports who came, who left and presence.
     pub fn observe(&mut self, pids: &[u32], now: Instant) -> Tick {
-        let exited: Vec<u32> = self
-            .seen
-            .iter()
-            .map(|&(pid, _)| pid)
-            .filter(|pid| !pids.contains(pid))
-            .collect();
+        let exited: Vec<u32> = self.seen.iter().map(|&(pid, _)| pid).filter(|pid| !pids.contains(pid)).collect();
         self.seen.retain(|(pid, _)| pids.contains(pid));
         let mut appeared = Vec::new();
         for &pid in pids {
@@ -268,11 +256,7 @@ impl TargetWatch {
                 Presence::Gone
             }
         };
-        Tick {
-            appeared,
-            exited,
-            presence,
-        }
+        Tick { appeared, exited, presence }
     }
 
     // Returns how long a game process has been seen, or zero when it is not known.
@@ -283,6 +267,25 @@ impl TargetWatch {
             .map(|&(_, since)| now.duration_since(since))
             .unwrap_or_default()
     }
+}
+
+// Returns the wide text's characters in lower case, reading a broken one as the replacement character.
+pub fn folded(units: &[u16]) -> impl Iterator<Item = char> + '_ {
+    char::decode_utf16(units.iter().copied())
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .flat_map(char::to_lowercase)
+}
+
+// Tells whether a loaded module's wide path is the wanted one, or has its folder and name, all in lower case.
+pub fn module_path_matches(path: &[u16], wanted: &[char], name: &[char], dir: &[char]) -> bool {
+    if folded(path).eq(wanted.iter().copied()) {
+        return true;
+    }
+    let count = folded(path).count();
+    let mut chars = folded(path);
+    count >= name.len()
+        && folded(path).skip(count - name.len()).eq(name.iter().copied())
+        && dir.iter().all(|&c| chars.next() == Some(c))
 }
 
 #[cfg(test)]
@@ -304,10 +307,7 @@ mod tests {
         assert_eq!(tick.appeared, vec![166972]);
         assert!(tick.exited.is_empty());
         assert_eq!(tick.presence, Presence::Present);
-        assert_eq!(
-            watch.seen_for(166972, start + Duration::from_millis(1900)),
-            Duration::from_secs(1)
-        );
+        assert_eq!(watch.seen_for(166972, start + Duration::from_millis(1900)), Duration::from_secs(1));
     }
 
     #[test]
@@ -317,14 +317,8 @@ mod tests {
         watch.observe(&[], start + Duration::from_secs(1));
         watch.observe(&[8], start + Duration::from_secs(15));
         watch.observe(&[], start + Duration::from_secs(16));
-        assert_eq!(
-            watch.observe(&[], start + Duration::from_secs(30)).presence,
-            Presence::Gone
-        );
-        assert_eq!(
-            watch.observe(&[], start + Duration::from_secs(36)).presence,
-            Presence::Expired
-        );
+        assert_eq!(watch.observe(&[], start + Duration::from_secs(30)).presence, Presence::Gone);
+        assert_eq!(watch.observe(&[], start + Duration::from_secs(36)).presence, Presence::Expired);
     }
 
     #[test]
@@ -354,10 +348,7 @@ mod tests {
         let arguments = strings(&["--log", "C:\\logs\\mod-loader.log", "--timeout"]);
         let error = parse_options(&arguments).err().unwrap();
         assert_eq!(error, "--timeout needs a value");
-        assert_eq!(
-            log_argument(&arguments),
-            Some(PathBuf::from("C:\\logs\\mod-loader.log"))
-        );
+        assert_eq!(log_argument(&arguments), Some(PathBuf::from("C:\\logs\\mod-loader.log")));
         assert_eq!(log_argument(&strings(&["--log"])), None);
         let error = parse_options(&strings(&["--bogus"])).err().unwrap();
         assert_eq!(error, "unexpected argument --bogus");
@@ -368,8 +359,19 @@ mod tests {
     #[test]
     fn dll_checksum_parses_and_round_trips() {
         let mut arguments = strings(&[
-            "--dll", "a.dll", "--module", "d3d11.dll", "--target", "Game.exe", "--mode",
-            "hook", "--timeout", "30", "--event", "Local\\E", "--dll-sha256",
+            "--dll",
+            "a.dll",
+            "--module",
+            "d3d11.dll",
+            "--target",
+            "Game.exe",
+            "--mode",
+            "hook",
+            "--timeout",
+            "30",
+            "--event",
+            "Local\\E",
+            "--dll-sha256",
         ]);
         arguments.push(ABC.to_uppercase());
         let digest = parse_options(&arguments).unwrap().dll_sha256.unwrap();
@@ -384,8 +386,20 @@ mod tests {
     #[test]
     fn module_checksum_parses_apart_from_the_dll_checksum() {
         let mut arguments = strings(&[
-            "--dll", "a.dll", "--module", "d3d11.dll", "--target", "Game.exe", "--mode",
-            "inject", "--timeout", "30", "--event", "Local\\E", "--module-sha256", ABC,
+            "--dll",
+            "a.dll",
+            "--module",
+            "d3d11.dll",
+            "--target",
+            "Game.exe",
+            "--mode",
+            "inject",
+            "--timeout",
+            "30",
+            "--event",
+            "Local\\E",
+            "--module-sha256",
+            ABC,
         ]);
         let options = parse_options(&arguments).unwrap();
         assert!(options.dll_sha256.is_none());
@@ -395,17 +409,24 @@ mod tests {
         arguments.push(String::new());
         assert_eq!(parse_options(&arguments).err().unwrap(), "bad checksum ");
         arguments.pop();
-        assert_eq!(
-            parse_options(&arguments).err().unwrap(),
-            "--module-sha256 needs a value"
-        );
+        assert_eq!(parse_options(&arguments).err().unwrap(), "--module-sha256 needs a value");
     }
 
     #[test]
     fn the_shader_compiler_and_its_checksum_are_optional() {
         let mut arguments = strings(&[
-            "--dll", "a.dll", "--module", "d3d11.dll", "--target", "Game.exe", "--mode", "hook", "--timeout", "30",
-            "--event", "Local\\E",
+            "--dll",
+            "a.dll",
+            "--module",
+            "d3d11.dll",
+            "--target",
+            "Game.exe",
+            "--mode",
+            "hook",
+            "--timeout",
+            "30",
+            "--event",
+            "Local\\E",
         ]);
         let options = parse_options(&arguments).unwrap();
         assert!(options.compiler.is_none() && options.compiler_sha256.is_none());
@@ -418,8 +439,18 @@ mod tests {
     #[test]
     fn the_install_folder_and_launcher_pid_are_optional() {
         let mut arguments = strings(&[
-            "--dll", "a.dll", "--module", "d3d11.dll", "--target", "Game.exe", "--mode", "hook", "--timeout", "30",
-            "--event", "Local\\E",
+            "--dll",
+            "a.dll",
+            "--module",
+            "d3d11.dll",
+            "--target",
+            "Game.exe",
+            "--mode",
+            "hook",
+            "--timeout",
+            "30",
+            "--event",
+            "Local\\E",
         ]);
         let options = parse_options(&arguments).unwrap();
         assert_eq!((options.root, options.launcher_pid), (None, 0));
@@ -437,5 +468,21 @@ mod tests {
         assert!(parse_sha256(&format!("+{}", &ABC[1..])).is_none());
         assert!(parse_sha256(&format!("g{}", &ABC[1..])).is_none());
         assert!(parse_sha256(&"é".repeat(32)).is_none());
+    }
+
+    fn chars(text: &str) -> Vec<char> {
+        text.chars().collect()
+    }
+
+    #[test]
+    fn a_module_path_matches_without_case() {
+        let path: Vec<u16> = r"C:\Games\Über\D3D11.DLL".encode_utf16().collect();
+        let (wanted, name, dir) = (chars(r"c:\games\über\d3d11.dll"), chars("d3d11.dll"), chars(r"c:\games\über"));
+        assert!(module_path_matches(&path, &wanted, &name, &dir));
+        assert!(module_path_matches(&path, &chars(r"\\?\c:\games\über\d3d11.dll"), &name, &dir), "folder and name");
+        assert!(!module_path_matches(&path, &[], &chars(r"x:\some\much\longer\d3d11.dll"), &dir));
+        assert!(!module_path_matches(&path, &[], &name, &chars(r"c:\games\other")));
+        assert!(!module_path_matches(&path, &[], &chars("d3d12.dll"), &dir));
+        assert!(folded(&[0xd800, 0x41]).eq(['\u{fffd}', 'a']), "a broken unit reads as the replacement character");
     }
 }

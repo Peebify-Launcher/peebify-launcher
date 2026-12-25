@@ -5,16 +5,16 @@
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
+use windows::core::{Interface, Result, BOOL, HSTRING};
 use windows::Foundation::{IReference, PropertyValue, TimeSpan};
-use windows::UI::Composition::{AnimationDelayBehavior, CompositionPropertySet, Compositor, ExpressionAnimation};
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
-use windows::core::{Interface, Result, BOOL, HSTRING};
+use windows::UI::Composition::{AnimationDelayBehavior, CompositionPropertySet, Compositor, ExpressionAnimation};
 
-use crate::Curve;
 use crate::scene::Property;
 use crate::spring::{Leg, Motion};
+use crate::Curve;
 
 // ------------ The Curve Model ------------
 // What the kit knows about a timed change without asking the compositor: the curve, and the time a change takes

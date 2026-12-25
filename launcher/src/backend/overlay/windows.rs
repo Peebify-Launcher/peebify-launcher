@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::backend::now_ms;
 use crate::backend::overlay::{hud, FEEDBACK_HOLD_MS};
-use crate::backend::system::host::{self, App};
+use crate::backend::system::host::{self, App, TypedEvent};
 
 pub(crate) const DRAWER_LABEL: &str = "overlay";
 
@@ -36,19 +36,6 @@ const GAME_EVENT_RANGES: [(u32, u32); 3] = [
     (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
     (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
     (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-];
-const FEEDBACK_EVENTS: [&str; 11] = [
-    "overlay-capture",
-    "overlay-capture-failed",
-    "overlay-record-started",
-    "overlay-record-stopped",
-    "overlay-record-failed",
-    "overlay-replay-saved",
-    "overlay-replay-failed",
-    "overlay-starting",
-    "overlay-shot-busy",
-    "mods-load-failed",
-    "fps-unlock-status",
 ];
 
 static FEEDBACK_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
@@ -90,9 +77,7 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
     let tracked = state.game_hwnd.load(Ordering::Relaxed);
-    if tracked != 0
-        && hwnd as i64 != tracked
-        && (event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_DESTROY)
+    if tracked != 0 && hwnd as i64 != tracked && (event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_DESTROY)
     {
         return;
     }
@@ -135,12 +120,7 @@ pub(super) fn find_game_window(pid: u32) -> Option<HWND> {
         .into_iter()
         .filter(|&hwnd| unsafe { GetWindow(hwnd, GW_OWNER) }.is_null())
         .filter_map(|hwnd| {
-            let mut rect = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
+            let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             let read = unsafe { GetWindowRect(hwnd, &mut rect) } != 0;
             read.then(|| ((rect.right - rect.left) as i64 * (rect.bottom - rect.top) as i64, hwnd))
         })
@@ -160,12 +140,7 @@ pub(in crate::backend) struct Rect {
 
 // Returns a window's client area in screen coordinates, or nothing when it is empty.
 pub(in crate::backend) fn client_rect(hwnd: HWND) -> Option<Rect> {
-    let mut client = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
         return None;
     }
@@ -175,35 +150,22 @@ pub(in crate::backend) fn client_rect(hwnd: HWND) -> Option<Rect> {
     }
     let width = client.right - client.left;
     let height = client.bottom - client.top;
-    (width > 0 && height > 0).then_some(Rect {
-        x: origin.x,
-        y: origin.y,
-        width,
-        height,
-    })
+    (width > 0 && height > 0).then_some(Rect { x: origin.x, y: origin.y, width, height })
 }
 
 // Tells whether a window is in exclusive fullscreen, which the overlay cannot draw over.
 pub(in crate::backend) fn is_exclusive_fullscreen(hwnd: HWND) -> bool {
-    use windows_sys::Win32::UI::Shell::{
-        SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
-    };
+    use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 
     let mut state = 0;
-    let shell_says_fullscreen = unsafe { SHQueryUserNotificationState(&mut state) } >= 0
-        && state == QUNS_RUNNING_D3D_FULL_SCREEN;
+    let shell_says_fullscreen =
+        unsafe { SHQueryUserNotificationState(&mut state) } >= 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN;
     if !shell_says_fullscreen {
         return false;
     }
 
-    let mut window = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut window) } == 0
-    {
+    let mut window = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut window) } == 0 {
         return false;
     }
 
@@ -233,47 +195,11 @@ pub(super) fn drawer_blocked_by_fullscreen(app: &App) -> bool {
     true
 }
 
-pub(super) struct Feedback {
-    pub(super) at_ms: i64,
-    pub(super) event: &'static str,
-    pub(super) payload: String,
-}
-
-// Returns the slot that holds the last capture or recording feedback.
-fn last_feedback() -> &'static Mutex<Option<Feedback>> {
-    static LAST: OnceLock<Mutex<Option<Feedback>>> = OnceLock::new();
-    LAST.get_or_init(|| Mutex::new(None))
-}
-
-// Remembers a feedback event and keeps the readout showing for a while.
-fn note_capture_feedback(event: &'static str, payload: &str) {
-    let now = now_ms();
-    FEEDBACK_UNTIL_MS.store(now + FEEDBACK_HOLD_MS, Ordering::Relaxed);
-    *last_feedback().lock() = Some(Feedback {
-        at_ms: now,
-        event,
-        payload: payload.to_string(),
-    });
+// Keeps the readout showing for a while after a capture, recording or mod event.
+fn note_capture_feedback() {
+    FEEDBACK_UNTIL_MS.store(now_ms() + FEEDBACK_HOLD_MS, Ordering::Relaxed);
     hook_state().dirty.store(true, Ordering::Relaxed);
     wake_tracker();
-}
-
-// Returns the feedback as an event and payload, or nothing once it is too old to show.
-pub(super) fn feedback_json(feedback: &Feedback, now: i64) -> Option<serde_json::Value> {
-    if now - feedback.at_ms > FEEDBACK_HOLD_MS {
-        return None;
-    }
-    let payload =
-        serde_json::from_str(&feedback.payload).unwrap_or(serde_json::Value::Null);
-    Some(serde_json::json!({ "event": feedback.event, "payload": payload }))
-}
-
-// Returns the latest feedback while it is still fresh enough to show.
-pub(super) fn pending_feedback() -> Option<serde_json::Value> {
-    last_feedback()
-        .lock()
-        .as_ref()
-        .and_then(|feedback| feedback_json(feedback, now_ms()))
 }
 
 // Listens once for capture, recording and mod events and shows them on the readout.
@@ -282,14 +208,32 @@ fn install_feedback_listeners(app: &App) {
     INSTALLED.call_once(|| {
         let host = app.clone();
         app.subscribe(move |event| {
-            let wanted = FEEDBACK_EVENTS.iter().find(|name| **name == event.name);
-            if let Some(name) = wanted.filter(|name| hud::decode(name, event.payload).is_some()) {
-                note_capture_feedback(name, &event.payload.to_string());
-                ensure_hud(&host);
-                hud::feedback(&host, name, event.payload);
+            if let Some(feedback) = hud::decode(event.name, event.payload) {
+                show_feedback(&host, feedback);
+            }
+        });
+        let host = app.clone();
+        app.subscribe_typed(move |event| {
+            if let Some(feedback) = typed_feedback(event) {
+                show_feedback(&host, feedback);
             }
         });
     });
+}
+
+// Reads a typed event into readout feedback, or nothing for one the readout does not show.
+fn typed_feedback(event: &TypedEvent) -> Option<hud::Feedback> {
+    match event {
+        TypedEvent::Capture(capture) => hud::capture_feedback(capture),
+        _ => None,
+    }
+}
+
+// Notes the feedback and shows it on the readout, opening the readout first.
+fn show_feedback(host: &App, feedback: hud::Feedback) {
+    note_capture_feedback();
+    ensure_hud(host);
+    hud::feedback(host, feedback);
 }
 
 static DRAWER_HWND: AtomicI64 = AtomicI64::new(0);
@@ -389,11 +333,7 @@ pub(super) fn foreground_is_game_or_overlay(game_pid: u32) -> bool {
 
 // Returns the tracked game window, or nothing when no session is running.
 pub(in crate::backend) fn game_hwnd() -> Option<HWND> {
-    session()
-        .lock()
-        .as_ref()
-        .map(|s| s.game_hwnd as HWND)
-        .filter(|h| !h.is_null())
+    session().lock().as_ref().map(|s| s.game_hwnd as HWND).filter(|h| !h.is_null())
 }
 
 struct Wake(HANDLE);
@@ -416,14 +356,8 @@ impl Wake {
 
     // Waits until woken, a window message arrives or the timeout passes.
     fn wait_or_message(&self, timeout_ms: u32) {
-        let (count, handles) = if self.0.is_null() {
-            (0, std::ptr::null())
-        } else {
-            (1, &self.0 as *const HANDLE)
-        };
-        unsafe {
-            MsgWaitForMultipleObjectsEx(count, handles, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        };
+        let (count, handles) = if self.0.is_null() { (0, std::ptr::null()) } else { (1, &self.0 as *const HANDLE) };
+        unsafe { MsgWaitForMultipleObjectsEx(count, handles, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
     }
 }
 
@@ -591,11 +525,7 @@ pub(super) async fn tracking_may_have_ended(limit: std::time::Duration) {
 
 // Tells whether the tracker has finished, true when none is running.
 pub(super) fn tracking_ended() -> bool {
-    session()
-        .lock()
-        .as_ref()
-        .map(|s| s.finished.load(Ordering::Relaxed))
-        .unwrap_or(true)
+    session().lock().as_ref().map(|s| s.finished.load(Ordering::Relaxed)).unwrap_or(true)
 }
 
 // Asks the current tracker to stop and wakes it.
@@ -615,10 +545,7 @@ pub(super) fn set_drawer_open(open: bool) {
 
 // Tells whether the drawer is open in the current session.
 pub(super) fn drawer_is_open() -> bool {
-    session()
-        .lock()
-        .as_ref()
-        .is_some_and(|s| s.drawer_open.load(Ordering::Relaxed))
+    session().lock().as_ref().is_some_and(|s| s.drawer_open.load(Ordering::Relaxed))
 }
 
 // Follows the game window through event hooks and a timer until stopped or the window goes away.
@@ -692,8 +619,7 @@ fn track_loop(
         }
 
         let now = std::time::Instant::now();
-        let debounced =
-            dirty_since.is_some_and(|t| now.duration_since(t).as_millis() >= DEBOUNCE_MS);
+        let debounced = dirty_since.is_some_and(|t| now.duration_since(t).as_millis() >= DEBOUNCE_MS);
         let due = now.duration_since(last_reconcile).as_millis() >= reconcile_ms;
 
         if debounced || due {
@@ -714,12 +640,7 @@ fn track_loop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        wake.wait_or_message(wait_ms(
-            dirty_since,
-            last_reconcile,
-            std::time::Instant::now(),
-            reconcile_ms,
-        ));
+        wake.wait_or_message(wait_ms(dirty_since, last_reconcile, std::time::Instant::now(), reconcile_ms));
     }
 
     for hook in hooks {
@@ -738,6 +659,9 @@ fn track_loop(
     }
     hud::place(None, Some(false), false);
     hide_drawer_window();
+    if went_away(last_visible, (false, false)) {
+        crate::backend::system::window::rest_again(&app);
+    }
 }
 
 // Returns how long the tracker may wait before its next debounce or timed check.
@@ -747,9 +671,8 @@ pub(super) fn wait_ms(
     now: std::time::Instant,
     reconcile_ms: u128,
 ) -> u32 {
-    let left = |since: std::time::Instant, span: u128| {
-        span.saturating_sub(now.saturating_duration_since(since).as_millis())
-    };
+    let left =
+        |since: std::time::Instant, span: u128| span.saturating_sub(now.saturating_duration_since(since).as_millis());
     let reconcile = left(last_reconcile, reconcile_ms);
     let settle = dirty_since.map_or(reconcile, |since| left(since, DEBOUNCE_MS));
     settle.min(reconcile) as u32
@@ -764,6 +687,11 @@ fn pump_messages() {
             DispatchMessageW(&message);
         }
     }
+}
+
+// Tells whether the drawer or the readout was up and now neither is.
+pub(super) fn went_away(before: Option<(bool, bool)>, now: (bool, bool)) -> bool {
+    before.is_some_and(|before| before != (false, false)) && now == (false, false)
 }
 
 // Shows, hides and places the drawer and readout to match the game's state and focus.
@@ -785,21 +713,15 @@ fn reconcile(
     let foreground_is_relevant = foreground == game_hwnd || ours.contains(&foreground);
     if !foreground.is_null() {
         if let Some(state) = app.try_backend() {
-            state.overlay.set_game_in_front(is_game_or_overlay(
-                foreground,
-                Some(game_hwnd),
-                game_pid,
-                &ours,
-            ));
+            state.overlay.set_game_in_front(is_game_or_overlay(foreground, Some(game_hwnd), game_pid, &ours));
         }
     }
 
     let should_show = !minimized && foreground_is_relevant;
-    let recording = app
-        .try_backend()
-        .is_some_and(|state| state.overlay.is_recording());
+    let recording = app.try_backend().is_some_and(|state| state.overlay.is_recording());
     let feedback = FEEDBACK_UNTIL_MS.load(Ordering::Relaxed) > now_ms();
     let hud_wanted = should_show && (recording || feedback);
+    let before = *last_visible;
 
     if !should_show && drawer_open.swap(false, Ordering::Relaxed) {
         log::info!("overlay: the foreground left the game, closing the drawer");
@@ -823,6 +745,9 @@ fn reconcile(
         if drawer_wanted {
             hud_above_drawer();
         }
+        if went_away(before, (drawer_wanted, hud_wanted)) {
+            crate::backend::system::window::rest_again(app);
+        }
     }
 
     if !should_show {
@@ -830,11 +755,8 @@ fn reconcile(
     }
 
     if foreground_changed {
-        let covered: Vec<isize> = ours
-            .iter()
-            .filter(|hwnd| is_covered_by(**hwnd, game_hwnd))
-            .map(|hwnd| *hwnd as isize)
-            .collect();
+        let covered: Vec<isize> =
+            ours.iter().filter(|hwnd| is_covered_by(**hwnd, game_hwnd)).map(|hwnd| *hwnd as isize).collect();
         if !covered.is_empty() {
             host::post(move |_| {
                 for raw in covered {
@@ -846,9 +768,7 @@ fn reconcile(
 
         if !*warned_fullscreen && is_exclusive_fullscreen(game_hwnd) {
             *warned_fullscreen = true;
-            log::info!(
-                "overlay: the game is in exclusive fullscreen, so the overlay cannot draw over it"
-            );
+            log::info!("overlay: the game is in exclusive fullscreen, so the overlay cannot draw over it");
             let _ = app.emit(FULLSCREEN_BLOCKED_EVENT, serde_json::Value::Null);
         }
     }
@@ -858,19 +778,8 @@ fn reconcile(
 fn follow_client_rect(game_hwnd: HWND, last_rect: &mut Rect) {
     if let Some(rect) = client_rect(game_hwnd) {
         if rect != *last_rect {
-            let level = if *last_rect == Rect::default() {
-                log::Level::Info
-            } else {
-                log::Level::Debug
-            };
-            log::log!(
-                level,
-                "overlay: game client area at {},{} size {}x{}",
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height
-            );
+            let level = if *last_rect == Rect::default() { log::Level::Info } else { log::Level::Debug };
+            log::log!(level, "overlay: game client area at {},{} size {}x{}", rect.x, rect.y, rect.width, rect.height);
             *last_rect = rect;
             hud::place(Some(rect), None, false);
             let at = px(rect);

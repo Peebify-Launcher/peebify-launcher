@@ -4,14 +4,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-use futures::future::BoxFuture;
-use parking_lot::Mutex;
-use peebify_transfer::Sealed;
+use futures_util::future::BoxFuture;
 use peebify_transfer::net::url_host;
 use peebify_transfer::part::discard_part;
+use peebify_transfer::Sealed;
 use serde_json::{json, Value};
 
 use crate::backend::downloads::engine::{JobCore, JobKind};
@@ -19,17 +18,12 @@ use crate::backend::downloads::extract::resolve_7z_binary;
 use crate::backend::downloads::install::{combine_url, file_url, merge_parts, Preview};
 use crate::backend::downloads::manifest::{self, Container, Cx, Hash, Manifest, Pack, Policy, Publisher};
 use crate::backend::downloads::members;
-use crate::backend::downloads::validator::{recorded, Record, Triage};
-use crate::backend::library::game_profiles;
+use crate::backend::downloads::validator::{recorded, Record, Triage, LOCAL_INDEX_FILE};
+use crate::backend::library::game_profiles::{self, Endpoint, GameProfile, Install};
 use crate::backend::system::fs_util::manifest_key;
 use crate::backend::system::{host, http};
 
-pub const AB_DIR_PARTS: [&str; 4] = [
-    "GF2_Exilium_Data",
-    "LocalCache",
-    "Data",
-    "AssetBundles_Windows",
-];
+pub const AB_DIR_PARTS: [&str; 4] = ["GF2_Exilium_Data", "LocalCache", "Data", "AssetBundles_Windows"];
 const AB_REMOTE_DIR: &str = "AssetBundles_Windows";
 const AB_DEST_PREFIX: &str = "GF2_Exilium_Data/LocalCache/Data/AssetBundles_Windows/";
 const LOCAL_VERSION_FILE: &str = "Version.txt";
@@ -79,13 +73,7 @@ impl Entry {
 
     // Formats the bundle as a Version.txt line in the game's own layout.
     fn manifest_line(&self) -> String {
-        format!(
-            "{{0}}/{}#{}#{}#{}",
-            self.name,
-            self.md5.to_uppercase(),
-            self.size,
-            self.bucket
-        )
+        format!("{{0}}/{}#{}#{}#{}", self.name, self.md5.to_uppercase(), self.size, self.bucket)
     }
 
     // Turns the bundle into a manifest entry under the asset bundle folder with its CDN URL.
@@ -104,23 +92,21 @@ fn voice_language(name: &str) -> Option<String> {
     let (Some(prefix), Some(hash)) = (stem.get(..2), stem.get(2..)) else {
         return None;
     };
-    let looks_like_pack = prefix.chars().all(|c| c.is_ascii_uppercase())
-        && hash.chars().all(|c| c.is_ascii_hexdigit());
+    let looks_like_pack = prefix.chars().all(|c| c.is_ascii_uppercase()) && hash.chars().all(|c| c.is_ascii_hexdigit());
     looks_like_pack.then(|| prefix.to_string())
 }
 
 // Returns the profile's launcher config URL, or an error when it has none.
-fn config_url(profile: &Value) -> Result<String, String> {
-    game_profiles::endpoint(profile, "gf2ConfigUrl").ok_or_else(|| "no gf2ConfigUrl for profile".to_string())
+fn config_url(profile: &GameProfile) -> Result<String, String> {
+    game_profiles::endpoint(profile, Endpoint::Gf2ConfigUrl).ok_or_else(|| "no gf2ConfigUrl for profile".to_string())
 }
 
 // Returns the client archive's file name, defaulting to the origin zip.
-fn client_package(profile: &Value) -> &str {
-    profile
-        .get("gf2ClientPackage")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("GF2_Exilium_Origin.zip")
+fn client_package(profile: &GameProfile) -> &'static str {
+    match profile.install {
+        Install::Gf2(feed) if !feed.client_package.is_empty() => feed.client_package,
+        _ => "GF2_Exilium_Origin.zip",
+    }
 }
 
 // Reads the nested nexon_plug settings out of the launcher config response.
@@ -151,27 +137,17 @@ pub fn parse_manifest(text: &str) -> Vec<Entry> {
     text.lines().filter_map(Entry::parse).collect()
 }
 
-type ConfigCache = Mutex<HashMap<String, (Value, Instant)>>;
-
-// Returns the shared five-minute cache of the plug config, one copy per launcher config URL.
-fn config_cache() -> &'static ConfigCache {
-    static CACHE: OnceLock<ConfigCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+static PLUG_CACHE: http::TtlCache<Value> = http::TtlCache::new(CONFIG_CACHE_TIMEOUT, 8);
 
 // Returns the plug config of the game's own server, reusing a cached copy under five minutes old unless asked fresh.
-async fn fetch_plug(profile: &Value, fresh: bool) -> Result<Value, String> {
+async fn fetch_plug(profile: &GameProfile, fresh: bool) -> Result<Value, String> {
     let url = config_url(profile)?;
-    if !fresh {
-        if let Some((plug, at)) = config_cache().lock().get(&url) {
-            if at.elapsed() < CONFIG_CACHE_TIMEOUT {
-                return Ok(plug.clone());
-            }
-        }
+    if let Some(plug) = PLUG_CACHE.get(&url).filter(|_| !fresh) {
+        return Ok(plug);
     }
     let response = http::get_json(&url).await?;
     let plug = plug_config(&response)?;
-    config_cache().lock().insert(url, (plug.clone(), Instant::now()));
+    PLUG_CACHE.set(&url, plug.clone());
     Ok(plug)
 }
 
@@ -182,16 +158,12 @@ pub struct ClientInfo {
 }
 
 // Returns the current client version, its archive URL and file name.
-pub async fn fetch_client_info(profile: &Value) -> Result<ClientInfo, String> {
+pub async fn fetch_client_info(profile: &GameProfile) -> Result<ClientInfo, String> {
     let plug = fetch_plug(profile, false).await?;
     let version = plug_string(&plug, "game_client_version")?;
     let base = plug_string(&plug, "game_download_addr")?;
     let file = client_package(profile).to_string();
-    Ok(ClientInfo {
-        url: combine_url(&base, &format!("{version}/{file}")),
-        version,
-        file,
-    })
+    Ok(ClientInfo { url: combine_url(&base, &format!("{version}/{file}")), version, file })
 }
 
 pub struct Versions {
@@ -200,7 +172,7 @@ pub struct Versions {
 }
 
 // Returns the client and resource versions, optionally skipping the cached config.
-pub async fn fetch_versions_with(profile: &Value, fresh: bool) -> Result<Versions, String> {
+pub async fn fetch_versions_with(profile: &GameProfile, fresh: bool) -> Result<Versions, String> {
     let plug = fetch_plug(profile, fresh).await?;
     Ok(Versions {
         client_version: plug_string(&plug, "game_client_version")?,
@@ -209,33 +181,20 @@ pub async fn fetch_versions_with(profile: &Value, fresh: bool) -> Result<Version
 }
 
 // Fetches the full config with the resource list, failing when the list names no files.
-pub async fn fetch_config(profile: &Value) -> Result<Config, String> {
+pub async fn fetch_config(profile: &GameProfile) -> Result<Config, String> {
     let plug = fetch_plug(profile, false).await?;
     let client = fetch_client_info(profile).await?;
     let ab_version = plug_string(&plug, "ab_resource_version")?;
     let ab_base = plug_string(&plug, "ab_resource_addr")?;
 
-    let manifest_url = combine_url(
-        &ab_base,
-        &format!(
-            "{AB_REMOTE_DIR}/{}/{LOCAL_VERSION_FILE}",
-            ab_bucket(&ab_version)
-        ),
-    );
+    let manifest_url =
+        combine_url(&ab_base, &format!("{AB_REMOTE_DIR}/{}/{LOCAL_VERSION_FILE}", ab_bucket(&ab_version)));
     let entries = parse_manifest(&http::get_text(&manifest_url).await?);
     if entries.is_empty() {
-        return Err(format!(
-            "GF2 resource manifest at {manifest_url} listed no files."
-        ));
+        return Err(format!("GF2 resource manifest at {manifest_url} listed no files."));
     }
 
-    Ok(Config {
-        client_url: client.url,
-        client_version: client.version,
-        ab_version,
-        ab_base,
-        entries,
-    })
+    Ok(Config { client_url: client.url, client_version: client.version, ab_version, ab_base, entries })
 }
 
 impl Config {
@@ -262,9 +221,7 @@ impl Config {
 
 // Returns the install's asset bundle folder.
 pub fn ab_dir(install_path: &Path) -> PathBuf {
-    AB_DIR_PARTS
-        .iter()
-        .fold(install_path.to_path_buf(), |p, part| p.join(part))
+    AB_DIR_PARTS.iter().fold(install_path.to_path_buf(), |p, part| p.join(part))
 }
 
 // Tells whether a manifest path lies in the asset bundle folder.
@@ -280,8 +237,7 @@ pub fn client_version_from_url(url: &str) -> Option<&str> {
 // Returns the bundles Version.txt records at the same hash and size, which skip their checksum.
 pub fn unchanged_bundles(install_path: &Path, files: &[manifest::Entry]) -> HashSet<String> {
     let dir = ab_dir(install_path);
-    let recorded: HashMap<String, Entry> =
-        recorded_entries(&dir).into_iter().map(|e| (e.name.clone(), e)).collect();
+    let recorded: HashMap<String, Entry> = recorded_entries(&dir).into_iter().map(|e| (e.name.clone(), e)).collect();
     files
         .iter()
         .filter(|f| is_bundle(&f.path))
@@ -299,11 +255,7 @@ pub fn unchanged_bundles(install_path: &Path, files: &[manifest::Entry]) -> Hash
 // Turns a bundle manifest entry back into a Version.txt line, or None for files outside the CDN buckets.
 fn version_line(file: &manifest::Entry) -> Option<Entry> {
     let name = file.path.rsplit('/').next()?.to_string();
-    let bucket = file
-        .url()
-        .rsplit('/')
-        .nth(1)
-        .filter(|b| !b.is_empty() && *b != AB_REMOTE_DIR)?;
+    let bucket = file.url().rsplit('/').nth(1).filter(|b| !b.is_empty() && *b != AB_REMOTE_DIR)?;
     Some(Entry {
         voice: voice_language(&name),
         name,
@@ -346,26 +298,23 @@ pub fn write_local_manifest(install_path: &Path, files: &[manifest::Entry]) -> R
 
 // Reads the bundles Version.txt records, or none when the file is missing.
 fn recorded_entries(ab_dir: &Path) -> Vec<Entry> {
-    std::fs::read_to_string(ab_dir.join(LOCAL_VERSION_FILE))
-        .map(|text| parse_manifest(&text))
-        .unwrap_or_default()
+    std::fs::read_to_string(ab_dir.join(LOCAL_VERSION_FILE)).map(|text| parse_manifest(&text)).unwrap_or_default()
 }
 
 // Reads the client version Peebify recorded, or None when there is no marker.
 pub fn installed_client_version(install_path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(install_path.join(CLIENT_MARKER_FILE)).ok()?;
     let marker: Value = serde_json::from_str(&text).ok()?;
-    marker
-        .get("clientVersion")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    marker.get("clientVersion").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 // Writes the client version marker file.
-pub fn record_client_version(_sealed: &peebify_transfer::Sealed, install_path: &Path, version: &str) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(&json!({ "clientVersion": version }))
-        .map_err(|e| e.to_string())?;
+pub fn record_client_version(
+    _sealed: &peebify_transfer::Sealed,
+    install_path: &Path,
+    version: &str,
+) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&json!({ "clientVersion": version })).map_err(|e| e.to_string())?;
     crate::backend::system::fs_util::write_atomic(&install_path.join(CLIENT_MARKER_FILE), text.as_bytes())
 }
 
@@ -376,39 +325,27 @@ pub fn client_update_pending(install_path: &Path, client_version: &str) -> bool 
 
 // Tells whether the game exe exists and the recorded client version matches the current one.
 pub fn client_is_current(install_path: &Path, exe_name: &str, client_version: &str) -> bool {
-    install_path.join(exe_name).is_file()
-        && installed_client_version(install_path).as_deref() == Some(client_version)
+    install_path.join(exe_name).is_file() && installed_client_version(install_path).as_deref() == Some(client_version)
 }
 
 // ------------ Install Preview ------------
 // The client package and the resources to download.
 
 // Returns the install preview with the client archive and the resource bundles as parts.
-pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
+pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
     let config = fetch_config(profile).await?;
     let client_bytes = http::content_length(&config.client_url).await.unwrap_or(0);
     let resource_bytes = config.download_bytes();
 
     let entries = vec![
-        (
-            "client".to_string(),
-            format!("game client {}", config.client_version),
-            client_bytes,
-            1,
-        ),
-        (
-            "resources".to_string(),
-            "game resources".to_string(),
-            resource_bytes,
-            config.file_count(),
-        ),
+        ("client".to_string(), format!("game client {}", config.client_version), client_bytes, 1),
+        ("resources".to_string(), "game resources".to_string(), resource_bytes, config.file_count()),
     ];
 
     Ok(Preview {
         version: config.ab_version.clone(),
         download_bytes: client_bytes + resource_bytes,
         install_bytes: 0,
-        file_count: config.file_count() + 1,
         approximate: true,
         parts: merge_parts(&entries),
     })
@@ -424,7 +361,8 @@ impl Publisher for Gf2 {
     fn manifest<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Manifest, String>> {
         Box::pin(async move {
             let config = fetch_config(cx.profile).await?;
-            let mut manifest = Manifest { entries: config.entries(), mirrors: vec![config.ab_base], ..Default::default() };
+            let mut manifest =
+                Manifest { entries: config.entries(), mirrors: vec![config.ab_base], ..Default::default() };
             log::info!(
                 "{} resources {} resolved with {} files.",
                 game_profiles::display_name(cx.profile),
@@ -449,21 +387,28 @@ impl Publisher for Gf2 {
     }
 
     // Returns the latest resource and client versions.
-    fn latest<'a>(&'a self, profile: &'a Value, fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+    fn latest<'a>(&'a self, profile: &'a GameProfile, fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
             let versions = fetch_versions_with(profile, fresh).await?;
             Ok(json!({ "version": versions.ab_version, "clientVersion": versions.client_version }))
         })
     }
 
-    // Sizes the Arknights download and install for the preview.
-    fn preview<'a>(&'a self, profile: &'a Value, _quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+    // Sizes the game's download and install for the preview.
+    fn preview<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        _quality: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Preview, String>> {
         Box::pin(preview(profile))
     }
 
     // Tells whether the client needs an update even when the resources are current.
-    fn update_pending(&self, latest: &Value, dir: &Path) -> bool {
-        latest["clientVersion"].as_str().filter(|v| !v.is_empty()).is_some_and(|client| client_update_pending(dir, client))
+    fn update_pending(&self, _profile: &GameProfile, latest: &Value, dir: &Path) -> bool {
+        latest["clientVersion"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .is_some_and(|client| client_update_pending(dir, client))
     }
 
     // Checks checksums and keeps records only for an install with no version file yet, such as a Steam copy.
@@ -473,8 +418,8 @@ impl Publisher for Gf2 {
     }
 
     // Trusts recorded files and the bundles Version.txt vouches for unchanged.
-    fn triage(&self, dir: &Path, files: &[manifest::Entry]) -> Triage {
-        let mut triage = Record::load(dir).triage(dir, files);
+    fn triage(&self, record: &Record, dir: &Path, files: &[manifest::Entry]) -> Triage {
+        let mut triage = record.triage(dir, files);
         triage.trusted.extend(unchanged_bundles(dir, files));
         triage
     }
@@ -509,9 +454,9 @@ impl Publisher for Gf2 {
         })
     }
 
-    // Tells the engine to keep the local index of installed files for Arknights.
-    fn keeps_local_index(&self) -> bool {
-        true
+    // Tells the engine to keep the game's local index of installed files.
+    fn local_indexes(&self) -> &'static [&'static str] {
+        &[LOCAL_INDEX_FILE]
     }
 }
 
@@ -548,11 +493,14 @@ fn client_plan(listing: Result<Vec<manifest::Entry>, String>, recorded: &[manife
 
 // Returns the archive members whose CRC32 or size differs from the recorded client.
 fn changed_members<'a>(listing: &'a [manifest::Entry], recorded: &[manifest::Entry]) -> Vec<&'a manifest::Entry> {
-    let known: HashMap<String, (u64, Hash)> = recorded.iter().map(|file| (manifest_key(&file.path), (file.size, file.hash))).collect();
+    let known: HashMap<String, (u64, Hash)> =
+        recorded.iter().map(|file| (manifest_key(&file.path), (file.size, file.hash))).collect();
     listing
         .iter()
         .filter(|file| {
-            let same = known.get(&manifest_key(&file.path)).is_some_and(|&(size, hash)| size == file.size && hash == file.hash);
+            let same = known
+                .get(&manifest_key(&file.path))
+                .is_some_and(|&(size, hash)| size == file.size && hash == file.hash);
             !same || !matches!(file.hash, Hash::Crc32(_))
         })
         .collect()
@@ -571,24 +519,14 @@ async fn client_archive(cx: &Cx<'_>, recorded: &[manifest::Entry]) -> Result<Opt
     let client = fetch_client_info(cx.profile).await?;
 
     if client_is_current(cx.dir, game_profiles::executable_name(cx.profile), &client.version) {
-        log::info!(
-            "GF2 client {} already installed — only resources need checking.",
-            client.version
-        );
+        log::info!("GF2 client {} already installed — only resources need checking.", client.version);
         return Ok(None);
     }
 
-    let size = http::content_length(&client.url)
-        .await
-        .filter(|n| *n > 0)
-        .ok_or_else(|| {
-            log::warn!(
-                "GF2 client {}: {} gave no size for the package.",
-                client.version,
-                url_host(&client.url)
-            );
-            "Could not read the size of the GF2 client package. Try again in a moment.".to_string()
-        })?;
+    let size = http::content_length(&client.url).await.filter(|n| *n > 0).ok_or_else(|| {
+        log::warn!("GF2 client {}: {} gave no size for the package.", client.version, url_host(&client.url));
+        "Could not read the size of the GF2 client package. Try again in a moment.".to_string()
+    })?;
     let packs: Arc<[Pack]> = vec![Pack { url: client.url.as_str().into(), size }].into();
     match client_plan(members::listing(&packs, &cx.job).await, recorded) {
         ClientPlan::Members(files) => {
@@ -612,10 +550,15 @@ async fn client_archive(cx: &Cx<'_>, recorded: &[manifest::Entry]) -> Result<Opt
 }
 
 // Checks the unpacked client has its exe and records its version, deleting the archive if not.
-fn note_client(profile: &Value, install_path: &Path, client: &manifest::Entry, sealed: &Sealed) -> Result<(), String> {
+fn note_client(
+    profile: &GameProfile,
+    install_path: &Path,
+    client: &manifest::Entry,
+    sealed: &Sealed,
+) -> Result<(), String> {
     let url = client.url();
-    let version = client_version_from_url(url)
-        .ok_or_else(|| format!("Could not read the GF2 client version from {url}"))?;
+    let version =
+        client_version_from_url(url).ok_or_else(|| format!("Could not read the GF2 client version from {url}"))?;
     let exe = game_profiles::executable_name(profile);
     if !install_path.join(exe).is_file() {
         let archive = crate::backend::system::fs_util::safe_join(install_path, &client.path)?;
@@ -630,10 +573,17 @@ fn note_client(profile: &Value, install_path: &Path, client: &manifest::Entry, s
 }
 
 // Checks a member-updated client still has its exe and records its version.
-fn note_client_version(profile: &Value, install_path: &Path, version: &str, sealed: &Sealed) -> Result<(), String> {
+fn note_client_version(
+    profile: &GameProfile,
+    install_path: &Path,
+    version: &str,
+    sealed: &Sealed,
+) -> Result<(), String> {
     let exe = game_profiles::executable_name(profile);
     if !install_path.join(exe).is_file() {
-        return Err(format!("The GF2 client {version} is missing {exe} after its update. Run a repair, or install again."));
+        return Err(format!(
+            "The GF2 client {version} is missing {exe} after its update. Run a repair, or install again."
+        ));
     }
     log::info!("GF2 client {version} updated from its archive file by file.");
     record_client_version(sealed, install_path, version)
@@ -682,10 +632,7 @@ mod tests {
 
     #[test]
     fn a_voice_pack_name_is_recognised_and_a_non_ascii_name_does_not_panic() {
-        assert_eq!(
-            voice_language("JA0123456789abcdef0123456789abcdef.bundle").as_deref(),
-            Some("JA")
-        );
+        assert_eq!(voice_language("JA0123456789abcdef0123456789abcdef.bundle").as_deref(), Some("JA"));
         assert_eq!(voice_language("0123456789abcdef0123456789abcdef.bundle"), None);
         let name = format!("\u{4e2d}{}.bundle", "a".repeat(31));
         assert_eq!(voice_language(&name), None);
@@ -740,11 +687,16 @@ mod tests {
         dir.write("GF2.exe", b"exe");
         dir.write("GF2_Exilium_Data/data.bin", b"data");
         bundle(&dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bundle", b"data");
-        let packs: Arc<[Pack]> = vec![Pack { url: "https://cdn.example/1.2.0/GF2_Exilium_Origin.zip".into(), size: 7 }].into();
+        let packs: Arc<[Pack]> =
+            vec![Pack { url: "https://cdn.example/1.2.0/GF2_Exilium_Origin.zip".into(), size: 7 }].into();
         let client = |path: &str, data: &[u8]| {
             manifest::Entry::new(path, data.len() as u64, Hash::Crc32(crc32fast::hash(data)), "").member_of(&packs)
         };
-        let files = [client("GF2.exe", b"exe"), client("GF2_Exilium_Data/data.bin", b"data"), res("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bundle", 4)];
+        let files = [
+            client("GF2.exe", b"exe"),
+            client("GF2_Exilium_Data/data.bin", b"data"),
+            res("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bundle", 4),
+        ];
         Record::of(dir.path(), "27767", &files).save(dir.path()).unwrap();
 
         let kept = recorded_client(dir.path()).await;
@@ -752,7 +704,9 @@ mod tests {
         let paths: Vec<&str> = kept.iter().map(|f| &*f.path).collect();
         assert_eq!(paths.len(), 2);
         assert!(paths.contains(&"GF2.exe") && paths.contains(&"GF2_Exilium_Data/data.bin"), "{paths:?}");
-        assert!(kept.iter().all(|f| matches!(&f.source, manifest::Source::Member { packs: p, at: None } if p[0].size == 7)));
+        assert!(kept
+            .iter()
+            .all(|f| matches!(&f.source, manifest::Source::Member { packs: p, at: None } if p[0].size == 7)));
     }
 
     fn zip_member(path: &str, data: &[u8], packs: &Arc<[Pack]>) -> manifest::Entry {
@@ -761,8 +715,10 @@ mod tests {
 
     #[test]
     fn only_client_files_whose_crc32_or_size_changed_are_fetched() {
-        let old: Arc<[Pack]> = vec![Pack { url: "https://cdn.example/PCClient/3.0.5300/GF2_Exilium_Origin.zip".into(), size: 9 }].into();
-        let new: Arc<[Pack]> = vec![Pack { url: "https://cdn.example/PCClient/3.0.5400/GF2_Exilium_Origin.zip".into(), size: 9 }].into();
+        let old: Arc<[Pack]> =
+            vec![Pack { url: "https://cdn.example/PCClient/3.0.5300/GF2_Exilium_Origin.zip".into(), size: 9 }].into();
+        let new: Arc<[Pack]> =
+            vec![Pack { url: "https://cdn.example/PCClient/3.0.5400/GF2_Exilium_Origin.zip".into(), size: 9 }].into();
         let recorded = [
             zip_member("zf_cef.dll", b"stable", &old),
             zip_member("GameAssembly.dll", b"old code", &old),
@@ -777,7 +733,10 @@ mod tests {
             manifest::Entry::new("unhashed.bin", 6, Hash::None, "").member_of(&new),
         ];
         let changed: Vec<&str> = changed_members(&listing, &recorded).iter().map(|f| &*f.path).collect();
-        assert_eq!(changed, ["GameAssembly.dll", "GF2_Exilium_Data/resources.assets", "GF2_Exilium_Data/added.bin", "unhashed.bin"]);
+        assert_eq!(
+            changed,
+            ["GameAssembly.dll", "GF2_Exilium_Data/resources.assets", "GF2_Exilium_Data/added.bin", "unhashed.bin"]
+        );
         assert_eq!(member_client_version(&listing), Some("3.0.5400"));
         assert_eq!(member_client_version(&recorded), Some("3.0.5300"));
         assert_eq!(member_client_version(&[res("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bundle", 4)]), None);
@@ -785,20 +744,31 @@ mod tests {
 
     #[test]
     fn the_whole_client_archive_is_fetched_without_an_index_or_a_record() {
-        let packs: Arc<[Pack]> = vec![Pack { url: "https://cdn.example/PCClient/3.0.5400/GF2_Exilium_Origin.zip".into(), size: 9 }].into();
+        let packs: Arc<[Pack]> =
+            vec![Pack { url: "https://cdn.example/PCClient/3.0.5400/GF2_Exilium_Origin.zip".into(), size: 9 }].into();
         let listing = vec![zip_member("GF2.exe", b"exe", &packs)];
         let recorded = vec![zip_member("GF2.exe", b"old", &packs)];
         assert_eq!(client_plan(Ok(listing.clone()), &recorded), ClientPlan::Members(listing.clone()));
-        assert_eq!(client_plan(Ok(listing.clone()), &[]), ClientPlan::Whole(listing), "nothing records the client's files");
-        assert_eq!(client_plan(Ok(Vec::new()), &recorded), ClientPlan::Whole(Vec::new()), "an empty index lists nothing");
+        assert_eq!(
+            client_plan(Ok(listing.clone()), &[]),
+            ClientPlan::Whole(listing),
+            "nothing records the client's files"
+        );
+        assert_eq!(
+            client_plan(Ok(Vec::new()), &recorded),
+            ClientPlan::Whole(Vec::new()),
+            "an empty index lists nothing"
+        );
         assert_eq!(client_plan(Err("central directory parse failed".into()), &recorded), ClientPlan::Whole(Vec::new()));
     }
 
     #[test]
     fn client_files_fetched_from_the_archive_stay_out_of_version_txt() {
         let dir = TempDir::new("gf2-members-version");
-        let packs: Arc<[Pack]> = vec![Pack { url: "https://cdn.example/PCClient/3.0.5400/GF2_Exilium_Origin.zip".into(), size: 9 }].into();
-        let files = [res("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bundle", 4), zip_member("GameAssembly.dll", b"code", &packs)];
+        let packs: Arc<[Pack]> =
+            vec![Pack { url: "https://cdn.example/PCClient/3.0.5400/GF2_Exilium_Origin.zip".into(), size: 9 }].into();
+        let files =
+            [res("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bundle", 4), zip_member("GameAssembly.dll", b"code", &packs)];
         write_local_manifest(dir.path(), &files).unwrap();
         let text = std::fs::read_to_string(ab_dir(dir.path()).join(LOCAL_VERSION_FILE)).unwrap();
         let names: Vec<String> = parse_manifest(&text).into_iter().map(|e| e.name).collect();
@@ -821,11 +791,7 @@ mod tests {
         )
         .unwrap();
 
-        let carried = write_local_manifest(
-            dir.path(),
-            &[res("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bundle", 4)],
-        )
-        .unwrap();
+        let carried = write_local_manifest(dir.path(), &[res("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bundle", 4)]).unwrap();
 
         let text = std::fs::read_to_string(ab_dir(dir.path()).join(LOCAL_VERSION_FILE)).unwrap();
         let recorded: Vec<String> = parse_manifest(&text).into_iter().map(|e| e.name).collect();

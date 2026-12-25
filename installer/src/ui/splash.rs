@@ -2,25 +2,29 @@
 // The small window an update runs in, with its Download, Install and Restart steps, or a taller failure panel.
 // Each reported step stays up for a moment, then the launcher starts under Restarting and the splash closes.
 
-use eframe::egui::{self, Color32, CornerRadius, RichText};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use peebify_ui::{Color, Rect};
 
 use crate::ilog::ilog;
 use crate::msg::{self, EngineEvent};
-use crate::ui::{self, motion};
+use crate::ui::{self, motion, Col, Kit};
 use crate::update::EngineWork;
 use crate::win;
 
 const WINDOW_TITLE: &str = "Peebify Launcher Update";
-const SPLASH: [f32; 2] = [520.0, 232.0];
+const SPLASH: (f32, f32) = (520.0, 232.0);
 const FAILED_HEIGHT: f32 = 320.0;
 const SPLASH_PAD_X: f32 = 28.0;
 const SPLASH_PAD_TOP: f32 = 28.0;
 const SPLASH_PAD_BOTTOM: f32 = 26.0;
-const LAUNCHER_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+const LAUNCHER_WAIT: Duration = Duration::from_millis(2500);
 const UPDATE_FIRST_PHASE: &str = "Closing the launcher…";
 const STEP_DWELL_MS: u32 = 300;
-const STEP_DWELL: std::time::Duration = std::time::Duration::from_millis(STEP_DWELL_MS as u64);
+const STEP_DWELL: Duration = Duration::from_millis(STEP_DWELL_MS as u64);
 const BAR_GLIDE: motion::Spec = motion::Spec::new(STEP_DWELL_MS, motion::Curve::Out);
+const ROW_MIN: f32 = 18.0;
 
 pub struct SplashSpec {
     pub version: String,
@@ -28,7 +32,7 @@ pub struct SplashSpec {
     pub relaunch: bool,
 }
 
-pub type Reopen = Box<dyn FnOnce() -> bool>;
+pub type Reopen = Box<dyn FnOnce() -> bool + Send>;
 
 impl SplashSpec {
     // Describes an update to the given version, noting a downgrade when it is older than the installed one.
@@ -71,57 +75,71 @@ pub fn is_older(candidate: &str, than: &str) -> bool {
     version_key(candidate) < version_key(than)
 }
 
-// Starts the update work and shows its splash, waiting without a window when it cannot open.
-pub fn run(spec: SplashSpec, work: EngineWork, reopen: Reopen) -> eframe::Result<i32> {
-    let pending = std::rc::Rc::new(std::cell::RefCell::new(Some(ui::spawn_engine(work))));
-    let rx_slot = pending.clone();
-
-    let result = ui::run_window(WINDOW_TITLE, SPLASH, move |ctx, outcome| {
-        Box::new(SplashApp {
-            logo: ui::load_logo(ctx),
-            title: spec.title(),
-            spec,
-            rx: rx_slot.borrow_mut().take(),
-            pacer: ui::Pacer::paced(UPDATE_FIRST_PHASE, STEP_DWELL),
-            error: None,
-            restart_at: None,
-            closing: false,
-            reopen: Some(reopen),
-            launcher_shown: None,
-            copied: ui::Copied::default(),
-            chrome: ui::Chrome::default(),
-            grown: false,
-            outcome,
-        })
+// Starts the update work and shows its splash, waiting for the work without a window when the window fails.
+pub fn run(spec: SplashSpec, work: EngineWork, reopen: Reopen) -> Result<i32, String> {
+    let (ended, outcome) = std::sync::mpsc::channel();
+    let work: EngineWork = Box::new(move |sink| {
+        let result = work(sink);
+        let _ = ended.send(result.clone());
+        result
     });
+    let pending = Arc::new(Mutex::new(Some(ui::spawn_engine(work))));
+    let slot = pending.clone();
+    let result = ui::run_window(
+        WINDOW_TITLE,
+        SPLASH,
+        Box::new(move |thread| {
+            Box::new(SplashApp {
+                title: spec.title(),
+                spec,
+                pending: slot,
+                started: false,
+                rx: None,
+                pacer: ui::Pacer::paced(UPDATE_FIRST_PHASE, STEP_DWELL),
+                error: None,
+                restart_at: None,
+                closing: false,
+                reopen: Some(reopen),
+                launcher_shown: None,
+                copied: ui::Copied::default(),
+                grown: false,
+                code: crate::exit::OK,
+                waker: ui::waker(thread),
+            })
+        }),
+    );
     let Err(e) = result else {
         return result;
     };
-    let Some(rx) = pending.borrow_mut().take() else {
-        return Err(e);
-    };
-    ilog!("{WINDOW_TITLE}: the window could not open ({e}), running without it");
-    Ok(wait_without_window(rx))
+    if let Some(rx) = pending.lock().ok().and_then(|mut pending| pending.take()) {
+        ilog!("{WINDOW_TITLE}: the window could not open ({e}), running without it");
+        return Ok(wait_without_window(rx));
+    }
+    ilog!("{WINDOW_TITLE}: the window failed after taking the work ({e}), waiting for the work to end");
+    Ok(crate::engine_exit_code(ended_result(outcome.recv().ok()), WINDOW_TITLE))
+}
+
+// Returns the work's own result, or a failure when the work ended without reporting one.
+fn ended_result(reported: Option<Result<(), msg::EngineError>>) -> Result<(), msg::EngineError> {
+    reported.unwrap_or_else(|| Err(msg::EngineError::Failed("the update stopped without a result".into())))
 }
 
 // Waits for the update work to finish with no window and returns its exit code.
 fn wait_without_window(rx: std::sync::mpsc::Receiver<EngineEvent>) -> i32 {
-    let result = rx
-        .iter()
-        .find_map(|event| match event {
-            EngineEvent::Finished => Some(Ok(())),
-            EngineEvent::Cancelled => Some(Err(msg::EngineError::Cancelled)),
-            EngineEvent::Failed(e) => Some(Err(msg::EngineError::Failed(e))),
-            _ => None,
-        })
-        .unwrap_or_else(|| Err(msg::EngineError::Failed("the update stopped without a result".into())));
-    crate::engine_exit_code(result, WINDOW_TITLE)
+    let result = rx.iter().find_map(|event| match event {
+        EngineEvent::Finished => Some(Ok(())),
+        EngineEvent::Cancelled => Some(Err(msg::EngineError::Cancelled)),
+        EngineEvent::Failed(e) => Some(Err(msg::EngineError::Failed(e))),
+        _ => None,
+    });
+    crate::engine_exit_code(ended_result(result), WINDOW_TITLE)
 }
 
 struct SplashApp {
-    logo: Option<egui::TextureHandle>,
     title: String,
     spec: SplashSpec,
+    pending: Arc<Mutex<Option<std::sync::mpsc::Receiver<EngineEvent>>>>,
+    started: bool,
     rx: Option<std::sync::mpsc::Receiver<EngineEvent>>,
     pacer: ui::Pacer,
     error: Option<String>,
@@ -130,25 +148,67 @@ struct SplashApp {
     reopen: Option<Reopen>,
     launcher_shown: Option<win::NamedEvent>,
     copied: ui::Copied,
-    chrome: ui::Chrome,
     grown: bool,
-    outcome: std::rc::Rc<std::cell::Cell<i32>>,
+    code: i32,
+    waker: ui::Waker,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Done {
+    Close,
+    Restart,
+}
+
+// Returns what a finished update does: close when it must not relaunch, else restart.
+fn done_action(relaunch: bool) -> Done {
+    if relaunch {
+        Done::Restart
+    } else {
+        Done::Close
+    }
+}
+
+// Returns which of Download, Install and Restart is under way, counted from one, with Download already done.
+fn stage_of(restarting: bool) -> usize {
+    if restarting {
+        3
+    } else {
+        2
+    }
+}
+
+// Returns how dim the backdrop is: lifted while failed or restarting.
+fn dim_for(failed: bool, restarting: bool) -> f32 {
+    if failed || restarting {
+        0.0
+    } else {
+        0.08
+    }
+}
+
+// Returns the line under the bar: the reopening note or the phase.
+fn phase_line(restarting: bool, phase: &str) -> String {
+    if restarting {
+        "Reopening the launcher".to_string()
+    } else {
+        phase.to_string()
+    }
 }
 
 impl SplashApp {
     // Handles the engine's events, recording a failure or closing on cancel.
-    fn drain_events(&mut self, ctx: &egui::Context) {
+    fn drain_events(&mut self, k: &mut Kit) {
         while let Some(event) = ui::next_event(&mut self.rx, &mut self.pacer) {
             match event {
                 EngineEvent::Warning(w) => ilog!("update warning: {w}"),
                 EngineEvent::Finished => self.pacer.finish_as("Done"),
                 EngineEvent::Cancelled => {
-                    self.outcome.set(crate::exit::CANCELLED);
-                    self.close_once(ctx);
+                    self.code = crate::exit::CANCELLED;
+                    self.close_once(k);
                 }
                 EngineEvent::Failed(e) => {
                     self.error = Some(e);
-                    self.outcome.set(crate::exit::FAILED);
+                    self.code = crate::exit::FAILED;
                 }
                 EngineEvent::Status { .. } | EngineEvent::Committed => {}
             }
@@ -156,10 +216,10 @@ impl SplashApp {
     }
 
     // Closes the splash the first time it is asked, ignoring repeats.
-    fn close_once(&mut self, ctx: &egui::Context) {
+    fn close_once(&mut self, k: &mut Kit) {
         if !self.closing {
             self.closing = true;
-            ui::close(ctx);
+            k.close();
         }
     }
 
@@ -175,214 +235,201 @@ impl SplashApp {
     }
 }
 
-impl eframe::App for SplashApp {
-    // Gives the window's clear color so the glass background shows through.
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        ui::clear_color()
-    }
-
+impl ui::View for SplashApp {
     // Draws a frame, blocks closing while work runs, and restarts the launcher or closes when done.
-    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = &root.ctx().clone();
-        self.chrome.apply();
-        self.drain_events(ctx);
-        if self.rx.is_some() && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    fn frame(&mut self, k: &mut Kit) {
+        if !self.started && k.shown() {
+            self.started = true;
+            if let Some(rx) = self.pending.lock().ok().and_then(|mut pending| pending.take()) {
+                self.rx = Some(ui::forward(rx, self.waker.clone()));
+            }
         }
+        self.drain_events(k);
         self.pacer.tick();
-        if self.error.is_none() && self.rx.is_none() && self.pacer.settled() {
-            if !self.spec.relaunch {
-                self.close_once(ctx);
-            } else {
-                let at = *self.restart_at.get_or_insert_with(std::time::Instant::now);
-                self.start_launcher();
-                let shown = self.launcher_shown.as_ref().is_some_and(win::NamedEvent::is_set);
-                if shown || at.elapsed() >= LAUNCHER_WAIT {
-                    self.close_once(ctx);
-                } else {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        self.pacer.keep_time(k);
+        if self.started && self.error.is_none() && self.rx.is_none() && self.pacer.settled() {
+            match done_action(self.spec.relaunch) {
+                Done::Close => self.close_once(k),
+                Done::Restart => {
+                    let at = *self.restart_at.get_or_insert_with(std::time::Instant::now);
+                    self.start_launcher();
+                    let shown = self.launcher_shown.as_ref().is_some_and(win::NamedEvent::is_set);
+                    if shown || at.elapsed() >= LAUNCHER_WAIT {
+                        self.close_once(k);
+                    } else {
+                        k.wake_in(Duration::from_millis(50));
+                    }
                 }
             }
         }
         let failed = self.error.is_some();
         if failed && !self.grown {
             self.grown = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(SPLASH[0], FAILED_HEIGHT)));
+            k.resize(SPLASH.0, FAILED_HEIGHT);
         }
         let restarting = self.restart_at.is_some();
         if !failed {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            k.wake_in(Duration::from_millis(80));
         }
 
-        let dim = if failed || restarting { 0.0 } else { 0.08 };
-        compact(root, dim, failed, |body| {
-            if failed {
-                self.failure_panel(body, ctx);
-            } else {
-                self.progress_panel(body, restarting);
-            }
-        });
+        let dim = dim_for(failed, restarting);
+        let mut body = ui::compact(k, dim, failed, (SPLASH_PAD_X, SPLASH_PAD_TOP, SPLASH_PAD_BOTTOM));
+        k.set_closable(failed && self.rx.is_none());
+        if failed {
+            self.failure_panel(k, &mut body);
+        } else {
+            self.progress_panel(k, &mut body, restarting);
+        }
+    }
+
+    // Returns the exit code the update set.
+    fn code(&self) -> i32 {
+        self.code
     }
 }
 
 impl SplashApp {
     // Draws the logo, title and large percent, then the steps with Download already done, the readout and the bar.
-    fn progress_panel(&mut self, body: &mut egui::Ui, restarting: bool) {
+    fn progress_panel(&mut self, k: &mut Kit, body: &mut Col, restarting: bool) {
         let percent = if restarting { 100.0 } else { self.pacer.percent() };
-        body.horizontal(|row| {
-            row.spacing_mut().item_spacing.x = 0.0;
-            if let Some(logo) = &self.logo {
-                let (rect, _) = row.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-                egui::Image::new(logo).corner_radius(egui::CornerRadius::same(10)).paint_at(row, rect);
-                row.add_space(14.0);
-            }
-            let title = if restarting { "Restarting" } else { self.title.as_str() };
-            row.label(ui::semibold(title, 16.0));
-            if !restarting && percent >= 0.0 {
-                row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
-                    row.add_space(40.0);
-                    ui::percent_figure(row, percent);
-                });
-            }
-        });
+        let title = if restarting { "Restarting" } else { self.title.as_str() };
+        let title_look = ui::line(title, ui::semibold(16.0), ui::WHITE);
+        let (_, title_h) = k.measure(&title_look);
+        let shows_percent = !restarting && percent >= 0.0;
+        let (percent_w, percent_h) = if shows_percent { ui::percent_size(k, percent) } else { (0.0, 0.0) };
+        let logo = ui::logo_look(false, 10.0);
+        let row_h = if logo.is_some() { 38.0 } else { title_h.max(percent_h).max(ROW_MIN) };
+        let mut x = body.x;
+        if let Some(logo) = logo {
+            k.image(("splash-logo", 0, 0), Rect { x, y: body.y + (row_h - 38.0) / 2.0, w: 38.0, h: 38.0 }, logo, 1.0);
+            x += 38.0 + 14.0;
+        }
+        k.text(("splash-title", 0, 0), x, body.y + (row_h - title_h) / 2.0, title_look, true);
+        if shows_percent {
+            let bottom = body.y + (row_h + percent_h) / 2.0;
+            ui::percent_figure(k, ("splash-percent", 0), body.x + body.w - 40.0 - percent_w, bottom, percent);
+        }
 
-        let phase = if restarting { "Reopening the launcher".to_string() } else { self.pacer.phase().to_string() };
-        let stage = if restarting { 3 } else { 2 };
-        ui::footer(body, |foot| {
-            paint_steps(foot, stage);
-            foot.add_space(26.0);
-            foot.horizontal(|row| {
-                row.label(RichText::new(phase).size(12.0).color(ui::tx(0.80)));
-                if !restarting {
-                    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
-                        row.label(RichText::new(format!("Step {stage} of 3")).size(12.0).color(ui::tx(0.55)));
-                    });
-                }
-            });
-            foot.add_space(12.0);
-            ui::progress_bar(foot, egui::Id::unique("splash-progress"), ui::bar_fraction(percent), BAR_GLIDE);
-        });
+        let phase = phase_line(restarting, self.pacer.phase());
+        let stage = stage_of(restarting);
+        let steps_top = body.bottom - 16.0;
+        paint_steps(k, body.x, steps_top, stage);
+        let phase_look = ui::line(&phase, ui::sans(12.0), ui::tx(0.80));
+        let step_look = ui::line(&format!("Step {stage} of 3"), ui::sans(12.0), ui::tx(0.55));
+        let (_, phase_text_h) = k.measure(&phase_look);
+        let phase_h = phase_text_h.max(ROW_MIN);
+        let phase_top = steps_top - 26.0 - phase_h;
+        k.text(("splash-phase", 0, 0), body.x, phase_top + (phase_h - phase_text_h) / 2.0, phase_look, true);
+        if !restarting {
+            let (step_w, step_h) = k.measure(&step_look);
+            k.text(
+                ("splash-stage", 0, 0),
+                body.x + body.w - step_w,
+                phase_top + (phase_h - step_h) / 2.0,
+                step_look,
+                true,
+            );
+        }
+        let mut bar = Col { y: phase_top - 12.0 - 6.0, ..*body };
+        ui::progress_bar(k, &mut bar, ("splash-progress", 0), ui::bar_fraction(percent), BAR_GLIDE);
     }
 
     // Draws the update failed panel with its icon, advice, the raw details and the close actions.
-    fn failure_panel(&mut self, body: &mut egui::Ui, ctx: &egui::Context) {
+    fn failure_panel(&mut self, k: &mut Kit, body: &mut Col) {
         let err = self.error.clone().unwrap_or_default();
-        body.horizontal(|row| {
-            row.spacing_mut().item_spacing.x = 0.0;
-            let (tile, _) = row.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-            paint_failure_icon(row.painter(), tile);
-            row.add_space(14.0);
-            row.label(ui::semibold("Update failed", 16.0));
-        });
+        let tile = Rect { x: body.x, y: body.y, w: 38.0, h: 38.0 };
+        paint_failure_icon(k, tile);
+        let title_look = ui::line("Update failed", ui::semibold(16.0), ui::WHITE);
+        let (_, title_h) = k.measure(&title_look);
+        k.text(("splash-title", 0, 0), body.x + 38.0 + 14.0, body.y + (38.0 - title_h) / 2.0, title_look, true);
         let friendly = ui::friendly_error(&err);
-        body.scope(|g| {
-            g.add_space(18.0);
-            egui::ScrollArea::vertical()
-                .max_height((g.available_height() - ui::ACTIONS_RESERVE).max(20.0))
-                .auto_shrink([false, true])
-                .show(g, |text| {
-                    if !friendly.is_empty() {
-                        ui::paragraph(text, friendly, 12.0, ui::tx(0.72), 464.0);
-                        text.add_space(10.0);
-                    }
-                    egui::Frame::new()
-                        .fill(Color32::from_black_alpha(77))
-                        .stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 102)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(12, 10))
-                        .show(text, |details| {
-                            details.set_width(details.available_width());
-                            let line = RichText::new(&err).font(ui::mono_font(ui::text::SM)).color(ui::tx(0.60));
-                            details.add(egui::Label::new(line).wrap().selectable(true));
-                        });
-                });
+        let mut g = *body;
+        g.space(38.0 + 18.0);
+        let max_height = (g.available() - ui::ACTIONS_RESERVE).max(20.0);
+        let advice =
+            (!friendly.is_empty()).then(|| ui::wrapped(friendly, ui::sans(12.0), ui::tx(0.72), g.w.min(464.0), 1.55));
+        let advice_h = advice.as_ref().map_or(0.0, |look| k.measure(look).1 + 10.0);
+        let details = ui::plain_wrapped(&err, ui::mono(ui::text::SM), ui::tx(0.60), g.w - 26.0);
+        let details_h = k.measure(&details).1;
+        let content = advice_h + details_h + 22.0;
+        let view = Rect { x: g.x, y: g.y, w: g.w, h: content.min(max_height) };
+        k.scroll(("splash-details", 0, 0), view, content, |k| {
+            if let Some(look) = advice {
+                k.text(("splash-advice", 0, 0), view.x, view.y, look, true);
+            }
+            let frame = Rect { x: view.x, y: view.y + advice_h, w: view.w, h: details_h + 22.0 };
+            let stroke = Color { r: 239, g: 68, b: 68, a: 102.0 / 255.0 };
+            let fill = peebify_ui::look::Fill::Solid(ui::with_alpha(ui::rgb(0, 0, 0), 77.0 / 255.0));
+            k.boxed(("splash-frame", 0, 0), frame, fill, Some((1.0, stroke)), 8.0);
+            k.text(("splash-error", 0, 0), frame.x + 13.0, frame.y + 11.0, details, true);
         });
 
-        if let Some(ui::Failure::Close) = ui::failure_actions(body, &mut self.copied, &err, false) {
-            self.close_once(ctx);
+        if let Some(ui::Failure::Close) = ui::failure_actions(k, body, &mut self.copied, &err, false) {
+            self.close_once(k);
         }
     }
 }
 
 // Draws the Download, Install and Restart steps: done ones checked, the current one ringed, the rest hollow.
-fn paint_steps(ui_: &mut egui::Ui, current: usize) {
+fn paint_steps(k: &mut Kit, left: f32, top: f32, current: usize) {
     const DOT: f32 = 16.0;
-    let (rect, _) = ui_.allocate_exact_size(egui::vec2(ui_.available_width(), DOT), egui::Sense::hover());
-    let painter = ui_.painter();
-    let mut x = rect.min.x;
+    let mut x = left;
+    let center_y = top + DOT / 2.0;
     for (i, label) in ["Download", "Install", "Restart"].into_iter().enumerate() {
         let step = i + 1;
-        let center = egui::pos2(x + DOT / 2.0, rect.center().y);
+        let n = step as u32;
+        let center = (x + DOT / 2.0, center_y);
         let (font, color) = if step < current {
-            painter.circle_filled(center, DOT / 2.0, Color32::from_rgb(0xea, 0xea, 0xec));
-            let at = |px: f32, py: f32| center + egui::vec2(px - 12.0, py - 12.0) * (10.0 / 24.0);
-            let check = vec![at(20.0, 6.0), at(9.0, 17.0), at(4.0, 12.0)];
-            painter.add(egui::Shape::line(check, egui::Stroke::new(1.5, Color32::from_rgb(0x12, 0x12, 0x16))));
-            (egui::FontId::new(ui::text::SM, egui::FontFamily::Proportional), ui::tx(0.70))
+            k.circle(("splash-step", n, 0), center, DOT / 2.0, ui::rgb(0xea, 0xea, 0xec));
+            let at =
+                |px: f32, py: f32| (center.0 + (px - 12.0) * (10.0 / 24.0), center.1 + (py - 12.0) * (10.0 / 24.0));
+            let check = [at(20.0, 6.0), at(9.0, 17.0), at(4.0, 12.0)];
+            k.lines(("splash-step", n, 1), &[&check], 1.5, ui::rgb(0x12, 0x12, 0x16));
+            (ui::sans(ui::text::SM), ui::tx(0.70))
         } else if step == current {
-            painter.circle_stroke(center, DOT / 2.0 - 0.75, egui::Stroke::new(1.5, Color32::WHITE));
-            painter.circle_filled(center, 3.0, Color32::WHITE);
-            (ui::semibold_font(ui::text::SM), Color32::WHITE)
+            k.circle_stroke(("splash-step", n, 0), center, DOT / 2.0 - 0.75, 1.5, ui::WHITE);
+            k.circle(("splash-step", n, 1), center, 3.0, ui::WHITE);
+            (ui::semibold(ui::text::SM), ui::WHITE)
         } else {
-            painter.circle_stroke(center, DOT / 2.0 - 0.75, egui::Stroke::new(1.5, ui::tx(0.30)));
-            (egui::FontId::new(ui::text::SM, egui::FontFamily::Proportional), ui::tx(0.55))
+            k.circle_stroke(("splash-step", n, 0), center, DOT / 2.0 - 0.75, 1.5, ui::tx(0.30));
+            (ui::sans(ui::text::SM), ui::tx(0.55))
         };
-        let galley = painter.layout_no_wrap(label.to_owned(), font, color);
-        let width = galley.size().x;
-        painter.galley(egui::pos2(x + DOT + 7.0, rect.center().y - galley.size().y / 2.0), galley, color);
+        let look = ui::line(label, font, color);
+        let (width, height) = k.measure(&look);
+        k.text(("splash-step", n, 2), x + DOT + 7.0, center_y - height / 2.0, look, true);
         x += DOT + 7.0 + width + 20.0;
     }
 }
 
 // Paints the red tile with an alert circle that stands in for the logo on the failure panel.
-fn paint_failure_icon(painter: &egui::Painter, tile: egui::Rect) {
-    painter.rect_filled(tile, CornerRadius::same(10), Color32::from_rgba_unmultiplied(239, 68, 68, 46));
-    let ink = Color32::from_rgb(0xfc, 0xa5, 0xa5);
-    let c = tile.center();
-    let pen = egui::Stroke::new(1.5, ink);
-    painter.circle_stroke(c, 7.5, pen);
-    painter.line_segment([c + egui::vec2(0.0, -3.0), c], pen);
-    painter.circle_filled(c + egui::vec2(0.0, 3.0), 0.9, ink);
-}
-
-// Lays out the compact splash with its blurred wallpaper, dim, titlebar buttons and padded body.
-fn compact(root: &mut egui::Ui, dim: f32, closable: bool, body: impl FnOnce(&mut egui::Ui)) {
-    let ctx = &root.ctx().clone();
-    egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui_| {
-        let rect = ui_.max_rect();
-        let painter = ui_.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, CornerRadius::ZERO, ui::BG);
-        if let Some(wall) = ui::wallpaper(ctx, true) {
-            let dest = rect.expand(30.0);
-            let uv = ui::cover_uv(wall.color.size_vec2(), dest, (0.20, 0.40));
-            painter.image(wall.color.id(), dest, uv, Color32::WHITE);
-        }
-        ui::gradient(&painter, rect, false, &[(0.0, ui::scrim_color(0.60)), (1.0, ui::scrim_color(0.88))]);
-        let dim =
-            motion::tween(ctx, egui::Id::unique("peebify-splash-dim"), dim, motion::Spec::new(900, motion::Curve::Out));
-        if dim > 0.001 {
-            painter.rect_filled(rect, CornerRadius::ZERO, ui::scrim_color(dim));
-        }
-
-        ui::drag_strip(ui_, ctx, egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 42.0)), "titlebar-drag");
-        ui::minimize_button(ui_, ctx, rect);
-        ui::close_button(ui_, ctx, rect, closable);
-
-        let inner = egui::Rect::from_min_max(
-            rect.min + egui::vec2(SPLASH_PAD_X, SPLASH_PAD_TOP),
-            rect.max - egui::vec2(SPLASH_PAD_X, SPLASH_PAD_BOTTOM),
-        );
-        let mut body_ui =
-            ui_.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
-        body_ui.spacing_mut().item_spacing.y = 0.0;
-        body(&mut body_ui);
-        ui::hold_close(ctx, closable);
-    });
+fn paint_failure_icon(k: &mut Kit, tile: Rect) {
+    k.rect(("splash-icon", 0, 0), tile, Color { r: 239, g: 68, b: 68, a: 46.0 / 255.0 }, 10.0);
+    let ink = ui::rgb(0xfc, 0xa5, 0xa5);
+    let c = (tile.x + tile.w / 2.0, tile.y + tile.h / 2.0);
+    k.circle_stroke(("splash-icon", 0, 1), c, 7.5, 1.5, ink);
+    k.lines(("splash-icon", 0, 2), &[&[(c.0, c.1 - 3.0), c]], 1.5, ink);
+    k.circle(("splash-icon", 0, 3), (c.0, c.1 + 3.0), 0.9, ink);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_older, SplashSpec};
+    use super::*;
+
+    #[test]
+    fn the_splash_opens_runs_finished_work_and_closes_with_its_code() {
+        let began = std::time::Instant::now();
+        let spec = SplashSpec::update("9.9.9", Some("9.9.8"), false);
+        let result = run(spec, Box::new(|_| Ok(())), Box::new(|| false));
+        assert_eq!(result, Ok(crate::exit::OK));
+        assert!(began.elapsed() < Duration::from_secs(5), "the splash took {:?}", began.elapsed());
+    }
+
+    #[test]
+    fn work_that_ends_without_a_result_counts_as_failed() {
+        assert!(ended_result(Some(Ok(()))).is_ok());
+        assert!(matches!(ended_result(Some(Err(msg::EngineError::Cancelled))), Err(msg::EngineError::Cancelled)));
+        assert!(matches!(ended_result(None), Err(msg::EngineError::Failed(_))));
+    }
 
     #[test]
     fn older_versions_are_detected_numerically() {
@@ -405,5 +452,27 @@ mod tests {
         assert_eq!(up.title(), "Updating to 5.0.1");
 
         assert_eq!(SplashSpec::update("5.0.1", None, true).downgrade_from, None);
+    }
+
+    #[test]
+    fn the_steps_follow_download_install_and_restart() {
+        assert_eq!(stage_of(false), 2);
+        assert_eq!(stage_of(true), 3);
+        assert_eq!(done_action(false), Done::Close);
+        assert_eq!(done_action(true), Done::Restart);
+    }
+
+    #[test]
+    fn the_backdrop_dims_only_while_installing() {
+        assert_eq!(dim_for(false, false), 0.08);
+        assert_eq!(dim_for(true, false), 0.0);
+        assert_eq!(dim_for(false, true), 0.0);
+    }
+
+    #[test]
+    fn the_line_under_the_bar_names_the_phase() {
+        assert_eq!(phase_line(true, "Installing update…"), "Reopening the launcher");
+        assert_eq!(phase_line(false, "Installing update…"), "Installing update…");
+        assert_eq!(WINDOW_TITLE, "Peebify Launcher Update");
     }
 }

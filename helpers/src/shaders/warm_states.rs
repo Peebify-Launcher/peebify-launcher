@@ -844,7 +844,7 @@ impl Batch {
 
     // Empties the batch and gives its items as created, or suspect when the device was lost.
     pub fn confirm(&mut self, lost: bool) -> (Vec<usize>, State) {
-        (self.waiting.drain(..).collect(), if lost { State::Suspect } else { State::Created })
+        (std::mem::take(&mut self.waiting), if lost { State::Suspect } else { State::Created })
     }
 }
 
@@ -1024,8 +1024,7 @@ impl StatesFile {
     // Sets an item's state only where it may follow the current one, telling whether it did.
     pub fn set(&self, index: usize, to: State) -> bool {
         self.cell(index).is_some_and(|cell| {
-            cell.try_update(Ordering::AcqRel, Ordering::Acquire, |from| to.may_follow(from).then_some(to as u8))
-                .is_ok()
+            cell.try_update(Ordering::AcqRel, Ordering::Acquire, |from| to.may_follow(from).then_some(to as u8)).is_ok()
         })
     }
 
@@ -1224,8 +1223,8 @@ mod tests {
     fn only_an_amd_card_draws_a_vertex_shader_that_reads_no_vertex_buffer_with_a_zero_pixel_shader() {
         let position = element("SV_Position", 0, 1, 0, 0xf);
         let vertex_id = element("SV_VertexID", 0, 6, 0, 0x1);
-        let free = container(1, &[vertex_id.clone()], &[position.clone()]);
-        let bare = container(1, &[], &[position.clone()]);
+        let free = container(1, std::slice::from_ref(&vertex_id), std::slice::from_ref(&position));
+        let bare = container(1, &[], std::slice::from_ref(&position));
         let buffered = container(1, &[vertex_id.clone(), element("POSITION", 0, 0, 1, 0x7)], &[position]);
         let no_position = container(1, &[vertex_id], &[element("TEXCOORD", 0, 0, 0, 0x3)]);
         let vs = |bytes: &[u8]| zero_pixel_behind(AMD_VENDOR_ID, &Container::parse(bytes).unwrap());
@@ -1313,7 +1312,9 @@ mod tests {
         assert_eq!(first_unfinished(&byte(&[Created, Created, Waiting])), 2);
         assert_eq!(first_unfinished(&[2, 99, 2]), 1, "an unknown byte isn't trusted");
         assert_eq!(first_unfinished(&[]), 0);
-        assert!(COMMIT_UNSEEN_EXIT != AGILITY_FAILED_EXIT && COMMIT_UNSEEN_EXIT != ADAPTER_MISSING_EXIT);
+        const {
+            assert!(COMMIT_UNSEEN_EXIT != AGILITY_FAILED_EXIT && COMMIT_UNSEEN_EXIT != ADAPTER_MISSING_EXIT);
+        }
     }
 
     #[test]

@@ -5,22 +5,14 @@
 use std::path::{Path, PathBuf};
 
 pub use peebify_transfer::fsx::{
-    checksum_file, checksum_matches, classify, explain_disk_full, fat_limit_message, finalize_replace, fmt_io,
-    is_access_denied, md5_file, md5_hex, not_writable_message, ready_for_write, replace_retrying, retry_while_locked,
-    safe_join, tmp_sibling, write_all_at, write_atomic, FailureKind, CANCELLED_MSG, CRC32_PREFIX, CRC64_PREFIX,
+    checksum_file, checksum_matches, classify_text, fat_limit_message, finalize_replace, fmt_io, is_access_denied,
+    md5_file, md5_hex, not_writable_message, ready_for_write, replace_retrying, retry_while_locked, safe_join,
+    tmp_sibling, write_all_at, write_atomic, write_unsynced, FailureKind, TransferError, CANCELLED_MSG, CRC32_PREFIX,
+    CRC64_PREFIX,
 };
 
-// Tells whether an error message means the disk is full.
-pub fn is_disk_full(message: &str) -> bool {
-    message.starts_with("Not enough disk space") || classify(message) == FailureKind::DiskFull
-}
-
 // Visits every file under a folder with its size and returns false if cancelled partway.
-pub fn walk_files(
-    dir: &Path,
-    cancel: &std::sync::atomic::AtomicBool,
-    mut visit: impl FnMut(&Path, u64),
-) -> bool {
+pub fn walk_files(dir: &Path, cancel: &std::sync::atomic::AtomicBool, mut visit: impl FnMut(&Path, u64)) -> bool {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -48,6 +40,16 @@ pub fn folder_bytes(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> Optio
     walk_files(dir, cancel, |_, len| total = total.saturating_add(len)).then_some(total)
 }
 
+// Tells whether a folder's files add up to at least the given bytes, stopping the count there.
+pub fn holds_bytes(dir: &Path, least: u64) -> bool {
+    let (mut total, enough) = (0u64, std::sync::atomic::AtomicBool::new(false));
+    walk_files(dir, &enough, |_, len| {
+        total = total.saturating_add(len);
+        enough.store(total >= least, std::sync::atomic::Ordering::SeqCst);
+    });
+    enough.into_inner()
+}
+
 // Returns the total bytes of every file under a folder, zero when it cannot be read.
 pub fn directory_size(dir: &Path) -> u64 {
     folder_bytes(dir, &std::sync::atomic::AtomicBool::new(false)).unwrap_or(0)
@@ -56,10 +58,7 @@ pub fn directory_size(dir: &Path) -> u64 {
 // Finds a bundled resource file beside the launcher, also checking the build folders in debug builds.
 pub fn resource(name: &str) -> Option<PathBuf> {
     if let Some(resource_dir) = super::host::resource_dir() {
-        for candidate in [
-            resource_dir.join("resources").join(name),
-            resource_dir.join(name),
-        ] {
+        for candidate in [resource_dir.join("resources").join(name), resource_dir.join(name)] {
             if candidate.exists() {
                 return Some(candidate);
             }
@@ -69,16 +68,14 @@ pub fn resource(name: &str) -> Option<PathBuf> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         for candidate in [
             root.join("resources").join(name),
-            root.join("..").join("target").join("release").join(name),
             root.join("..").join("target").join("debug").join(name),
+            root.join("..").join("target").join("release").join(name),
         ] {
             if candidate.exists() {
                 log::info!(
                     "resolved {name} to {} (modified {:?})",
                     candidate.display(),
-                    std::fs::metadata(&candidate)
-                        .and_then(|m| m.modified())
-                        .ok()
+                    std::fs::metadata(&candidate).and_then(|m| m.modified()).ok()
                 );
                 return Some(candidate);
             }
@@ -95,6 +92,12 @@ pub fn manifest_key(rel: &str) -> String {
         .collect::<Vec<_>>()
         .join("/")
         .to_lowercase()
+}
+
+// Normalises a path from a publisher's file list to forward slashes, rejecting empty, dot or parent parts.
+pub fn listed_path(raw: &str) -> Option<String> {
+    let path = raw.trim().trim_start_matches(['/', '\\']).replace('\\', "/");
+    (!path.is_empty() && !path.split('/').any(|part| part.is_empty() || part == "." || part == "..")).then_some(path)
 }
 
 const WRITE_PROBE_NAME: &str = ".peebify-write-test";
@@ -134,10 +137,7 @@ pub fn list_files(dir: &Path) -> Vec<(PathBuf, u64)> {
             return;
         };
         for entry in entries.filter_map(|e| e.ok()) {
-            let is_dir = entry
-                .file_type()
-                .map(|t| t.is_dir() && !t.is_symlink())
-                .unwrap_or(false);
+            let is_dir = entry.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false);
             if is_dir {
                 walk(&entry.path(), files);
             } else {
@@ -177,8 +177,8 @@ pub fn find_link(dir: &Path) -> Option<PathBuf> {
 // Makes a name safe as a Windows folder name, returning an empty string when nothing is left.
 pub fn sanitize_folder_name(name: &str) -> String {
     const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
+        "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
 
     let cleaned: String = name
@@ -213,7 +213,7 @@ pub fn plain_path(path: &Path) -> String {
 
 // Returns a timestamped sibling path to set a damaged file aside under.
 pub fn corrupt_sibling(path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.corrupt-{}", path.display(), chrono::Utc::now().timestamp_millis()))
+    PathBuf::from(format!("{}.corrupt-{}", path.display(), crate::backend::now_ms()))
 }
 
 // Reads a JSON store, setting a damaged file aside and starting empty rather than failing.
@@ -333,11 +333,7 @@ fn unfinished_save(path: &Path) -> Option<serde_json::Value> {
     let tmp = tmp_sibling(path);
     let bytes = std::fs::read(&tmp).ok()?;
     let value = serde_json::from_slice(&bytes).ok()?;
-    log::warn!(
-        "{} is missing, so the copy an unfinished save left in {} was used",
-        path.display(),
-        tmp.display()
-    );
+    log::warn!("{} is missing, so the copy an unfinished save left in {} was used", path.display(), tmp.display());
     Some(value)
 }
 
@@ -346,11 +342,7 @@ fn unfinished_save(path: &Path) -> Option<serde_json::Value> {
 
 // Splits a dotted version into numbers, keeping parts that are not numbers as lowercase text.
 fn version_parts(version: &str) -> Vec<Result<i64, String>> {
-    version
-        .trim()
-        .split('.')
-        .map(|part| part.parse::<i64>().map_err(|_| part.to_lowercase()))
-        .collect()
+    version.trim().split('.').map(|part| part.parse::<i64>().map_err(|_| part.to_lowercase())).collect()
 }
 
 // Tells whether the remote version is newer, treating an empty version as never newer.
@@ -428,27 +420,20 @@ pub fn drive_root(path: &str) -> Option<String> {
     }
     let mut components = Path::new(path).components();
     match components.next() {
-        Some(std::path::Component::Prefix(prefix)) => {
-            Some(format!("{}\\", prefix.as_os_str().to_string_lossy()))
-        }
+        Some(std::path::Component::Prefix(prefix)) => Some(format!("{}\\", prefix.as_os_str().to_string_lossy())),
         _ => None,
     }
 }
 
 // Returns the closest folder on the path that exists, or None when none does.
 pub fn nearest_existing_dir(path: &Path) -> Option<&Path> {
-    path.ancestors()
-        .find(|p| !p.as_os_str().is_empty() && p.is_dir())
+    path.ancestors().find(|p| !p.as_os_str().is_empty() && p.is_dir())
 }
 
 // Returns the closest existing folder as text ending in a backslash, ready for a disk space query.
 pub fn existing_probe_dir(path: &Path) -> Option<String> {
     let text = nearest_existing_dir(path)?.to_string_lossy();
-    Some(if text.ends_with('\\') || text.ends_with('/') {
-        text.into_owned()
-    } else {
-        format!("{text}\\")
-    })
+    Some(if text.ends_with('\\') || text.ends_with('/') { text.into_owned() } else { format!("{text}\\") })
 }
 
 // Returns the free and total bytes of the drive a path is on, even when the path does not exist yet.
@@ -480,14 +465,7 @@ pub fn disk_free_total(root: &str) -> Result<(u64, u64), String> {
     let mut free_available: u64 = 0;
     let mut total: u64 = 0;
     let mut total_free: u64 = 0;
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free_available,
-            &mut total,
-            &mut total_free,
-        )
-    };
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_available, &mut total, &mut total_free) };
     if ok == 0 {
         return Err(format!("GetDiskFreeSpaceExW failed for {root}"));
     }
@@ -500,16 +478,9 @@ pub fn preview_writable(dir: &Path) -> Result<(), String> {
         return Err(format!("{} is not reachable.", dir.display()));
     };
     if existing == dir {
-        return if dir_denies_writes(dir) {
-            Err(format!("Access is denied to {}.", dir.display()))
-        } else {
-            Ok(())
-        };
+        return if dir_denies_writes(dir) { Err(format!("Access is denied to {}.", dir.display())) } else { Ok(()) };
     }
-    let probe = existing.join(format!(
-        ".peebify-folder-test-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let probe = existing.join(format!(".peebify-folder-test-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir(&probe).map_err(|e| e.to_string())?;
     if let Err(e) = std::fs::remove_dir(&probe) {
         log::warn!("Could not remove the write probe {}: {e}", probe.display());
@@ -522,13 +493,11 @@ pub fn create_restricted_dir(dir: &Path) -> Result<bool, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE};
     use windows_sys::Win32::Security::{
-        AddAccessAllowedAceEx, CreateWellKnownSid, GetLengthSid, GetTokenInformation,
-        InitializeAcl, InitializeSecurityDescriptor, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl, TokenUser, WinAuthenticatedUserSid,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, ACL_REVISION,
-        CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE, PSID, SECURITY_ATTRIBUTES,
-        SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
-        WELL_KNOWN_SID_TYPE,
+        AddAccessAllowedAceEx, CreateWellKnownSid, GetLengthSid, GetTokenInformation, InitializeAcl,
+        InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TokenUser,
+        WinAuthenticatedUserSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, ACL_REVISION,
+        CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
@@ -563,9 +532,7 @@ pub fn create_restricted_dir(dir: &Path) -> Result<bool, String> {
     let well_known = |kind: WELL_KNOWN_SID_TYPE| -> Result<Vec<u8>, String> {
         let mut sid = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
         let mut size = SECURITY_MAX_SID_SIZE;
-        let ok = unsafe {
-            CreateWellKnownSid(kind, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut size)
-        };
+        let ok = unsafe { CreateWellKnownSid(kind, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut size) };
         if ok == 0 {
             return Err(failed("CreateWellKnownSid"));
         }
@@ -578,32 +545,19 @@ pub fn create_restricted_dir(dir: &Path) -> Result<bool, String> {
         (user_sid, FILE_ALL_ACCESS),
         (system.as_mut_ptr().cast(), FILE_ALL_ACCESS),
         (admins.as_mut_ptr().cast(), FILE_ALL_ACCESS),
-        (
-            everyone_signed_in.as_mut_ptr().cast(),
-            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-        ),
+        (everyone_signed_in.as_mut_ptr().cast(), FILE_GENERIC_READ | FILE_GENERIC_EXECUTE),
     ];
 
     let acl_len = std::mem::size_of::<ACL>() as u32
-        + entries
-            .iter()
-            .map(|(sid, _)| 8 + unsafe { GetLengthSid(*sid) })
-            .sum::<u32>();
+        + entries.iter().map(|(sid, _)| 8 + unsafe { GetLengthSid(*sid) }).sum::<u32>();
     let mut acl_buf = vec![0u32; (acl_len as usize).div_ceil(4)];
     let acl = acl_buf.as_mut_ptr() as *mut ACL;
     if unsafe { InitializeAcl(acl, acl_len, ACL_REVISION) } == 0 {
         return Err(failed("InitializeAcl"));
     }
     for (sid, mask) in entries {
-        let ok = unsafe {
-            AddAccessAllowedAceEx(
-                acl,
-                ACL_REVISION,
-                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
-                mask,
-                sid,
-            )
-        };
+        let ok =
+            unsafe { AddAccessAllowedAceEx(acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, mask, sid) };
         if ok == 0 {
             return Err(failed("AddAccessAllowedAceEx"));
         }
@@ -617,10 +571,7 @@ pub fn create_restricted_dir(dir: &Path) -> Result<bool, String> {
     if unsafe { SetSecurityDescriptorDacl(descriptor_ptr, 1, acl, 0) } == 0 {
         return Err(failed("SetSecurityDescriptorDacl"));
     }
-    if unsafe {
-        SetSecurityDescriptorControl(descriptor_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
-    } == 0
-    {
+    if unsafe { SetSecurityDescriptorControl(descriptor_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) } == 0 {
         return Err(failed("SetSecurityDescriptorControl"));
     }
     let attributes = SECURITY_ATTRIBUTES {
@@ -628,11 +579,7 @@ pub fn create_restricted_dir(dir: &Path) -> Result<bool, String> {
         lpSecurityDescriptor: descriptor_ptr,
         bInheritHandle: 0,
     };
-    let wide: Vec<u16> = dir
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
@@ -662,26 +609,17 @@ pub fn is_same_or_inside(child: &str, parent: &str) -> bool {
 // Creates the shared root with restricted access when the install path is inside it, telling if it did.
 pub fn create_shared_root_for(install_path: &Path, shared_root: &Path) -> bool {
     let root = shared_root.to_string_lossy();
-    if !install_path
-        .ancestors()
-        .any(|dir| same_path(&dir.to_string_lossy(), &root))
-    {
+    if !install_path.ancestors().any(|dir| same_path(&dir.to_string_lossy(), &root)) {
         return false;
     }
     match create_restricted_dir(shared_root) {
         Ok(true) => {
-            log::info!(
-                "Created {} writable by this account only.",
-                shared_root.display()
-            );
+            log::info!("Created {} writable by this account only.", shared_root.display());
             true
         }
         Ok(false) => false,
         Err(e) => {
-            log::warn!(
-                "Could not create {} with restricted access: {e}",
-                shared_root.display()
-            );
+            log::warn!("Could not create {} with restricted access: {e}", shared_root.display());
             false
         }
     }
@@ -726,6 +664,292 @@ impl Drop for TempDir {
     }
 }
 
+// ------------ Locked Folders ------------
+// Folders only SYSTEM and administrators may change, owned by them, maybe readable by a user: the data, logs and mod
+// tools. Made with the lock, or relocked with all inside, top down, when it differs. Links are never followed.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Lock {
+    owner: bool,
+    entries: Vec<(&'static str, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Top,
+    Folder,
+    File,
+}
+
+impl Lock {
+    // Returns the lock only SYSTEM and administrators pass: D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA), owned by them.
+    pub(crate) fn admins() -> Lock {
+        Lock { owner: true, entries: vec![("FA", "SY".to_string()), ("FA", "BA".to_string())] }
+    }
+
+    // Returns the administrators' lock that also lets one user read, as the logs folder has.
+    pub(crate) fn readable_by(sid: &str) -> Lock {
+        Lock::admins().with("FR", sid)
+    }
+
+    // Returns the administrators' lock that also lets one user read and run files, as the mods folder has.
+    pub(crate) fn runnable_by(sid: &str) -> Lock {
+        Lock::admins().with("0x1200a9", sid)
+    }
+
+    // Returns the lock setup gives the launcher's own folder on another drive, which all may read and run as usual.
+    pub(crate) fn programs() -> Lock {
+        Lock::admins().with("0x1200a9", "BU").with("0x1200a9", "AC")
+    }
+
+    // Adds an allowed entry for a SID with the given rights.
+    fn with(mut self, rights: &'static str, sid: &str) -> Lock {
+        self.entries.push((rights, sid.to_string()));
+        self
+    }
+
+    // Returns the security descriptor text for the locked folder, or for a folder or file that inherits from it.
+    fn sddl(&self, place: Place) -> String {
+        let (control, flags) = match place {
+            Place::Top => ("P", "OICI"),
+            Place::Folder => ("AI", "OICIID"),
+            Place::File => ("AI", "ID"),
+        };
+        let owner = if self.owner { "O:BA" } else { "" };
+        let entry = |(rights, sid): &(&str, String)| format!("(A;{flags};{rights};;;{sid})");
+        let entries: String = self.entries.iter().map(entry).collect();
+        format!("{owner}D:{control}{entries}")
+    }
+}
+
+struct Descriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+impl Descriptor {
+    // Parses security descriptor text into a descriptor Windows allocated.
+    fn parse(sddl: &str) -> Result<Descriptor, String> {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        let text = peebify_helpers::common::wide(sddl);
+        let mut made = std::ptr::null_mut();
+        let (revision, none) = (SDDL_REVISION_1, std::ptr::null_mut());
+        let text = text.as_ptr();
+        let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(text, revision, &mut made, none) };
+        if ok == 0 || made.is_null() {
+            return Err(format!("the lock {sddl} could not be read: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Descriptor(made))
+    }
+
+    // Returns the descriptor's DACL as its raw bytes, its protected flag and whether its owner is an administrator.
+    fn parts(&self) -> Option<(Vec<u8>, bool, bool)> {
+        use windows_sys::Win32::Security::{
+            GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, IsWellKnownSid,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, SE_DACL_PROTECTED,
+        };
+        let (mut present, mut defaulted, mut acl) = (0, 0, std::ptr::null_mut::<ACL>());
+        let read = unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut acl, &mut defaulted) };
+        if read == 0 || present == 0 || acl.is_null() {
+            return None;
+        }
+        let size = usize::from(unsafe { (*acl).AclSize });
+        let bytes = unsafe { std::slice::from_raw_parts(acl.cast::<u8>(), size) }.to_vec();
+        let (mut control, mut revision) = (0u16, 0u32);
+        let protected = unsafe { GetSecurityDescriptorControl(self.0, &mut control, &mut revision) } != 0
+            && control & SE_DACL_PROTECTED != 0;
+        let mut owner = std::ptr::null_mut();
+        let has_owner = unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut defaulted) } != 0;
+        let admin = has_owner
+            && !owner.is_null()
+            && [WinBuiltinAdministratorsSid, WinLocalSystemSid]
+                .into_iter()
+                .any(|kind| unsafe { IsWellKnownSid(owner, kind) } != 0);
+        Some((bytes, protected, admin))
+    }
+
+    // Tells whether the descriptor names an owner to set.
+    fn names_owner(&self) -> bool {
+        use windows_sys::Win32::Security::GetSecurityDescriptorOwner;
+        let (mut owner, mut defaulted) = (std::ptr::null_mut(), 0);
+        let read = unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut defaulted) };
+        read != 0 && !owner.is_null()
+    }
+}
+
+impl Drop for Descriptor {
+    // Frees the descriptor Windows allocated.
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+    }
+}
+
+// Tells whether a path is a link or junction rather than a real file or folder.
+pub(crate) fn is_link(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_attributes() & REPARSE_POINT != 0)
+}
+
+// Reads a folder's own owner and DACL, without following a link at its place.
+fn read_lock(dir: &Path) -> Option<Descriptor> {
+    use windows_sys::Win32::Security::{
+        GetFileSecurityW, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    if is_link(dir) {
+        return None;
+    }
+    let path = peebify_helpers::common::wide(&dir.to_string_lossy());
+    let wanted = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut needed = 0u32;
+    unsafe { GetFileSecurityW(path.as_ptr(), wanted, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return None;
+    }
+    let held = unsafe { windows_sys::Win32::System::Memory::LocalAlloc(0, needed as usize) };
+    if held.is_null() {
+        return None;
+    }
+    let descriptor = Descriptor(held as PSECURITY_DESCRIPTOR);
+    let read = unsafe { GetFileSecurityW(path.as_ptr(), wanted, descriptor.0, needed, &mut needed) };
+    (read != 0).then_some(descriptor)
+}
+
+// Tells whether a folder is owned by the administrators or SYSTEM, or nothing when its owner can't be read.
+pub(crate) fn admin_owned(dir: &Path) -> Option<bool> {
+    read_lock(dir)?.parts().map(|(_, _, admin)| admin)
+}
+
+// Tells whether a folder already carries exactly this lock, owner included when the lock names one.
+fn carries(dir: &Path, lock: &Lock) -> bool {
+    let have = read_lock(dir).and_then(|descriptor| descriptor.parts());
+    let (Some(have), Ok(want)) = (have, Descriptor::parse(&lock.sddl(Place::Top))) else {
+        return false;
+    };
+    want.parts().is_some_and(|want| have.0 == want.0 && have.1 && (!lock.owner || have.2))
+}
+
+// Tells whether a folder is the launcher's own at the top of a drive, locked by setup so only administrators change it.
+pub(crate) fn locked_home(dir: &Path) -> bool {
+    dir.parent().is_some_and(|root| root.parent().is_none()) && carries(dir, &Lock::programs())
+}
+
+// Makes a new folder that carries its lock from the start, failing with Windows' error when the path is taken.
+fn create_with_lock(dir: &Path, top: &Descriptor) -> std::io::Result<()> {
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: top.0,
+        bInheritHandle: 0,
+    };
+    let path = peebify_helpers::common::wide(&dir.to_string_lossy());
+    match unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } {
+        0 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+// Makes a new folder with its lock, refusing a path that already holds anything, so no one else's folder is used.
+pub(crate) fn create_locked(dir: &Path, lock: &Lock) -> Result<(), String> {
+    let top = Descriptor::parse(&lock.sddl(Place::Top))?;
+    create_with_lock(dir, &top).map_err(|e| format!("{} could not be made: {e}", dir.display()))
+}
+
+// Makes a folder with its lock, or relocks one that differs with all in it, telling if it changed; refuses a link.
+pub(crate) fn lock_dir(dir: &Path, lock: &Lock) -> Result<bool, String> {
+    use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+
+    let top = Descriptor::parse(&lock.sddl(Place::Top))?;
+    let error = match create_with_lock(dir, &top) {
+        Ok(()) => return Ok(true),
+        Err(error) => error,
+    };
+    if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+        return Err(format!("{} could not be made: {error}", dir.display()));
+    }
+    if is_link(dir) || !dir.is_dir() {
+        return Err(format!("{} is a link or a file, not a folder", dir.display()));
+    }
+    if carries(dir, lock) {
+        return Ok(false);
+    }
+    let folder = Descriptor::parse(&lock.sddl(Place::Folder))?;
+    let file = Descriptor::parse(&lock.sddl(Place::File))?;
+    relock(dir, &top, &folder, &file)?;
+    Ok(true)
+}
+
+// Gives a folder its own lock, then each thing inside the lock it inherits, top down, skipping links.
+fn relock(dir: &Path, top: &Descriptor, folder: &Descriptor, file: &Descriptor) -> Result<(), String> {
+    if set_lock(dir, top)? {
+        return Err(format!("{} turned into a link", dir.display()));
+    }
+    let mut first_error = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            match set_lock(&path, if is_dir { folder } else { file }) {
+                Ok(false) if is_dir => stack.push(path),
+                Ok(_) => {}
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+// Sets an owner and DACL on the thing at a path through its own handle, telling whether it was a link left alone.
+fn set_lock(path: &Path, descriptor: &Descriptor) -> Result<bool, String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::{
+        SetKernelObjectSecurity, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    };
+
+    let wide = peebify_helpers::common::wide(&path.to_string_lossy());
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(format!("{} could not be opened to lock: {}", path.display(), std::io::Error::last_os_error()));
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+        return Err(format!("{} could not be read to lock: {}", path.display(), std::io::Error::last_os_error()));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(true);
+    }
+    let owner = if descriptor.names_owner() { OWNER_SECURITY_INFORMATION } else { 0 };
+    let raw = handle.as_raw_handle();
+    let what = DACL_SECURITY_INFORMATION | owner;
+    if unsafe { SetKernelObjectSecurity(raw, what, descriptor.0) } == 0 {
+        return Err(format!("{} could not be locked: {}", path.display(), std::io::Error::last_os_error()));
+    }
+    Ok(false)
+}
+
 // ------------ Native Dialogs ------------
 // File and folder pickers, plus opening a folder or a web link with Windows. A picker asked for by the drawer is
 // owned by the drawer's own window; every other one by the main window while it is shown.
@@ -733,8 +957,8 @@ pub mod dialog {
     use std::num::NonZeroIsize;
     use std::path::Path;
 
-    use crate::backend::overlay::windows::{drawer_hwnd, DRAWER_LABEL};
     use super::super::window::{parent_dialog, shown_main};
+    use crate::backend::overlay::windows::{drawer_hwnd, DRAWER_LABEL};
 
     // Makes the dialog owned by the drawer's window or the shown main window.
     fn parented(owner: &str, dialog: rfd::AsyncFileDialog) -> rfd::AsyncFileDialog {
@@ -800,16 +1024,20 @@ pub mod dialog {
 
     // Opens an existing folder in Explorer, refusing anything that is not a folder.
     pub fn open_folder(path: &Path) -> Result<(), String> {
-        let resolved = std::fs::canonicalize(path)
-            .map_err(|_| format!("Folder not found: {}", path.display()))?;
+        let resolved = std::fs::canonicalize(path).map_err(|_| format!("Folder not found: {}", path.display()))?;
         if !resolved.is_dir() {
             return Err("Only folders can be opened.".to_string());
         }
-        open::that_detached(super::plain_path(&resolved)).map_err(|e| e.to_string())
+        super::super::process::shell_open(&super::plain_path(&resolved), true)
     }
 
     // Opens a web link in the default browser, refusing anything but http and https with a host.
     pub fn open_url(raw: &str) -> Result<(), String> {
+        super::super::process::shell_open(checked_url(raw)?.as_str(), false)
+    }
+
+    // Parses a link the launcher may open: http or https with an ASCII or punycode host.
+    pub(super) fn checked_url(raw: &str) -> Result<url::Url, String> {
         let url = url::Url::parse(raw.trim()).map_err(|_| "Invalid URL.".to_string())?;
         match url.scheme() {
             "http" | "https" => {}
@@ -818,25 +1046,21 @@ pub mod dialog {
         if url.host_str().is_none_or(str::is_empty) {
             return Err("Refusing to open a URL with no host.".to_string());
         }
-        open::that_detached(url.to_string()).map_err(|e| e.to_string())
+        Ok(url)
     }
 }
 
 // ------------ Files the Interface May Open ------------
 // Local images and videos the interface shows: an absolute path that is no drive root, and none of the launcher's own
 // private files (config, caches, logs, the mod library, the downloaded updates, the interface state), however spelt.
-const PRIVATE_FILES: [&str; 4] = [
-    "launcher-config.json",
-    "api-config-cache.json",
-    r"mods\library.json",
-    super::tray::FILE_NAME,
-];
+const PRIVATE_FILES: [&str; 4] =
+    ["launcher-config.json", "api-config-cache.json", r"mods\library.json", super::tray::FILE_NAME];
 const PRIVATE_FOLDERS: [&str; 3] = ["logs", "manifest-cache", "updates"];
 
 // Tells whether the interface may show a local file, refusing the launcher's own private files.
 pub fn ui_may_open(path: &Path) -> bool {
-    let data = crate::backend::user_data_dir_before_setup();
-    may_open_in(path, data.as_deref())
+    let data = [super::host::user_data_dir(), super::host::old_data_dir()];
+    data.iter().all(|data| may_open_in(path, data.as_deref()))
 }
 
 // Tells whether a path may be opened, refusing private files and folders under the given data folder.
@@ -1032,6 +1256,19 @@ mod tests {
     }
 
     #[test]
+    fn manifest_keys_are_idempotent_for_mixed_separators_and_case() {
+        for left in ["Client", "CLIENT", "client"] {
+            for slash in ["/", "\\", "//", "/./", "\\.//"] {
+                for name in ["a.pak", "TEST.bin", "folder name", "日本語"] {
+                    let key = manifest_key(&format!("{left}{slash}{name}"));
+                    assert_eq!(manifest_key(&key), key);
+                    assert_eq!(key, manifest_key(&format!("client/{name}")));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn manifest_keys_agree_for_every_spelling_of_one_file() {
         let key = manifest_key("Client/Content/Paks/pakchunk0.pak");
         assert_eq!(manifest_key(r"/client\Content/./Paks/PAKCHUNK0.pak"), key);
@@ -1087,11 +1324,7 @@ mod tests {
         let missing = dir.join("not").join("yet").join("created");
 
         let probe = existing_probe_dir(&missing).expect("an existing ancestor");
-        assert_eq!(
-            Path::new(probe.trim_end_matches('\\')),
-            dir.as_path(),
-            "probed {probe}"
-        );
+        assert_eq!(Path::new(probe.trim_end_matches('\\')), dir.as_path(), "probed {probe}");
         assert!(probe.ends_with('\\'));
         assert!(free_bytes_for(&missing).is_some());
         assert!(existing_probe_dir(Path::new("")).is_none());
@@ -1103,25 +1336,12 @@ mod tests {
     fn dacl_is_protected(dir: &Path) -> bool {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Security::{
-            GetFileSecurityW, GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION,
-            SE_DACL_PROTECTED,
+            GetFileSecurityW, GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
         };
 
-        let wide: Vec<u16> = dir
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         let mut needed = 0u32;
-        unsafe {
-            GetFileSecurityW(
-                wide.as_ptr(),
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                0,
-                &mut needed,
-            )
-        };
+        unsafe { GetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut needed) };
         let mut buf = vec![0u64; (needed as usize).div_ceil(8).max(1)];
         let read = unsafe {
             GetFileSecurityW(
@@ -1134,9 +1354,7 @@ mod tests {
         };
         assert_ne!(read, 0, "could not read the DACL of {}", dir.display());
         let (mut control, mut revision) = (0u16, 0u32);
-        let ok = unsafe {
-            GetSecurityDescriptorControl(buf.as_mut_ptr().cast(), &mut control, &mut revision)
-        };
+        let ok = unsafe { GetSecurityDescriptorControl(buf.as_mut_ptr().cast(), &mut control, &mut revision) };
         assert_ne!(ok, 0);
         control & SE_DACL_PROTECTED != 0
     }
@@ -1155,6 +1373,122 @@ mod tests {
         assert_eq!(std::fs::read(game.join("data.bin")).unwrap(), b"x");
         assert_eq!(create_restricted_dir(&root), Ok(false));
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn test_lock() -> Lock {
+        let me = peebify_helpers::common::process::user_sid().unwrap();
+        Lock { owner: false, entries: vec![("FA", "SY".to_string()), ("FA", me)] }
+    }
+
+    fn own_dacl(path: &Path) -> Vec<u8> {
+        read_lock(path).and_then(|descriptor| descriptor.parts()).unwrap().0
+    }
+
+    #[test]
+    fn the_locks_are_the_ones_the_data_folders_need() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert_eq!(Lock::admins().sddl(Place::Top), "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        assert_eq!(
+            Lock::readable_by(sid).sddl(Place::Top),
+            format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{sid})")
+        );
+        assert_eq!(
+            Lock::runnable_by(sid).sddl(Place::Top),
+            format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;{sid})")
+        );
+        assert_eq!(Lock::admins().sddl(Place::Folder), "O:BAD:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)");
+        assert_eq!(Lock::admins().sddl(Place::File), "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)");
+        for place in [Place::Top, Place::Folder, Place::File] {
+            assert!(Descriptor::parse(&Lock::runnable_by(sid).sddl(place)).is_ok());
+        }
+        assert!(Descriptor::parse(&Lock::admins().sddl(Place::Top)).unwrap().names_owner());
+        assert!(!Descriptor::parse(&test_lock().sddl(Place::Top)).unwrap().names_owner());
+    }
+
+    #[test]
+    fn the_launchers_own_folder_on_another_drive_has_the_lock_setup_gives_it() {
+        let lock = Lock::programs().sddl(Place::Top);
+        let setup = include_str!("../../../../installer/src/win.rs");
+        assert!(setup.contains(&format!("pub const HOME_LOCK: &str = \"{lock}\";")));
+        assert!(Descriptor::parse(&lock).is_ok());
+        let dir = scratch("locked-home");
+        assert!(!locked_home(&dir), "not at the top of a drive");
+        assert!(!locked_home(Path::new(r"C:\Windows")), "not a folder setup locked");
+        assert!(!locked_home(Path::new(r"C:\")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_locked_folder_is_made_once_and_then_left_alone() {
+        let dir = scratch("lock-made");
+        let locked = dir.join("data");
+        assert_eq!(lock_dir(&locked, &test_lock()), Ok(true));
+        assert!(dacl_is_protected(&locked));
+        assert!(carries(&locked, &test_lock()));
+        assert_eq!(lock_dir(&locked, &test_lock()), Ok(false), "a folder that has its lock is not walked again");
+        std::fs::write(locked.join("config.json"), b"{}").unwrap();
+        assert_eq!(std::fs::read(locked.join("config.json")).unwrap(), b"{}");
+        let other = Lock { owner: false, entries: vec![("FA", "SY".to_string())] };
+        assert!(!carries(&locked, &other));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_existing_folder_is_locked_with_everything_in_it_but_never_through_a_link() {
+        let dir = scratch("lock-tree");
+        let locked = dir.join("tools");
+        std::fs::create_dir_all(locked.join("Core")).unwrap();
+        std::fs::write(locked.join("Core").join("d3d11.dll"), b"x").unwrap();
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let link = locked.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|out| out.status.success());
+        let (outside_before, kept_before) = (own_dacl(&outside), own_dacl(&outside.join("keep.txt")));
+        assert!(!dacl_is_protected(&locked));
+
+        assert_eq!(lock_dir(&locked, &test_lock()), Ok(true));
+        assert!(dacl_is_protected(&locked) && carries(&locked, &test_lock()));
+        let inherited = Descriptor::parse(&test_lock().sddl(Place::File)).unwrap().parts().unwrap().0;
+        assert_eq!(own_dacl(&locked.join("Core").join("d3d11.dll")), inherited, "a file inside takes the lock");
+        assert_eq!(lock_dir(&locked, &test_lock()), Ok(false));
+        if made {
+            assert!(is_link(&link));
+            assert_eq!(own_dacl(&outside), outside_before, "the link's target was left alone");
+            assert_eq!(own_dacl(&outside.join("keep.txt")), kept_before);
+            let _ = std::fs::remove_dir(&link);
+        }
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_or_file_in_a_locked_folder_s_place_is_refused() {
+        let dir = scratch("lock-refused");
+        let file = dir.join("data");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(lock_dir(&file, &test_lock()).is_err());
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = dir.join("cache");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if made {
+            assert!(lock_dir(&link, &test_lock()).is_err());
+            assert!(!dacl_is_protected(&target));
+            let _ = std::fs::remove_dir(&link);
+        }
+        assert_eq!(admin_owned(&target), Some(false), "a folder this test made is the user's own");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1203,6 +1537,18 @@ mod tests {
     fn paths_compare_without_case_slashes_or_a_trailing_separator() {
         assert!(same_path(r"D:\Games\WW\", "d:/games/ww"));
         assert!(!same_path(r"D:\Games\WW", r"E:\Games\WW"));
+    }
+
+    #[test]
+    fn links_open_only_with_an_ascii_host_and_a_non_ascii_host_is_refused() {
+        let url = dialog::checked_url(" HTTPS://News.Example.COM/a%20b?x=1&y=2 ").unwrap();
+        assert_eq!(url.as_str(), "https://news.example.com/a%20b?x=1&y=2");
+        let url = dialog::checked_url("https://xn--bcher-kva.example/").unwrap();
+        assert_eq!(url.host_str(), Some("xn--bcher-kva.example"));
+        for raw in ["https://bücher.example/", "https://Bücher.example/", "http://例え.テスト/"] {
+            assert_eq!(dialog::checked_url(raw).unwrap_err(), "Invalid URL.", "{raw}");
+        }
+        assert!(dialog::checked_url("file:///C:/Windows").unwrap_err().starts_with("Refusing"));
     }
 
     // ------------ Files the Interface May Open ------------

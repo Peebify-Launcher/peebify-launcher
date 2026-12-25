@@ -3,16 +3,16 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
+use futures_util::StreamExt;
 use parking_lot::Mutex;
 
 use crate::control::RunGate;
-use crate::fsx::{self, ContentHasher, FailureKind};
+use crate::fsx::{self, ContentHasher, FailureKind, TransferError};
 use crate::ledger::{InProgress, Ledger, ProgressToken};
 use crate::net;
 use crate::net::{is_protocol_error, pushes_back, NetWait};
@@ -22,7 +22,6 @@ use crate::runtime::{Slot, TransferRuntime};
 
 pub const MIRROR_MOVED: &str = "The download moved to a faster mirror.";
 pub const CANCELLED: &str = "Download aborted by user.";
-pub const HOST_UNREACHABLE: &str = "Could not reach the download server";
 const PAUSED: &str = "The download was paused.";
 const RESTARTING: &str = "The file starts over.";
 const MIRROR_MOVE_MIN_LEFT: u64 = 32 << 20;
@@ -86,7 +85,7 @@ impl SharedFile {
     }
 
     // Opens the shared file once at full size, creating its marker first, and reuses that handle after.
-    fn open(&self) -> Result<Arc<std::fs::File>, String> {
+    fn open(&self) -> Result<Arc<std::fs::File>, TransferError> {
         let mut handle = self.handle.lock();
         if let Some(file) = handle.as_ref() {
             return Ok(Arc::clone(file));
@@ -96,24 +95,16 @@ impl SharedFile {
         }
         if let Some(marker) = &self.marker {
             std::fs::File::create(marker)
-                .map_err(|e| fsx::fmt_io(&format!("Could not create {}", marker.display()), &e))?;
+                .map_err(|e| TransferError::io(&format!("Could not create {}", marker.display()), &e))?;
         }
         fsx::ready_for_write(&self.path);
         let file = fsx::retry_while_locked(|| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&self.path)
+            std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&self.path)
         })
-        .map_err(|e| fsx::fmt_io(&format!("Could not open {}", self.path.display()), &e))?;
+        .map_err(|e| TransferError::io(&format!("Could not open {}", self.path.display()), &e))?;
         file.set_len(self.size).map_err(|e| {
-            fsx::explain_disk_full(
-                &self.path,
-                self.size,
-                fsx::fmt_io(&format!("Could not size {}", self.path.display()), &e),
-            )
+            TransferError::io(&format!("Could not size {}", self.path.display()), &e)
+                .explain_disk_full(&self.path, self.size)
         })?;
         let file = Arc::new(file);
         *handle = Some(Arc::clone(&file));
@@ -205,14 +196,7 @@ struct SegState {
 impl Seg {
     // Creates a byte range to download, with nothing fetched or written yet.
     fn new(start: u64, end: u64) -> Arc<Self> {
-        Arc::new(Self {
-            start,
-            state: Mutex::new(SegState {
-                pos: start,
-                written: start,
-                end,
-            }),
-        })
+        Arc::new(Self { start, state: Mutex::new(SegState { pos: start, written: start, end }) })
     }
 }
 
@@ -294,9 +278,7 @@ impl FileRun {
             return false;
         }
         let inner = self.inner.lock();
-        inner.preallocated
-            && (!self.spec.md5.is_empty()
-                || inner.identity.as_ref().is_some_and(|i| i.etag.is_some()))
+        inner.preallocated && (!self.spec.md5.is_empty() || inner.identity.as_ref().is_some_and(|i| i.etag.is_some()))
     }
 }
 
@@ -320,16 +302,10 @@ impl InProgress for FileRun {
         let mut spans = inner.prior.clone();
         for seg in &inner.segs {
             let written = seg.state.lock().written;
-            spans.push(Span {
-                start: seg.start,
-                end: written,
-            });
+            spans.push(Span { start: seg.start, end: written });
         }
-        let sidecar = Sidecar {
-            size: self.spec.size,
-            durable: part::normalize(spans),
-            identity: inner.identity.clone(),
-        };
+        let sidecar =
+            Sidecar { size: self.spec.size, durable: part::normalize(spans), identity: inner.identity.clone() };
         let path = self.spec.path.clone();
         Some(Box::new(move || part::persist_sidecar(&path, &sidecar)))
     }
@@ -338,12 +314,7 @@ impl InProgress for FileRun {
 enum Unit {
     Open(Arc<FileRun>),
     Range(Arc<FileRun>, Arc<Seg>),
-    Split {
-        file: Arc<FileRun>,
-        parent: Arc<Seg>,
-        at: u64,
-        end: u64,
-    },
+    Split { file: Arc<FileRun>, parent: Arc<Seg>, at: u64, end: u64 },
 }
 
 // Downloads every file, biggest first, over the job's connections and returns what was fetched.
@@ -352,15 +323,12 @@ pub async fn download_files(
     hooks: Arc<dyn JobHooks>,
     ledger: &Arc<Ledger>,
     mut files: Vec<FileSpec>,
-) -> Result<TransferReport, String> {
+) -> Result<TransferReport, TransferError> {
     let count = files.len();
     create_parent_dirs(&files).await?;
     files.sort_by_key(|f| std::cmp::Reverse(f.size));
     let read_back = Arc::new(AtomicU64::new(0));
-    let runs: VecDeque<Unit> = files
-        .into_iter()
-        .map(|spec| Unit::Open(new_run(spec, &hooks, &read_back)))
-        .collect();
+    let runs: VecDeque<Unit> = files.into_iter().map(|spec| Unit::Open(new_run(spec, &hooks, &read_back))).collect();
     let me = Arc::new(Transfer {
         rt: Arc::clone(rt),
         hooks,
@@ -377,14 +345,14 @@ pub async fn download_files(
         bytes: AtomicU64::new(0),
     });
 
-    let checkpoints = tokio::spawn(Arc::clone(ledger).run(rt.config.checkpoint_interval));
+    let checkpoints = ledger.start(&tokio::runtime::Handle::current(), rt.config.checkpoint_interval);
     let workers: Vec<_> = (0..rt.connections().max(1))
         .map(|_| {
             let me = Arc::clone(&me);
             tokio::spawn(async move { me.worker().await })
         })
         .collect();
-    let mut first_error: Option<String> = None;
+    let mut first_error: Option<TransferError> = None;
     for worker in workers {
         match worker.await {
             Ok(Ok(())) => {}
@@ -392,29 +360,26 @@ pub async fn download_files(
                 first_error.get_or_insert(e);
             }
             Err(e) => {
-                first_error.get_or_insert(format!("download worker panicked: {e}"));
+                first_error.get_or_insert(format!("download worker panicked: {e}").into());
             }
         }
     }
-    checkpoints.abort();
+    checkpoints.finish().await?;
     let first_error = me.failure.lock().clone().or(first_error);
 
+    #[cfg(test)]
     if rt.config.skip_final_checkpoint {
-        return Err(first_error.unwrap_or_else(|| "stopped before the final checkpoint".to_string()));
+        return Err(first_error.unwrap_or_else(|| "stopped before the final checkpoint".into()));
     }
 
-    let sealed = ledger.checkpoint().await.and_then(|()| match ledger.failure() {
-        Some(e) => Err(e),
-        None => Ok(()),
-    });
+    let sealed = ledger.seal().await;
     if let Some(e) = first_error {
         return Err(e);
     }
     if let Err(e) = sealed {
-        return Err(if fsx::classify(&e) == FailureKind::Locked {
-            me.hooks.locked_message(&e)
-        } else {
-            e
+        return Err(match e.kind {
+            FailureKind::Locked => e.reworded(|message| me.hooks.locked_message(message)),
+            _ => e,
         });
     }
     Ok(TransferReport {
@@ -428,11 +393,7 @@ pub async fn download_files(
 // Creates the run for one file, with its part path, progress counter and verifier.
 fn new_run(spec: FileSpec, hooks: &Arc<dyn JobHooks>, read_back: &Arc<AtomicU64>) -> Arc<FileRun> {
     let (tracked, part, base) = match &spec.target {
-        Target::Part => (
-            part::records_identity(spec.size, &spec.md5),
-            part::part_path_for(&spec.path),
-            0,
-        ),
+        Target::Part => (part::records_identity(spec.size, &spec.md5), part::part_path_for(&spec.path), 0),
         Target::InPlace(file, offset) => (false, file.path.clone(), *offset),
     };
     Arc::new(FileRun {
@@ -460,39 +421,28 @@ fn new_run(spec: FileSpec, hooks: &Arc<dyn JobHooks>, read_back: &Arc<AtomicU64>
 }
 
 // Creates every folder the files go into before the download starts.
-async fn create_parent_dirs(files: &[FileSpec]) -> Result<(), String> {
-    let mut dirs: Vec<PathBuf> = files
-        .iter()
-        .filter_map(|f| f.path.parent().map(Path::to_path_buf))
-        .collect();
+async fn create_parent_dirs(files: &[FileSpec]) -> Result<(), TransferError> {
+    let mut dirs: Vec<PathBuf> = files.iter().filter_map(|f| f.path.parent().map(Path::to_path_buf)).collect();
     dirs.sort();
     dirs.dedup();
     tokio::task::spawn_blocking(move || {
         for dir in dirs {
-            std::fs::create_dir_all(&dir).map_err(|e| {
-                fsx::fmt_io(
-                    &format!("Write error: could not create {}", dir.display()),
-                    &e,
-                )
-            })?;
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| TransferError::io(&format!("Write error: could not create {}", dir.display()), &e))?;
         }
         Ok(())
     })
     .await
-    .map_err(|e| format!("folder task panicked: {e}"))?
+    .map_err(|e| TransferError::from(format!("folder task panicked: {e}")))?
 }
 
 enum Plan {
     Verified,
-    Ranges {
-        segs: Vec<Arc<Seg>>,
-        prior: Vec<Span>,
-        handle: Arc<std::fs::File>,
-    },
+    Ranges { segs: Vec<Arc<Seg>>, prior: Vec<Span>, handle: Arc<std::fs::File> },
 }
 
 // Checks a complete part left from an earlier run against its checksum and tells whether it is good.
-fn check_whole_part(file: &FileRun, hooks: &dyn JobHooks) -> Result<bool, String> {
+fn check_whole_part(file: &FileRun, hooks: &dyn JobHooks) -> Result<bool, TransferError> {
     let (tracker, size) = (hooks.tracker(), file.spec.size);
     file.count(tracker, size);
     tracker.queue_read_back(size as i64);
@@ -504,7 +454,7 @@ fn check_whole_part(file: &FileRun, hooks: &dyn JobHooks) -> Result<bool, String
     });
     tracker.queue_read_back(-(size.saturating_sub(read) as i64));
     let verified = match got {
-        Err(e) if e == fsx::CANCELLED_MSG => return Err(CANCELLED.to_string()),
+        Err(e) if e.kind == FailureKind::Cancelled => return Err(TransferError::cancelled(CANCELLED)),
         got => got.is_ok_and(|got| fsx::checksum_matches(&file.spec.md5, &got)),
     };
     if !verified {
@@ -514,22 +464,19 @@ fn check_whole_part(file: &FileRun, hooks: &dyn JobHooks) -> Result<bool, String
 }
 
 // Opens the part file, keeps what an earlier run of the same version left, and lists the missing ranges.
-fn plan_file(file: &FileRun, wanted: PartIdentity, preallocate_min: u64, hooks: &dyn JobHooks) -> Result<Plan, String> {
+fn plan_file(
+    file: &FileRun,
+    wanted: PartIdentity,
+    preallocate_min: u64,
+    hooks: &dyn JobHooks,
+) -> Result<Plan, TransferError> {
     if let Some(shared) = file.shared() {
         let handle = shared.open()?;
         let mut inner = file.inner.lock();
         inner.handle = Some(Arc::clone(&handle));
         inner.preallocated = true;
-        let segs = if file.spec.size > 0 {
-            vec![Seg::new(0, file.spec.size)]
-        } else {
-            Vec::new()
-        };
-        return Ok(Plan::Ranges {
-            segs,
-            prior: Vec::new(),
-            handle,
-        });
+        let segs = if file.spec.size > 0 { vec![Seg::new(0, file.spec.size)] } else { Vec::new() };
+        return Ok(Plan::Ranges { segs, prior: Vec::new(), handle });
     }
     let size = file.spec.size;
     let md5 = file.spec.md5.as_str();
@@ -579,39 +526,25 @@ fn plan_file(file: &FileRun, wanted: PartIdentity, preallocate_min: u64, hooks: 
         .create(true)
         .truncate(!resumed)
         .open(&file.part)
-        .map_err(|e| fsx::fmt_io("Write error", &e))?;
+        .map_err(|e| TransferError::io("Write error", &e))?;
     let mut sparse = false;
     let preallocated = size >= preallocate_min;
     if preallocated {
         let len = handle.metadata().map(|m| m.len()).unwrap_or(0);
         if len < size {
             sparse = part::set_sparse(&handle, true);
-            handle
-                .set_len(size)
-                .map_err(|e| fsx::fmt_io("Write error", &e))?;
+            handle.set_len(size).map_err(|e| TransferError::io("Write error", &e))?;
         }
     }
-    let probe = Sidecar {
-        size,
-        durable: prior.clone(),
-        identity: None,
-    };
-    let segs: Vec<Arc<Seg>> = probe
-        .missing()
-        .into_iter()
-        .map(|span| Seg::new(span.start, span.end))
-        .collect();
+    let probe = Sidecar { size, durable: prior.clone(), identity: None };
+    let segs: Vec<Arc<Seg>> = probe.missing().into_iter().map(|span| Seg::new(span.start, span.end)).collect();
     let mut inner = file.inner.lock();
     inner.identity = identity;
     inner.handle = Some(Arc::new(handle));
     inner.sparse = sparse || (preallocated && resumed);
     inner.preallocated = preallocated;
     inner.resumed = resumed;
-    Ok(Plan::Ranges {
-        segs,
-        prior,
-        handle: Arc::clone(inner.handle.as_ref().expect("just opened")),
-    })
+    Ok(Plan::Ranges { segs, prior, handle: Arc::clone(inner.handle.as_ref().expect("just opened")) })
 }
 
 struct WriteBehind {
@@ -619,19 +552,13 @@ struct WriteBehind {
     buf: Vec<u8>,
     spare: Option<Vec<u8>>,
     offset: u64,
-    pending: Option<tokio::task::JoinHandle<Result<Vec<u8>, String>>>,
+    pending: Option<tokio::task::JoinHandle<Result<Vec<u8>, TransferError>>>,
 }
 
 impl WriteBehind {
     // Creates a write-behind buffer that writes from the given offset.
     fn new(handle: Arc<std::fs::File>, offset: u64) -> Self {
-        Self {
-            handle,
-            buf: Vec::with_capacity(WRITE_BATCH),
-            spare: None,
-            offset,
-            pending: None,
-        }
+        Self { handle, buf: Vec::with_capacity(WRITE_BATCH), spare: None, offset, pending: None }
     }
 
     // Adds received bytes to the buffer and writes it out once a batch is full.
@@ -641,7 +568,7 @@ impl WriteBehind {
         transfer: &Arc<Transfer>,
         file: &Arc<FileRun>,
         seg: &Arc<Seg>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TransferError> {
         self.buf.extend_from_slice(bytes);
         if self.buf.len() >= WRITE_BATCH {
             self.submit(transfer, file, seg).await?;
@@ -650,11 +577,9 @@ impl WriteBehind {
     }
 
     // Waits for the write in progress to finish and keeps its buffer for reuse.
-    async fn wait(&mut self) -> Result<(), String> {
+    async fn wait(&mut self) -> Result<(), TransferError> {
         if let Some(pending) = self.pending.take() {
-            let spare = pending
-                .await
-                .map_err(|e| format!("Write task panicked: {e}"))??;
+            let spare = pending.await.map_err(|e| TransferError::from(format!("Write task panicked: {e}")))??;
             self.spare = Some(spare);
         }
         Ok(())
@@ -666,7 +591,7 @@ impl WriteBehind {
         transfer: &Arc<Transfer>,
         file: &Arc<FileRun>,
         seg: &Arc<Seg>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TransferError> {
         if self.buf.is_empty() {
             return Ok(());
         }
@@ -687,8 +612,7 @@ impl WriteBehind {
         let seg = Arc::clone(seg);
         let transfer = Arc::clone(transfer);
         self.pending = Some(tokio::task::spawn_blocking(move || {
-            fsx::write_all_at(&handle, &data, file.base() + offset)
-                .map_err(|e| fsx::fmt_io("Write error", &e))?;
+            fsx::write_all_at(&handle, &data, file.base() + offset).map_err(|e| TransferError::io("Write error", &e))?;
             file.verifier.wrote(&handle, offset, &data);
             let len = data.len() as u64;
             seg.state.lock().written = offset + len;
@@ -706,7 +630,7 @@ impl WriteBehind {
         transfer: &Arc<Transfer>,
         file: &Arc<FileRun>,
         seg: &Arc<Seg>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TransferError> {
         self.submit(transfer, file, seg).await?;
         self.wait().await
     }
@@ -730,18 +654,6 @@ fn accepts_ranges(response: &reqwest::Response) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("bytes"))
 }
 
-// Builds the message for a download server that cannot be reached while the internet works.
-pub fn host_unreachable_message(host: &str) -> String {
-    format!(
-        "{HOST_UNREACHABLE} {host}. Your internet connection works, so the server may be down or blocked. Try again later."
-    )
-}
-
-// Tells whether an error message is the download server unreachable message.
-pub fn is_host_outage(message: &str) -> bool {
-    message.starts_with(HOST_UNREACHABLE)
-}
-
 // ------------ The Transfer ------------
 // One download_files run: the queue of opens, ranges and splits its connections take, each file opened, fetched,
 // written and checked, and the mirror moves, pauses and restarts along the way.
@@ -755,7 +667,7 @@ struct Transfer {
     active: AtomicUsize,
     work: tokio::sync::Notify,
     abort: AtomicBool,
-    failure: Mutex<Option<String>>,
+    failure: Mutex<Option<TransferError>>,
     net_wait: NetWait,
     splits: AtomicU64,
     read_back: Arc<AtomicU64>,
@@ -779,7 +691,7 @@ impl Transfer {
     }
 
     // Records the first failure, stops the other workers and wakes the idle ones.
-    fn fail(&self, error: String) {
+    fn fail(&self, error: TransferError) {
         self.failure.lock().get_or_insert(error);
         self.abort.store(true, Ordering::SeqCst);
         self.work.notify_waiters();
@@ -798,13 +710,16 @@ impl Transfer {
     }
 
     // Takes units from the queue, or splits a busy file when it is empty, until every file is done.
-    async fn worker(self: Arc<Self>) -> Result<(), String> {
+    async fn worker(self: Arc<Self>) -> Result<(), TransferError> {
         loop {
+            if let Some(error) = self.ledger.failure() {
+                return Err(error);
+            }
             if self.abort.load(Ordering::SeqCst) {
                 return Ok(());
             }
             if self.is_cancelled() {
-                return Err(CANCELLED.to_string());
+                return Err(TransferError::cancelled(CANCELLED));
             }
             if self.gate().is_stopped() {
                 self.gate().wait_while_stopped().await;
@@ -830,7 +745,7 @@ impl Transfer {
             self.active.fetch_sub(1, Ordering::SeqCst);
             self.work.notify_waiters();
             if let Err(e) = outcome {
-                if e != CANCELLED {
+                if e.kind != FailureKind::Cancelled {
                     self.fail(e.clone());
                 }
                 return Err(e);
@@ -839,40 +754,33 @@ impl Transfer {
     }
 
     // Runs one unit of work: opening a file, downloading a range, or taking over half of one.
-    async fn run_unit(self: &Arc<Self>, unit: Unit) -> Result<(), String> {
+    async fn run_unit(self: &Arc<Self>, unit: Unit) -> Result<(), TransferError> {
         match unit {
-            Unit::Open(file) => {
-                match self.open(&file).await? {
-                    Opened::Done => Ok(()),
-                    Opened::Ranges(mut segs) => {
-                        self.in_flight.lock().push(Arc::clone(&file));
-                        let first = segs.remove(0);
-                        for seg in segs {
-                            self.push_back(Unit::Range(Arc::clone(&file), seg));
-                        }
-                        self.run_range(&file, &first, None).await
+            Unit::Open(file) => match self.open(&file).await? {
+                Opened::Done => Ok(()),
+                Opened::Ranges(mut segs) => {
+                    self.in_flight.lock().push(Arc::clone(&file));
+                    let first = segs.remove(0);
+                    for seg in segs {
+                        self.push_back(Unit::Range(Arc::clone(&file), seg));
                     }
+                    self.run_range(&file, &first, None).await
                 }
-            }
+            },
             Unit::Range(file, seg) => self.run_range(&file, &seg, None).await,
-            Unit::Split {
-                file,
-                parent,
-                at,
-                end,
-            } => self.run_split(&file, &parent, at, end).await,
+            Unit::Split { file, parent, at, end } => self.run_split(&file, &parent, at, end).await,
         }
     }
 
     // Plans a file from what is on disk and either finishes it or returns the ranges still to fetch.
-    async fn open(self: &Arc<Self>, file: &Arc<FileRun>) -> Result<Opened, String> {
+    async fn open(self: &Arc<Self>, file: &Arc<FileRun>) -> Result<Opened, TransferError> {
         let url = self.hooks.route(&file.spec.url);
         let wanted = PartIdentity::expected(&url, file.spec.size, &file.spec.md5);
         let preallocate_min = self.rt.config.preallocate_min;
         let (me, hooks) = (Arc::clone(file), Arc::clone(&self.hooks));
         let plan = tokio::task::spawn_blocking(move || plan_file(&me, wanted, preallocate_min, hooks.as_ref()))
             .await
-            .map_err(|e| format!("open task panicked: {e}"))??;
+            .map_err(|e| TransferError::from(format!("open task panicked: {e}")))??;
         match plan {
             Plan::Verified => {
                 log::info!("{}: a complete verified download is already on disk, finishing it.", file.spec.id);
@@ -883,11 +791,7 @@ impl Transfer {
             Plan::Ranges { segs, prior, handle } => {
                 let done: u64 = prior.iter().map(|s| s.end - s.start).sum();
                 if done > 0 {
-                    log::info!(
-                        "{}: resuming with {done} of {} bytes already on disk.",
-                        file.spec.id,
-                        file.spec.size
-                    );
+                    log::info!("{}: resuming with {done} of {} bytes already on disk.", file.spec.id, file.spec.size);
                     self.hooks.tracker().reset_speed_baseline();
                 }
                 file.count(self.hooks.tracker(), done);
@@ -918,12 +822,12 @@ impl Transfer {
         file: &Arc<FileRun>,
         seg: &Arc<Seg>,
         mut opened: Option<(reqwest::Response, String, Slot, Slot)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TransferError> {
         let mut attempt = 0u32;
         let mut share_failures = 0u32;
         loop {
             if self.is_cancelled() {
-                return Err(CANCELLED.to_string());
+                return Err(TransferError::cancelled(CANCELLED));
             }
             if self.abort.load(Ordering::SeqCst) || file.restart.load(Ordering::SeqCst) {
                 break;
@@ -956,19 +860,19 @@ impl Transfer {
                 Err(e) => e,
             };
             if self.is_cancelled() {
-                return Err(CANCELLED.to_string());
+                return Err(TransferError::cancelled(CANCELLED));
             }
-            if e == RESTARTING {
+            if e.message == RESTARTING {
                 break;
             }
-            if e == MIRROR_MOVED {
+            if e.message == MIRROR_MOVED {
                 log::info!("{} continues on {}.", file.spec.id, net::url_host(&self.hooks.route(&file.spec.url)));
                 continue;
             }
             if advanced >= PROGRESS_RESETS_RETRIES_BYTES {
                 self.net_wait.clear(&url);
             }
-            if net::permanent_client_status(&e).is_some() {
+            if e.permanent_status().is_some() {
                 if self.hooks.on_refused(&url) {
                     log::warn!("{} refused {} ({e}), trying another mirror.", net::url_host(&url), file.spec.id);
                     continue;
@@ -976,25 +880,18 @@ impl Transfer {
                 log::warn!("Download of {} refused by the server, not retrying: {e}", file.spec.id);
                 return Err(e);
             }
-            if is_host_outage(&e) {
-                if self.hooks.on_outage(&url) {
-                    self.hooks.tracker().reset_speed_baseline();
-                    continue;
-                }
-                return Err(e);
-            }
-            let kind = fsx::classify(&e);
+            let kind = e.kind;
             if kind == FailureKind::DiskFull {
                 if let Some(hint) = fsx::fat_limit_message(&file.spec.path, file.spec.size) {
-                    return Err(format!("{hint} ({e})"));
+                    return Err(e.reworded(|e| format!("{hint} ({e})")));
                 }
-                return Err(format!(
-                    "Not enough disk space while downloading {}. Free up space and try again. ({e})",
-                    file.spec.id
-                ));
+                let id = &file.spec.id;
+                return Err(e.reworded(|e| {
+                    format!("Not enough disk space while downloading {id}. Free up space and try again. ({e})")
+                }));
             }
             if kind == FailureKind::AccessDenied {
-                return Err(format!("{} ({e})", fsx::not_writable_message(self.hooks.install_dir())));
+                return Err(e.reworded(|e| format!("{} ({e})", fsx::not_writable_message(self.hooks.install_dir()))));
             }
             if kind == FailureKind::ShareLost {
                 share_failures += 1;
@@ -1011,14 +908,17 @@ impl Transfer {
             if let Some(message) =
                 fsx::drive_failure_message(kind, self.hooks.install_dir(), &file.spec.path, file.spec.size)
             {
-                return Err(format!("{message} ({e})"));
+                return Err(e.reworded(|e| format!("{message} ({e})")));
             }
             if self.gate().is_stopped() {
                 self.gate().wait_while_stopped().await;
                 continue;
             }
-            if self.gate().transfer_epoch() != epoch || e == PAUSED {
-                log::info!("Download of {} was interrupted by a pause, retrying without counting it: {e}", file.spec.id);
+            if self.gate().transfer_epoch() != epoch || e.message == PAUSED {
+                log::info!(
+                    "Download of {} was interrupted by a pause, retrying without counting it: {e}",
+                    file.spec.id
+                );
                 continue;
             }
             if pushes_back(&e) {
@@ -1028,13 +928,7 @@ impl Transfer {
                 self.rt.prefer_multiplexed(&net::url_host(&url));
             }
             if kind == FailureKind::Network && !self.hooks.can_reach(&url).await {
-                if let Err(waited) = self.net_wait.wait(&self.rt, self.hooks.as_ref(), &url).await {
-                    if is_host_outage(&waited) && self.hooks.on_outage(&url) {
-                        self.hooks.tracker().reset_speed_baseline();
-                        continue;
-                    }
-                    return Err(waited);
-                }
+                self.net_wait.wait(&self.rt, self.hooks.as_ref(), &url).await?;
                 self.hooks.tracker().reset_speed_baseline();
                 continue;
             }
@@ -1062,7 +956,7 @@ impl Transfer {
         parent: &Arc<Seg>,
         at: u64,
         end: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), TransferError> {
         let url = self.hooks.route(&file.spec.url);
         let host = net::url_host(&url);
         let Some((host_slot, slot)) = self.slots(&host).await else {
@@ -1072,9 +966,7 @@ impl Transfer {
         let Ok(response) = request.send().await else {
             return Ok(());
         };
-        if response.status().as_u16() != 206
-            || !content_range_starts(&response, file.spec.source_offset + at)
-        {
+        if response.status().as_u16() != 206 || !content_range_starts(&response, file.spec.source_offset + at) {
             if response.status().as_u16() == 200 {
                 file.ranges_ok.store(false, Ordering::SeqCst);
             }
@@ -1145,17 +1037,11 @@ impl Transfer {
         let mut request = self.rt.client_for(&host).get(url);
         if ranged {
             let offset = file.spec.source_offset;
-            request = request.header(
-                reqwest::header::RANGE,
-                format!("bytes={}-{}", offset + from, offset + end - 1),
-            );
+            request = request.header(reqwest::header::RANGE, format!("bytes={}-{}", offset + from, offset + end - 1));
             if file.spec.md5.is_empty() {
                 let wanted = PartIdentity::expected(url, file.spec.size, "");
-                if let Some(validator) = file
-                    .identity()
-                    .filter(|r| r.same_host(&wanted))
-                    .as_ref()
-                    .and_then(PartIdentity::if_range)
+                if let Some(validator) =
+                    file.identity().filter(|r| r.same_host(&wanted)).as_ref().and_then(PartIdentity::if_range)
                 {
                     request = request.header(reqwest::header::IF_RANGE, validator);
                 }
@@ -1171,7 +1057,7 @@ impl Transfer {
         seg: &Arc<Seg>,
         url: &str,
         opened: Option<(reqwest::Response, String, Slot, Slot)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TransferError> {
         let (from, end) = {
             let st = seg.state.lock();
             (st.pos, st.end)
@@ -1181,7 +1067,7 @@ impl Transfer {
             None => {
                 let host = net::url_host(url);
                 let Some(slots) = self.slots(&host).await else {
-                    return Err(CANCELLED.to_string());
+                    return Err(TransferError::cancelled(CANCELLED));
                 };
                 let whole = from == 0
                     && end == file.spec.size
@@ -1195,7 +1081,7 @@ impl Transfer {
                     .request(file, url, from, end, !whole)
                     .send()
                     .await
-                    .map_err(|e| format!("Request error: {}", net::describe(&e)))?;
+                    .map_err(|e| net::request_error(&e))?;
                 let status = response.status().as_u16();
                 net::note_protocol(url, response.version());
                 match status {
@@ -1203,38 +1089,40 @@ impl Transfer {
                     206 if !whole && content_range_starts(&response, offset + from) => {}
                     206 if !whole => {
                         self.restart_file(file, "the server sent an unexpected Content-Range");
-                        return Err(format!("Server sent an unexpected Content-Range for {}", file.spec.id));
+                        return Err(format!("Server sent an unexpected Content-Range for {}", file.spec.id).into());
                     }
                     200 if file.shared().is_some() || offset > 0 || file.spec.slice => {
                         if !(offset == 0 && from == 0 && response.content_length() == Some(end)) {
                             return Err(format!(
                                 "The download server sent the whole file instead of the requested part of {} ({url}).",
                                 file.spec.id
-                            ));
+                            )
+                            .into());
                         }
                     }
                     200 => {
                         file.ranges_ok.store(false, Ordering::SeqCst);
                         log::info!("Server ignored Range for {}, restarting the file.", file.spec.id);
                         self.restart_file(file, "the server ignored the range");
-                        return Err(RESTARTING.to_string());
+                        return Err(RESTARTING.into());
                     }
                     416 => {
                         self.restart_file(file, "the server could not continue it");
                         return Err(format!(
                             "The server could not continue {} from where it stopped, so it starts over.",
                             file.spec.id
-                        ));
+                        )
+                        .into());
                     }
-                    _ => return Err(format!("HTTP Error: {status} for URL {url}")),
+                    _ => return Err(TransferError::http(status, format!("HTTP Error: {status} for URL {url}"))),
                 }
                 if status == 206 || accepts_ranges(&response) {
                     file.ranges_ok.store(true, Ordering::SeqCst);
                     self.work.notify_waiters();
                 }
                 if from == 0 || file.identity().is_none() {
-                    let identity = PartIdentity::expected(url, file.spec.size, &file.spec.md5)
-                        .with_validators(response.headers());
+                    let identity =
+                        PartIdentity::expected(url, file.spec.size, &file.spec.md5).with_validators(response.headers());
                     let mut inner = file.inner.lock();
                     if inner.identity.is_none() || from == 0 {
                         inner.identity = Some(identity);
@@ -1255,24 +1143,24 @@ impl Transfer {
         response: reqwest::Response,
         slots: (Slot, Slot),
         requested_end: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), TransferError> {
         let handle = file.handle().ok_or("Write error: the part file is not open")?;
         let mut writer = WriteBehind::new(Arc::clone(&handle), seg.state.lock().pos);
         let mut stream = response.bytes_stream();
         let mut epoch = self.hooks.route_epoch();
         let stall = self.rt.config.stall_timeout;
-        let mut failure: Option<String> = None;
+        let mut failure: Option<TransferError> = None;
         loop {
             if self.is_cancelled() {
-                failure = Some(CANCELLED.to_string());
+                failure = Some(TransferError::cancelled(CANCELLED));
                 break;
             }
             if file.restart.load(Ordering::SeqCst) {
-                failure = Some(RESTARTING.to_string());
+                failure = Some(RESTARTING.into());
                 break;
             }
             if self.gate().is_stopped() {
-                failure = Some(PAUSED.to_string());
+                failure = Some(PAUSED.into());
                 break;
             }
             let chunk = match tokio::time::timeout(stall, stream.next()).await {
@@ -1285,12 +1173,12 @@ impl Transfer {
                         file.spec.id,
                         stall.as_millis()
                     );
-                    failure = Some("Download stalled. The connection went idle.".to_string());
+                    failure = Some(TransferError::network("Download stalled. The connection went idle."));
                     break;
                 }
                 Ok(None) => break,
                 Ok(Some(Err(e))) => {
-                    failure = Some(format!("Stream error: {}", net::describe(&e)));
+                    failure = Some(net::stream_error(&e));
                     break;
                 }
                 Ok(Some(Ok(chunk))) => chunk,
@@ -1302,10 +1190,7 @@ impl Transfer {
                 let room = st.end.saturating_sub(st.pos);
                 let len = chunk.len() as u64;
                 if len > room && st.end >= requested_end {
-                    failure = Some(format!(
-                        "Server sent more bytes than requested for {}",
-                        file.spec.id
-                    ));
+                    failure = Some(format!("Server sent more bytes than requested for {}", file.spec.id).into());
                     (0, true)
                 } else {
                     let take = len.min(room);
@@ -1330,7 +1215,7 @@ impl Transfer {
                     st.end.saturating_sub(st.pos)
                 };
                 if left > MIRROR_MOVE_MIN_LEFT && self.hooks.route(&file.spec.url) != url {
-                    failure = Some(MIRROR_MOVED.to_string());
+                    failure = Some(MIRROR_MOVED.into());
                     break;
                 }
             }
@@ -1344,18 +1229,18 @@ impl Transfer {
         flushed?;
         let st = seg.state.lock();
         if st.written < st.end {
-            return Err(format!(
+            return Err(TransferError::network(format!(
                 "Stream error: the connection closed early ({} of {} bytes of {})",
                 st.written - seg.start,
                 st.end - seg.start,
                 file.spec.id
-            ));
+            )));
         }
         Ok(())
     }
 
     // Counts one range as ended and, after the last, finishes the file or starts it over.
-    async fn range_ended(self: &Arc<Self>, file: &Arc<FileRun>) -> Result<(), String> {
+    async fn range_ended(self: &Arc<Self>, file: &Arc<FileRun>) -> Result<(), TransferError> {
         if file.segs_left.fetch_sub(1, Ordering::SeqCst) != 1 {
             return Ok(());
         }
@@ -1412,10 +1297,7 @@ impl Transfer {
         } else if file.shared().is_some() {
             false
         } else {
-            let len = handle
-                .as_ref()
-                .and_then(|h| h.metadata().ok())
-                .map_or(0, |m| m.len());
+            let len = handle.as_ref().and_then(|h| h.metadata().ok()).map_or(0, |m| m.len());
             if len != size {
                 log::warn!("{} is {len} bytes after download, expected {size}.", file.spec.id);
                 self.validation_failed(file).await;
@@ -1440,16 +1322,10 @@ impl Transfer {
         };
         drop(token);
         let path = file.spec.path.clone();
-        self.ledger.complete_part(
-            handle,
-            file.part.clone(),
-            file.spec.path.clone(),
-            file.spec.live,
-            move || {
-                part::remove_sidecar(&path);
-                part::remove_identity(&path);
-            },
-        );
+        self.ledger.complete_part(handle, file.part.clone(), file.spec.path.clone(), file.spec.live, move || {
+            part::remove_sidecar(&path);
+            part::remove_identity(&path);
+        });
         if hashed {
             self.hooks.verified(&file.spec.id);
         }
@@ -1461,16 +1337,14 @@ impl Transfer {
     async fn validation_failed(self: &Arc<Self>, file: &Arc<FileRun>) {
         let failures = file.validation_failures.fetch_add(1, Ordering::SeqCst) + 1;
         if failures > MAX_VALIDATION_REFETCHES {
-            self.fail(format!(
-                "The server sent a copy of {} that does not match its checksum. Try again later.",
-                file.spec.id
+            let id = &file.spec.id;
+            self.fail(TransferError::new(
+                FailureKind::Validation,
+                format!("The server sent a copy of {id} that does not match its checksum. Try again later."),
             ));
             return;
         }
-        log::warn!(
-            "{} failed validation ({failures}/{MAX_VALIDATION_REFETCHES}), downloading it again.",
-            file.spec.id
-        );
+        log::warn!("{} failed validation ({failures}/{MAX_VALIDATION_REFETCHES}), downloading it again.", file.spec.id);
         file.restart.store(true, Ordering::SeqCst);
         tokio::time::sleep(net::retry_delay(1, self.rt.config.retry_base_ms)).await;
         self.reset_file(file).await;
@@ -1508,7 +1382,6 @@ impl Transfer {
         file.restart.store(false, Ordering::SeqCst);
         self.push_front(Unit::Open(Arc::clone(file)));
     }
-
 }
 
 // ------------ Verifying As It Lands ------------
@@ -1616,11 +1489,7 @@ impl Verifier {
     }
 
     // Starts a background read-back when the next queued range continues the hashed run.
-    fn maybe_catch_up(
-        self: &Arc<Self>,
-        mut s: parking_lot::MutexGuard<'_, VerifierState>,
-        file: &Arc<std::fs::File>,
-    ) {
+    fn maybe_catch_up(self: &Arc<Self>, mut s: parking_lot::MutexGuard<'_, VerifierState>, file: &Arc<std::fs::File>) {
         if s.busy || s.ahead.first_key_value().map(|(k, _)| *k) != Some(s.watermark) {
             return;
         }
@@ -1708,8 +1577,7 @@ impl Verifier {
             let _ = tokio::task::spawn_blocking(move || {
                 let busy = {
                     let mut s = me.state.lock();
-                    let ready = !s.busy
-                        && s.ahead.first_key_value().map(|(k, _)| *k) == Some(s.watermark);
+                    let ready = !s.busy && s.ahead.first_key_value().map(|(k, _)| *k) == Some(s.watermark);
                     if ready {
                         s.busy = true;
                     }
@@ -1758,7 +1626,7 @@ fn insert_ahead(ahead: &mut BTreeMap<u64, u64>, mut start: u64, mut end: u64) ->
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{insert_ahead, *};
+    use super::insert_ahead;
 
     // ------------ File Transfers Tests ------------
 
@@ -1774,13 +1642,5 @@ mod tests {
         insert_ahead(&mut ahead, 10, 20);
         assert_eq!(insert_ahead(&mut ahead, 15, 55), 30, "only the gap between them is new");
         assert_eq!(ahead.into_iter().collect::<Vec<_>>(), vec![(10, 60)]);
-    }
-
-    #[test]
-    fn a_host_outage_names_the_host_and_is_not_read_as_a_network_blip() {
-        let message = host_unreachable_message("cdn.example.com");
-        assert!(is_host_outage(&message));
-        assert!(message.contains("cdn.example.com"), "{message}");
-        assert_eq!(fsx::classify(&message), FailureKind::Other);
     }
 }

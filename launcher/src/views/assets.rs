@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use peebify_ui::event::{Event, Hit, Input, Key, LayerId};
-use peebify_ui::image::Source;
+use peebify_ui::image::{ImageLook, Source};
 use peebify_ui::layer::{self, Dismiss};
 use peebify_ui::look::{BoxLook, Content, Dim, Edges, Fill, Position, Style};
 use peebify_ui::motion::{self, Timed};
@@ -18,14 +18,14 @@ use peebify_ui::scene::{NodeId, Property};
 use peebify_ui::spring::{Driven, Motion, Spring};
 use peebify_ui::thread::Ui;
 use peebify_ui::window::WindowId;
-use peebify_ui::{window, Curve};
+use peebify_ui::{window, Curve, Rect};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
 
 use crate::backend::system::fs_util::ui_may_open;
-use crate::views::VEIL;
 use crate::views::app::{self, Cx, Screens};
 use crate::views::data::{game, GameId};
 use crate::views::ipc::{MediaSlice, MediaType, RemoteMedia};
+use crate::views::VEIL;
 
 // ------------ Pictures ------------
 // Every picture the views show: the built-in files, the Lucide icons and brand marks, which icon or wallpaper a
@@ -64,6 +64,7 @@ const FILES: &[(&str, &[u8])] = embedded![
     "icons/petitplanet.webp",
     "icons/punishing.webp",
     "icons/re1999.webp",
+    "icons/setup.webp",
     "icons/silverpalace.webp",
     "icons/socials/accounts.webp",
     "icons/socials/lunite.webp",
@@ -118,17 +119,10 @@ pub fn source(path: &str) -> Option<Source> {
 pub const ACTIVITY: &[&str] = &[
     "M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2",
 ];
-pub const ALERT_TRIANGLE: &[&str] = &[
-    "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3",
-    "M12 9v4",
-    "M12 17h.01",
-];
-pub const APP_WINDOW: &[&str] = &[
-    "M4 4H20a2 2 0 0 1 2 2V18a2 2 0 0 1 -2 2H4a2 2 0 0 1 -2 -2V6a2 2 0 0 1 2 -2Z",
-    "M10 4v4",
-    "M2 8h20",
-    "M6 4v4",
-];
+pub const ALERT_TRIANGLE: &[&str] =
+    &["m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3", "M12 9v4", "M12 17h.01"];
+pub const APP_WINDOW: &[&str] =
+    &["M4 4H20a2 2 0 0 1 2 2V18a2 2 0 0 1 -2 2H4a2 2 0 0 1 -2 -2V6a2 2 0 0 1 2 -2Z", "M10 4v4", "M2 8h20", "M6 4v4"];
 pub const ARCHIVE: &[&str] = &[
     "M3 3H21a1 1 0 0 1 1 1V7a1 1 0 0 1 -1 1H3a1 1 0 0 1 -1 -1V4a1 1 0 0 1 1 -1Z",
     "M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8",
@@ -158,10 +152,6 @@ pub const CALENDAR_CLOCK: &[&str] = &[
 ];
 pub const CHECK: &[&str] = &["M20 6 9 17l-5-5"];
 pub const CHECK_CIRCLE_2: &[&str] = &["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0Z", "m16 9-5.5 5.5L8 12"];
-pub const CHECK_SQUARE: &[&str] = &[
-    "M21 10.656V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12.344",
-    "m9 11 3 3L22 4",
-];
 pub const CHEVRON_DOWN: &[&str] = &["m6 9 6 6 6-6"];
 pub const CHEVRON_LEFT: &[&str] = &["m15 18-6-6 6-6"];
 pub const CHEVRON_RIGHT: &[&str] = &["m9 18 6-6-6-6"];
@@ -206,15 +196,8 @@ pub const CPU: &[&str] = &[
     "M9 8H15a1 1 0 0 1 1 1V15a1 1 0 0 1 -1 1H9a1 1 0 0 1 -1 -1V9a1 1 0 0 1 1 -1Z",
 ];
 pub const DOWNLOAD: &[&str] = &["M12 15V3", "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "m7 10 5 5 5-5"];
-pub const ERASER: &[&str] = &[
-    "M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21",
-    "m5.082 11.09 8.828 8.828",
-];
-pub const EXTERNAL_LINK: &[&str] = &[
-    "M15 3h6v6",
-    "M10 14 21 3",
-    "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
-];
+pub const EXTERNAL_LINK: &[&str] =
+    &["M15 3h6v6", "M10 14 21 3", "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"];
 pub const EYE: &[&str] = &[
     "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0",
     "M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
@@ -257,9 +240,8 @@ pub const FILM: &[&str] = &[
     "M17 7.5h4",
     "M17 16.5h4",
 ];
-pub const FLAME: &[&str] = &[
-    "M12 3q1 4 4 6.5t3 5.5a1 1 0 0 1-14 0 5 5 0 0 1 1-3 1 1 0 0 0 5 0c0-2-1.5-3-1.5-5q0-2 2.5-4",
-];
+pub const FLAME: &[&str] =
+    &["M12 3q1 4 4 6.5t3 5.5a1 1 0 0 1-14 0 5 5 0 0 1 1-3 1 1 0 0 0 5 0c0-2-1.5-3-1.5-5q0-2 2.5-4"];
 pub const FLASK_CONICAL: &[&str] = &[
     "M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2",
     "M6.453 15h11.094",
@@ -299,16 +281,10 @@ pub const GAMEPAD_2: &[&str] = &[
     "M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z",
 ];
 pub const GAUGE: &[&str] = &["m12 14 4-4", "M3.34 19a10 10 0 1 1 17.32 0"];
-pub const GIT_BRANCH: &[&str] = &[
-    "M15 6a9 9 0 0 0-9 9V3",
-    "M15 6a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
-    "M3 18a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
-];
-pub const GLOBE: &[&str] = &[
-    "M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0Z",
-    "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20",
-    "M2 12h20",
-];
+pub const GIT_BRANCH: &[&str] =
+    &["M15 6a9 9 0 0 0-9 9V3", "M15 6a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z", "M3 18a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z"];
+pub const GLOBE: &[&str] =
+    &["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0Z", "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20", "M2 12h20"];
 pub const GRIP_VERTICAL: &[&str] = &[
     "M8 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0Z",
     "M8 5a1 1 0 1 0 2 0a1 1 0 1 0 -2 0Z",
@@ -377,28 +353,13 @@ pub const LIST_CHECKS: &[&str] = &["M13 5h8", "M13 12h8", "M13 19h8", "m3 17 2 2
 pub const LIST_MINUS: &[&str] = &["M16 5H3", "M11 12H3", "M16 19H3", "M21 12h-6"];
 pub const LIST_PLUS: &[&str] = &["M16 5H3", "M11 12H3", "M16 19H3", "M18 9v6", "M21 12h-6"];
 pub const LOADER_2: &[&str] = &["M21 12a9 9 0 1 1-6.219-8.56"];
-pub const LOCK: &[&str] = &[
-    "M5 11H19a2 2 0 0 1 2 2V20a2 2 0 0 1 -2 2H5a2 2 0 0 1 -2 -2V13a2 2 0 0 1 2 -2Z",
-    "M7 11V7a5 5 0 0 1 10 0v4",
-];
+pub const LOCK: &[&str] =
+    &["M5 11H19a2 2 0 0 1 2 2V20a2 2 0 0 1 -2 2H5a2 2 0 0 1 -2 -2V13a2 2 0 0 1 2 -2Z", "M7 11V7a5 5 0 0 1 10 0v4"];
 pub const LOG_OUT: &[&str] = &["m16 17 5-5-5-5", "M21 12H9", "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"];
 pub const MAP: &[&str] = &[
     "M14.106 5.553a2 2 0 0 0 1.788 0l3.659-1.83A1 1 0 0 1 21 4.619v12.764a1 1 0 0 1-.553.894l-4.553 2.277a2 2 0 0 1-1.788 0l-4.212-2.106a2 2 0 0 0-1.788 0l-3.659 1.83A1 1 0 0 1 3 19.381V6.618a1 1 0 0 1 .553-.894l4.553-2.277a2 2 0 0 1 1.788 0z",
     "M15 5.764v15",
     "M9 3.236v15",
-];
-pub const MEMORY_STICK: &[&str] = &[
-    "M12 12v-2",
-    "M12 18v-2",
-    "M16 12v-2",
-    "M16 18v-2",
-    "M2 11h1.5",
-    "M20 18v-2",
-    "M20.5 11H22",
-    "M4 18v-2",
-    "M8 12v-2",
-    "M8 18v-2",
-    "M4 6H20a2 2 0 0 1 2 2V14a2 2 0 0 1 -2 2H4a2 2 0 0 1 -2 -2V8a2 2 0 0 1 2 -2Z",
 ];
 pub const MESSAGE_CIRCLE: &[&str] = &[
     "M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719",
@@ -413,11 +374,8 @@ pub const MIC: &[&str] = &[
 ];
 pub const MINUS: &[&str] = &["M5 12h14"];
 pub const MINUS_CIRCLE: &[&str] = &["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0Z", "M8 12h8"];
-pub const MONITOR: &[&str] = &[
-    "M4 3H20a2 2 0 0 1 2 2V15a2 2 0 0 1 -2 2H4a2 2 0 0 1 -2 -2V5a2 2 0 0 1 2 -2Z",
-    "M8 21L16 21",
-    "M12 17L12 21",
-];
+pub const MONITOR: &[&str] =
+    &["M4 3H20a2 2 0 0 1 2 2V15a2 2 0 0 1 -2 2H4a2 2 0 0 1 -2 -2V5a2 2 0 0 1 2 -2Z", "M8 21L16 21", "M12 17L12 21"];
 pub const MONITOR_OFF: &[&str] = &[
     "M12 17v4",
     "M17 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 1.184-1.826",
@@ -543,12 +501,8 @@ pub const SETTINGS: &[&str] = &[
     "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915",
     "M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
 ];
-pub const SETTINGS_2: &[&str] = &[
-    "M14 17H5",
-    "M19 7h-9",
-    "M14 17a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
-    "M4 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
-];
+pub const SETTINGS_2: &[&str] =
+    &["M14 17H5", "M19 7h-9", "M14 17a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z", "M4 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z"];
 pub const SHARE_2: &[&str] = &[
     "M15 5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
     "M3 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
@@ -565,17 +519,8 @@ pub const SHIELD_CHECK: &[&str] = &[
     "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
     "m9 12 2 2 4-4",
 ];
-pub const SLIDERS_HORIZONTAL: &[&str] = &[
-    "M10 5H3",
-    "M12 19H3",
-    "M14 3v4",
-    "M16 17v4",
-    "M21 12h-9",
-    "M21 19h-5",
-    "M21 5h-7",
-    "M8 10v4",
-    "M8 12H3",
-];
+pub const SLIDERS_HORIZONTAL: &[&str] =
+    &["M10 5H3", "M12 19H3", "M14 3v4", "M16 17v4", "M21 12h-9", "M21 19h-5", "M21 5h-7", "M8 10v4", "M8 12H3"];
 pub const SPARKLES: &[&str] = &[
     "M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z",
     "M20 2v4",
@@ -586,17 +531,6 @@ pub const SQUARE: &[&str] = &["M5 3H19a2 2 0 0 1 2 2V19a2 2 0 0 1 -2 2H5a2 2 0 0
 pub const STAR: &[&str] = &[
     "M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z",
 ];
-pub const SUN: &[&str] = &[
-    "M8 12a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z",
-    "M12 2v2",
-    "M12 20v2",
-    "m4.93 4.93 1.41 1.41",
-    "m17.66 17.66 1.41 1.41",
-    "M2 12h2",
-    "M20 12h2",
-    "m6.34 17.66-1.41 1.41",
-    "m19.07 4.93-1.41 1.41",
-];
 pub const TAG: &[&str] = &[
     "M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z",
     "M7 7.5a0.5 0.5 0 1 0 1 0a0.5 0.5 0 1 0 -1 0Z",
@@ -606,11 +540,8 @@ pub const TARGET: &[&str] = &[
     "M6 12a6 6 0 1 0 12 0a6 6 0 1 0 -12 0Z",
     "M10 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0Z",
 ];
-pub const TERMINAL_SQUARE: &[&str] = &[
-    "m7 11 2-2-2-2",
-    "M11 13h4",
-    "M5 3H19a2 2 0 0 1 2 2V19a2 2 0 0 1 -2 2H5a2 2 0 0 1 -2 -2V5a2 2 0 0 1 2 -2Z",
-];
+pub const TERMINAL_SQUARE: &[&str] =
+    &["m7 11 2-2-2-2", "M11 13h4", "M5 3H19a2 2 0 0 1 2 2V19a2 2 0 0 1 -2 2H5a2 2 0 0 1 -2 -2V5a2 2 0 0 1 2 -2Z"];
 pub const TIMER: &[&str] = &["M10 2L14 2", "M12 14L15 11", "M4 14a8 8 0 1 0 16 0a8 8 0 1 0 -16 0Z"];
 pub const TRASH_2: &[&str] = &[
     "M10 11v6",
@@ -648,22 +579,8 @@ pub const WAND_2: &[&str] = &[
     "M21 16h-4",
     "M11 3H9",
 ];
-pub const WAND_SPARKLES: &[&str] = &[
-    "m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72",
-    "m14 7 3 3",
-    "M5 6v4",
-    "M19 14v4",
-    "M10 2v2",
-    "M7 8H3",
-    "M21 16h-4",
-    "M11 3H9",
-];
-pub const WIFI: &[&str] = &[
-    "M12 20h.01",
-    "M2 8.82a15 15 0 0 1 20 0",
-    "M5 12.859a10 10 0 0 1 14 0",
-    "M8.5 16.429a5 5 0 0 1 7 0",
-];
+pub const WIFI: &[&str] =
+    &["M12 20h.01", "M2 8.82a15 15 0 0 1 20 0", "M5 12.859a10 10 0 0 1 14 0", "M8.5 16.429a5 5 0 0 1 7 0"];
 pub const WIFI_OFF: &[&str] = &[
     "M12 20h.01",
     "M8.5 16.429a5 5 0 0 1 7 0",
@@ -681,12 +598,8 @@ pub const X_CIRCLE: &[&str] = &["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0Z", "m1
 pub const ZAP: &[&str] = &[
     "M15.914 4a1.5 1.5 0 00-2.474-1.561l-9 9A1.5 1.5 0 005.5 14h4.002a.5.5 0 01.471.666L8.086 20a1.5 1.5 0 002.475 1.56l9-9A1.5 1.5 0 0018.5 10h-3.997a.5.5 0 01-.472-.667z",
 ];
-pub const ZOOM_IN: &[&str] = &[
-    "M3 11a8 8 0 1 0 16 0a8 8 0 1 0 -16 0Z",
-    "M21 21L16.65 16.65",
-    "M11 8L11 14",
-    "M8 11L14 11",
-];
+pub const ZOOM_IN: &[&str] =
+    &["M3 11a8 8 0 1 0 16 0a8 8 0 1 0 -16 0Z", "M21 21L16.65 16.65", "M11 8L11 14", "M8 11L14 11"];
 
 const LUCIDE: &[(&str, &str, &[&str])] = &[
     ("activity", "activity", ACTIVITY),
@@ -704,7 +617,6 @@ const LUCIDE: &[(&str, &str, &[&str])] = &[
     ("calendar-clock", "calendar-clock", CALENDAR_CLOCK),
     ("check", "check", CHECK),
     ("check-circle-2", "circle-check", CHECK_CIRCLE_2),
-    ("check-square", "square-check-big", CHECK_SQUARE),
     ("chevron-down", "chevron-down", CHEVRON_DOWN),
     ("chevron-left", "chevron-left", CHEVRON_LEFT),
     ("chevron-right", "chevron-right", CHEVRON_RIGHT),
@@ -718,7 +630,6 @@ const LUCIDE: &[(&str, &str, &[&str])] = &[
     ("copy", "copy", COPY),
     ("cpu", "cpu", CPU),
     ("download", "download", DOWNLOAD),
-    ("eraser", "eraser", ERASER),
     ("external-link", "external-link", EXTERNAL_LINK),
     ("eye", "eye", EYE),
     ("eye-off", "eye-off", EYE_OFF),
@@ -759,7 +670,6 @@ const LUCIDE: &[(&str, &str, &[&str])] = &[
     ("lock", "lock", LOCK),
     ("log-out", "log-out", LOG_OUT),
     ("map", "map", MAP),
-    ("memory-stick", "memory-stick", MEMORY_STICK),
     ("message-circle", "message-circle", MESSAGE_CIRCLE),
     ("message-square", "message-square", MESSAGE_SQUARE),
     ("mic", "mic", MIC),
@@ -799,7 +709,6 @@ const LUCIDE: &[(&str, &str, &[&str])] = &[
     ("sparkles", "sparkles", SPARKLES),
     ("square", "square", SQUARE),
     ("star", "star", STAR),
-    ("sun", "sun", SUN),
     ("tag", "tag", TAG),
     ("target", "target", TARGET),
     ("terminal-square", "square-terminal", TERMINAL_SQUARE),
@@ -812,7 +721,6 @@ const LUCIDE: &[(&str, &str, &[&str])] = &[
     ("volume-2", "volume-2", VOLUME_2),
     ("volume-x", "volume-x", VOLUME_X),
     ("wand-2", "wand-sparkles", WAND_2),
-    ("wand-sparkles", "wand-sparkles", WAND_SPARKLES),
     ("wifi", "wifi", WIFI),
     ("wifi-off", "wifi-off", WIFI_OFF),
     ("wrench", "wrench", WRENCH),
@@ -832,7 +740,8 @@ pub fn lucide(name: &str) -> Option<&'static [&'static str]> {
 // The in-game overlay's own marks for its capture rows: a screenshot's camera and a recording's ringed dot.
 
 pub const CAMERA: &[&str] = &["M3 8h4l2-3h6l2 3h4v12H3z", "M8.6 13a3.4 3.4 0 1 0 6.8 0a3.4 3.4 0 1 0 -6.8 0Z"];
-pub const CIRCLE_DOT: &[&str] = &["M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0Z", "M10.5 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0Z"];
+pub const CIRCLE_DOT: &[&str] =
+    &["M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0Z", "M10.5 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0Z"];
 
 // ------------ Brand Marks ------------
 // The social and source marks of Home and About, filled in the 24 view. `brand` finds one by the key Home's socials
@@ -937,6 +846,25 @@ pub fn icon_fallback(id: GameId) -> Option<Source> {
 // A custom wallpaper wins (a video by its extension); then the server's animation when animation is on, else its
 // still (or a wallpaper that is no video); then the built-in still, or the game's gradient when none is shipped.
 
+// Keeps the bottom matte of the Silver Palace launch artwork outside the frame, including cached server stills.
+pub fn media_image(source: Source) -> ImageLook {
+    let framed = match &source {
+        Source::Embedded { key, .. } => *key == "icons/wallpaper_silverpalace_noneanimated.webp",
+        Source::File(path) => {
+            path.parent().is_some_and(|dir| dir.ends_with("wallpaper-cache/silverpalace"))
+                && path.extension().is_some_and(|ext| ext == "webp")
+        }
+        _ => false,
+    };
+    let mut look = ImageLook::of(source);
+    if framed {
+        let zoom = 1080.0 / 996.0;
+        let anchor = (zoom - 1.0) / 2.0;
+        look.crop = Some((anchor, anchor, zoom));
+    }
+    look
+}
+
 // Picks a game's wallpaper: the custom one, the server's, the built-in still, or its gradient.
 pub fn wallpaper_for(id: GameId, slice: Option<&MediaSlice>, remote: Option<&RemoteMedia>, animated: bool) -> MediaSrc {
     if let Some(custom) = custom_path(slice).and_then(local) {
@@ -1016,7 +944,6 @@ fn fetchable(url: &str) -> bool {
 
 // ------------ Fetching ------------
 // The first screen to ask starts the request and later ones wait on it, each answered in its own window's turn.
-// A snapshot run answers from its fixture's files.
 
 type Then = Box<dyn FnOnce(&mut Cx<'_>, &mut Screens, Option<Source>)>;
 
@@ -1054,11 +981,6 @@ pub fn fetch(cx: &mut Cx<'_>, url: &str, then: impl FnOnce(&mut Cx<'_>, &mut Scr
     }
     images.waiting.insert(url.to_string(), vec![(window, Box::new(then))]);
     let url = url.to_string();
-    #[cfg(debug_assertions)]
-    if let Some(bytes) = super::snapshot::remote(&url) {
-        cx.ui.after(Duration::ZERO, move |ui| arrived(ui, &url, bytes));
-        return;
-    }
     crate::backend::system::host::spawn(async move {
         let bytes = download(&url).await;
         crate::backend::system::host::post(move |ui| arrived(ui, &url, bytes));
@@ -1161,17 +1083,15 @@ pub const EASE_OUT: Curve = curve(0.0, 0.0, 0.58, 1.0);
 pub const EASE: Curve = curve(0.25, 0.1, 0.25, 1.0);
 pub const LINEAR: Curve = curve(0.0, 0.0, 1.0, 1.0);
 pub const EASE_PULSE: Curve = curve(0.4, 0.0, 0.6, 1.0);
-pub const FRAMER_EASE: Curve = curve(0.25, 0.1, 0.35, 1.0);
 pub const EASE_LAYOUT: Curve = curve(0.4, 0.0, 0.1, 1.0);
 
 // ------------ Timings ------------
-// Duration-only values ease out, and a value given no transition fades over 300 ms on a shallower ease.
+// Duration-only values ease out.
 // Transitions use the standard 150 ms curve unless one is named, and land at once under reduced motion.
 
 pub const FADE_MS: u32 = 120;
 pub const HOVER_MS: u32 = 150;
 pub const SOLID_FADE_MS: u32 = 50;
-pub const TWEEN_DEFAULT: Timed = Timed { curve: FRAMER_EASE, ms: 300 };
 pub const PAGE_DISSOLVE: Timed = Timed { curve: EASE_OUT_SOFT, ms: 160 };
 pub const LAYOUT_TWEEN: Timed = Timed { curve: EASE_LAYOUT, ms: 450 };
 pub const TOOLTIP_BUD: Timed = Timed { curve: EASE_BUD, ms: 120 };
@@ -1323,12 +1243,6 @@ pub fn shimmer(bar: f32) -> Loop {
 pub fn slosh(button: f32) -> Loop {
     let timed = Timed { curve: EASE_IN_OUT, ms: 1400 };
     Loop { property: Property::OffsetX, from: -1.5 * button, to: 0.0, timed, alternate: true }
-}
-
-// Returns the loop that sweeps the shader loading sheen across its track.
-pub fn shader_load(track: f32) -> Loop {
-    let timed = Timed { curve: EASE_STANDARD, ms: 1400 };
-    Loop { property: Property::OffsetX, from: -0.35 * track, to: track, timed, alternate: false }
 }
 
 // ------------ Scale Transition ------------
@@ -1653,8 +1567,8 @@ impl ScaleTransition {
 }
 
 // ------------ Drag Reorder ------------
-// The rules of reordering a vertical list (the sidebar's games and the Settings library list): a press that moves
-// 4 px picks the row up, the slot it would land in, how far the others step aside, where it settles, and Alt+arrows.
+// The rules of reordering a vertical list (the sidebar's games, the Settings library and the shader queue): a 4 px
+// move picks the row up, the slot it would land in, how far the others step aside, where it settles, and Alt+arrows.
 
 pub const DRAG_THRESHOLD: f32 = 4.0;
 pub const SETTLE_MS: u32 = 170;
@@ -1665,19 +1579,12 @@ pub const KEY_HINT: &str = "games.reorderHint";
 
 // ------------ Slots And The Held Row ------------
 // Each row's top and bottom when the drag began, the step between two rows, and the held row's state: where it came
-// from, the slot it would land in, how far it is pulled and whether it is dragged, settling or landing.
+// from, the slot it would land in and how far it is pulled.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Slot {
     pub top: f32,
     pub bottom: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DragPhase {
-    Drag,
-    Settle,
-    Land,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1686,7 +1593,6 @@ pub struct Held {
     pub to: usize,
     pub offset: f32,
     pub step: f32,
-    pub phase: DragPhase,
 }
 
 // Tells whether a press has moved far enough to pick the row up.
@@ -1744,6 +1650,82 @@ pub fn preview_order<T: Clone>(ids: &[T], from: usize, to: usize) -> Option<Vec<
     let moved = order.remove(from);
     order.insert(to, moved);
     Some(order)
+}
+
+// ------------ One Drag ------------
+// One press on a row, from the press to the landing: where it began, the list's scroll mark at the press, the rows'
+// slots once it lifts, the held row and the settle timer. Each list draws the rows and saves the order itself.
+
+pub struct Reorder<T> {
+    pub id: T,
+    pub mark: f32,
+    start: f32,
+    pub moved: bool,
+    slots: Vec<Slot>,
+    pub held: Option<Held>,
+    previewed: Option<usize>,
+    pub settle: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifting {
+    Short,
+    Lost,
+    Lifted,
+    Held,
+}
+
+impl<T> Reorder<T> {
+    // Starts a drag on a row pressed at this height, with the list's scroll mark at the press.
+    pub fn new(id: T, start: f32, mark: f32) -> Reorder<T> {
+        Reorder { id, mark, start, moved: false, slots: Vec::new(), held: None, previewed: None, settle: None }
+    }
+
+    // Picks the row up once the press has moved far enough, keeping the rows' laid-out boxes as their slots.
+    pub fn lift(&mut self, y: f32, laid: impl Iterator<Item = Option<Rect>>) -> Lifting {
+        if self.moved {
+            return Lifting::Held;
+        }
+        if !crossed(self.start, y) {
+            return Lifting::Short;
+        }
+        let slot = |laid: Option<Rect>| laid.map(|laid| Slot { top: laid.y, bottom: laid.y + laid.h });
+        let slots: Option<Vec<Slot>> = laid.map(slot).collect();
+        let Some(slots) = slots.filter(|slots| slots.len() >= 2) else {
+            return Lifting::Lost;
+        };
+        (self.slots, self.moved) = (slots, true);
+        Lifting::Lifted
+    }
+
+    // Moves the held row, now at `from`, with the pointer and the list's own scroll, and returns where it is.
+    pub fn follow(&mut self, from: usize, y: f32, scrolled: f32) -> Option<Held> {
+        let step = step_of(&self.slots, from);
+        let (offset, to) = aim(&self.slots, from, step, y - self.start + scrolled)?;
+        let held = Held { from, to, offset, step };
+        self.held = Some(held);
+        Some(held)
+    }
+
+    // Tells whether the held row aims at another slot than at the last preview, remembering this one.
+    pub fn repreview(&mut self, to: usize) -> bool {
+        let changed = self.previewed != Some(to);
+        self.previewed = Some(to);
+        changed
+    }
+
+    // Returns the dropped row at the offset it settles at, or none when the press never lifted it.
+    pub fn rest(&mut self) -> Option<Held> {
+        let held = self.held.filter(|_| self.moved)?;
+        let rest = Held { offset: rest_offset(&self.slots, held.from, held.to), ..held };
+        self.held = Some(rest);
+        Some(rest)
+    }
+
+    // Returns the held row when the drop put it in another slot.
+    pub fn landed(&self) -> Option<Held> {
+        self.held.filter(|held| held.to != held.from)
+    }
 }
 
 // ------------ Keyboard ------------
@@ -1954,7 +1936,7 @@ mod tests {
 
     #[test]
     fn the_table_names_are_unique_and_reach_every_icon() {
-        assert_eq!(LUCIDE.len(), 131);
+        assert_eq!(LUCIDE.len(), 126);
         let mut names = HashSet::new();
         for (web, file, data) in LUCIDE {
             assert!(names.insert(*web), "{web} twice");
@@ -1967,7 +1949,7 @@ mod tests {
         assert_eq!(lucide("arrow-down-to-line"), Some(ARROW_DOWN_TO_LINE));
         assert_eq!(lucide("triangle-alert"), Some(ALERT_TRIANGLE));
         assert_eq!(lucide("loader-circle"), Some(LOADER_2));
-        assert_eq!((lucide("x-circle"), lucide("wand-2")), (Some(X_CIRCLE), Some(WAND_SPARKLES)));
+        assert_eq!((lucide("x-circle"), lucide("wand-2")), (Some(X_CIRCLE), Some(WAND_2)));
         assert_eq!(lucide("SlidersHorizontal"), None);
     }
 
@@ -1990,6 +1972,32 @@ mod tests {
 
     fn remote() -> RemoteMedia {
         RemoteMedia { wallpaper: Some("C:/cache/dna/loop.mp4".to_string()), still: None }
+    }
+
+    #[test]
+    fn silver_palace_fills_the_window_without_its_bottom_matte() {
+        let bundled = super::source(game(GameId::SilverPalace).wallpaper_static).unwrap();
+        let crop = media_image(bundled).crop;
+        for kind in ["wallpaper", "static"] {
+            let cached = format!("C:/data/wallpaper-cache/silverpalace/{kind}-5269e49f.webp");
+            assert_eq!(media_image(Source::File(cached.into())).crop, crop);
+        }
+        let (across, down, zoom) = crop.unwrap();
+        for (w, h) in [(1920.0_f32, 1080.0_f32), (1280.0, 800.0), (3440.0, 1440.0)] {
+            let scale = (w / 1920.0).max(h / 1080.0);
+            let left = (w - 1920.0 * scale * zoom) / 2.0 + across * w;
+            let top = (h - 1080.0 * scale * zoom) / 2.0 + down * h;
+            assert!(left.round() <= 0.0 && top.round() <= 0.0);
+            assert!((left + 1920.0 * scale * zoom).round() >= w);
+            assert!((top + 996.0 * scale * zoom).round() >= h);
+        }
+        for path in [
+            "C:/pictures/silverpalace/static-5269e49f.webp",
+            "C:/data/wallpaper-cache/dna/static-5269e49f.webp",
+            "C:/data/wallpaper-cache/silverpalace/wallpaper-12345678.mp4",
+        ] {
+            assert_eq!(media_image(Source::File(path.into())).crop, None);
+        }
     }
 
     #[test]
@@ -2145,7 +2153,6 @@ mod tests {
         assert_eq!(fade(FADE_MS), Timed { curve: EASE_OUT, ms: 120 });
         assert_eq!(tween(Property::Scale, 200).curve, EASE_OUT);
         assert_eq!(tween(Property::OffsetY, 200).curve, EASE_OUT);
-        assert_eq!((TWEEN_DEFAULT.ms, TWEEN_DEFAULT.curve.x2), (300, 0.35));
         let shown = list_in();
         assert_eq!(shown.from, &[(Property::Opacity, 0.0), (Property::OffsetY, 6.0)]);
         assert!(shown.to.iter().all(|(_, _, timed)| *timed == Timed { curve: EASE_OUT_SOFT, ms: 150 }));
@@ -2184,7 +2191,6 @@ mod tests {
         assert_eq!((SPIN.to, SPIN.alternate, ACTIVITY_BAR.timed.ms * 2), (360.0, false, 1100));
         assert_eq!((shimmer(200.0).from, shimmer(200.0).to), (-200.0, 200.0));
         assert_eq!((slosh(100.0).from, slosh(100.0).to, slosh(100.0).alternate), (-150.0, 0.0, true));
-        assert_eq!((shader_load(100.0).from, shader_load(100.0).to), (-35.0, 100.0));
     }
 
     // ------------ Scale Transition Tests ------------
@@ -2281,7 +2287,7 @@ mod tests {
 
     #[test]
     fn the_rows_between_step_aside_by_one_slot_toward_the_gap() {
-        let down = Held { from: 1, to: 3, offset: 92.0, step: 46.0, phase: DragPhase::Drag };
+        let down = Held { from: 1, to: 3, offset: 92.0, step: 46.0 };
         assert_eq!([0, 1, 2, 3].map(|index| shift_for(&down, index)), [0.0, 0.0, -46.0, -46.0]);
         let up = Held { from: 3, to: 1, ..down };
         assert_eq!([0, 1, 2, 3].map(|index| shift_for(&up, index)), [0.0, 46.0, 46.0, 0.0]);

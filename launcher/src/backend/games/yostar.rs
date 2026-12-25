@@ -4,13 +4,14 @@
 
 use std::path::Path;
 
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 
 use crate::backend::downloads::install::{combine_url, file_url, resource_list_preview, url_component, Preview};
 use crate::backend::downloads::manifest::{json_u64, Cx, Entry, Hash, Manifest, Policy, Publisher};
-use crate::backend::library::game_profiles::{self, profile_str, required_endpoint, required_str};
-use crate::backend::library::news::{article, envelope, slide, MAX_ITEMS, MAX_SLIDES};
+use crate::backend::downloads::validator::LOCAL_INDEX_FILE;
+use crate::backend::library::game_profiles::{self, required_endpoint, Endpoint, GameProfile, Install, YostarApi};
+use crate::backend::library::news::{article, envelope, local_month_day, slide, MAX_ITEMS, MAX_SLIDES};
 use crate::backend::system::fs_util::md5_hex;
 use crate::backend::system::http;
 
@@ -18,38 +19,36 @@ const OK_CODE: i64 = 200;
 const LATEST_LABEL: &str = "latest";
 const API_TEXT_LIMIT: u64 = 4 << 20;
 
-// Returns the current Unix time in seconds, or zero if the clock is before 1970.
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 // Returns the text as a quoted JSON string, escaped the way the signature expects.
 fn quoted(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 // Builds the signed authorization header Yostar's launcher API checks on every request.
-pub fn sign_header(game_tag: &str, launcher_version: &str, sign_key: &str, time: u64, body: &str) -> String {
-    let head = format!(
-        "{{\"game_tag\":{},\"time\":{time},\"version\":{}}}",
-        quoted(game_tag),
-        quoted(launcher_version)
-    );
+pub fn sign_header(game_tag: &str, launcher_version: &str, sign_key: &str, time: i64, body: &str) -> String {
+    let head =
+        format!("{{\"game_tag\":{},\"time\":{time},\"version\":{}}}", quoted(game_tag), quoted(launcher_version));
     let sign = md5_hex(format!("{head}{body}{sign_key}").as_bytes());
     format!("{{\"head\":{head},\"sign\":\"{sign}\"}}")
 }
 
+// Returns the game's Yostar launcher API settings, or an error when the game has none.
+fn launcher_api(profile: &GameProfile) -> Result<YostarApi, String> {
+    match profile.install {
+        Install::Yostar(api) => Ok(api),
+        _ => Err(format!("{} has no Yostar launcher settings.", game_profiles::display_name(profile))),
+    }
+}
+
 // Sends one signed GET to the launcher API and returns the data inside its answer.
-async fn signed_get_once(profile: &Value, path_and_query: &str) -> Result<Value, String> {
-    let api = required_endpoint(profile, "ysApiUrl")?;
+async fn signed_get_once(profile: &GameProfile, path_and_query: &str) -> Result<Value, String> {
+    let api = required_endpoint(profile, Endpoint::YsApiUrl)?;
+    let settings = launcher_api(profile)?;
     let header = sign_header(
-        required_str(profile, "ysGameTag")?,
-        required_str(profile, "ysLauncherVersion")?,
-        required_str(profile, "ysSignKey")?,
-        unix_now(),
+        settings.game_tag,
+        settings.launcher_version,
+        settings.sign_key,
+        jiff::Timestamp::now().as_second(),
         "",
     );
     let url = combine_url(&api, path_and_query);
@@ -66,8 +65,7 @@ async fn signed_get_once(profile: &Value, path_and_query: &str) -> Result<Value,
         return Err(format!("HTTP {status} for {url}"));
     }
     let text = http::read_text_capped(response, &url, API_TEXT_LIMIT).await?;
-    let body: Value =
-        serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from {url}: {e}"))?;
+    let body: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from {url}: {e}"))?;
     unwrap_envelope(body, path_and_query)
 }
 
@@ -75,25 +73,15 @@ async fn signed_get_once(profile: &Value, path_and_query: &str) -> Result<Value,
 fn unwrap_envelope(body: Value, what: &str) -> Result<Value, String> {
     let code = body.get("code").and_then(Value::as_i64).unwrap_or(-1);
     if code != OK_CODE {
-        let message = body
-            .get("msg")
-            .or_else(|| body.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or("no message");
+        let message = body.get("msg").or_else(|| body.get("message")).and_then(Value::as_str).unwrap_or("no message");
         return Err(format!("Yostar API {what} answered code {code}: {message}"));
     }
     Ok(body.get("data").cloned().unwrap_or(Value::Null))
 }
 
 // Sends a signed GET to the launcher API, retrying up to three times.
-async fn signed_get(profile: &Value, path_and_query: &str) -> Result<Value, String> {
-    http::with_retry(
-        || signed_get_once(profile, path_and_query),
-        3,
-        1000,
-        "Yostar launcher API",
-    )
-    .await
+async fn signed_get(profile: &GameProfile, path_and_query: &str) -> Result<Value, String> {
+    http::with_retry(|| signed_get_once(profile, path_and_query), 3, 1000, "Yostar launcher API").await
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,10 +93,7 @@ pub struct Release {
 // Reads the latest build version and file path, failing when either is missing.
 pub fn release_from(data: &Value) -> Result<Release, String> {
     let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let release = Release {
-        version: text("game_latest_version"),
-        basis: text("game_latest_file_path"),
-    };
+    let release = Release { version: text("game_latest_version"), basis: text("game_latest_file_path") };
     if release.version.is_empty() || release.basis.is_empty() {
         return Err("The Yostar API did not name a current game build.".to_string());
     }
@@ -116,7 +101,7 @@ pub fn release_from(data: &Value) -> Result<Release, String> {
 }
 
 // Asks the launcher API for the latest game build.
-pub async fn fetch_release(profile: &Value) -> Result<Release, String> {
+pub async fn fetch_release(profile: &GameProfile) -> Result<Release, String> {
     release_from(&signed_get(profile, "/api/launcher/game/config").await?)
 }
 
@@ -135,7 +120,7 @@ pub fn cdns_from(data: &Value) -> Vec<String> {
 }
 
 // Asks the launcher API for the download servers, failing when it names none.
-pub(super) async fn fetch_cdns(profile: &Value) -> Result<Vec<String>, String> {
+pub(super) async fn fetch_cdns(profile: &GameProfile) -> Result<Vec<String>, String> {
     let cdns = cdns_from(&signed_get(profile, "/api/launcher/advanced/game/download/cdn").await?);
     if cdns.is_empty() {
         return Err("The Yostar API returned no download servers.".to_string());
@@ -144,7 +129,7 @@ pub(super) async fn fetch_cdns(profile: &Value) -> Result<Vec<String>, String> {
 }
 
 // Fetches the file list of a build from the address the launcher API hands out.
-async fn fetch_manifest(profile: &Value, release: &Release) -> Result<Value, String> {
+async fn fetch_manifest(profile: &GameProfile, release: &Release) -> Result<Value, String> {
     let path = format!(
         "/api/launcher/game/config/json?version={}&file_path={}",
         url_component(&release.version),
@@ -184,7 +169,7 @@ pub fn manifest_source(manifest: &Value) -> &str {
 }
 
 // Resolves the latest build into a manifest with its files and one mirror per CDN.
-async fn resolve(profile: &Value) -> Result<Manifest, String> {
+async fn resolve(profile: &GameProfile) -> Result<Manifest, String> {
     let name = game_profiles::display_name(profile);
     let (release, cdns) = tokio::try_join!(fetch_release(profile), fetch_cdns(profile))?;
     let manifest = fetch_manifest(profile, &release).await?;
@@ -214,12 +199,16 @@ impl Publisher for Yostar {
     }
 
     // Returns the latest Arknights version the launcher API offers.
-    fn latest<'a>(&'a self, profile: &'a Value, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+    fn latest<'a>(&'a self, profile: &'a GameProfile, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move { Ok(json!({ "version": fetch_release(profile).await?.version })) })
     }
 
     // Sizes the Arknights download and install for the preview.
-    fn preview<'a>(&'a self, profile: &'a Value, _quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+    fn preview<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        _quality: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Preview, String>> {
         Box::pin(preview(profile))
     }
 
@@ -228,18 +217,9 @@ impl Publisher for Yostar {
         Policy { records: true, ..Policy::default() }
     }
 
-    // Tells the engine to keep the local index of installed files for Arknights.
-    fn keeps_local_index(&self) -> bool {
-        true
-    }
-}
-
-// Formats a millisecond timestamp as a local month and day, or empty text when unset.
-fn local_date_from_ms(ms: i64) -> String {
-    use chrono::{Local, TimeZone};
-    match Local.timestamp_millis_opt(ms).single() {
-        Some(at) if ms > 0 => at.format("%m-%d").to_string(),
-        _ => String::new(),
+    // Tells the engine to keep the game's local index of installed files.
+    fn local_indexes(&self) -> &'static [&'static str] {
+        &[LOCAL_INDEX_FILE]
     }
 }
 
@@ -260,23 +240,18 @@ fn collect_rows(groups: &[Value], latest: bool) -> Vec<Value> {
             }
             seen.push(link.to_string());
             let at = crate::backend::library::news::as_i64(row.get("publishTime"));
-            rows.push((at, article(title, link, local_date_from_ms(at))));
+            let date = if at > 0 { local_month_day(at) } else { String::new() };
+            rows.push((at, article(title, link, date)));
         }
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
     rows.into_iter().map(|(_, row)| row).take(MAX_ITEMS).collect()
 }
 
 // Reads the older notice list shape into news rows.
 fn collect_notices(list: &[Value]) -> Vec<Value> {
     list.iter()
-        .flat_map(|group| {
-            group
-                .get("notice_detail_list")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
+        .flat_map(|group| group.get("notice_detail_list").and_then(Value::as_array).into_iter().flatten())
         .filter_map(|item| {
             let title = item.get("notice_title").and_then(Value::as_str)?.trim();
             if title.is_empty() {
@@ -299,11 +274,8 @@ pub fn news_from(data: &Value, site: &str) -> Value {
         let groups = feed["data"]["news"].as_array().cloned().unwrap_or_default();
         return envelope(collect_rows(&groups, false), collect_rows(&groups, true), slides);
     }
-    let notices = data
-        .get("notice_list")
-        .and_then(Value::as_array)
-        .map(|list| collect_notices(list))
-        .unwrap_or_default();
+    let notices =
+        data.get("notice_list").and_then(Value::as_array).map(|list| collect_notices(list)).unwrap_or_default();
     envelope(notices, Vec::new(), slides)
 }
 
@@ -329,7 +301,7 @@ fn slides_from(data: &Value, site: &str) -> Vec<Value> {
 // The download and install size of the file list.
 
 // Returns the download and install size of the latest build's file list.
-pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
+pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
     Ok(resource_list_preview(resolve(profile).await?))
 }
 
@@ -353,8 +325,7 @@ fn site_types(data: &Value) -> Vec<String> {
     let mut types: Vec<String> = Vec::new();
     for tab in data.as_array().into_iter().flatten() {
         let value = tab.get("value").and_then(Value::as_str).unwrap_or("").trim();
-        let plain = !value.is_empty()
-            && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let plain = !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if plain && !types.iter().any(|t| t == value) {
             types.push(value.to_string());
         }
@@ -396,23 +367,18 @@ fn site_slides(groups: &[Value]) -> Vec<Value> {
     let mut rows: Vec<(i64, &Value)> = groups
         .iter()
         .filter(|group| {
-            group
-                .get("typeLabel")
-                .and_then(Value::as_str)
-                .is_some_and(|label| label.eq_ignore_ascii_case(LATEST_LABEL))
+            group.get("typeLabel").and_then(Value::as_str).is_some_and(|label| label.eq_ignore_ascii_case(LATEST_LABEL))
         })
         .flat_map(|group| group.get("rows").and_then(Value::as_array).into_iter().flatten())
         .map(|row| (crate::backend::library::news::as_i64(row.get("publishTime")), row))
         .collect();
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let mut seen: Vec<&str> = Vec::new();
     let mut slides = Vec::new();
     for (_, row) in rows {
         let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("").trim();
-        let image = [text("bigImage"), text("smallImage")]
-            .into_iter()
-            .find(|url| url.starts_with("https://"));
+        let image = [text("bigImage"), text("smallImage")].into_iter().find(|url| url.starts_with("https://"));
         let Some(image) = image else { continue };
         if seen.contains(&image) {
             continue;
@@ -447,7 +413,7 @@ async fn get_site_groups(api: &str, site: &str) -> Result<Vec<Value>, String> {
     });
     let mut groups = Vec::new();
     let mut last_error = String::new();
-    for (kind, result) in futures::future::join_all(requests).await {
+    for (kind, result) in futures_util::future::join_all(requests).await {
         match result {
             Ok(data) => groups.push(site_group(kind, &data, site)),
             Err(e) => last_error = e,
@@ -460,18 +426,15 @@ async fn get_site_groups(api: &str, site: &str) -> Result<Vec<Value>, String> {
 }
 
 // Returns Arknights news from the website when it answers, else from the launcher feed.
-pub async fn get_news(profile: &Value) -> Result<Value, String> {
-    let site = profile_str(profile, "ysNewsUrl");
-    let api = profile_str(profile, "ysNewsApi");
-    let (launcher, website) = futures::join!(
-        signed_get(profile, "/api/launcher/operations/resource"),
-        async {
-            match api {
-                "" => None,
-                api => Some(get_site_groups(api, site).await),
-            }
+pub async fn get_news(profile: &GameProfile) -> Result<Value, String> {
+    let settings = launcher_api(profile)?;
+    let (site, api) = (settings.news_url, settings.news_api);
+    let (launcher, website) = futures_util::join!(signed_get(profile, "/api/launcher/operations/resource"), async {
+        match api {
+            "" => None,
+            api => Some(get_site_groups(api, site).await),
         }
-    );
+    });
     match (website, launcher) {
         (Some(Ok(groups)), launcher) => {
             let mut slides = site_slides(&groups);

@@ -1,6 +1,6 @@
 // ------------ NVIDIA Driver Settings ------------
-// Reads and sets two global NVIDIA settings through System32's nvapi64.dll: the shader cache size (MiB; 0 off, all ones
-// unlimited, absent the default) and NVIDIA App's hidden Automatic Shader Compilation level. Saving needs admin rights.
+// Reads and sets the global NVIDIA shader cache size through System32's nvapi64.dll (MiB; 0 off, all ones unlimited,
+// absent the default). Saving needs admin rights.
 
 use core::ffi::c_void;
 
@@ -9,7 +9,6 @@ const MIB: u64 = 1 << 20;
 
 const CACHE_SETTING_NAME: &str = "Shader disk cache maximum size";
 const KNOWN_CACHE_ID: u32 = 0x00AC_8497;
-const AUTO_SHADER_ID: u32 = 0x00EA_D189;
 const SETTING_SIZE: usize = 12320;
 const OFF_ID: usize = 4100;
 const OFF_TYPE: usize = 4104;
@@ -37,57 +36,11 @@ impl Limit {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AutoShader {
-    Off,
-    Low,
-    Medium,
-    High,
-}
-
-impl AutoShader {
-    const LEVELS: [AutoShader; 4] = [AutoShader::Off, AutoShader::Low, AutoShader::Medium, AutoShader::High];
-
-    // Turns the driver's stored number into a level, or none when it is above the known four.
-    pub fn from_raw(raw: u32) -> Option<AutoShader> {
-        usize::try_from(raw).ok().and_then(|index| AutoShader::LEVELS.get(index)).copied()
-    }
-
-    // Gives the number the driver stores for this level.
-    pub fn raw(self) -> u32 {
-        self as u32
-    }
-
-    // Gives the level's lowercase name as the command line and launcher spell it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AutoShader::Off => "off",
-            AutoShader::Low => "low",
-            AutoShader::Medium => "medium",
-            AutoShader::High => "high",
-        }
-    }
-
-    // Reads a level from its name in any case, ignoring surrounding spaces.
-    pub fn parse(text: &str) -> Option<AutoShader> {
-        AutoShader::LEVELS.into_iter().find(|level| level.as_str().eq_ignore_ascii_case(text.trim()))
-    }
-}
-
 // Words a failed driver call with its code and the driver's name for it when there is one.
 fn failure_text(what: &str, code: i32, name: Option<&str>) -> String {
     match name.map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => format!("{what} failed: {code} {name}"),
         None => format!("{what} failed: {code}"),
-    }
-}
-
-// Turns a refused Automatic Shader Compilation write into missing rights, a missing setting or a failure.
-fn auto_shader_refused(code: i32, failure: impl FnOnce() -> String) -> WriteError {
-    match code {
-        INVALID_USER_PRIVILEGE => WriteError::NeedsAdministrator,
-        NOT_FOUND => WriteError::Failed("this NVIDIA driver doesn't have the Automatic Shader Compilation setting".into()),
-        _ => WriteError::Failed(failure()),
     }
 }
 
@@ -98,7 +51,7 @@ pub enum WriteError {
 }
 
 #[cfg(windows)]
-pub use imp::{read_auto_shader, read_cache_limit, write_auto_shader, write_cache_limit};
+pub use imp::{read_cache_limit, write_cache_limit};
 
 #[cfg(windows)]
 mod imp {
@@ -108,11 +61,6 @@ mod imp {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
     type Query = unsafe extern "C" fn(u32) -> *const c_void;
-    type GetSettingEx = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut u8, *mut u32) -> i32;
-    type SetSettingEx = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u8, u32, u32) -> i32;
-
-    const GET_SETTING_EX: u32 = 0xEA99_498D;
-    const SET_SETTING_EX: u32 = 0x8A2C_F5F5;
 
     static LOADED: OnceLock<Api> = OnceLock::new();
 
@@ -192,12 +140,23 @@ mod imp {
         fn open(api: &'a Api) -> Result<Session<'a>, String> {
             unsafe {
                 let mut session = core::ptr::null_mut();
-                check(api, api.call::<unsafe extern "C" fn(*mut *mut c_void) -> i32>(0x0694_D52E)?(&mut session), "NvAPI_DRS_CreateSession")?;
-                let mut opened = Session { api, session, profile: core::ptr::null_mut() };
-                check(api, api.call::<unsafe extern "C" fn(*mut c_void) -> i32>(0x375D_BD6B)?(session), "NvAPI_DRS_LoadSettings")?;
                 check(
                     api,
-                    api.call::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(0xDA84_66A0)?(session, &mut opened.profile),
+                    api.call::<unsafe extern "C" fn(*mut *mut c_void) -> i32>(0x0694_D52E)?(&mut session),
+                    "NvAPI_DRS_CreateSession",
+                )?;
+                let mut opened = Session { api, session, profile: core::ptr::null_mut() };
+                check(
+                    api,
+                    api.call::<unsafe extern "C" fn(*mut c_void) -> i32>(0x375D_BD6B)?(session),
+                    "NvAPI_DRS_LoadSettings",
+                )?;
+                check(
+                    api,
+                    api.call::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(0xDA84_66A0)?(
+                        session,
+                        &mut opened.profile,
+                    ),
                     "NvAPI_DRS_GetBaseProfile",
                 )?;
                 Ok(opened)
@@ -286,7 +245,8 @@ mod imp {
         let id = cache_setting_id(&api)?;
         let session = Session::open(&api)?;
         let mut setting = fresh_setting();
-        let get: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut u8) -> i32 = unsafe { api.call(0x73BF_8338)? };
+        let get: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut u8) -> i32 =
+            unsafe { api.call(0x73BF_8338)? };
         let code = unsafe { get(session.session, session.profile, id, setting.as_mut_ptr()) };
         if code == 0 && word(&setting, OFF_IS_PREDEFINED) == 0 {
             return Ok(Limit { raw: word(&setting, OFF_CURRENT), is_default: false });
@@ -307,48 +267,20 @@ mod imp {
             match raw {
                 Some(raw) => {
                     let mut setting = dword_setting(id, raw);
-                    let set: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u8) -> i32 = api.call(0x577D_D202).map_err(failed)?;
-                    check(&api, set(session.session, session.profile, setting.as_mut_ptr()), "NvAPI_DRS_SetSetting").map_err(failed)?;
+                    let set: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u8) -> i32 =
+                        api.call(0x577D_D202).map_err(failed)?;
+                    check(&api, set(session.session, session.profile, setting.as_mut_ptr()), "NvAPI_DRS_SetSetting")
+                        .map_err(failed)?;
                 }
                 None => {
-                    let delete: unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> i32 = api.call(0xE4A2_6362).map_err(failed)?;
+                    let delete: unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> i32 =
+                        api.call(0xE4A2_6362).map_err(failed)?;
                     let code = delete(session.session, session.profile, id);
                     if code != 0 && code != NOT_FOUND {
                         return Err(failed(failure(&api, code, "NvAPI_DRS_DeleteProfileSetting")));
                     }
                 }
             }
-        }
-        session.save()
-    }
-
-    // Reads the Automatic Shader Compilation level, none when the driver lacks the call and off when unset.
-    pub fn read_auto_shader() -> Result<Option<AutoShader>, String> {
-        let api = api()?;
-        let Ok(get) = (unsafe { api.call::<GetSettingEx>(GET_SETTING_EX) }) else {
-            return Ok(None);
-        };
-        let session = Session::open(&api)?;
-        let mut setting = fresh_setting();
-        let mut flags = 0u32;
-        match unsafe { get(session.session, session.profile, AUTO_SHADER_ID, setting.as_mut_ptr(), &mut flags) } {
-            0 => Ok(AutoShader::from_raw(word(&setting, OFF_CURRENT))),
-            NOT_FOUND => Ok(Some(AutoShader::Off)),
-            code => Err(failure(&api, code, "NvAPI_DRS_GetSettingEx")),
-        }
-    }
-
-    // Sets the Automatic Shader Compilation level and saves it, telling when admin rights are needed.
-    pub fn write_auto_shader(level: AutoShader) -> Result<(), WriteError> {
-        let api = api().map_err(WriteError::Failed)?;
-        let set = unsafe { api.call::<SetSettingEx>(SET_SETTING_EX) }.map_err(|_| {
-            WriteError::Failed("this NVIDIA driver can't switch Automatic Shader Compilation from outside NVIDIA App".into())
-        })?;
-        let session = Session::open(&api).map_err(WriteError::Failed)?;
-        let mut setting = dword_setting(AUTO_SHADER_ID, level.raw());
-        let code = unsafe { set(session.session, session.profile, setting.as_mut_ptr(), 0, 0) };
-        if code != 0 {
-            return Err(auto_shader_refused(code, || failure(&api, code, "NvAPI_DRS_SetSettingEx")));
         }
         session.save()
     }
@@ -367,29 +299,11 @@ mod tests {
 
     #[test]
     fn a_driver_failure_names_the_call_the_code_and_the_drivers_word_for_it() {
-        assert_eq!(failure_text("NvAPI_DRS_SaveSettings", -1, Some("NVAPI_ERROR")), "NvAPI_DRS_SaveSettings failed: -1 NVAPI_ERROR");
+        assert_eq!(
+            failure_text("NvAPI_DRS_SaveSettings", -1, Some("NVAPI_ERROR")),
+            "NvAPI_DRS_SaveSettings failed: -1 NVAPI_ERROR"
+        );
         assert_eq!(failure_text("NvAPI_DRS_SaveSettings", -137, None), "NvAPI_DRS_SaveSettings failed: -137");
         assert_eq!(failure_text("NvAPI_Initialize", -6, Some("  ")), "NvAPI_Initialize failed: -6");
-    }
-
-    #[test]
-    fn the_auto_shader_level_reads_zero_to_three_and_anything_higher_is_unknown() {
-        let levels = [AutoShader::Off, AutoShader::Low, AutoShader::Medium, AutoShader::High];
-        for (raw, level) in levels.into_iter().enumerate() {
-            assert_eq!(AutoShader::from_raw(raw as u32), Some(level));
-            assert_eq!(level.raw(), raw as u32);
-            assert_eq!(AutoShader::parse(level.as_str()), Some(level));
-        }
-        assert_eq!(AutoShader::from_raw(4), None);
-        assert_eq!(AutoShader::from_raw(u32::MAX), None);
-        assert_eq!(AutoShader::parse("Medium"), Some(AutoShader::Medium));
-        assert_eq!(AutoShader::parse("max"), None);
-    }
-
-    #[test]
-    fn a_refused_auto_shader_write_says_whether_rights_or_the_driver_are_missing() {
-        assert_eq!(auto_shader_refused(-137, String::new), WriteError::NeedsAdministrator);
-        assert!(matches!(auto_shader_refused(-160, String::new), WriteError::Failed(e) if e.contains("doesn't have")));
-        assert_eq!(auto_shader_refused(-1, || "x failed".into()), WriteError::Failed("x failed".into()));
     }
 }

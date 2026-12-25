@@ -17,7 +17,8 @@ const PKCS8_PREFIX: [u8; 16] =
 const ED25519_OID: [u8; 5] = [0x06, 0x03, 0x2b, 0x65, 0x70];
 const SEED_HEADER: [u8; 4] = [0x04, 0x22, 0x04, 0x20];
 
-pub const TOOLING_MARKERS: &[&str] = &["PEEBIFY_LITE_SIGNING_KEY", ".peebify-signing", "peebify-lite-release.key", "peebify-lite-endpoints.key"];
+pub const TOOLING_MARKERS: &[&str] =
+    &["PEEBIFY_LITE_SIGNING_KEY", ".peebify-signing", "peebify-lite-release.key", "peebify-lite-endpoints.key"];
 
 // Returns the standard base64 alphabet that keys and signatures use.
 fn b64() -> base64::engine::GeneralPurpose {

@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use base64::Engine;
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use ring::rand::SecureRandom;
 use ring::{aead, agreement, digest, hmac, rand};
 use serde_json::{json, Value};
 
 use crate::backend::downloads::install::{resource_list_preview, Preview};
 use crate::backend::downloads::manifest::{json_u64, Cx, Entry, Hash, Manifest, Policy, Publisher};
-use crate::backend::library::game_profiles::{self, required_str};
+use crate::backend::library::game_profiles::{self, EndpointList, GameProfile, Install, SilverPalaceApi};
 use crate::backend::library::launch::local_game_version_at;
 use crate::backend::library::news::{article, as_i64, as_str, envelope, local_month_day, slide, MAX_ITEMS, MAX_SLIDES};
 use crate::backend::system::fs_util::{self, md5_hex};
@@ -45,9 +45,17 @@ pub struct Build {
     pub cdns: Vec<String>,
 }
 
+// Returns the game's Silver Palace launch server settings, or an error when the game has none.
+fn launch_server(profile: &GameProfile) -> Result<SilverPalaceApi, String> {
+    match profile.install {
+        Install::SilverPalace(api) => Ok(api),
+        _ => Err(format!("{} has no Silver Palace launch server settings.", game_profiles::display_name(profile))),
+    }
+}
+
 // Returns the launch server's addresses, the main one first, keeping https ones.
-fn api_urls(profile: &Value) -> Vec<String> {
-    game_profiles::endpoint_list(profile, "spApiUrls")
+fn api_urls(profile: &GameProfile) -> Vec<String> {
+    game_profiles::endpoint_list(profile, EndpointList::SpApiUrls)
         .into_iter()
         .map(|url| url.trim_end_matches('/').to_string())
         .filter(|url| url.starts_with("https://"))
@@ -55,19 +63,20 @@ fn api_urls(profile: &Value) -> Vec<String> {
 }
 
 // Asks the launch server for the current build, trying each address in turn, from a five-minute cache unless fresh.
-async fn game_data(profile: &Value, fresh: bool) -> Result<Value, String> {
+async fn game_data(profile: &GameProfile, fresh: bool) -> Result<Value, String> {
     let id = game_profiles::profile_id(profile);
     if !fresh {
         if let Some(data) = GAME_DATA_CACHE.get(id) {
             return Ok(data);
         }
     }
+    let server = launch_server(profile)?;
     let body = json!({
-        "appId": required_str(profile, "spAppId")?,
+        "appId": server.app_id,
         "baseVersion": "",
         "clientIp": "",
         "env": "",
-        "launchPlatform": required_str(profile, "spPlatform")?,
+        "launchPlatform": server.platform,
         "region": "",
     });
     let urls = api_urls(profile);
@@ -98,10 +107,9 @@ fn cdn_path(raw: &str) -> Option<&str> {
     plain.then_some(path)
 }
 
-// Returns the text when it is an MD5 of 32 hex characters, in lower case.
-fn md5_text(raw: Option<&Value>) -> Option<String> {
-    let text = raw?.as_str()?.trim();
-    (text.len() == 32 && text.chars().all(|c| c.is_ascii_hexdigit())).then(|| text.to_ascii_lowercase())
+// Returns the checksum in the field when it is an MD5 of 32 hex characters.
+fn md5_field(raw: Option<&Value>) -> Option<Hash> {
+    Hash::md5(raw?.as_str()?.trim())
 }
 
 // Reads the build, its file list and CDN hosts from a getGameDataV7 reply, refusing one that lacks any of them.
@@ -117,7 +125,8 @@ pub fn build_from(data: &Value) -> Result<Build, String> {
         .and_then(cdn_path)
         .ok_or("the launch server's file list has no usable path")?
         .to_string();
-    let list_md5 = md5_text(list.get("manifestFileMd5")).ok_or("the launch server's file list has no usable MD5")?;
+    let list_md5 =
+        md5_field(list.get("manifestFileMd5")).ok_or("the launch server's file list has no usable MD5")?.expected();
     let cdns: Vec<String> = data
         .get("mainPackageCdnNodes")
         .and_then(Value::as_array)
@@ -134,7 +143,7 @@ pub fn build_from(data: &Value) -> Result<Build, String> {
 }
 
 // Fetches and reads the current build from the launch server.
-pub async fn fetch_build(profile: &Value, fresh: bool) -> Result<Build, String> {
+pub async fn fetch_build(profile: &GameProfile, fresh: bool) -> Result<Build, String> {
     build_from(&game_data(profile, fresh).await?)
 }
 
@@ -164,7 +173,7 @@ async fn lys_post(base: &str, path: &str, service: &str, body: &Value) -> Result
     let session = open_session(server_key(service)?)?;
     let plain = serde_json::to_vec(body).map_err(|e| format!("Could not encode the Lys request: {e}"))?;
     let sealed = seal(&session.key, random_nonce()?, &plain)?;
-    let timestamp = unix_secs().to_string();
+    let timestamp = jiff::Timestamp::now().as_second().to_string();
     let nonce = uuid::Uuid::new_v4().to_string();
     let signature = lys_sign(service, &timestamp, &nonce, &sealed);
     let url = format!("{}{}", base.trim_end_matches('/'), path);
@@ -284,11 +293,6 @@ fn lys_sign(service: &str, timestamp: &str, nonce: &str, sealed: &[u8]) -> Strin
     hex::encode(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, LYS_SIGN_KEY), message.as_bytes()).as_ref())
 }
 
-// Returns the seconds since the Unix epoch.
-fn unix_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
 // Checks a reply's code and decrypts its payload from the ret or data field.
 fn open_reply(key: &[u8; 32], reply: &Value) -> Result<Value, String> {
     let code = reply["code"].as_i64();
@@ -327,27 +331,22 @@ pub fn decrypt_list(raw: &[u8]) -> Result<Value, String> {
     serde_json::from_slice(plain).map_err(|e| format!("the decrypted file list is not JSON: {e}"))
 }
 
-// Normalises a listed path to forward slashes, rejecting empty, dot or parent parts.
-fn listed_path(raw: &str) -> Option<String> {
-    let path = raw.trim().trim_start_matches(['/', '\\']).replace('\\', "/");
-    (!path.is_empty() && !path.split('/').any(|part| part.is_empty() || part == "." || part == "..")).then_some(path)
-}
-
 // Turns the decrypted file list into entries on the first CDN host, failing when an item is malformed or none is left.
 pub fn entries_from(list: &Value, cdn: &str) -> Result<Vec<Entry>, String> {
     let files = list.get("files").and_then(Value::as_array).ok_or("the file list has no files")?;
     let mut entries = Vec::with_capacity(files.len());
     for file in files {
         let raw_path = file.get("file_path").and_then(Value::as_str).unwrap_or("");
-        let path = listed_path(raw_path).ok_or_else(|| format!("the file list names an unsafe path ({raw_path:?})"))?;
-        let md5 = md5_text(file.get("full_md5")).ok_or_else(|| format!("the file list has no MD5 for {path}"))?;
+        let path = fs_util::listed_path(raw_path)
+            .ok_or_else(|| format!("the file list names an unsafe path ({raw_path:?})"))?;
+        let hash = md5_field(file.get("full_md5")).ok_or_else(|| format!("the file list has no MD5 for {path}"))?;
         let size = json_u64(file.get("size")).ok_or_else(|| format!("the file list has no size for {path}"))?;
         let url = file
             .get("url")
             .and_then(Value::as_str)
             .and_then(cdn_path)
             .ok_or_else(|| format!("the file list has no usable address for {path}"))?;
-        entries.push(Entry::new(path, size, Hash::parse(&md5), format!("{cdn}/{url}")));
+        entries.push(Entry::new(path, size, hash, format!("{cdn}/{url}")));
     }
     if entries.is_empty() {
         return Err("the file list is empty".to_string());
@@ -374,7 +373,7 @@ async fn fetch_list(build: &Build) -> Result<Value, String> {
 }
 
 // Builds the manifest of every file of the current build, with each CDN host as a mirror.
-async fn resolve(profile: &Value) -> Result<Manifest, String> {
+async fn resolve(profile: &GameProfile) -> Result<Manifest, String> {
     let name = game_profiles::display_name(profile);
     let build = fetch_build(profile, false).await?;
     let list = fetch_list(&build).await.map_err(|e| format!("Could not load the {name} file list: {e}"))?;
@@ -428,12 +427,16 @@ impl Publisher for SilverPalace {
     }
 
     // Returns the current version the launch server names.
-    fn latest<'a>(&'a self, profile: &'a Value, fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
+    fn latest<'a>(&'a self, profile: &'a GameProfile, fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move { Ok(json!({ "version": fetch_build(profile, fresh).await?.version })) })
     }
 
     // Sizes the download and install from the file list.
-    fn preview<'a>(&'a self, profile: &'a Value, _quality: Option<&'a str>) -> BoxFuture<'a, Result<Preview, String>> {
+    fn preview<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        _quality: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Preview, String>> {
         Box::pin(async move { Ok(resource_list_preview(resolve(profile).await?)) })
     }
 
@@ -448,7 +451,7 @@ impl Publisher for SilverPalace {
     }
 
     // Leaves a fresh launch ticket for the game and returns the arguments that point it there.
-    fn launch_args(&self, app: &App, _profile: &Value, root: &Path) -> Vec<String> {
+    fn launch_args(&self, app: &App, _profile: &GameProfile, root: &Path) -> Vec<String> {
         let user_data = app.backend().user_data.clone();
         match hand_off(root, &user_data) {
             Ok(args) => args,
@@ -537,21 +540,15 @@ fn random_hex(bytes: usize) -> String {
 }
 
 // Builds the ticket's JSON with its keys in the order the official launcher writes them.
-fn ticket_json(
-    device_id: &str,
-    root: &Path,
-    pipe: &str,
-    adapter: &str,
-    now: chrono::DateTime<chrono::Local>,
-) -> String {
+fn ticket_json(device_id: &str, root: &Path, pipe: &str, adapter: &str, now: &jiff::ZonedDateTime) -> String {
     let secret = std::str::from_utf8(LYS_SIGN_KEY).unwrap_or_default();
     json!({
         "DeviceUDID": device_id,
         "InstallDir": root.join("SDKGamedata").join("Paks").to_string_lossy(),
         "IpcPipeName": pipe,
         "SubPlatform": "",
-        "Ticket": format!("||{adapter}|{}|{secret}", now.format("%Y-%m-%d %H:%M:%S%.3f")),
-        "Timestamp": now.timestamp(),
+        "Ticket": format!("||{adapter}|{}|{secret}", now.strftime("%Y-%m-%d %H:%M:%S%.3f")),
+        "Timestamp": now.timestamp().as_second(),
         "TrackId": "",
         "account": "",
         "env": TICKET_ENV,
@@ -563,7 +560,7 @@ fn ticket_json(
 fn hand_off(root: &Path, user_data: &Path) -> Result<Vec<String>, String> {
     let name = format!("SilverPalace_{}", random_hex(16));
     let pipe = format!(r"\\.\pipe\SPLauncher_{}", random_hex(16));
-    let ticket = ticket_json(&device_id(user_data), root, &pipe, &adapter_address(), chrono::Local::now());
+    let ticket = ticket_json(&device_id(user_data), root, &pipe, &adapter_address(), &jiff::ZonedDateTime::now());
     let mapping = TicketMapping::create(&name, seal_ticket(ticket.as_bytes()).as_bytes())?;
     *TICKET.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mapping);
     Ok(vec![format!("-Key={}", seal_ticket(name.as_bytes())), "-ClickId=".to_string()])
@@ -685,8 +682,8 @@ fn news_from(body: &Value, site: &str) -> Result<Value, String> {
 }
 
 // Fetches the official site's English news list and shapes it for the home screen.
-pub(crate) async fn get_news(profile: &Value) -> Result<Value, String> {
-    let site = required_str(profile, "spSiteUrl")?;
+pub(crate) async fn get_news(profile: &GameProfile) -> Result<Value, String> {
+    let site = launch_server(profile)?.site_url;
     if !site.starts_with("https://") {
         return Err("the news site address is not https".to_string());
     }
@@ -986,8 +983,9 @@ mod tests {
 
     #[test]
     fn the_ticket_opens_to_the_official_fields_in_their_order() {
-        use chrono::TimeZone;
-        let now = chrono::Local.with_ymd_and_hms(2026, 12, 10, 20, 31, 49).unwrap();
+        let now = &jiff::civil::datetime(2026, 12, 10, 20, 31, 49, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .unwrap();
         let root = Path::new(r"C:\Games\Silver Palace");
         let json = ticket_json(
             "c11ea8bea6ead2dcb8e670bc862f8cd01b10",
@@ -1018,7 +1016,7 @@ mod tests {
         assert!(
             json.contains(r#""Ticket":"||34:5A:60:6F:0F:FC|2026-12-10 20:31:49.000|dnMwVTlKbzFJejNUcEVmblRPUkhtN0Vo""#)
         );
-        assert!(json.contains(&format!(r#""Timestamp":{}"#, now.timestamp())));
+        assert!(json.contains(&format!(r#""Timestamp":{}"#, now.timestamp().as_second())));
         assert!(json.ends_with(r#""env":"official_global_release"}"#));
     }
 

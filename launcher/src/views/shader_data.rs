@@ -1,15 +1,15 @@
 // ------------ Shader Status ------------
-// Decides what each game's status on the Shaders page says, plus the pure helpers its views share: what a game can
-// do, the sections, and the finished, failure and scan wording.
+// Decides what each game's shader status says, plus the pure helpers the shader views share: what a game can do and
+// the failure wording.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::views::data::game_meta;
 use crate::views::ipc::{
     vocab, CloudState, CloudStatus, ShaderBackground, ShaderCache, ShaderCacheLimit, ShaderCacheMode, ShaderCoverage,
-    ShaderFailureCode, ShaderFinishedItem, ShaderFinishedScan, ShaderGameStatus, ShaderJob, ShaderJobKind,
-    ShaderOutcome, ShaderPhase, ShaderQueueItem, ShaderQueueSource, ShaderQueueState, ShaderReason, ShaderRecordBlock,
-    ShaderRecorderPhase, ShaderStatusCode, ShaderTraversalBlock, ShaderVendor, ShaderWaitingFor, ShaderWhy,
+    ShaderFailureCode, ShaderFinishedItem, ShaderGameStatus, ShaderJob, ShaderJobKind, ShaderOutcome, ShaderPhase,
+    ShaderQueueItem, ShaderQueueSource, ShaderQueueState, ShaderReason, ShaderRecordBlock, ShaderRecorderPhase,
+    ShaderStatusCode, ShaderTraversalBlock, ShaderVendor, ShaderWaitingFor, ShaderWhy,
 };
 use crate::views::text::{fmt_bytes, fmt_number, percent_text, t, tv, Arg};
 
@@ -86,7 +86,7 @@ fn truthy(n: Option<f64>) -> Option<f64> {
 // ------------ Modes ------------
 // The background and before-launch settings, read the way the web read them.
 
-pub const BACKGROUND_MODES: &[ShaderBackground] = ShaderBackground::ALL;
+pub const BACKGROUND_MODES: &[ShaderBackground] = &ShaderBackground::ALL;
 
 pub const BEFORE_LAUNCH_MODES: [&str; 3] = ["always", "quick", "never"];
 
@@ -126,10 +126,7 @@ pub fn recorder_busy(game: &ShaderGameStatus) -> bool {
 pub fn shows_recording_card(game: &ShaderGameStatus) -> bool {
     game.recordable
         || game.recording_bytes > 0.0
-        || matches!(
-            game.record_block,
-            Some(ShaderRecordBlock::Gpu | ShaderRecordBlock::Blocked | ShaderRecordBlock::Protected)
-        )
+        || matches!(game.record_block, Some(ShaderRecordBlock::Gpu | ShaderRecordBlock::Protected))
 }
 
 // Tells whether the game's row shows the traversal fix card: a Direct3D 12 game, also when the fix is blocked.
@@ -181,16 +178,12 @@ pub fn mods_note(game: &ShaderGameStatus) -> Option<&'static str> {
 // Times, percents and counts in the reader's format, and how far a job got; out of a game's items those this GPU can't
 // build at all are left out, so a compile that did everything it could reads 100%.
 
-// Formats seconds as a short time in seconds, minutes or hours, empty when there is no time.
+// Formats seconds as a short time in minutes or hours, at least a minute, empty when there is no time.
 pub fn fmt_secs(secs: f64) -> String {
     if !secs.is_finite() || secs <= 0.0 {
         return String::new();
     }
-    let whole = secs.round();
-    if whole < 60.0 {
-        return tv("shaders.time.s", &[("n", num(whole.max(1.0)))]);
-    }
-    let mins = (whole / 60.0).round();
+    let mins = (secs / 60.0).round().max(1.0);
     if mins < 60.0 {
         return tv("shaders.time.min", &[("n", num(mins))]);
     }
@@ -255,11 +248,6 @@ pub fn job_kind(job: &ShaderJob) -> ShaderJobKind {
     } else {
         job.kind
     }
-}
-
-// Tells whether the job is a scan that is scanning now.
-pub fn is_scanning(job: Option<&ShaderJob>) -> bool {
-    job.is_some_and(|job| job.phase == ShaderPhase::Scanning && job_kind(job) == ShaderJobKind::Scan)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -527,7 +515,10 @@ fn job_status(job: &ShaderJob, entry: Option<&ShaderQueueEntry>) -> Option<Shade
         |label, percent| ShaderRowStatus { percent: Some(percent), ..ShaderRowStatus::new(ShaderTone::Busy, label) };
     match job.phase {
         ShaderPhase::Handing => {
-            return Some(ShaderRowStatus { eta_secs: Some(job.eta), ..busy("shaders.status.handing", whole_percent(job)) })
+            return Some(ShaderRowStatus {
+                eta_secs: Some(job.eta),
+                ..busy("shaders.status.handing", whole_percent(job))
+            })
         }
         ShaderPhase::Compiling | ShaderPhase::Scanning | ShaderPhase::Finishing => {}
         _ => return None,
@@ -647,59 +638,8 @@ pub fn shader_row_status(
     }
 }
 
-// ------------ Sections ------------
-// Ready games first by name, then the rest: normal, waiting for a recording, then unsupported or switched off.
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ShaderSections<'a> {
-    pub ready: Vec<&'a ShaderGameStatus>,
-    pub other: Vec<&'a ShaderGameStatus>,
-}
-
-// Ranks a game among the other games: normal first, then waiting for a recording, then off.
-fn rank_of(game: &ShaderGameStatus) -> u8 {
-    if game.reason == Some(ShaderReason::NeedsRecording) {
-        1
-    } else if !game.supported || !game.enabled {
-        2
-    } else {
-        0
-    }
-}
-
-// Splits the games into ready ones sorted by name and the rest sorted by rank, then name.
-pub fn section_games<'a>(
-    games: &'a [ShaderGameStatus],
-    name_of: impl Fn(&str) -> String,
-    master: bool,
-) -> ShaderSections<'a> {
-    let name = |game: &ShaderGameStatus| name_of(&game.game_id).to_lowercase();
-    let (mut ready, mut other): (Vec<_>, Vec<_>) = games.iter().partition(|g| is_ready(g, master));
-    ready.sort_by_cached_key(|g| name(g));
-    other.sort_by_cached_key(|g| (rank_of(g), name(g)));
-    ShaderSections { ready, other }
-}
-
-// ------------ Finished, Failure And Scan Wording ------------
+// ------------ Finished And Failure Wording ------------
 // Each outcome is worded from its code, never from English the backend wrote.
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct FinishedNote {
-    pub key: &'static str,
-    pub vars: Vars,
-}
-
-impl FinishedNote {
-    // Creates a finished note with only its wording key.
-    fn plain(key: &'static str) -> Self {
-        FinishedNote { key, vars: Vec::new() }
-    }
-}
-
-// Returns the count arguments for a wording, as a number and as formatted text.
-fn counted(n: f64) -> Vars {
-    vec![("count", num(n)), ("n", text(fmt_count(n)))]
-}
 
 // Returns the wording for a failure code, the general failure for an unknown one.
 pub fn failure_key(code: Option<&str>) -> &'static str {
@@ -725,62 +665,6 @@ pub fn failure_key(code: Option<&str>) -> &'static str {
         Some(ShaderFailureCode::NothingToCompile) => "shaders.failure.nothingToCompile",
         Some(ShaderFailureCode::NoCacheFile) => "shaders.failure.noCacheFile",
         Some(ShaderFailureCode::Other) | None => "shaders.failure.other",
-    }
-}
-
-// Returns the wording for why a finished item was unsupported, a general one for unknown codes.
-fn unsupported_key(code: Option<&str>) -> &'static str {
-    match code {
-        Some("notDirectX") => "shaders.finished.notDirectX",
-        Some("needsRecording") => "shaders.finished.needsRecording",
-        Some("gpu") => "shaders.finished.gpu",
-        Some("notInstalled") => "shaders.finished.notInstalled",
-        Some("cacheOff") => "shaders.finished.cacheOff",
-        Some("cacheMissing") => "shaders.finished.cacheMissing",
-        _ => "shaders.finished.unsupported",
-    }
-}
-
-// Words what a finished scan found, or why it found nothing.
-pub fn scan_note(found: &ShaderFinishedScan) -> FinishedNote {
-    if found.blobs > 0.0 {
-        let mut vars = counted(found.blobs);
-        vars.push(("withShaders", text(fmt_count(found.with_shaders))));
-        vars.push(("files", text(fmt_count(found.files))));
-        return FinishedNote { key: "shaders.scan.found", vars };
-    }
-    FinishedNote::plain(if found.unreadable > 0.0 {
-        "shaders.scan.nothingUnreadable"
-    } else {
-        "shaders.scan.nothingFound"
-    })
-}
-
-// Words how a finished compile or scan ended, from its outcome code and counts.
-pub fn finished_note(item: &ShaderFinishedItem) -> FinishedNote {
-    match item.outcome {
-        ShaderOutcome::Done => {
-            let skipped = item.refused + item.skipped;
-            if skipped > 0.0 {
-                FinishedNote { key: "shaders.finished.doneSkipped", vars: counted(skipped) }
-            } else {
-                FinishedNote::plain("shaders.finished.done")
-            }
-        }
-        ShaderOutcome::Nothing if item.refused > 0.0 => {
-            let mut vars = counted(item.refused);
-            vars.push(("kept", text(fmt_count(item.done))));
-            FinishedNote { key: "shaders.finished.onlyRefused", vars }
-        }
-        ShaderOutcome::Nothing => FinishedNote::plain("shaders.finished.nothing"),
-        ShaderOutcome::Stopped if item.total > 0.0 => FinishedNote {
-            key: "shaders.finished.stoppedAt",
-            vars: vec![("done", text(fmt_count(item.done))), ("total", text(fmt_count(item.total)))],
-        },
-        ShaderOutcome::Stopped => FinishedNote::plain("shaders.finished.stopped"),
-        ShaderOutcome::Failed => FinishedNote::plain(failure_key(item.code.as_deref())),
-        ShaderOutcome::Scanned => item.scan.as_ref().map_or(FinishedNote::plain("shaders.finished.scanned"), scan_note),
-        ShaderOutcome::Unsupported => FinishedNote::plain(unsupported_key(item.code.as_deref())),
     }
 }
 
@@ -813,8 +697,8 @@ pub fn finished_notice(item: &ShaderFinishedItem, now_ms: f64) -> Option<Finishe
 }
 
 // ------------ Shader Cache ------------
-// The driver's shader cache and its limit as the Shaders page words, sets and warns about them, the recording limits,
-// and the sharing status line with the settings it follows.
+// The driver's shader cache and its limit as the shader views word, set and warn about them, the recording limit, and
+// the sharing status line with the settings it follows.
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MIB: f64 = 1024.0 * 1024.0;
@@ -860,7 +744,6 @@ pub fn cache_limit_matches(limit: Option<&ShaderCacheLimit>, mode: ShaderCacheMo
     match mode {
         ShaderCacheMode::Default => limit.is_default,
         ShaderCacheMode::Unlimited => !limit.is_default && limit.bytes.is_none(),
-        ShaderCacheMode::Off => !limit.is_default && limit.off,
         ShaderCacheMode::Size => !limit.is_default && limit.raw == gb * 1024.0,
     }
 }
@@ -939,7 +822,7 @@ pub fn cache_note_key(cache: &ShaderCache) -> &'static str {
     }
 }
 
-// Tells whether the page may offer to raise the limit: changeable and not already unlimited.
+// Tells whether the views may offer to raise the limit: changeable and not already unlimited.
 pub fn can_raise_limit(cache: &ShaderCache) -> bool {
     let unlimited = cache.limit.as_ref().is_some_and(|limit| !limit.off && limit.bytes.is_none());
     cache.can_change && !unlimited
@@ -1085,9 +968,7 @@ pub fn with_game_memory(
 }
 
 // ------------ Recordings ------------
-// The recording size limits offered and when a recording has reached one.
-
-pub const RECORD_LIMITS_MB: [f64; 7] = [256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 0.0];
+// A recording size limit in words and when a recording has reached one.
 
 // Words a recording size limit in megabytes below one gigabyte and in gigabytes above.
 pub fn record_limit_text(limit_mb: f64) -> String {
@@ -1145,7 +1026,6 @@ pub fn cloud_line(cloud: &CloudStatus, now_ms: f64) -> CloudLine {
         }
         CloudState::Unavailable => CloudLine::plain(ShaderTone::Idle, "shaders.cloud.unavailable"),
         CloudState::Off => CloudLine::plain(ShaderTone::Idle, "shaders.cloud.off"),
-        CloudState::Paused => CloudLine::plain(ShaderTone::Idle, "shaders.cloud.paused"),
         CloudState::Waiting => CloudLine {
             tone: ShaderTone::Idle,
             key: "shaders.cloud.waiting",
@@ -1201,94 +1081,6 @@ pub fn record_consent_key(values: &HashMap<String, String>, vendor: Option<Shade
     }
 }
 
-// ------------ Shader Chart Numbers ------------
-// The numbers behind the Shaders charts: library buckets and counts, each game's share of the driver's cache
-// (Windows' shader cache kept apart) and each game's recent speed.
-
-// ------------ Library ------------
-// Each game in one group, most specific reason first, and how many games each group holds.
-
-vocab!(LibraryBucket {
-    #[default]
-    Current = "current",
-    Pending = "pending",
-    Attention = "attention",
-    Off = "off",
-});
-
-pub const LIBRARY_BUCKETS: &[LibraryBucket] = LibraryBucket::ALL;
-
-// Sorts a game into one library group, most specific reason first, and Off while shaders are off.
-pub fn library_bucket(game: &ShaderGameStatus, master: bool) -> LibraryBucket {
-    if !master {
-        return LibraryBucket::Off;
-    }
-    if game.reason == Some(ShaderReason::NeedsRecording) {
-        return LibraryBucket::Attention;
-    }
-    if !game.supported || !game.enabled {
-        return LibraryBucket::Off;
-    }
-    if game.why == Some(ShaderWhy::LastFailed) {
-        return LibraryBucket::Attention;
-    }
-    if is_ready(game, master) {
-        return LibraryBucket::Pending;
-    }
-    let noted = matches!(
-        game.why,
-        Some(
-            ShaderWhy::TooBig
-                | ShaderWhy::CacheFull
-                | ShaderWhy::GameCacheFull
-                | ShaderWhy::Partly
-                | ShaderWhy::Unreached
-                | ShaderWhy::NotReached
-        )
-    );
-    if game.coverage == ShaderCoverage::Partial || noted {
-        LibraryBucket::Attention
-    } else if game.items > 0.0 {
-        LibraryBucket::Current
-    } else {
-        LibraryBucket::Off
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LibraryCounts {
-    pub current: usize,
-    pub pending: usize,
-    pub attention: usize,
-    pub off: usize,
-}
-
-impl LibraryCounts {
-    // Returns how many games the given library group holds.
-    pub fn of(&self, bucket: LibraryBucket) -> usize {
-        match bucket {
-            LibraryBucket::Current => self.current,
-            LibraryBucket::Pending => self.pending,
-            LibraryBucket::Attention => self.attention,
-            LibraryBucket::Off => self.off,
-        }
-    }
-}
-
-// Counts the games in each library group, empty groups included.
-pub fn library_counts(games: &[ShaderGameStatus], master: bool) -> LibraryCounts {
-    let mut counts = LibraryCounts::default();
-    for game in games {
-        match library_bucket(game, master) {
-            LibraryBucket::Current => counts.current += 1,
-            LibraryBucket::Pending => counts.pending += 1,
-            LibraryBucket::Attention => counts.attention += 1,
-            LibraryBucket::Off => counts.off += 1,
-        }
-    }
-    counts
-}
-
 // ------------ Cache Share ------------
 // The driver's cache split by game, largest first, with what no game claims as one other slice.
 
@@ -1321,29 +1113,8 @@ pub fn cache_slices(games: &[ShaderGameStatus], used_bytes: f64) -> Vec<CacheSli
     slices
 }
 
-// Adds up every game's part of Windows' shader cache.
-pub fn windows_bytes(games: &[ShaderGameStatus]) -> f64 {
-    games.iter().map(|game| game.windows_cache_bytes.unwrap_or(0.0)).sum()
-}
-
-// ------------ Pipelines And Sources ------------
-// How many pipelines the games that can compile have compiled and have left, and where a game's shaders come from.
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PipelineTotals {
-    pub compiled: f64,
-    pub pending: f64,
-}
-
-// Adds up the compiled and pending pipelines of every game that can compile.
-pub fn pipeline_totals(games: &[ShaderGameStatus], master: bool) -> PipelineTotals {
-    let mut totals = PipelineTotals::default();
-    for game in games.iter().filter(|game| can_compile(game, master)) {
-        totals.compiled += game.compiled.max(0.0);
-        totals.pending += game.pending;
-    }
-    totals
-}
+// ------------ Sources ------------
+// Where a game's shaders come from.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ShaderSources {
@@ -1359,44 +1130,8 @@ pub fn shader_sources(game: &ShaderGameStatus) -> ShaderSources {
     ShaderSources { files, recorded, shared, total: files + recorded + shared }
 }
 
-// ------------ Speed ------------
-// A compile's speed sampled at most every two seconds, the last thirty kept, and forgotten once its game leaves the
-// queue. Both return whether the history changed.
-
-pub const RATE_SAMPLES: usize = 30;
-pub const RATE_SAMPLE_MS: f64 = 2000.0;
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct RateHistory {
-    pub at: f64,
-    pub values: Vec<f64>,
-}
-
-// Records the running compile's speed at most every two seconds and tells whether the history changed.
-pub fn next_rates(rates: &mut HashMap<String, RateHistory>, job: &ShaderJob, now_ms: f64) -> bool {
-    let prev = rates.get(&job.game_id);
-    let early = prev.is_some_and(|prev| now_ms - prev.at < RATE_SAMPLE_MS);
-    if job.phase != ShaderPhase::Compiling || job.rate <= 0.0 || early {
-        return false;
-    }
-    let mut values = prev.map(|prev| prev.values.clone()).unwrap_or_default();
-    values.push(job.rate);
-    let cut = values.len().saturating_sub(RATE_SAMPLES);
-    values.drain(..cut);
-    rates.insert(job.game_id.clone(), RateHistory { at: now_ms, values });
-    true
-}
-
-// Forgets the speed of games no longer in the queue and tells whether any was dropped.
-pub fn listed_rates(rates: &mut HashMap<String, RateHistory>, queue: &ShaderQueueState) -> bool {
-    let listed: HashSet<&str> = queue.items.iter().map(|item| item.game_id.as_str()).collect();
-    let before = rates.len();
-    rates.retain(|id, _| listed.contains(id.as_str()));
-    rates.len() != before
-}
-
 // ------------ Shader Queue ------------
-// The compile queue as the Shaders page reads it: each game's place in it, the head and the waiting list, the reorders
+// The compile queue as the shader views read it: each game's place in it, the head and the waiting list, the reorders
 // shown before the backend answers, and the running compile's progress line.
 
 // ------------ Entries ------------
@@ -1466,11 +1201,6 @@ pub fn queue_waiting(queue: &ShaderQueueState) -> Vec<&ShaderQueueItem> {
     queue.items.iter().enumerate().filter(|(index, _)| Some(*index) != head).map(|(_, item)| item).collect()
 }
 
-// Counts the waiting items that will compile.
-pub fn waiting_compile_count(queue: &ShaderQueueState) -> usize {
-    queue_waiting(queue).into_iter().filter(|item| compiles(item)).count()
-}
-
 // ------------ Reorders ------------
 // What the queue looks like after a drag or a keyboard move, shown at once while the backend is asked.
 
@@ -1504,44 +1234,13 @@ pub fn unplanned_in_queue(items: &[ShaderQueueItem]) -> bool {
     items.iter().any(|item| compiles(item) && item.estimate_secs.is_none())
 }
 
-// ------------ Selection ------------
-// Picking several waiting games: Ctrl-click adds or drops one, Shift-click takes the range from the last one picked
-// (with Ctrl it adds the range), and a plain click lets go of them all.
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Selection {
-    pub selected: Vec<String>,
-    pub anchor: Option<String>,
-}
-
-// Works out the picked games after a click on one, kept in the list's order.
-pub fn next_selection(ids: &[String], now: &Selection, id: &str, ctrl: bool, shift: bool) -> Selection {
-    let in_order = |picked: &dyn Fn(&String) -> bool| ids.iter().filter(|x| picked(x)).cloned().collect();
-    if shift {
-        let from = now.anchor.clone().filter(|anchor| ids.contains(anchor)).unwrap_or_else(|| id.to_string());
-        let at = |x: &str| ids.iter().position(|y| y == x);
-        let (Some(a), Some(b)) = (at(&from), at(id)) else {
-            return now.clone();
-        };
-        let (low, high) = (a.min(b), a.max(b));
-        let range = &ids[low..=high];
-        let selected = in_order(&|x| range.contains(x) || (ctrl && now.selected.contains(x)));
-        return Selection { selected, anchor: Some(from) };
-    }
-    if ctrl {
-        let had = now.selected.iter().any(|x| x == id);
-        let selected = in_order(&|x| if x == id { !had } else { now.selected.contains(x) });
-        return Selection { selected, anchor: Some(id.to_string()) };
-    }
-    Selection::default()
-}
-
 // ------------ Running Compile ------------
 // The head's stage, counts, time left, speed and memory limit, or what holds it.
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HeadProgress {
     pub stage: String,
+    pub alerts: String,
     pub text: String,
     pub percent: f64,
     pub counted: bool,
@@ -1633,6 +1332,7 @@ pub fn head_progress(
         .map_or_else(String::new, |limit| tv("shaders.queue.memoryLimitTip", &[("count", Arg::Number(limit.workers))]));
     HeadProgress {
         stage,
+        alerts: parts[1..].join(" · "),
         text: parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · "),
         percent,
         counted: total > 0.0,
@@ -1649,17 +1349,17 @@ pub fn head_progress(
 
 #[cfg(test)]
 mod tests {
-    use crate::views::data::{default_value, self as game_list, GameId, SettingsCategory, SETTINGS_SECTIONS};
+    use crate::views::data::{self as game_list, default_value, GameId};
     use crate::views::ipc::{
-        ShaderCacheVerdict as Verdict, ShaderCoverage as Coverage, ShaderEngine, ShaderJobKind as Kind,
-        ShaderOutcome as Outcome, ShaderPhase as Phase, ShaderQueueItem, ShaderQueueSource as Source,
-        ShaderReason as Reason, ShaderRecorder, ShaderRecorderPhase as Rec, ShaderStatusCode, ShaderStatusCode as Code,
-        ShaderVendor as Vendor, ShaderWaitingFor, ShaderWaitingFor as Wait, ShaderWhy as Why, ShaderWhyVars,
+        ShaderCacheVerdict as Verdict, ShaderCoverage as Coverage, ShaderJobKind as Kind, ShaderOutcome as Outcome,
+        ShaderPhase as Phase, ShaderQueueItem, ShaderQueueSource as Source, ShaderReason as Reason, ShaderRecorder,
+        ShaderRecorderPhase as Rec, ShaderStatusCode as Code, ShaderVendor as Vendor, ShaderWaitingFor as Wait,
+        ShaderWhy as Why, ShaderWhyVars,
     };
     use crate::views::text::{has, t};
 
     use super::ShaderTone::{Bad, Busy, Good, Idle, Info, Warn};
-    use super::{library_bucket, queue_entry, LibraryBucket, ShaderQueueEntry, *};
+    use super::{queue_entry, ShaderQueueEntry, *};
 
     // ------------ Shader Status Tests ------------
     // What each game's row says and what a game can do, the sections, the finished, failure and scan wording, the small
@@ -1671,7 +1371,6 @@ mod tests {
     pub(crate) fn game() -> ShaderGameStatus {
         ShaderGameStatus {
             game_id: "bd2".into(),
-            engine: Some(ShaderEngine::Unity),
             supported: true,
             status: Code::Compiled,
             api: "dx11".into(),
@@ -1821,14 +1520,10 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_kind_of_a_job_and_whether_it_is_a_scan() {
+    fn finds_the_kind_of_a_job() {
         assert_eq!(job_kind(&jobbed(|j| j.kind = Kind::Scan)), Kind::Scan);
         assert_eq!(job_kind(&job()), Kind::Compile);
         assert_eq!(job_kind(&jobbed(|j| (j.kind, j.prelaunch) = (Kind::Scan, true))), Kind::Compile);
-        assert!(is_scanning(Some(&jobbed(|j| (j.phase, j.kind) = (Phase::Scanning, Kind::Scan)))));
-        assert!(!is_scanning(Some(&jobbed(|j| j.phase = Phase::Scanning))));
-        assert!(!is_scanning(Some(&jobbed(|j| j.kind = Kind::Scan))));
-        assert!(!is_scanning(None));
     }
 
     #[test]
@@ -1915,7 +1610,7 @@ mod tests {
         let cut =
             |block, bytes| with(|g| (g.recordable, g.record_block, g.recording_bytes) = (false, Some(block), bytes));
         assert!(shows_recording_card(&cut(ShaderRecordBlock::Gpu, 0.0)));
-        assert!(shows_recording_card(&cut(ShaderRecordBlock::Blocked, 0.0)));
+        assert!(shows_recording_card(&cut(ShaderRecordBlock::Protected, 0.0)));
         assert!(!shows_recording_card(&cut(ShaderRecordBlock::NotDirectX, 0.0)));
         assert!(shows_recording_card(&cut(ShaderRecordBlock::NotDirectX, 4096.0)));
     }
@@ -1925,13 +1620,13 @@ mod tests {
         let cut = |block| with(|g| g.traversal_block = block);
         assert!(shows_traversal_card(&cut(None)));
         assert!(shows_traversal_card(&cut(Some(ShaderTraversalBlock::Gpu))));
-        assert!(shows_traversal_card(&cut(Some(ShaderTraversalBlock::Blocked))));
+        assert!(shows_traversal_card(&cut(Some(ShaderTraversalBlock::Protected))));
         assert!(!shows_traversal_card(&cut(Some(ShaderTraversalBlock::NotDx12))));
     }
 
     #[test]
     fn tells_an_amd_card_what_an_nvidia_card_is_told_about_a_game_without_a_recording() {
-        let blocked = ShaderGameStatus { recordable: false, record_block: Some(ShaderRecordBlock::Blocked), ..needs() };
+        let blocked = ShaderGameStatus { recordable: false, record_block: Some(ShaderRecordBlock::Protected), ..needs() };
         let amd = on(&blocked, Vendor::Amd);
         assert_eq!(brief(&amd), (Info, "waitingShared", "waitingSharedDetail", ""));
         assert_eq!(on(&blocked, Vendor::Nvidia), amd);
@@ -1994,14 +1689,12 @@ mod tests {
     fn says_when_a_compile_didnt_reach_the_games_cache() {
         let missed = with(|g| g.why = Some(Why::Unreached));
         assert_eq!(brief(&row(&missed)), (Warn, "unreached", "unreachedDetail", "whyLong.unreached"));
-        assert_eq!(library_bucket(&missed, true), LibraryBucket::Attention);
     }
 
     #[test]
     fn says_when_compiled_pipelines_havent_gone_into_the_games_cache_yet() {
         let waiting = with(|g| g.why = Some(Why::NotReached));
         assert_eq!(brief(&row(&waiting)), (Warn, "notReached", "notReachedDetail", "whyLong.notReached"));
-        assert_eq!(library_bucket(&waiting, true), LibraryBucket::Attention);
         assert_eq!(label(row(&ShaderGameStatus { plan_stale: true, ..waiting })), "notReached");
     }
 
@@ -2009,7 +1702,6 @@ mod tests {
     fn a_compile_waiting_for_the_game_to_close_or_run_once_reads_up_to_date_with_what_to_do() {
         let closing = with(|g| g.why = Some(Why::CloseFirst));
         assert_eq!(brief(&row(&closing)), (Good, "compiled", "closeFirst", "whyLong.closeFirst"));
-        assert_eq!(library_bucket(&closing, true), LibraryBucket::Current);
         let run = with(|g| g.why = Some(Why::RunOnce));
         assert_eq!(brief(&row(&run)), (Good, "compiled", "runOnce", "whyLong.runOnce"));
         assert_eq!(label(row(&ShaderGameStatus { plan_stale: true, ..run })), "compiled");
@@ -2049,7 +1741,6 @@ mod tests {
         let s = on(&full, Vendor::Intel);
         assert_eq!(brief(&s), (Warn, "gameCacheFull", "gameCacheFullDetail", "whyLong.gameCacheFull"));
         assert_eq!(s.note, None);
-        assert_eq!(library_bucket(&full, true), LibraryBucket::Attention);
         let dx12 =
             with(|g| (g.api, g.status, g.ready, g.why) = ("dx12".into(), Code::Ready, true, Some(Why::NeverCompiled)));
         let dx12 = ShaderGameStatus { pending: 9.0, compiled: 0.0, ..dx12 };
@@ -2332,28 +2023,6 @@ mod tests {
         assert_eq!(queue_entry(&queue(vec![item("c")]), "c").map(|e| e.position), Some(1));
     }
 
-    // ------------ Sections ------------
-
-    const NAMES: [(&str, &str); 4] = [("a", "Alpha"), ("b", "Bravo"), ("c", "Charlie"), ("d", "Delta")];
-
-    fn name_of(id: &str) -> String {
-        NAMES.iter().find(|(at, _)| *at == id).map_or_else(String::new, |(_, name)| name.to_string())
-    }
-
-    #[test]
-    fn puts_games_that_are_ready_first_then_the_rest_with_switched_off_games_last() {
-        let games = [
-            with(|g| (g.game_id, g.enabled) = ("d".into(), false)),
-            with(|g| g.game_id = "c".into()),
-            with(|g| (g.game_id, g.ready, g.pending) = ("b".into(), true, 2.0)),
-            with(|g| (g.game_id, g.ready, g.items) = ("a".into(), true, 0.0)),
-        ];
-        let sections = section_games(&games, name_of, true);
-        assert_eq!(names(&sections.ready), ["a", "b"]);
-        assert_eq!(names(&sections.other), ["c", "d"]);
-        assert!(section_games(&games, name_of, false).ready.is_empty());
-    }
-
     // ------------ Finished Notes And Notices ------------
 
     fn finished(outcome: Outcome, code: Option<&str>) -> ShaderFinishedItem {
@@ -2369,61 +2038,15 @@ mod tests {
     }
 
     #[test]
-    fn explains_each_outcome_from_its_code_never_from_english_the_backend_wrote() {
-        assert_eq!(finished_note(&finished(Outcome::Done, None)).key, "shaders.finished.done");
-        assert_eq!(finished_note(&finished(Outcome::Nothing, None)).key, "shaders.finished.nothing");
-        let unsupported = |code| finished_note(&finished(Outcome::Unsupported, Some(code))).key;
-        for code in ["needsRecording", "notDirectX", "gpu", "cacheOff", "cacheMissing"] {
-            assert_eq!(unsupported(code), format!("shaders.finished.{code}"));
-        }
-        assert_eq!(unsupported("somethingNew"), "shaders.finished.unsupported");
-        assert_eq!(unsupported("game"), "shaders.finished.unsupported");
-    }
-
-    #[test]
     fn translates_every_failure_code_and_falls_back_for_an_unknown_or_old_one() {
         assert_eq!(ShaderFailureCode::ALL.len(), 21);
         for code in ShaderFailureCode::ALL.iter().map(|code| code.as_str()) {
             let key = format!("shaders.failure.{code}");
-            assert_eq!(
-                finished_note(&finished(Outcome::Failed, Some(code))),
-                FinishedNote::plain(failure_key(Some(code)))
-            );
             assert_eq!(failure_key(Some(code)), key);
             assert_ne!(t(failure_key(Some(code))), key);
         }
-        let english = finished(Outcome::Failed, Some("the shader compiler closed partway"));
-        assert_eq!(finished_note(&english).key, "shaders.failure.other");
-        assert_eq!(finished_note(&finished(Outcome::Failed, None)).key, "shaders.failure.other");
-    }
-
-    #[test]
-    fn counts_a_scan_the_way_the_details_do() {
-        let scanned =
-            |scan| ShaderFinishedItem { scan: Some(scan), kind: Some(Kind::Scan), ..finished(Outcome::Scanned, None) };
-        let found = ShaderFinishedScan { files: 10.0, with_shaders: 2.0, blobs: 759.0, unreadable: 3.0 };
-        let mut vars = counted_vars(759.0, "759");
-        vars.extend([("withShaders", Arg::Text("2".into())), ("files", Arg::Text("10".into()))]);
-        assert_eq!(finished_note(&scanned(found)), FinishedNote { key: "shaders.scan.found", vars });
-        let unreadable = ShaderFinishedScan { files: 3400.0, with_shaders: 0.0, blobs: 0.0, unreadable: 3000.0 };
-        assert_eq!(finished_note(&scanned(unreadable)).key, "shaders.scan.nothingUnreadable");
-        let plain = ShaderFinishedScan { files: 40.0, ..ShaderFinishedScan::default() };
-        assert_eq!(finished_note(&scanned(plain)).key, "shaders.scan.nothingFound");
-        let worded = finished(Outcome::Scanned, Some("759 shaders in 2 of 10 files"));
-        assert_eq!(finished_note(&worded).key, "shaders.finished.scanned");
-    }
-
-    #[test]
-    fn says_how_far_a_stopped_compile_got_and_what_a_done_one_left_out() {
-        let stopped = ShaderFinishedItem { done: 300.0, total: 900.0, ..finished(Outcome::Stopped, None) };
-        let vars = vec![("done", Arg::Text("300".into())), ("total", Arg::Text("900".into()))];
-        assert_eq!(finished_note(&stopped), FinishedNote { key: "shaders.finished.stoppedAt", vars });
-        assert_eq!(finished_note(&finished(Outcome::Stopped, None)).key, "shaders.finished.stopped");
-        let skipped = ShaderFinishedItem { refused: 3.0, skipped: 2.0, ..finished(Outcome::Done, None) };
-        let five = FinishedNote { key: "shaders.finished.doneSkipped", vars: counted_vars(5.0, "5") };
-        assert_eq!(finished_note(&skipped), five);
-        let refused = ShaderFinishedItem { refused: 4.0, done: 6.0, ..finished(Outcome::Nothing, None) };
-        assert_eq!(finished_note(&refused).key, "shaders.finished.onlyRefused");
+        assert_eq!(failure_key(Some("the shader compiler closed partway")), "shaders.failure.other");
+        assert_eq!(failure_key(None), "shaders.failure.other");
     }
 
     const NOW: f64 = 100_000.0;
@@ -2470,7 +2093,7 @@ mod tests {
 
     #[test]
     fn formats_a_time_as_seconds_minutes_or_hours_and_minutes() {
-        assert_eq!(fmt_secs(45.0), "45 s");
+        assert_eq!((fmt_secs(45.0), fmt_secs(2.0)), ("1 min".to_string(), "1 min".to_string()));
         assert_eq!(fmt_secs(59.6), "1 min");
         assert_eq!(fmt_secs(8.0 * 60.0), "8 min");
         assert_eq!(fmt_secs(2.0 * 3600.0 + 5.0 * 60.0), "2 h 5 min");
@@ -2506,8 +2129,6 @@ mod tests {
 
     #[test]
     fn offers_each_mode_settings_default_among_its_choices() {
-        let shaders = SETTINGS_SECTIONS.iter().find(|s| s.category == SettingsCategory::Shaders).map(|s| s.settings);
-        assert!(shaders.unwrap_or_default().is_empty(), "every shader option is on the Shaders page");
         assert!(default_value("shaderBeforeLaunch").is_some_and(|mode| BEFORE_LAUNCH_MODES.contains(&mode)));
         let background = default_value("shaderBackground");
         assert!(BACKGROUND_MODES.iter().any(|mode| Some(mode.as_str()) == background));
@@ -2517,11 +2138,23 @@ mod tests {
     fn every_key_a_row_can_show_is_in_the_strings() {
         let mut keys = Vec::new();
         for why in ShaderWhy::ALL {
-            keys.extend(stale_key(*why));
-            keys.extend(long_key(*why));
+            keys.extend(stale_key(why));
+            keys.extend(long_key(why));
         }
-        for waiting in ShaderWaitingFor::ALL {
-            keys.push(waiting_detail(*waiting, "shaders.status.pressStart", "shaders.status.scheduledIdle"));
+        let waits = [
+            Wait::Start,
+            Wait::Idle,
+            Wait::Battery,
+            Wait::Paused,
+            Wait::Game,
+            Wait::Disabled,
+            Wait::Busy,
+            Wait::NoCard,
+            Wait::Disk,
+            Wait::Turn,
+        ];
+        for waiting in waits {
+            keys.push(waiting_detail(waiting, "shaders.status.pressStart", "shaders.status.scheduledIdle"));
         }
         for code in ShaderFailureCode::ALL {
             keys.push(failure_key(Some(code.as_str())));
@@ -2533,60 +2166,6 @@ mod tests {
 
     // ------------ Shader Chart Numbers Tests ------------
     // The chart numbers from the web's shaders tests.
-
-    #[test]
-    fn sorts_each_game_into_one_library_group_most_specific_reason_first() {
-        let bucket = |g: ShaderGameStatus| library_bucket(&g, true);
-        assert_eq!(bucket(game()), LibraryBucket::Current);
-        assert_eq!(bucket(ShaderGameStatus { ready: true, pending: 4.0, ..game() }), LibraryBucket::Pending);
-        assert_eq!(bucket(ShaderGameStatus { ready: true, items: 0.0, ..game() }), LibraryBucket::Pending);
-        assert_eq!(bucket(ShaderGameStatus { coverage: ShaderCoverage::Partial, ..game() }), LibraryBucket::Attention);
-        let needs = ShaderGameStatus { supported: false, reason: Some(ShaderReason::NeedsRecording), ..game() };
-        assert_eq!(bucket(needs), LibraryBucket::Attention);
-        assert_eq!(bucket(ShaderGameStatus { enabled: false, ..game() }), LibraryBucket::Off);
-        assert_eq!(
-            library_bucket(&ShaderGameStatus { ready: true, pending: 4.0, ..game() }, false),
-            LibraryBucket::Off
-        );
-        assert_eq!(bucket(ShaderGameStatus { items: 0.0, ..game() }), LibraryBucket::Off);
-        let vulkan = ShaderGameStatus {
-            supported: false,
-            reason: Some(ShaderReason::NotDirectX),
-            api: "vulkan".into(),
-            ..game()
-        };
-        assert_eq!(bucket(vulkan), LibraryBucket::Off);
-        let driver = ShaderGameStatus {
-            ready: true,
-            status: ShaderStatusCode::Stale,
-            why: Some(ShaderWhy::Driver),
-            pending: 80.0,
-            ..game()
-        };
-        assert_eq!(bucket(driver), LibraryBucket::Pending);
-        assert_eq!(bucket(ShaderGameStatus { why: Some(ShaderWhy::TooBig), ..game() }), LibraryBucket::Attention);
-        assert_eq!(bucket(ShaderGameStatus { why: Some(ShaderWhy::Partly), ..game() }), LibraryBucket::Attention);
-        let failed = ShaderGameStatus { status: ShaderStatusCode::Ready, why: Some(ShaderWhy::LastFailed), ..game() };
-        assert_eq!(bucket(failed), LibraryBucket::Attention);
-        let below = ShaderGameStatus { why: Some(ShaderWhy::NewBelow), pending: 3.0, ..game() };
-        assert_eq!(bucket(below), LibraryBucket::Current);
-        assert_eq!(
-            LIBRARY_BUCKETS.iter().map(|b| b.as_str()).collect::<Vec<_>>(),
-            ["current", "pending", "attention", "off"]
-        );
-    }
-
-    #[test]
-    fn counts_every_group_including_empty_ones() {
-        let games = [
-            game(),
-            ShaderGameStatus { ready: true, pending: 2.0, ..game() },
-            ShaderGameStatus { ready: true, pending: 3.0, ..game() },
-        ];
-        let counts = library_counts(&games, true);
-        assert_eq!(counts, LibraryCounts { current: 1, pending: 2, attention: 0, off: 0 });
-        assert_eq!(counts.of(LibraryBucket::Pending), 2);
-    }
 
     #[test]
     fn splits_the_cache_by_game_largest_first_with_the_rest_as_one_other_slice() {
@@ -2618,47 +2197,14 @@ mod tests {
         let held = ShaderGameStatus { cache_on_disk: Some(5.0), windows_cache_bytes: Some(8.0), ..game() };
         assert_eq!(driver_bytes(&held), 0.0);
     }
-
-    #[test]
-    fn samples_the_compile_speed_at_most_every_couple_of_seconds_and_keeps_the_last_few() {
-        let mut rates = HashMap::new();
-        assert!(next_rates(&mut rates, &ShaderJob { rate: 10.0, ..job() }, 0.0));
-        assert_eq!(rates["bd2"].values, [10.0]);
-        let before = rates.clone();
-        assert!(!next_rates(&mut rates, &ShaderJob { rate: 20.0, ..job() }, RATE_SAMPLE_MS - 1.0));
-        assert_eq!(rates, before);
-        for i in 1..=RATE_SAMPLES + 5 {
-            next_rates(&mut rates, &ShaderJob { rate: i as f64, ..job() }, i as f64 * RATE_SAMPLE_MS);
-        }
-        assert_eq!(rates["bd2"].values.len(), RATE_SAMPLES);
-        assert_eq!(rates["bd2"].values[RATE_SAMPLES - 1], (RATE_SAMPLES + 5) as f64);
-    }
-
-    #[test]
-    fn keeps_the_speed_while_the_game_is_still_queued_and_forgets_it_once_the_game_leaves_the_queue() {
-        let mut rates = HashMap::new();
-        next_rates(&mut rates, &ShaderJob { rate: 10.0, ..job() }, 0.0);
-        let before = rates.clone();
-        assert!(!next_rates(&mut rates, &ShaderJob { phase: ShaderPhase::Scanning, ..job() }, 5000.0));
-        assert!(!next_rates(&mut rates, &ShaderJob { phase: ShaderPhase::Stopped, ..job() }, 5000.0));
-        assert_eq!(rates, before);
-        let mut empty = HashMap::new();
-        assert!(!next_rates(&mut empty, &ShaderJob { rate: 0.0, ..job() }, 0.0));
-        assert!(empty.is_empty());
-        let listed = queue(vec![ShaderQueueItem { waiting_for: Some(ShaderWaitingFor::Paused), ..item("bd2") }]);
-        assert!(!listed_rates(&mut rates, &listed));
-        assert_eq!(rates, before);
-        assert!(listed_rates(&mut rates, &queue(vec![item("hsr")])));
-        assert!(rates.is_empty());
-    }
 }
 
 #[cfg(test)]
 mod cache_tests {
     use crate::views::ipc::ShaderJobKind;
 
-    use super::*;
     use super::tests::{game, item, queue};
+    use super::*;
 
     // ------------ Shader Cache Tests ------------
     // Cache warnings, the limit in words and its dropdown, what the queue adds to the cache, recording limits, the
@@ -2737,8 +2283,6 @@ mod cache_tests {
         assert!(!matches(limit(16.0, false), ShaderCacheMode::Default, 16.0));
         assert!(matches(unlimited(), ShaderCacheMode::Unlimited, 16.0));
         assert!(!matches(limit(16.0, false), ShaderCacheMode::Unlimited, 16.0));
-        assert!(matches(off(), ShaderCacheMode::Off, 16.0));
-        assert!(!matches(unlimited(), ShaderCacheMode::Off, 16.0));
         assert!(matches(limit(100.0, false), ShaderCacheMode::Size, 100.0));
         assert!(!matches(limit(100.0, false), ShaderCacheMode::Size, 64.0));
         assert!(!matches(limit(100.0, true), ShaderCacheMode::Size, 100.0));
@@ -2953,9 +2497,7 @@ mod cache_tests {
 
     #[test]
     fn names_the_recording_limits_as_the_round_sizes_they_are() {
-        let named: Vec<String> =
-            RECORD_LIMITS_MB.iter().filter(|mb| **mb > 0.0).map(|mb| record_limit_text(*mb)).collect();
-        assert_eq!(named, ["256 MB", "512 MB", "1 GB", "2 GB", "4 GB", "8 GB"]);
+        assert_eq!(record_limit_text(1024.0), "1 GB");
         assert_eq!(record_limit_text(1536.0), "1.5 GB");
         assert_eq!(record_limit_text(100.0), "100 MB");
     }
@@ -3019,19 +2561,11 @@ mod cache_tests {
     }
 
     #[test]
-    fn tells_a_pause_by_peebify_net_from_sharing_the_player_switched_off() {
-        let paused = cloud(CloudState::Paused);
-        assert_eq!(cloud_line(&paused, NOW), CloudLine::plain(ShaderTone::Idle, "shaders.cloud.paused"));
-        assert_eq!(said(&paused), "peebify.net has paused shader sharing.");
-        assert!(!offers_check_now(&paused) && !offers_check_now(&cloud(CloudState::Off)));
-    }
-
-    #[test]
     fn offers_a_check_now_only_when_nothing_is_checking_or_holding_peebify_off() {
         for state in [CloudState::Synced, CloudState::Offline, CloudState::Error] {
             assert!(offers_check_now(&cloud(state)), "{state:?}");
         }
-        for state in [CloudState::Checking, CloudState::Waiting, CloudState::Unavailable] {
+        for state in [CloudState::Checking, CloudState::Waiting, CloudState::Unavailable, CloudState::Off] {
             assert!(!offers_check_now(&cloud(state)), "{state:?}");
         }
         assert!(!offers_check_now(&CloudStatus { uploading: true, ..cloud(CloudState::Checking) }));
@@ -3125,8 +2659,8 @@ mod cache_tests {
 
 #[cfg(test)]
 mod queue_tests {
-    use super::*;
     use super::tests::{game, item, job, queue};
+    use super::*;
 
     // ------------ Shader Queue Tests ------------
     // The head and the waiting list, what counts as a compile, the reorders and the running compile's progress line.
@@ -3172,18 +2706,16 @@ mod queue_tests {
         assert_eq!(queued_compile_ids(&mixed), ["b", "c"]);
         let then = queue(vec![scan("a", true), scan("b", false)]);
         assert_eq!(queued_compile_ids(&then), ["a"]);
-        assert_eq!(waiting_compile_count(&then), 1);
         assert_eq!(queue_entry(&mixed, "a").map(|e| e.kind), Some(ShaderJobKind::Scan));
         assert_eq!(queue_entry(&mixed, "c").map(|e| e.kind), Some(ShaderJobKind::Compile));
     }
 
     #[test]
-    fn treats_a_paused_first_item_as_the_head_and_counts_only_compiles_as_waiting() {
+    fn treats_a_paused_first_item_as_the_head() {
         let first = ShaderQueueItem { waiting_for: Some(ShaderWaitingFor::Paused), ..item("a") };
         let scan = ShaderQueueItem { kind: ShaderJobKind::Scan, ..item("b") };
         let paused = ShaderQueueState { paused: true, head: Some("a".into()), ..queue(vec![first, scan, item("c")]) };
         assert_eq!(queue_head(&paused).map(|i| i.game_id.as_str()), Some("a"));
-        assert_eq!(waiting_compile_count(&paused), 1);
         assert_eq!(queue_head(&queue(vec![item("a")])), None);
     }
 
@@ -3246,11 +2778,13 @@ mod queue_tests {
         let head = running("bd2");
         let at = |j: ShaderJob| head_progress(&head, Some(&j), false, None);
         let stuck = at(ShaderJob { done: 5.0, total: 50.0, rate: 0.1, eta: 450.0, stalled_secs: Some(179.0), ..job() });
-        assert!(stuck.text.contains("No progress for 2 min"), "{}", stuck.text);
+        assert_eq!(stuck.alerts, "No progress for 2 min");
+        assert!(stuck.text.contains(&stuck.alerts));
         assert_eq!((stuck.left.as_str(), stuck.rate.as_str(), stuck.stalled), ("", "", true));
         assert!(at(ShaderJob { done: 5.0, total: 50.0, stalled_secs: Some(60.0), ..job() }).text.contains("for 1 min"));
         let moving = at(ShaderJob { done: 5.0, total: 50.0, rate: 10.0, eta: 4.5, refused: Some(3.0), ..job() });
-        assert!(moving.text.contains("3 refused"), "{}", moving.text);
+        assert_eq!(moving.alerts, "3 refused");
+        assert!(moving.text.contains(&moving.alerts));
         assert_eq!((moving.left.is_empty(), moving.rate.as_str(), moving.stalled), (false, "10/s", false));
     }
 
@@ -3261,6 +2795,7 @@ mod queue_tests {
         let kept = head_progress(&paused, None, true, Some(&kept_from));
         assert_eq!((kept.percent, kept.counted, kept.held), (25.0, true, true));
         assert!(kept.text.contains("20 of 80 pipelines"), "{}", kept.text);
+        assert!(kept.alerts.is_empty());
         assert!(!head_progress(&paused, None, true, None).counted);
     }
 
@@ -3301,38 +2836,12 @@ mod queue_tests {
     // ------------ Selection And Totals ------------
 
     #[test]
-    fn ctrl_toggles_one_game_shift_takes_a_range_and_a_plain_click_lets_go() {
-        let list = strings(&["a", "b", "c", "d", "e"]);
-        let none = Selection::default();
-        let one = next_selection(&list, &none, "b", true, false);
-        assert_eq!((one.selected.clone(), one.anchor.clone()), (strings(&["b"]), Some("b".to_string())));
-        let two = next_selection(&list, &one, "d", true, false);
-        assert_eq!(two.selected, strings(&["b", "d"]), "kept in the list's order");
-        assert_eq!(next_selection(&list, &two, "b", true, false).selected, strings(&["d"]));
-        let range = next_selection(&list, &one, "d", false, true);
-        assert_eq!((range.selected.clone(), range.anchor.clone()), (strings(&["b", "c", "d"]), Some("b".into())));
-        let back = next_selection(&list, &range, "a", false, true);
-        assert_eq!(back.selected, strings(&["a", "b"]), "the range runs from the same anchor");
-        let joined = next_selection(&list, &Selection { anchor: Some("e".into()), ..two }, "e", true, true);
-        assert_eq!(joined.selected, strings(&["b", "d", "e"]), "Ctrl and Shift add the range");
-        let fresh = next_selection(&list, &none, "c", false, true);
-        assert_eq!(fresh.selected, strings(&["c"]), "with no anchor the range starts at the click");
-        assert_eq!(next_selection(&list, &range, "c", false, false), Selection::default());
-    }
-
-    #[test]
-    fn totals_count_only_games_that_can_compile_and_sources_add_up() {
-        let ready = ShaderGameStatus { compiled: 30.0, pending: 10.0, status: ShaderStatusCode::Ready, ..game() };
-        let off = ShaderGameStatus { enabled: false, compiled: 99.0, pending: 99.0, ..game() };
-        assert_eq!(pipeline_totals(&[ready.clone(), off], true), PipelineTotals { compiled: 30.0, pending: 10.0 });
-        assert_eq!(pipeline_totals(&[ready], false), PipelineTotals::default());
-        let windows = ShaderGameStatus { windows_cache_bytes: Some(5.0), ..game() };
-        assert_eq!(windows_bytes(&[windows.clone(), game(), windows]), 10.0);
+    fn sources_add_up() {
         let mixed = ShaderGameStatus { shaders: 100.0, recorded: 20.0, shared: -3.0, ..game() };
         let sources = shader_sources(&mixed);
         assert_eq!((sources.files, sources.recorded, sources.shared, sources.total), (100.0, 20.0, 0.0, 120.0));
         let planned = ShaderQueueItem { estimate_secs: Some(60.0), ..item("a") };
-        assert!(!unplanned_in_queue(&[planned.clone()]));
+        assert!(!unplanned_in_queue(std::slice::from_ref(&planned)));
         assert!(unplanned_in_queue(&[planned, item("b")]));
         let scan = ShaderQueueItem { kind: ShaderJobKind::Scan, ..item("c") };
         assert!(!unplanned_in_queue(&[scan]), "a scan alone builds no plan");

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::backend::library::game_profiles::{self, GameProfile};
 use crate::backend::system::fs_util;
 
 const ENABLED_KEY: &str = "modGameSettings";
@@ -20,17 +21,14 @@ pub struct Toggle {
 }
 
 // Returns which game's settings set a profile asks for, or nothing when it needs none.
-fn kind(profile: &Value) -> Option<&str> {
-    profile.get("mods")?.get("gameSettings")?.as_str()
+fn kind(profile: &GameProfile) -> Option<&'static str> {
+    game_profiles::mod_config(profile)?.game_settings
 }
 
 // Returns the switches the Mods page shows for a game's settings changes, empty when it has none.
-pub fn toggles(profile: &Value) -> Vec<Toggle> {
-    let main = |description: &'static str| Toggle {
-        key: ENABLED_KEY,
-        label: "Adjust game settings for mods",
-        description,
-    };
+pub fn toggles(profile: &GameProfile) -> Vec<Toggle> {
+    let main =
+        |description: &'static str| Toggle { key: ENABLED_KEY, label: "Adjust game settings for mods", description };
     match kind(profile) {
         Some("genshin") => vec![main(
             "Turns Dynamic Character Resolution off before each modded launch. Modded characters render wrong while it is on.",
@@ -53,30 +51,38 @@ pub fn toggles(profile: &Value) -> Vec<Toggle> {
 }
 
 // Returns each of a game's settings switches with its default of on.
-pub fn defaults(profile: &Value) -> Vec<(&'static str, Value)> {
+pub fn defaults(profile: &GameProfile) -> Vec<(&'static str, Value)> {
     toggles(profile).iter().map(|t| (t.key, json!(true))).collect()
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModGameSetting {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub value: bool,
+}
+
 // Returns a game's settings switches with their labels and current values for the page.
-pub fn status(profile: &Value, config: &crate::backend::system::config::LauncherConfig, game_id: &str) -> Value {
-    Value::Array(
-        toggles(profile)
-            .iter()
-            .map(|t| {
-                json!({
-                    "key": t.key,
-                    "label": t.label,
-                    "description": t.description,
-                    "value": config.get(&format!("games.{game_id}.{}", t.key)) != Value::Bool(false),
-                })
-            })
-            .collect(),
-    )
+pub fn status(
+    profile: &GameProfile,
+    config: &crate::backend::system::config::LauncherConfig,
+    game_id: &str,
+) -> Vec<ModGameSetting> {
+    toggles(profile)
+        .iter()
+        .map(|t| ModGameSetting {
+            key: t.key.to_string(),
+            label: t.label.to_string(),
+            description: t.description.to_string(),
+            value: config.get(&format!("games.{game_id}.{}", t.key)) != Value::Bool(false),
+        })
+        .collect()
 }
 
 // Changes the game's own settings for mods before a modded launch, unless the user turned it off.
 pub fn apply(
-    profile: &Value,
+    profile: &GameProfile,
     config: &crate::backend::system::config::LauncherConfig,
     game_id: &str,
     install_root: &Path,
@@ -118,8 +124,8 @@ fn ascii_json(value: &Value) -> String {
 // Dynamic Character Resolution lives in a JSON registry value whose graphics parts are JSON strings of their own.
 mod genshin {
     use serde_json::{json, Value};
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY};
-    use winreg::{RegKey, RegValue};
+    use winreg::enums::{KEY_READ, KEY_SET_VALUE, REG_BINARY};
+    use winreg::RegValue;
 
     const KEYS: [&str; 2] = [r"SOFTWARE\miHoYo\Genshin Impact", r"SOFTWARE\miHoYo\原神"];
     const VALUE: &str = "GENERAL_DATA_h2389025596";
@@ -128,9 +134,9 @@ mod genshin {
     const NOT_STARTED: &str =
         "Genshin Impact has no saved graphics settings yet. Start it once, then launch with mods again.";
 
-    // Turns Dynamic Character Resolution off in Genshin's registry settings, failing if never started.
+    // Turns Dynamic Character Resolution off in the desktop user's Genshin settings, failing if never started.
     pub fn apply() -> Result<(), String> {
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let hkcu = crate::backend::system::platform::user_registry().map_err(|_| NOT_STARTED.to_string())?;
         let key = KEYS
             .iter()
             .find_map(|path| hkcu.open_subkey_with_flags(path, KEY_READ | KEY_SET_VALUE).ok())
@@ -217,6 +223,9 @@ mod genshin {
 mod wuwa {
     use std::path::Path;
 
+    use crate::backend::mods::xxmi_tools::section_header as header;
+    use crate::backend::system::sqlite;
+
     const SECTION: &str = "ConsoleVariables";
     const LOD_KEY: &str = "r.Kuro.SkeletalMesh.DistanceLODBaseFOV";
     const LOD_VALUE: &str = "165";
@@ -257,12 +266,6 @@ mod wuwa {
         Ok(())
     }
 
-    // Returns the section name when an ini line is a section header.
-    fn header(line: &str) -> Option<&str> {
-        let rest = line.trim().strip_prefix('[')?;
-        Some(rest[..rest.find(']')?].trim())
-    }
-
     // Returns the key of an ini line, or nothing for comments and lines without a value.
     fn key_of(line: &str) -> Option<&str> {
         let trimmed = line.trim();
@@ -274,9 +277,7 @@ mod wuwa {
 
     // Finds where a named ini section starts and where the next one begins.
     fn section_range(lines: &[String], section: &str) -> Option<(usize, usize)> {
-        let start = lines
-            .iter()
-            .position(|l| header(l).is_some_and(|name| name.eq_ignore_ascii_case(section)))?;
+        let start = lines.iter().position(|l| header(l).is_some_and(|name| name.eq_ignore_ascii_case(section)))?;
         let end = lines[start + 1..]
             .iter()
             .position(|l| header(l).is_some())
@@ -346,14 +347,14 @@ mod wuwa {
 
     // Writes settings rows into the game's LocalStorage database, skipping it when the table is missing.
     pub(super) fn set_rows(database: &Path, values: &[(&str, &str)]) -> Result<(), String> {
-        let failed = |e: rusqlite::Error| format!("Could not update the Wuthering Waves settings database ({e}).");
-        let connection = rusqlite::Connection::open(database).map_err(failed)?;
+        let failed = |e: sqlite::Error| format!("Could not update the Wuthering Waves settings database ({e}).");
+        let connection = sqlite::Connection::open(database).map_err(failed)?;
         connection.busy_timeout(super::Duration::from_secs(3)).map_err(failed)?;
         let has_table: bool = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'LocalStorage'",
-                [],
-                |row| row.get::<_, i64>(0),
+                &[],
+                |row| row.get::<i64>(0),
             )
             .map(|count| count > 0)
             .map_err(failed)?;
@@ -361,16 +362,15 @@ mod wuwa {
             return Ok(());
         }
         for (key, value) in values {
-            let current: Option<String> = connection
-                .query_row("SELECT value FROM LocalStorage WHERE key = ?1", [key], |row| row.get(0))
-                .ok();
+            let current: Option<String> =
+                connection.query_row("SELECT value FROM LocalStorage WHERE key = ?1", &[key], |row| row.get(0)).ok();
             match current.as_deref() {
                 Some(existing) if existing == *value => continue,
                 Some(_) => connection
-                    .execute("UPDATE LocalStorage SET value = ?1 WHERE key = ?2", [value, key])
+                    .execute("UPDATE LocalStorage SET value = ?1 WHERE key = ?2", &[value, key])
                     .map_err(failed)?,
                 None => connection
-                    .execute("INSERT INTO LocalStorage (key, value) VALUES (?1, ?2)", [key, value])
+                    .execute("INSERT INTO LocalStorage (key, value) VALUES (?1, ?2)", &[key, value])
                     .map_err(failed)?,
             };
             log::info!("mods: set Wuthering Waves' {key} to {value}");
@@ -388,8 +388,8 @@ mod zzz {
     use serde_json::{json, Map, Value};
 
     const MAGIC: [u8; 29] = [
-        85, 110, 209, 150, 116, 209, 131, 206, 149, 110, 103, 105, 110, 208, 181, 46, 71, 208, 176, 109, 101, 206,
-        159, 98, 106, 101, 209, 129, 116,
+        85, 110, 209, 150, 116, 209, 131, 206, 149, 110, 103, 105, 110, 208, 181, 46, 71, 208, 176, 109, 101, 206, 159,
+        98, 106, 101, 209, 129, 116,
     ];
     const HEADER: [u8; 22] = [0, 1, 0, 0, 0, 255, 255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0, 6, 1, 0, 0, 0];
     const FOOTER: u8 = 11;
@@ -399,11 +399,8 @@ mod zzz {
 
     // Sets the character quality options in the settings file, keeping a one-time backup first.
     pub fn apply(game_dir: &Path) -> Result<(), String> {
-        let path = game_dir
-            .join("ZenlessZoneZero_Data")
-            .join("Persistent")
-            .join("LocalStorage")
-            .join("GENERAL_DATA.bin");
+        let path =
+            game_dir.join("ZenlessZoneZero_Data").join("Persistent").join("LocalStorage").join("GENERAL_DATA.bin");
         let Ok(bytes) = std::fs::read(&path) else {
             return Ok(());
         };
@@ -498,9 +495,7 @@ mod zzz {
 
     // Sets the character quality entries in the settings map, adding missing ones, telling whether it changed.
     pub(super) fn set_system_settings(settings: &mut Value) -> Result<bool, String> {
-        let root = settings
-            .as_object_mut()
-            .ok_or("Zenless Zone Zero's settings file has no settings in it.")?;
+        let root = settings.as_object_mut().ok_or("Zenless Zone Zero's settings file has no settings in it.")?;
         let map = root
             .entry("SystemSettingDataMap")
             .or_insert_with(|| Value::Object(Map::new()))
@@ -510,9 +505,8 @@ mod zzz {
         for (id, value) in SETTINGS {
             match map.get_mut(id) {
                 Some(entry) => {
-                    let data = entry
-                        .get_mut("Data")
-                        .ok_or("Zenless Zone Zero's settings file has an unknown layout.")?;
+                    let data =
+                        entry.get_mut("Data").ok_or("Zenless Zone Zero's settings file has an unknown layout.")?;
                     if *data != value {
                         *data = json!(value);
                         changed = true;
@@ -577,7 +571,7 @@ mod zzz {
 // Triggers the loader already fires itself are commented out, and each edited file keeps a .bak copy beside it.
 
 const SCAN_DEPTH: usize = 12;
-const ROGUE_NAMES: [&str; 2] = ["d3dx.ini", "d3dx_user.ini"];
+pub(super) const ROGUE_NAMES: [&str; 2] = ["d3dx.ini", "d3dx_user.ini"];
 const ROGUE_SECTIONS: [&str; 4] = ["[loader", "[system", "[stereo", "[commandlistunbindallrendertargets"];
 const ROGUE_INCLUDES: [(&str, &str); 2] = [("include_recursive", "mods"), ("exclude_recursive", "disabled*")];
 const SHADERFIXES_DIR: &str = "shaderfixes";
@@ -596,36 +590,16 @@ pub struct Rules {
 
 impl Rules {
     // Reads a game's clean-up rules from its profile, with the bundled libraries under the loader folder.
-    pub fn of(profile: &Value, variant_dir: &Path) -> Rules {
-        let mods = profile.get("mods");
-        let strings = |key: &str| -> Vec<String> {
-            mods.and_then(|m| m.get(key))
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_ascii_lowercase)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let libraries = mods
-            .and_then(|m| m.get("bundledLibraries"))
-            .and_then(Value::as_array)
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .fold(variant_dir.to_path_buf(), |path, part| path.join(part))
-            });
+    pub fn of(profile: &GameProfile, variant_dir: &Path) -> Rules {
+        let mods = game_profiles::mod_config(profile);
+        let strings = |items: &[&str]| -> Vec<String> { items.iter().map(|item| item.to_ascii_lowercase()).collect() };
+        let libraries = mods.map(|m| m.bundled_libraries).filter(|parts| !parts.is_empty()).map(|parts| {
+            parts.iter().fold(variant_dir.to_path_buf(), |path, part| path.join(part))
+        });
         Rules {
-            unwanted_triggers: strings("unwantedTriggers"),
-            ib_replacement: mods
-                .and_then(|m| m.get("ibTriggerReplacement"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            unwanted_files: strings("unwantedModFiles"),
+            unwanted_triggers: mods.map(|m| strings(m.unwanted_triggers)).unwrap_or_default(),
+            ib_replacement: mods.and_then(|m| m.ib_trigger_replacement).map(str::to_string),
+            unwanted_files: mods.map(|m| strings(m.unwanted_mod_files)).unwrap_or_default(),
             libraries,
         }
     }
@@ -669,10 +643,7 @@ impl Report {
             ));
         }
         if self.unwanted_files > 0 {
-            parts.push(format!(
-                "turned off {}",
-                count(self.unwanted_files, "helper file", "helper files")
-            ));
+            parts.push(format!("turned off {}", count(self.unwanted_files, "helper file", "helper files")));
         }
         if self.fixed_files > 0 {
             parts.push(format!(
@@ -697,12 +668,7 @@ pub fn is_rogue_config(text: &str) -> bool {
             if ROGUE_SECTIONS.iter().any(|s| lower.starts_with(s)) {
                 return true;
             }
-            section = lower[1..]
-                .split(']')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            section = lower[1..].split(']').next().unwrap_or_default().trim().to_string();
             continue;
         }
         if section != "include" {
@@ -719,7 +685,7 @@ pub fn is_rogue_config(text: &str) -> bool {
 }
 
 // Returns the lowercase namespace an ini file declares on its first real line, if any.
-fn namespace_of(text: &str) -> Option<String> {
+pub(super) fn namespace_of(text: &str) -> Option<String> {
     for raw in text.lines() {
         let line = raw.trim().trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with(';') {
@@ -769,7 +735,7 @@ fn fix_triggers(text: &str, rules: &Rules) -> Option<String> {
 }
 
 // Collects ini files under a folder down to a depth, skipping anything switched off.
-fn ini_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+pub(super) fn ini_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -975,24 +941,17 @@ pub struct TidyRecord {
 
 // Returns a short mark of the rules and the bundled libraries, so a change to either tidies every folder again.
 fn rules_mark(rules: &Rules, libraries: &Libraries) -> String {
-    use sha2::Digest;
+    use ring::digest::{digest, SHA256};
     let mut sorted: Vec<_> = libraries.iter().collect();
     sorted.sort();
-    let text = format!("{:?}|{:?}|{:?}|{sorted:?}", rules.unwanted_triggers, rules.ib_replacement, rules.unwanted_files);
-    sha2::Sha256::digest(text.as_bytes()).iter().take(12).map(|byte| format!("{byte:02x}")).collect()
-}
-
-// Returns a modified time in milliseconds, or zero when it cannot be read.
-fn modified_ms(meta: &std::fs::Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+    let text =
+        format!("{:?}|{:?}|{:?}|{sorted:?}", rules.unwanted_triggers, rules.ib_replacement, rules.unwanted_files);
+    digest(&SHA256, text.as_bytes()).as_ref().iter().take(12).map(|byte| format!("{byte:02x}")).collect()
 }
 
 // Returns the newest modified time of a folder, its subfolders and its ini files, never following links.
 fn folder_mark(dir: &Path, depth: usize) -> i64 {
-    let mut newest = std::fs::symlink_metadata(dir).map(|meta| modified_ms(&meta)).unwrap_or(0);
+    let mut newest = std::fs::symlink_metadata(dir).map(|meta| super::modified_ms(&meta)).unwrap_or(0);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return newest;
     };
@@ -1009,7 +968,7 @@ fn folder_mark(dir: &Path, depth: usize) -> i64 {
             }
         } else if entry.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".ini") {
             // A folder listing can carry a stale time for a file, so the file's own record is read.
-            let stamp = std::fs::symlink_metadata(entry.path()).map(|meta| modified_ms(&meta)).unwrap_or(0);
+            let stamp = std::fs::symlink_metadata(entry.path()).map(|meta| super::modified_ms(&meta)).unwrap_or(0);
             newest = newest.max(stamp);
         }
     }
@@ -1072,7 +1031,9 @@ pub fn tidy_changed(mods_dir: &Path, rules: &Rules, record: &mut TidyRecord) -> 
 
 #[cfg(test)]
 mod tests {
+    use crate::backend::library::game_profiles::ModDefinition;
     use crate::backend::system::fs_util::TempDir;
+    use crate::backend::system::sqlite;
 
     use super::*;
 
@@ -1114,10 +1075,7 @@ mod tests {
             wuwa::set_option(text, "ConsoleVariables", "r.Kuro.SkeletalMesh.DistanceLODBaseFOV", "165"),
             "[Core.System]\r\nPaths=x\r\n[ConsoleVariables]\r\nr.Kuro.SkeletalMesh.DistanceLODBaseFOV=165\r\nr.Other=1\r\n"
         );
-        assert_eq!(
-            wuwa::set_option("", "ConsoleVariables", "r.A", "1"),
-            "[ConsoleVariables]\nr.A=1\n"
-        );
+        assert_eq!(wuwa::set_option("", "ConsoleVariables", "r.A", "1"), "[ConsoleVariables]\nr.A=1\n");
         assert_eq!(
             wuwa::set_option("[Other]\nx=1\n", "ConsoleVariables", "r.A", "1"),
             "[Other]\nx=1\n\n[ConsoleVariables]\nr.A=1\n"
@@ -1134,7 +1092,7 @@ mod tests {
         let dir = fs_util::TempDir::new("wuwa-settings");
         let path = dir.path().join("LocalStorage.db");
         {
-            let connection = rusqlite::Connection::open(&path).unwrap();
+            let connection = sqlite::Connection::open(&path).unwrap();
             connection
                 .execute_batch(
                     "CREATE TABLE LocalStorage(key text primary key not null, value text not null); INSERT INTO LocalStorage VALUES ('RayTracing', '1'), ('Other', '5');",
@@ -1142,15 +1100,33 @@ mod tests {
                 .unwrap();
         }
         wuwa::set_rows(&path, &[("RayTracing", "0"), ("SkinDamageMode", "0")]).unwrap();
-        let connection = rusqlite::Connection::open(&path).unwrap();
+        let connection = sqlite::Connection::open(&path).unwrap();
         let read = |key: &str| -> String {
-            connection
-                .query_row("SELECT value FROM LocalStorage WHERE key = ?1", [key], |row| row.get(0))
-                .unwrap()
+            connection.query_row("SELECT value FROM LocalStorage WHERE key = ?1", &[&key], |row| row.get(0)).unwrap()
         };
         assert_eq!(read("RayTracing"), "0");
         assert_eq!(read("SkinDamageMode"), "0");
         assert_eq!(read("Other"), "5");
+    }
+
+    #[test]
+    fn wuwa_rows_skip_a_db_without_the_table_and_report_one_that_isnt_a_db() {
+        let dir = fs_util::TempDir::new("wuwa-settings-edge");
+        let empty = dir.path().join("Empty.db");
+        sqlite::Connection::open(&empty).unwrap().execute_batch("CREATE TABLE Other(x);").unwrap();
+        assert_eq!(wuwa::set_rows(&empty, &[("RayTracing", "0")]), Ok(()));
+        let tables = sqlite::Connection::open(&empty)
+            .unwrap()
+            .rows("SELECT name FROM sqlite_master", &[], |row| row.get::<String>(0))
+            .unwrap();
+        assert_eq!(tables, ["Other"], "no table is made");
+        let garbage = dir.path().join("Garbage.db");
+        std::fs::write(&garbage, vec![0x5a; 4096]).unwrap();
+        assert_eq!(
+            wuwa::set_rows(&garbage, &[("RayTracing", "0")]),
+            Err("Could not update the Wuthering Waves settings database (file is not a database).".to_string())
+        );
+        assert_eq!(std::fs::read(&garbage).unwrap(), vec![0x5a; 4096]);
     }
 
     #[test]
@@ -1195,8 +1171,12 @@ mod tests {
 
     #[test]
     fn games_without_settings_have_no_toggles() {
-        assert!(toggles(&json!({ "mods": { "variant": "efmi" } })).is_empty());
-        assert_eq!(toggles(&json!({ "mods": { "gameSettings": "wuwa" } })).len(), 2);
+        let mods = |game_settings| GameProfile {
+            mods: Some(ModDefinition { variant: "x", game_settings, ..ModDefinition::BLANK }),
+            ..GameProfile::BLANK
+        };
+        assert!(toggles(&mods(None)).is_empty());
+        assert_eq!(toggles(&mods(Some("wuwa"))).len(), 2);
     }
 
     // ------------ Mods Folder Clean-up Tests ------------
@@ -1258,10 +1238,7 @@ mod tests {
 
         let rules = Rules { libraries: Some(libs), ..rules() };
         let report = tidy(&mods, &rules);
-        assert_eq!(
-            report,
-            Report { stray_configs: 2, unwanted_files: 2, duplicate_libraries: 1, fixed_files: 1 }
-        );
+        assert_eq!(report, Report { stray_configs: 2, unwanted_files: 2, duplicate_libraries: 1, fixed_files: 1 });
         let cool = mods.join("Cool");
         assert!(cool.join("DISABLED_2_d3dx.ini").exists());
         assert!(cool.join("DISABLED_copy.ini").exists());

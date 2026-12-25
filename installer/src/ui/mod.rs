@@ -1,13 +1,45 @@
 // ------------ Setup Window Kit ------------
-// The shared egui look of the setup windows: Peebify colors, fonts, theme, window icon and the warm start.
-// The install wizard, uninstall window and update splash all build on it.
+// The shared look of the setup windows on Peebify's own toolkit: colours, fonts, motion, the window and its run,
+// the backdrop, titlebar, rail and widgets. The install wizard, uninstall window and update splash build on it.
+
+mod progress;
+pub mod splash;
+pub mod uninstall;
+pub mod wizard;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::mem::Discriminant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use peebify_ui::event::{Access, Cursor, Event, Focus, Hit, Input, Key, Role};
+use peebify_ui::focus::{self, Ring};
+use peebify_ui::frame::{self, FixedSpec};
+use peebify_ui::image::{Fit, ImageLook, Source};
+use peebify_ui::look::{Border, BoxLook, Clip, Content, Corners, Fill, Shadow, Sides};
+use peebify_ui::motion::Timed;
+use peebify_ui::path::{PathLook, Shape};
+use peebify_ui::runs::Trim;
+use peebify_ui::scene::{NodeId, Property, Scene};
+use peebify_ui::scroll::{Axis, Bar, ScrollLook};
+use peebify_ui::stage::Stage;
+use peebify_ui::surface::{self, WindowEvent};
+use peebify_ui::text::{Font, LineHeight, TextLook};
+use peebify_ui::thread::{Delay, Poster, Ui};
+use peebify_ui::window::{self, WindowId};
+use peebify_ui::{pacer, Color, Px, Rect};
+
+pub use progress::{
+    bar_fraction, failure_actions, failure_page, forward, friendly_error, next_event, open_log_folder, progress_block,
+    progress_block_height, spawn_engine, warnings_card, Copied, Failure, Pacer,
+};
 
 // ------------ Motion ------------
 // Easing curves and tweens for state changes (stepper, badge, mood). Screens and text appear instantly. With
 // Windows animations turned off, every tween becomes a short fade with no movement.
 pub mod motion {
-    use eframe::egui;
-
     #[derive(Clone, Copy, PartialEq, Debug)]
     pub enum Curve {
         Linear,
@@ -70,29 +102,28 @@ pub mod motion {
         pub secs: f32,
         pub delay: f32,
         pub curve: Curve,
+        pub steady: bool,
     }
 
     impl Spec {
         // Builds a tween timing from its length in milliseconds and its curve, with no delay.
         pub const fn new(ms: u32, curve: Curve) -> Self {
-            Self {
-                secs: ms as f32 / 1000.0,
-                delay: 0.0,
-                curve,
-            }
+            Self { secs: ms as f32 / 1000.0, delay: 0.0, curve, steady: false }
+        }
+
+        // Builds a linear hover or press timing that keeps its length when Windows animations are off.
+        pub const fn plain(ms: u32) -> Self {
+            Self { steady: true, ..Self::new(ms, Curve::Linear) }
         }
 
         // Returns the same timing started after the given delay in milliseconds.
         pub const fn after(self, ms: u32) -> Self {
-            Self {
-                delay: ms as f32 / 1000.0,
-                ..self
-            }
+            Self { delay: ms as f32 / 1000.0, ..self }
         }
 
         // Returns the timing to use, a short linear fade when Windows animations are off.
-        fn effective(self) -> Self {
-            if reduced() && self.secs > 0.0 {
+        fn effective(self, reduced: bool) -> Self {
+            if reduced && self.secs > 0.0 && !self.steady {
                 Self::new(160, Curve::Linear)
             } else {
                 self
@@ -100,8 +131,8 @@ pub mod motion {
         }
 
         // Returns the eased progress after the given seconds, zero during the delay.
-        pub fn at(self, elapsed: f32) -> f32 {
-            let spec = self.effective();
+        pub fn at(self, elapsed: f32, reduced: bool) -> f32 {
+            let spec = self.effective(reduced);
             if elapsed < spec.delay {
                 return 0.0;
             }
@@ -112,19 +143,14 @@ pub mod motion {
         }
 
         // Returns how long the tween runs in seconds, delay included.
-        pub fn total(self) -> f32 {
-            let spec = self.effective();
+        pub fn total(self, reduced: bool) -> f32 {
+            let spec = self.effective(reduced);
             spec.delay + spec.secs
         }
     }
 
-    // Returns the window's clock in seconds.
-    pub fn now(ctx: &egui::Context) -> f64 {
-        ctx.input(|i| i.time)
-    }
-
-    #[derive(Clone, Copy)]
-    struct Tween {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Tween {
         from: f32,
         to: f32,
         start: f64,
@@ -133,38 +159,24 @@ pub mod motion {
 
     impl Tween {
         // Returns the tween's value at the given time.
-        fn value(&self, now: f64) -> f32 {
-            let k = self.spec.at((now - self.start) as f32);
+        pub fn value(&self, now: f64, reduced: bool) -> f32 {
+            let k = self.spec.at((now - self.start) as f32, reduced);
             self.from + (self.to - self.from) * k
+        }
+
+        // Tells whether the tween is still moving at the given time.
+        pub fn running(&self, now: f64, reduced: bool) -> bool {
+            ((now - self.start) as f32) < self.spec.total(reduced)
         }
     }
 
-    // Returns a value easing toward its target, starting new targets from where it is now.
-    pub fn tween(ctx: &egui::Context, id: egui::Id, target: f32, spec: Spec) -> f32 {
-        let now = now(ctx);
-        let tween = ctx.data_mut(|d| {
-            let tween = match d.get_temp::<Tween>(id) {
-                Some(tween) if tween.to == target => tween,
-                Some(tween) => Tween {
-                    from: tween.value(now),
-                    to: target,
-                    start: now,
-                    spec,
-                },
-                None => Tween {
-                    from: target,
-                    to: target,
-                    start: now,
-                    spec,
-                },
-            };
-            d.insert_temp(id, tween);
-            tween
-        });
-        if ((now - tween.start) as f32) < tween.spec.total() {
-            ctx.request_repaint();
+    // Returns the tween toward a target, starting a new target from where the old one stands and a first one there.
+    pub fn retarget(old: Option<Tween>, target: f32, spec: Spec, now: f64, reduced: bool) -> Tween {
+        match old {
+            Some(tween) if tween.to == target => tween,
+            Some(tween) => Tween { from: tween.value(now, reduced), to: target, start: now, spec },
+            None => Tween { from: target, to: target, start: now, spec },
         }
-        tween.value(now)
     }
 
     // Returns one for on and zero for off, as a tween target.
@@ -176,1127 +188,24 @@ pub mod motion {
         }
     }
 
-    // Returns the slow back and forth position of the wallpaper drift, which stays still when reduced.
-    pub fn drift(ctx: &egui::Context) -> f32 {
-        if reduced() {
-            return 0.0;
-        }
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        let t = (now(ctx) % 80.0) as f32;
-        let swing = if t < 40.0 { t / 40.0 } else { 2.0 - t / 40.0 };
-        Curve::Sine.at(swing)
-    }
-}
-pub mod splash;
-pub mod uninstall;
-pub mod wizard;
-
-// ------------ Backdrop And Titlebar ------------
-// Loads the logo and wallpaper and paints the backdrop: the slow drift, the per screen mood (brightness, saturation,
-// dim) and the frosted pane, then the drag strip and the minimize and close buttons.
-mod chrome {
-    use eframe::egui::{self, Color32, CornerRadius};
-
-    use super::motion::{self, Curve, Spec};
-    use super::widgets::focus_ring;
-    use super::{
-        decode_rgba, logo_rgba, semibold_font, text, tx, warmed, Badge, Mood, Rail, Step, BG, DANGER,
-        PANEL_PAD_BOTTOM, PANEL_PAD_TOP, PANEL_PAD_X, PANEL_TINT, RAIL_PAD_BOTTOM, RAIL_PAD_TOP, RAIL_PAD_X, RAIL_W,
-        WALLPAPER_BLUR_JPG, WALLPAPER_JPG,
-    };
-
-    // Uploads the Peebify logo as a texture, or gives nothing when the logo could not be decoded.
-    pub fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-        let (rgba, width, height) = logo_rgba();
-        if rgba.is_empty() {
-            return None;
-        }
-        let size = [*width as usize, *height as usize];
-        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba);
-        Some(ctx.load_texture("peebify-logo", color, egui::TextureOptions::LINEAR))
-    }
-
-    // Returns a grayscale copy of RGBA pixels, keeping their alpha.
-    fn grayscale(rgba: &[u8]) -> Vec<u8> {
-        rgba.chunks_exact(4)
-            .flat_map(|px| {
-                let luma = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
-                let l = luma.round().clamp(0.0, 255.0) as u8;
-                [l, l, l, px[3]]
-            })
-            .collect()
-    }
-
-    // Returns the gray logo texture used while the rail is muted, making it once and reusing it.
-    fn gray_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-        let id = egui::Id::unique("peebify-logo-gray");
-        if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
-            return Some(tex);
-        }
-        let (rgba, width, height) = logo_rgba();
-        if rgba.is_empty() {
-            return None;
-        }
-        let size = [*width as usize, *height as usize];
-        let gray = egui::ColorImage::from_rgba_unmultiplied(size, &grayscale(rgba));
-        let tex = ctx.load_texture("peebify-logo-gray", gray, egui::TextureOptions::LINEAR);
-        ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
-        Some(tex)
-    }
-
-    #[derive(Clone)]
-    pub struct Wall {
-        pub color: egui::TextureHandle,
-        gray: egui::TextureHandle,
-    }
-
-    // Decodes a wallpaper into a color image and its grayscale twin.
-    pub(super) fn decode_wall(bytes: &[u8]) -> Option<(egui::ColorImage, egui::ColorImage)> {
-        let (raw, w, h) = decode_rgba(bytes)?;
-        let size = [w as usize, h as usize];
-        let gray = egui::ColorImage::from_rgba_unmultiplied(size, &grayscale(&raw));
-        let color = egui::ColorImage::from_rgba_unmultiplied(size, &raw);
-        Some((color, gray))
-    }
-
-    // Returns the color and gray wallpaper textures, using the prewarmed decode when one is ready.
-    fn wall_textures(ctx: &egui::Context, key: &'static str, bytes: &[u8]) -> Option<Wall> {
-        let id = egui::Id::unique(key);
-        if let Some(wall) = ctx.data(|d| d.get_temp::<Wall>(id)) {
-            return Some(wall);
-        }
-        let warm = warmed(|w| {
-            let at = w.walls.iter().position(|(k, _, _)| *k == key)?;
-            let (_, color, gray) = w.walls.swap_remove(at);
-            Some((color, gray))
-        });
-        let (color, gray) = warm.or_else(|| decode_wall(bytes))?;
-        let wall = Wall {
-            color: ctx.load_texture(key, color, egui::TextureOptions::LINEAR),
-            gray: ctx.load_texture(format!("{key}-gray"), gray, egui::TextureOptions::LINEAR),
+    // Returns the toolkit's form of a curve, for the motion the compositor runs on its own.
+    pub fn toolkit(curve: Curve) -> peebify_ui::Curve {
+        let (x1, y1, x2, y2) = match curve {
+            Curve::Linear => (0.0, 0.0, 1.0, 1.0),
+            Curve::Ease => (0.25, 0.1, 0.25, 1.0),
+            Curve::Out => (0.22, 1.0, 0.36, 1.0),
+            Curve::Spring => (0.34, 1.56, 0.64, 1.0),
+            Curve::InOut => (0.65, 0.0, 0.35, 1.0),
+            Curve::Sine => (0.42, 0.0, 0.58, 1.0),
         };
-        ctx.data_mut(|d| d.insert_temp(id, wall.clone()));
-        Some(wall)
-    }
-
-    // Returns the sharp wallpaper, or the blurred one used behind the frosted pane.
-    pub fn wallpaper(ctx: &egui::Context, blurred: bool) -> Option<Wall> {
-        if blurred {
-            wall_textures(ctx, "wall-blur", WALLPAPER_BLUR_JPG)
-        } else {
-            wall_textures(ctx, "wall", WALLPAPER_JPG)
-        }
-    }
-
-    // Returns the texture area that covers a rect without stretching, cropped around a focus point.
-    pub fn cover_uv(tex_size: egui::Vec2, rect: egui::Rect, focus: (f32, f32)) -> egui::Rect {
-        let scale = (rect.width() / tex_size.x).max(rect.height() / tex_size.y);
-        let visible = egui::vec2(rect.width() / scale, rect.height() / scale);
-        let free = tex_size - visible;
-        let u0 = (free.x * focus.0) / tex_size.x;
-        let v0 = (free.y * focus.1) / tex_size.y;
-        egui::Rect::from_min_max(
-            egui::pos2(u0, v0),
-            egui::pos2(u0 + visible.x / tex_size.x, v0 + visible.y / tex_size.y),
-        )
-    }
-
-    // Paints a vertical or horizontal color gradient through the given stops.
-    pub fn gradient(painter: &egui::Painter, rect: egui::Rect, vertical: bool, stops: &[(f32, Color32)]) {
-        let mut mesh = egui::Mesh::default();
-        for (i, (t, color)) in stops.iter().enumerate() {
-            let (a, b) = if vertical {
-                let y = rect.min.y + rect.height() * t;
-                (egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y))
-            } else {
-                let x = rect.min.x + rect.width() * t;
-                (egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y))
-            };
-            let at = mesh.vertices.len() as u32;
-            mesh.colored_vertex(a, *color);
-            mesh.colored_vertex(b, *color);
-            if i > 0 {
-                mesh.add_triangle(at - 2, at - 1, at);
-                mesh.add_triangle(at - 1, at, at + 1);
-            }
-        }
-        painter.add(egui::Shape::mesh(mesh));
-    }
-
-    // Returns the color with its alpha replaced by the given fraction.
-    pub(super) fn with_alpha(color: Color32, alpha: f32) -> Color32 {
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (alpha * 255.0).round() as u8)
-    }
-
-    // Returns the backdrop color at the given opacity, for scrims and dimming.
-    pub fn scrim_color(alpha: f32) -> Color32 {
-        with_alpha(BG, alpha)
-    }
-
-    const SCRIM_TOP: f32 = 0.50;
-    const SCRIM_BOTTOM: f32 = 0.72;
-    const WALL_FOCUS: (f32, f32) = (0.32, 0.5);
-
-    // Returns the slightly scaled and shifted wallpaper rect for the current drift.
-    fn wall_rect(window: egui::Rect, scale: f32, drift: f32) -> egui::Rect {
-        let grow = scale * (1.0 + 0.06 * drift);
-        let shift = egui::vec2(-0.014 * window.width(), -0.008 * window.height()) * drift * grow;
-        egui::Rect::from_center_size(window.center() + shift, window.size() * grow)
-    }
-
-    // Paints the wallpaper with the mood's brightness and saturation, blending gray and color copies.
-    fn paint_wall(painter: &egui::Painter, wall: &Wall, dest: egui::Rect, uv: egui::Rect, mood: Mood) {
-        let level = (mood.brightness.min(1.0) * 255.0).round() as u8;
-        let tint = Color32::from_gray(level);
-        let saturation = mood.saturation.clamp(0.0, 1.0);
-        if saturation < 0.999 {
-            painter.image(wall.gray.id(), dest, uv, tint);
-        }
-        if saturation > 0.001 {
-            painter.image(wall.color.id(), dest, uv, tint.gamma_multiply(saturation));
-        }
-        if mood.brightness > 1.0 {
-            let lift = ((mood.brightness - 1.0) * 0.45 * 255.0).round() as u8;
-            painter.rect_filled(
-                dest,
-                CornerRadius::ZERO,
-                Color32::from_rgba_premultiplied(lift, lift, lift, 0),
-            );
-        }
-    }
-
-    // Paints the full backdrop: wallpaper, scrim, frosted pane with its edge line, and the mood's dim.
-    fn paint_backdrop(ui: &egui::Ui, window: egui::Rect, panel: egui::Rect, mood: Mood) {
-        let ctx = ui.ctx().clone();
-        let mood = mood.eased(&ctx);
-        let drift = motion::drift(&ctx);
-        let painter = ui.painter().with_clip_rect(window);
-        painter.rect_filled(window, CornerRadius::ZERO, BG);
-
-        if let Some(wall) = wallpaper(&ctx, false) {
-            let uv = cover_uv(wall.color.size_vec2(), window, WALL_FOCUS);
-            paint_wall(&painter, &wall, wall_rect(window, 1.0, drift), uv, mood);
-        }
-        let scrim = [(0.0, scrim_color(SCRIM_TOP)), (1.0, scrim_color(SCRIM_BOTTOM))];
-        gradient(&painter, window, true, &scrim);
-
-        let pane = painter.with_clip_rect(panel);
-        if let Some(wall) = wallpaper(&ctx, true) {
-            let uv = cover_uv(wall.color.size_vec2(), window, WALL_FOCUS);
-            paint_wall(&pane, &wall, wall_rect(window, 1.08, drift), uv, mood);
-            gradient(&pane, panel, true, &scrim);
-        }
-        gradient(
-            &pane,
-            panel,
-            false,
-            &[
-                (0.0, with_alpha(PANEL_TINT, 0.28)),
-                (0.26, with_alpha(PANEL_TINT, 0.82)),
-                (1.0, with_alpha(PANEL_TINT, 0.88)),
-            ],
-        );
-        gradient(
-            &pane,
-            egui::Rect::from_min_max(panel.min, egui::pos2(panel.min.x + 1.0, panel.max.y)),
-            true,
-            &[
-                (0.0, Color32::TRANSPARENT),
-                (0.16, tx(0.18)),
-                (0.84, tx(0.18)),
-                (1.0, Color32::TRANSPARENT),
-            ],
-        );
-        if mood.dim > 0.001 {
-            painter.rect_filled(window, CornerRadius::ZERO, scrim_color(mood.dim));
-        }
-    }
-
-    // Lets the user drag the window by pressing on the given area.
-    pub fn drag_strip(ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect, id: &'static str) {
-        let response = ui.interact(rect, egui::Id::unique(id), egui::Sense::DRAG);
-        if response.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-    }
-
-    // Returns where a titlebar button sits, counting slots in from the right edge.
-    fn titlebar_button_rect(window: egui::Rect, slot: f32) -> egui::Rect {
-        egui::Rect::from_min_size(
-            egui::pos2(window.max.x - 10.0 - 30.0 * (slot + 1.0), window.min.y + 9.0),
-            egui::vec2(30.0, 24.0),
-        )
-    }
-
-    // Draws one titlebar button with its hover and focus look, telling whether it was clicked.
-    fn titlebar_button(
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        slot_rect: egui::Rect,
-        label: &str,
-        enabled: bool,
-        hover_fill: Color32,
-        draw_icon: impl FnOnce(&egui::Painter, egui::Pos2, egui::Stroke),
-    ) -> bool {
-        let id = format!("titlebar-{}", label.to_lowercase());
-        let response = ui.interact(
-            slot_rect,
-            egui::Id::unique(&id),
-            if enabled {
-                egui::Sense::click()
-            } else {
-                egui::Sense::hover()
-            },
-        );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-        let presence = motion::tween(
-            ctx,
-            egui::Id::unique(id + "-presence"),
-            if enabled { 1.0 } else { 0.3 },
-            Spec::new(300, Curve::Ease),
-        );
-        let mut painter = ui.painter().clone();
-        painter.multiply_opacity(presence);
-        let icon = if enabled && response.hovered() {
-            painter.rect_filled(slot_rect, CornerRadius::same(5), hover_fill);
-            Color32::WHITE
-        } else {
-            tx(0.55)
-        };
-        draw_icon(&painter, slot_rect.center(), egui::Stroke::new(1.4, icon));
-        focus_ring(&painter, slot_rect, 5, response.has_focus());
-        enabled && response.clicked()
-    }
-
-    // Draws the minimize button and minimizes the window when it is clicked.
-    pub fn minimize_button(ui: &mut egui::Ui, ctx: &egui::Context, window: egui::Rect) {
-        let hover = Color32::from_white_alpha(18);
-        let bar = |painter: &egui::Painter, c: egui::Pos2, stroke| {
-            painter.line_segment([egui::pos2(c.x - 4.5, c.y), egui::pos2(c.x + 4.5, c.y)], stroke);
-        };
-        if titlebar_button(ui, ctx, titlebar_button_rect(window, 1.0), "Minimize", true, hover, bar) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        }
-    }
-
-    // Draws the close button, faded and inert while closing is not allowed, and closes on click.
-    pub fn close_button(ui: &mut egui::Ui, ctx: &egui::Context, window: egui::Rect, enabled: bool) {
-        let hover = Color32::from_rgba_unmultiplied(0xe0, 0x65, 0x5f, 190);
-        let cross = |painter: &egui::Painter, c: egui::Pos2, stroke| {
-            let r = 4.0;
-            painter.line_segment([egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)], stroke);
-            painter.line_segment([egui::pos2(c.x - r, c.y + r), egui::pos2(c.x + r, c.y - r)], stroke);
-        };
-        if titlebar_button(ui, ctx, titlebar_button_rect(window, 0.0), "Close", enabled, hover, cross) {
-            close(ctx);
-        }
-    }
-
-    const CLOSE_NOW: &str = "peebify-close-now";
-
-    // Closes the window for good, past any close hold.
-    pub fn close(ctx: &egui::Context) {
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(CLOSE_NOW), true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    }
-
-    // Cancels a close request from Windows while the screen is not closable, unless setup asked to close.
-    pub fn hold_close(ctx: &egui::Context, closable: bool) {
-        let release = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(CLOSE_NOW))) == Some(true);
-        if ctx.input(|i| i.viewport().close_requested()) && !release && !closable {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-    }
-
-    const STEP_ROW: f32 = 17.0;
-    const STEP_LINK: f32 = 16.0;
-    const DOT: f32 = 7.0;
-    const STEPS: [(Step, &str); 3] = [
-        (Step::Setup, "Setup"),
-        (Step::Install, "Install"),
-        (Step::Ready, "Ready"),
-    ];
-
-    // ------------ Step Rail And Layouts ------------
-    // The left rail with the animated Setup, Install and Ready stepper, the error tag and the logo badge, and the split
-    // layout built around it.
-
-    // Blends between two colors by the given fraction.
-    pub(super) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-        let t = t.clamp(0.0, 1.0);
-        let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-        Color32::from_rgba_premultiplied(
-            l(a.r(), b.r()),
-            l(a.g(), b.g()),
-            l(a.b(), b.b()),
-            l(a.a(), b.a()),
-        )
-    }
-
-    // Paints a step's label to the right of its dot, centred in the row.
-    fn paint_label(painter: &egui::Painter, pos: egui::Pos2, label: &str, color: Color32) {
-        let galley = painter.layout_no_wrap(
-            label.to_owned(),
-            egui::FontId::new(text::MD, egui::FontFamily::Proportional),
-            color,
-        );
-        let y = pos.y + (STEP_ROW - galley.size().y) / 2.0;
-        painter.galley(egui::pos2(pos.x + DOT + 11.0, y), galley, color);
-    }
-
-    // Paints the Setup, Install and Ready stepper with animated dots, labels and filling links.
-    fn paint_stepper(painter: &egui::Painter, x: f32, y: f32, step: Step, progress: f32) {
-        let ctx = painter.ctx().clone();
-        let id = egui::Id::unique("peebify-stepper");
-        let dot_fade = Spec::new(260, Curve::Ease).after(120);
-        let dot_pop = Spec::new(520, Curve::Spring).after(120);
-        let grow = Spec::new(420, Curve::Out);
-        let fills = [
-            motion::tween(&ctx, id.with("c1"), motion::flag(step >= Step::Install), grow),
-            match step {
-                Step::Install => {
-                    motion::tween(&ctx, id.with("c2"), progress, Spec::new(160, Curve::Linear))
-                }
-                Step::Ready => motion::tween(&ctx, id.with("c2"), 1.0, grow),
-                Step::Setup => motion::tween(&ctx, id.with("c2"), 0.0, grow),
-            },
-        ];
-
-        let mut row_y = y;
-        for (i, (this, label)) in STEPS.into_iter().enumerate() {
-            let on = motion::flag(this == step);
-            let center = egui::pos2(x + DOT / 2.0, row_y + STEP_ROW / 2.0);
-            painter.circle_stroke(center, DOT / 2.0 - 0.5, egui::Stroke::new(1.0, tx(0.30)));
-            let fade = motion::tween(&ctx, id.with(("dot", i)), on, dot_fade);
-            let pop = motion::tween(&ctx, id.with(("pop", i)), on, dot_pop);
-            let scale = if motion::reduced() { 1.0 } else { 0.2 + 0.8 * pop };
-            if fade > 0.001 {
-                painter.circle_filled(
-                    center,
-                    (DOT / 2.0 * scale).max(0.0),
-                    Color32::WHITE.gamma_multiply(fade.clamp(0.0, 1.0)),
-                );
-            }
-            let lit = motion::tween(&ctx, id.with(("label", i)), on, Spec::new(400, Curve::Ease));
-            paint_label(painter, egui::pos2(x, row_y), label, lerp_color(tx(0.40), Color32::WHITE, lit));
-            row_y += STEP_ROW;
-            if let Some(fill) = fills.get(i) {
-                let link = egui::Rect::from_min_size(egui::pos2(x + 3.0, row_y), egui::vec2(1.0, STEP_LINK));
-                painter.rect_filled(link, CornerRadius::ZERO, tx(0.14));
-                if *fill > 0.001 {
-                    let mut lit = link;
-                    lit.set_height(STEP_LINK * fill.clamp(0.0, 1.0));
-                    painter.rect_filled(lit, CornerRadius::ZERO, tx(0.55));
-                }
-                row_y += STEP_LINK;
-            }
-        }
-    }
-
-    // Returns the fade, scale and stroke progress of a badge popping in or out.
-    fn badge_pop(ctx: &egui::Context, id: egui::Id, show: bool, delay: u32) -> (f32, f32, f32) {
-        let on = motion::flag(show);
-        let fade = if show {
-            Spec::new(220, Curve::Ease).after(delay)
-        } else {
-            Spec::new(160, Curve::Ease)
-        };
-        let pop = if show {
-            Spec::new(600, Curve::Spring).after(delay)
-        } else {
-            Spec::new(0, Curve::Linear).after(180)
-        };
-        let stroke = if show {
-            Spec::new(420, Curve::InOut).after(delay + 220)
-        } else {
-            Spec::new(0, Curve::Linear).after(180)
-        };
-        (
-            motion::tween(ctx, id.with("fade"), on, fade).clamp(0.0, 1.0),
-            if motion::reduced() {
-                1.0
-            } else {
-                0.4 + 0.6 * motion::tween(ctx, id.with("pop"), on, pop)
-            },
-            motion::tween(ctx, id.with("stroke"), on, stroke).clamp(0.0, 1.0),
-        )
-    }
-
-    // Returns the first part of a polyline up to the given fraction of its length.
-    pub(super) fn partial_path(points: &[egui::Pos2], fraction: f32) -> Vec<egui::Pos2> {
-        let total: f32 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
-        let mut left = total * fraction.clamp(0.0, 1.0);
-        let mut out = vec![points[0]];
-        for w in points.windows(2) {
-            let len = w[0].distance(w[1]);
-            if left >= len {
-                out.push(w[1]);
-                left -= len;
-            } else {
-                if left > 0.0 {
-                    out.push(w[0] + (w[1] - w[0]) * (left / len));
-                }
-                break;
-            }
-        }
-        out
-    }
-
-    // Paints the logo badge: a green check when done, an amber mark for warnings, or a red cross when failed.
-    fn paint_badge(painter: &egui::Painter, center: egui::Pos2, badge: Badge) {
-        let ctx = painter.ctx().clone();
-        let id = egui::Id::unique("peebify-badge");
-        let ring = Color32::from_rgb(14, 15, 24);
-        let icon = |x: f32, y: f32, scale: f32| center + egui::vec2(x - 12.0, y - 12.0) * (10.0 / 24.0) * scale;
-        let kinds = [
-            (Badge::Done, "ok", 360, Color32::from_rgb(0x6e, 0xe7, 0xb7), Color32::from_rgb(0x0b, 0x2a, 0x1f)),
-            (Badge::Warnings, "warn", 280, Color32::from_rgb(0xfc, 0xd3, 0x4d), Color32::from_rgb(0x2a, 0x20, 0x05)),
-            (Badge::Failed, "err", 200, Color32::from_rgb(0xf8, 0x71, 0x71), Color32::from_rgb(0x2a, 0x0d, 0x0d)),
-        ];
-        for (kind, key, delay, fill, ink) in kinds {
-            let (fade, scale, stroke) = badge_pop(&ctx, id.with(key), badge == kind, delay);
-            if fade <= 0.001 {
-                continue;
-            }
-            let mut p = painter.clone();
-            p.multiply_opacity(fade);
-            p.circle_filled(center, 10.0 * scale, ring);
-            p.circle_filled(center, 8.0 * scale, fill);
-            let pen = egui::Stroke::new(1.6 * scale, ink);
-            match kind {
-                Badge::Done => {
-                    let check = [icon(20.0, 6.0, scale), icon(9.0, 17.0, scale), icon(4.0, 12.0, scale)];
-                    let drawn = partial_path(&check, stroke);
-                    if drawn.len() > 1 {
-                        p.add(egui::Shape::line(drawn, pen));
-                    }
-                }
-                Badge::Warnings => {
-                    p.line_segment([icon(12.0, 6.5, scale), icon(12.0, 13.0, scale)], pen);
-                    p.circle_filled(icon(12.0, 17.5, scale), 0.95 * scale, ink);
-                }
-                _ => {
-                    p.line_segment([icon(17.0, 7.0, scale), icon(7.0, 17.0, scale)], pen);
-                    p.line_segment([icon(7.0, 7.0, scale), icon(17.0, 17.0, scale)], pen);
-                }
-            }
-        }
-    }
-
-    // Paints the left rail: the stepper or error tag on top, then logo, badge, name and identity below.
-    fn paint_rail(ui: &egui::Ui, rail_rect: egui::Rect, rail: &Rail) {
-        let ctx = ui.ctx().clone();
-        let x = rail_rect.min.x + RAIL_PAD_X;
-        let y = rail_rect.min.y + RAIL_PAD_TOP;
-
-        let painter = ui.painter().clone();
-        if rail.error {
-            painter.circle_filled(egui::pos2(x + DOT / 2.0, y + STEP_ROW / 2.0), DOT / 2.0, DANGER);
-            paint_label(&painter, egui::pos2(x, y), "Error", DANGER);
-        } else if let Some(step) = rail.step {
-            paint_stepper(&painter, x, y, step, rail.progress.clamp(0.0, 1.0));
-        }
-
-        const LOGO: f32 = 34.0;
-        const NAME_H: f32 = 21.0;
-        const IDENT_H: f32 = 15.0;
-        let block_h = LOGO + 11.0 + NAME_H + IDENT_H;
-        let top = rail_rect.max.y - RAIL_PAD_BOTTOM - block_h;
-
-        let logo_rect = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(LOGO, LOGO));
-        if let Some(logo) = rail.logo {
-            let muted = motion::tween(
-                &ctx,
-                egui::Id::unique("peebify-logo-muted"),
-                motion::flag(rail.muted),
-                Spec::new(700, Curve::Out),
-            );
-            let level = (255.0 * (1.0 - 0.15 * muted)).round() as u8;
-            let tint = Color32::from_gray(level);
-            let radius = CornerRadius::same(9);
-            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-            painter.add(
-                egui::epaint::RectShape::filled(logo_rect, radius, tint)
-                    .with_texture(logo.id(), uv),
-            );
-            if muted > 0.001 {
-                if let Some(gray) = gray_logo(&ctx) {
-                    painter.add(
-                        egui::epaint::RectShape::filled(logo_rect, radius, tint.gamma_multiply(0.8 * muted))
-                            .with_texture(gray.id(), uv),
-                    );
-                }
-            }
-        }
-        paint_badge(&painter, logo_rect.max - egui::vec2(3.0, 3.0), rail.badge);
-
-        let name = painter.layout_no_wrap(
-            crate::consts::PRODUCT_NAME.to_owned(),
-            semibold_font(15.5),
-            Color32::WHITE,
-        );
-        painter.galley(egui::pos2(x, top + LOGO + 11.0), name, Color32::WHITE);
-
-        let ident_color = tx(0.56);
-        let ident = painter.layout_no_wrap(
-            rail.identity.clone(),
-            egui::FontId::new(text::SM, egui::FontFamily::Proportional),
-            ident_color,
-        );
-        painter.galley(egui::pos2(x, top + LOGO + 11.0 + NAME_H), ident, ident_color);
-    }
-
-    // Lays out a screen with the backdrop, titlebar, left rail and the body in the panel beside it.
-    pub fn split(
-        root: &mut egui::Ui,
-        mood: Mood,
-        closable: bool,
-        rail: Rail,
-        body: impl FnOnce(&mut egui::Ui),
-    ) {
-        let ctx = &root.ctx().clone();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(root, |ui| {
-                let rect = ui.max_rect();
-                let panel =
-                    egui::Rect::from_min_max(egui::pos2(rect.min.x + RAIL_W, rect.min.y), rect.max);
-                paint_backdrop(ui, rect, panel, mood);
-
-                let rail_rect =
-                    egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + RAIL_W, rect.max.y));
-                drag_strip(ui, ctx, rail_rect, "rail-drag");
-                drag_strip(
-                    ui,
-                    ctx,
-                    egui::Rect::from_min_size(panel.min, egui::vec2(panel.width(), 42.0)),
-                    "titlebar-drag",
-                );
-                minimize_button(ui, ctx, rect);
-                close_button(ui, ctx, rect, closable);
-
-                paint_rail(ui, rail_rect, &rail);
-
-                let inner = egui::Rect::from_min_max(
-                    panel.min + egui::vec2(PANEL_PAD_X, PANEL_PAD_TOP),
-                    panel.max - egui::vec2(PANEL_PAD_X, PANEL_PAD_BOTTOM),
-                );
-                let mut body_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(inner)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                body_ui.spacing_mut().item_spacing.y = 0.0;
-                body(&mut body_ui);
-                hold_close(ctx, closable);
-            });
-    }
-}
-mod progress;
-
-// ------------ Shared Widgets ------------
-// Text, cards, checkboxes, the folder field, the buttons, the percent figure and the progress bar.
-mod widgets {
-    use eframe::egui::{self, Color32, CornerRadius, RichText};
-
-    use super::chrome::{gradient, lerp_color, partial_path, with_alpha};
-    use super::motion::{self, Curve, Spec};
-    use super::{mono_font, semibold_font, text, tx, DANGER, DANGER_TEXT, INK, NOTICE};
-
-    // Lays out the given content from the bottom of the page upward, for the button row.
-    pub fn footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-        let rect = ui.max_rect();
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(rect)
-                .layout(egui::Layout::bottom_up(egui::Align::Min)),
-        );
-        child.spacing_mut().item_spacing.y = 0.0;
-        add(&mut child);
-    }
-
-    // Lays out a button row of fixed height, packed to the right or to the left.
-    pub fn action_row(ui: &mut egui::Ui, right_aligned: bool, add: impl FnOnce(&mut egui::Ui)) {
-        let layout = if right_aligned {
-            egui::Layout::right_to_left(egui::Align::Center)
-        } else {
-            egui::Layout::left_to_right(egui::Align::Center)
-        };
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 38.0), layout, add);
-    }
-
-    // Builds a wrapping label at the given size, color and line spacing.
-    pub fn wrapped_label(body: &str, size: f32, color: Color32, leading: f32) -> egui::Label {
-        egui::Label::new(
-            RichText::new(body)
-                .size(size)
-                .color(color)
-                .line_height(Some(size * leading)),
-        )
-        .wrap()
-    }
-
-    // Adds a wrapping paragraph no wider than the given width or the space left.
-    pub fn paragraph(ui: &mut egui::Ui, body: &str, size: f32, color: Color32, max_width: f32) {
-        let width = max_width.min(ui.available_width());
-        ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
-            ui.add(wrapped_label(body, size, color, 1.55));
-        });
-    }
-
-    // Adds a small upper-case caption in muted text.
-    pub fn meta_label(ui: &mut egui::Ui, label: &str) {
-        ui.label(
-            RichText::new(label.to_uppercase())
-                .size(text::MICRO)
-                .color(tx(0.55))
-                .extra_letter_spacing(text::MICRO * 0.04),
-        );
-    }
-
-    // Adds a row with a colored dot and wrapping text beside it.
-    pub fn bullet_row(ui: &mut egui::Ui, color: Color32, body: &str) {
-        let width = ui.available_width();
-        ui.horizontal_top(|row| {
-            let line = text::MD * 1.5;
-            let (dot, _) = row.allocate_exact_size(egui::vec2(6.0, line), egui::Sense::hover());
-            row.painter().circle_filled(
-                egui::pos2(dot.min.x + 3.0, dot.min.y + line / 2.0),
-                3.0,
-                color,
-            );
-            row.add_space(10.0);
-            row.allocate_ui(egui::vec2(width - 16.0, 0.0), |col| {
-                col.add(wrapped_label(body, text::MD, tx(0.72), 1.5));
-            });
-        });
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    pub enum Tone {
-        Notice,
-        Danger,
-        Plain,
-    }
-
-    impl Tone {
-        // Returns the border and fill colors for this card tone.
-        fn colors(self) -> (Color32, Color32) {
-            match self {
-                Tone::Notice => (NOTICE.gamma_multiply(0.26), NOTICE.gamma_multiply(0.06)),
-                Tone::Danger => (DANGER.gamma_multiply(0.24), DANGER.gamma_multiply(0.06)),
-                Tone::Plain => (tx(0.12), tx(0.04)),
-            }
-        }
-    }
-
-    // Draws a rounded card in the given tone and padding around the content, returning its result.
-    pub fn card<R>(ui: &mut egui::Ui, tone: Tone, pad: i8, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        let (stroke, fill) = tone.colors();
-        egui::Frame::new()
-            .fill(fill)
-            .stroke(egui::Stroke::new(1.0, stroke))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(pad))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                body(ui)
-            })
-            .inner
-    }
-
-    // Draws a card with a caption and selectable, scrollable text for details like errors.
-    pub fn detail_box(ui: &mut egui::Ui, tone: Tone, label: &str, body: &str, max_height: f32) {
-        card(ui, tone, 12, |card| {
-            meta_label(card, label);
-            card.add_space(5.0);
-            egui::ScrollArea::vertical()
-                .max_height(max_height)
-                .auto_shrink([false, true])
-                .show(card, |text| {
-                    let detail = RichText::new(body).font(mono_font(text::SM)).color(tx(0.60)).line_height(Some(17.0));
-                    text.add(egui::Label::new(detail).wrap().selectable(true));
-                });
-        });
-    }
-
-    // Draws a single-line text field in the glass style whose border brightens while focused.
-    pub fn text_field(ui: &mut egui::Ui, value: &mut String, size: egui::Vec2) -> egui::Response {
-        const RADIUS: u8 = 8;
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let id = ui.make_persistent_id("peebify-text-field");
-        let focused = ui.memory(|m| m.has_focus(id));
-        let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(RADIUS), tx(0.05));
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(RADIUS),
-            egui::Stroke::new(1.0, if focused { tx(0.55) } else { tx(0.16) }),
-            egui::StrokeKind::Inside,
-        );
-
-        let inner = rect.shrink2(egui::vec2(11.0, 1.0));
-        let mut field_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(inner)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        field_ui.add_sized(
-            inner.size(),
-            egui::TextEdit::singleline(value)
-                .id(id)
-                .frame(egui::Frame::NONE)
-                .text_color(tx(0.85))
-                .font(mono_font(12.0))
-                .align(egui::Align2::LEFT_CENTER)
-                .margin(egui::Margin::ZERO),
-        )
-    }
-
-    // Draws an animated checkbox with its label and flips the value when clicked.
-    pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
-        const BOX: f32 = 17.0;
-        const GAP: f32 = 11.0;
-        const RADIUS: u8 = 4;
-        let font = egui::FontId::new(text::BASE, egui::FontFamily::Proportional);
-        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER));
-        let size = egui::vec2(BOX + GAP + galley.size().x, BOX.max(galley.size().y));
-        let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
-        if response.clicked() {
-            *checked = !*checked;
-            response.mark_changed();
-        }
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::CheckBox, true, *checked, label)
-        });
-        let ctx = ui.ctx().clone();
-        let on = motion::flag(*checked);
-        let hover = ctx.animate_bool_with_time(response.id, response.hovered(), 0.15);
-        let fill = motion::tween(&ctx, response.id.with("fill"), on, Spec::new(160, Curve::Ease));
-        let pop = motion::tween(&ctx, response.id.with("pop"), on, Spec::new(380, Curve::Spring));
-        let draw = motion::tween(
-            &ctx,
-            response.id.with("draw"),
-            on,
-            if *checked {
-                Spec::new(280, Curve::InOut).after(80)
-            } else {
-                Spec::new(120, Curve::Ease)
-            },
-        );
-
-        let scale = if *checked && !motion::reduced() {
-            0.9 + 0.1 * pop
-        } else {
-            1.0
-        };
-        let box_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.min.x + BOX / 2.0, rect.center().y),
-            egui::vec2(BOX, BOX) * scale,
-        );
-        let painter = ui.painter();
-        let idle_border = tx(0.32 + 0.23 * hover);
-        let fill_color = lerp_color(Color32::from_white_alpha((14.0 * hover) as u8), Color32::WHITE, fill);
-        painter.rect_filled(box_rect, CornerRadius::same(RADIUS), fill_color);
-        painter.rect_stroke(
-            box_rect,
-            CornerRadius::same(RADIUS),
-            egui::Stroke::new(1.0, lerp_color(idle_border, Color32::WHITE, fill)),
-            egui::StrokeKind::Inside,
-        );
-        if draw > 0.001 {
-            let origin = box_rect.center() - egui::vec2(5.5, 4.5) * scale;
-            let at = |x: f32, y: f32| origin + egui::vec2(x, y) * scale;
-            let points = partial_path(&[at(1.5, 4.6), at(4.5, 7.5), at(9.5, 1.5)], draw);
-            if points.len() > 1 {
-                painter.add(egui::Shape::line(points, egui::Stroke::new(2.0 * scale, INK)));
-            }
-        }
-        let color = lerp_color(tx(0.90), Color32::WHITE, hover);
-        painter.galley(
-            egui::pos2(
-                rect.min.x + BOX + GAP,
-                rect.center().y - galley.size().y / 2.0,
-            ),
-            galley,
-            color,
-        );
-        focus_ring(painter, box_rect, RADIUS, response.has_focus());
-        response
-            .clone()
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        response
-    }
-
-    // Adds a small muted note indented to line up with a checkbox label.
-    pub fn sub_note(ui: &mut egui::Ui, body: &str) {
-        ui.horizontal_top(|row| {
-            row.add_space(28.0);
-            let width = row.available_width();
-            row.allocate_ui(egui::vec2(width, 0.0), |col| {
-                col.add(wrapped_label(body, text::XS, tx(0.56), 1.5));
-            });
-        });
-    }
-
-    struct Pill {
-        text: Color32,
-        text_hover: Color32,
-        fill: Color32,
-        fill_hover: Color32,
-        stroke: Color32,
-        stroke_hover: Color32,
-        pad: f32,
-        height: f32,
-        min_width: f32,
-    }
-
-    // Draws a rounded button in the given pill colors, with hover and press motion.
-    fn pill_button(ui: &mut egui::Ui, label: &str, pill: Pill) -> egui::Response {
-        let font = semibold_font(text::BODY);
-        let enabled = ui.is_enabled();
-        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER));
-        let size = egui::vec2(
-            (galley.size().x + pill.pad * 2.0).max(pill.min_width),
-            pill.height,
-        );
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-
-        let t = ui
-            .ctx()
-            .animate_bool_with_time(response.id, enabled && response.hovered(), 0.15);
-        let pressed = ui.ctx().animate_bool_with_time(
-            response.id.with("press"),
-            enabled && response.is_pointer_button_down_on(),
-            0.12,
-        );
-        let rect = if motion::reduced() {
-            rect
-        } else {
-            egui::Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * pressed))
-        };
-
-        let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(8), lerp_color(pill.fill, pill.fill_hover, t));
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(8),
-            egui::Stroke::new(1.0, lerp_color(pill.stroke, pill.stroke_hover, t)),
-            egui::StrokeKind::Inside,
-        );
-        let text_pos = rect.center() - galley.size() / 2.0;
-        painter.galley(text_pos, galley, lerp_color(pill.text, pill.text_hover, t));
-        focus_ring(painter, rect, 8, response.has_focus());
-
-        if enabled {
-            response
-                .clone()
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-        response
-    }
-
-    // Draws the keyboard focus ring around a control when it has focus, otherwise nothing.
-    pub(super) fn focus_ring(painter: &egui::Painter, rect: egui::Rect, radius: u8, focused: bool) {
-        if !focused {
-            return;
-        }
-        painter.rect_stroke(
-            rect.expand(2.0),
-            CornerRadius::same(radius + 2),
-            egui::Stroke::new(1.5, tx(0.75)),
-            egui::StrokeKind::Outside,
-        );
-    }
-
-    // Returns the outlined, see-through pill style with the given padding and size.
-    fn secondary_pill(pad: f32, height: f32, min_width: f32) -> Pill {
-        Pill {
-            text: tx(0.78),
-            text_hover: Color32::WHITE,
-            fill: Color32::TRANSPARENT,
-            fill_hover: tx(0.06),
-            stroke: tx(0.20),
-            stroke_hover: tx(0.34),
-            pad,
-            height,
-            min_width,
-        }
-    }
-
-    // Draws the outlined button every action but Uninstall uses.
-    pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-        pill_button(ui, label, secondary_pill(20.0, 38.0, 0.0))
-    }
-
-    // Draws the outlined secondary button no narrower than the given width.
-    pub fn wide_secondary_button(ui: &mut egui::Ui, label: &str, min_width: f32) -> egui::Response {
-        pill_button(ui, label, secondary_pill(20.0, 38.0, min_width))
-    }
-
-    // Draws a shorter outlined button with less padding.
-    pub fn small_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-        pill_button(ui, label, secondary_pill(15.0, 36.0, 0.0))
-    }
-
-    // Draws the red-tinted button for destructive actions such as Uninstall.
-    pub fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-        pill_button(
-            ui,
-            label,
-            Pill {
-                text: DANGER_TEXT,
-                text_hover: DANGER_TEXT,
-                fill: DANGER.gamma_multiply(0.09),
-                fill_hover: DANGER.gamma_multiply(0.18),
-                stroke: DANGER.gamma_multiply(0.70),
-                stroke_hover: DANGER.gamma_multiply(0.95),
-                pad: 24.0,
-                height: 38.0,
-                min_width: 0.0,
-            },
-        )
-    }
-
-    // Draws an underlined text link that brightens on hover.
-    pub fn link(ui: &mut egui::Ui, label: &str) -> egui::Response {
-        let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
-        let color = tx(0.60);
-        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, color));
-        let (rect, response) =
-            ui.allocate_exact_size(galley.size() + egui::vec2(0.0, 4.0), egui::Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, label));
-        let hovered = response.hovered();
-        let color = if hovered { tx(0.85) } else { color };
-        let painter = ui.painter();
-        painter.galley(rect.min, galley, color);
-        painter.line_segment(
-            [
-                egui::pos2(rect.min.x, rect.max.y - 1.0),
-                egui::pos2(rect.max.x, rect.max.y - 1.0),
-            ],
-            egui::Stroke::new(1.0, if hovered { tx(0.55) } else { tx(0.28) }),
-        );
-        focus_ring(painter, rect, 2, response.has_focus());
-        response
-            .clone()
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        response
-    }
-
-    // Adds a percent as a large figure with a smaller, dimmer percent sign.
-    pub fn percent_figure(ui: &mut egui::Ui, percent: f32) {
-        let mut job = egui::text::LayoutJob::default();
-        let format = |font_id: egui::FontId, color: Color32| egui::TextFormat {
-            font_id,
-            color,
-            valign: egui::Align::BOTTOM,
-            ..Default::default()
-        };
-        let figure = (percent.max(0.0).round() as i32).to_string();
-        job.append(&figure, 0.0, format(semibold_font(28.0), Color32::WHITE));
-        job.append("%", 0.0, format(egui::FontId::new(14.0, egui::FontFamily::Proportional), tx(0.55)));
-        ui.label(job);
-    }
-
-    // Adds content in the space left above a reserved strip, part way down by the given share.
-    pub fn float_block(ui: &mut egui::Ui, id: egui::Id, reserve: f32, share: f32, body: impl FnOnce(&mut egui::Ui)) {
-        let known = ui.ctx().data(|d| d.get_temp::<f32>(id));
-        let free = ui.available_height() - reserve - known.unwrap_or(0.0);
-        ui.add_space((free * share).max(0.0));
-        let height = ui
-            .scope(|g| {
-                if known.is_none() {
-                    g.multiply_opacity(0.0);
-                }
-                body(g);
-            })
-            .response
-            .rect
-            .height();
-        if known.is_none_or(|known| (known - height).abs() > 0.5) {
-            ui.ctx().data_mut(|d| d.insert_temp(id, height));
-            ui.ctx().request_repaint();
-        }
-    }
-
-    pub const BAR_STEADY: Spec = Spec::new(160, Curve::Linear);
-
-    // Draws the progress bar with an eased fill and sheen, or a sliding band when the fraction is negative.
-    pub fn progress_bar(ui: &mut egui::Ui, id: egui::Id, fraction: f32, spec: Spec) {
-        const HEIGHT: f32 = 6.0;
-        const RADIUS: u8 = 3;
-        let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), HEIGHT),
-            egui::Sense::hover(),
-        );
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(RADIUS), tx(0.10));
-
-        if fraction < 0.0 {
-            let width = rect.width() * 0.3;
-            let travel = rect.width() + width;
-            let t = (ui.input(|i| i.time) % 1.4) as f32 / 1.4;
-            let x = rect.min.x - width + travel * t;
-            let band = egui::Rect::from_min_max(
-                egui::pos2(x.max(rect.min.x), rect.min.y),
-                egui::pos2((x + width).min(rect.max.x), rect.max.y),
-            );
-            if band.width() > 0.5 {
-                ui.painter()
-                    .rect_filled(band, CornerRadius::same(RADIUS), Color32::WHITE);
-            }
-            ui.ctx().request_repaint();
-            return;
-        }
-
-        let eased = motion::tween(ui.ctx(), id, fraction.clamp(0.0, 1.0), spec);
-        let mut fill = rect;
-        fill.set_width((rect.width() * eased).max(rect.width() * 0.015).max(HEIGHT));
-        ui.painter()
-            .rect_filled(fill, CornerRadius::same(RADIUS), Color32::WHITE);
-
-        if motion::reduced() {
-            return;
-        }
-        let band = fill.width() * 0.35;
-        let t = (ui.input(|i| i.time) % 1.6) as f32 / 1.6;
-        let x = fill.min.x + band * (-1.0 + 3.86 * Curve::Sine.at(t));
-        let sheen = egui::Rect::from_min_size(egui::pos2(x, fill.min.y), egui::vec2(band, HEIGHT));
-        let shade = |a: f32| with_alpha(INK, a);
-        gradient(
-            &ui.painter().with_clip_rect(fill.shrink2(egui::vec2(1.0, 0.0))),
-            sheen,
-            false,
-            &[(0.0, shade(0.0)), (0.5, shade(0.22)), (1.0, shade(0.0))],
-        );
-        ui.ctx().request_repaint();
+        peebify_ui::Curve { x1, y1, x2, y2 }
     }
 }
 
-use eframe::egui::{self, Color32, CornerRadius, RichText};
-
-use chrome::decode_wall;
 use motion::{Curve, Spec};
 
-pub use chrome::{
-    close, close_button, cover_uv, drag_strip, gradient, hold_close, load_logo, minimize_button, scrim_color, split, wallpaper,
-};
-pub use progress::{
-    action_row_split, bar_fraction, failure_actions, failure_page, friendly_error, next_event, open_log_folder, progress_block,
-    run_window, spawn_engine, warnings_card, Copied, Failure, Pacer,
-};
-pub use widgets::{
-    action_row, bullet_row, card, checkbox, danger_button, float_block, footer, link, meta_label, paragraph,
-    percent_figure, progress_bar, secondary_button, small_button, sub_note, text_field, Tone,
-};
-
-const APP_ICON_ID: u16 = 32512;
-
-const WALLPAPER_JPG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wall.jpg"));
-const WALLPAPER_BLUR_JPG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wall-blur.jpg"));
+// ------------ Theme ------------
+// Sizes, colours and fonts of the setup windows, and the moods and rail states the screens pick from.
 
 pub mod text {
     pub const MICRO: f32 = 10.5;
@@ -1307,7 +216,7 @@ pub mod text {
     pub const BODY: f32 = 13.5;
 }
 
-pub const WINDOW: [f32; 2] = [820.0, 540.0];
+pub const WINDOW: (f32, f32) = (820.0, 540.0);
 pub const PAGE_TITLE_GAP: f32 = 10.0;
 pub const PAGE_TITLE_SIZE: f32 = 28.0;
 pub const ACTIONS_RESERVE: f32 = 58.0;
@@ -1319,21 +228,99 @@ const RAIL_PAD_BOTTOM: f32 = 28.0;
 const PANEL_PAD_X: f32 = 38.0;
 const PANEL_PAD_TOP: f32 = 34.0;
 const PANEL_PAD_BOTTOM: f32 = 30.0;
+const PANE_BLUR: f32 = 11.5;
+const WALL_SHADE: f32 = 0.22;
+const WALL_FOCUS: (f32, f32) = (0.32, 0.5);
+const ITEM_GAP: f32 = 8.0;
+const ACTION_ROW: f32 = 38.0;
+const BORDER_COLOR: u32 = 0x0048_3c3c;
+const APP_ICON_ID: u16 = 32512;
 
-pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0c, 0x14);
-pub const TEXT: Color32 = Color32::from_rgb(0xe9, 0xe9, 0xed);
-pub const NOTICE: Color32 = Color32::from_rgb(0xe8, 0xb4, 0x4c);
-pub const DANGER: Color32 = Color32::from_rgb(0xe0, 0x65, 0x5f);
-pub const DANGER_TEXT: Color32 = Color32::from_rgb(0xff, 0x9b, 0x95);
-const PANEL_TINT: Color32 = Color32::from_rgb(0x0e, 0x0f, 0x18);
-const INK: Color32 = Color32::from_rgb(0x12, 0x13, 0x1e);
+pub const BG: Color = rgb(0x0b, 0x0c, 0x14);
+pub const TEXT: Color = rgb(0xe9, 0xe9, 0xed);
+pub const NOTICE: Color = rgb(0xe8, 0xb4, 0x4c);
+pub const DANGER: Color = rgb(0xe0, 0x65, 0x5f);
+pub const DANGER_TEXT: Color = rgb(0xff, 0x9b, 0x95);
+pub const WHITE: Color = rgb(0xff, 0xff, 0xff);
+const BLACK: Color = rgb(0, 0, 0);
+const PANEL_TINT: Color = rgb(0x0e, 0x0f, 0x18);
+const INK: Color = rgb(0x12, 0x13, 0x1e);
 
-const SEMIBOLD: &str = "peebify-semibold";
-const MONO: &str = "peebify-mono";
+const SANS: &[&str] = &["Segoe UI", "Arial"];
+const MONO: &[&str] = &["Consolas", "Segoe UI", "Arial"];
+const WALLPAPER_JPG: &[u8] = include_bytes!("../../assets/wallpaper.jpg");
 
-// Returns the text color at the given opacity.
-pub fn tx(alpha: f32) -> Color32 {
-    TEXT.gamma_multiply(alpha)
+// Returns an opaque colour from its red, green and blue parts.
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+// Returns the text colour at the given opacity.
+pub fn tx(alpha: f32) -> Color {
+    with_alpha(TEXT, alpha)
+}
+
+// Returns the colour with its opacity replaced by the given fraction.
+pub fn with_alpha(color: Color, alpha: f32) -> Color {
+    Color { a: alpha.clamp(0.0, 1.0), ..color }
+}
+
+// Blends between two colours by the given fraction, mixing their premultiplied parts.
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let alpha = a.a + (b.a - a.a) * t;
+    if alpha <= 0.0 {
+        return Color { a: 0.0, ..b };
+    }
+    let mix = |x: u8, y: u8| {
+        let premultiplied = f32::from(x) * a.a + (f32::from(y) * b.a - f32::from(x) * a.a) * t;
+        (premultiplied / alpha).round().clamp(0.0, 255.0) as u8
+    };
+    Color { r: mix(a.r, b.r), g: mix(a.g, b.g), b: mix(a.b, b.b), a: alpha }
+}
+
+// Returns the regular interface font at the given size.
+fn sans(size: f32) -> Font {
+    Font { stack: SANS, size, weight: 400 }
+}
+
+// Returns the semibold interface font at the given size.
+fn semibold(size: f32) -> Font {
+    Font { stack: SANS, size, weight: 600 }
+}
+
+// Returns the monospace font used for paths and error details at the given size.
+fn mono(size: f32) -> Font {
+    Font { stack: MONO, size, weight: 400 }
+}
+
+// Returns a single line of text in the given font and colour.
+fn line(body: &str, font: Font, color: Color) -> TextLook {
+    TextLook {
+        text: body.to_string(),
+        font,
+        color,
+        wrap: None,
+        centered: false,
+        line_height: LineHeight::Normal,
+        tracking_em: 0.0,
+        trim: Trim::None,
+        runs: Vec::new(),
+        tabular: false,
+        upper: false,
+        language: Cow::Borrowed("en-us"),
+        break_anywhere: false,
+    }
+}
+
+// Returns text wrapping at the given width with lines the given multiple of its size apart.
+fn wrapped(body: &str, font: Font, color: Color, width: f32, leading: f32) -> TextLook {
+    TextLook { wrap: Some(width.max(1.0)), line_height: LineHeight::Times(leading), ..line(body, font, color) }
+}
+
+// Returns text wrapping at the given width with the font's own line spacing.
+fn plain_wrapped(body: &str, font: Font, color: Color, width: f32) -> TextLook {
+    TextLook { wrap: Some(width.max(1.0)), ..line(body, font, color) }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1346,11 +333,7 @@ pub struct Mood {
 impl Mood {
     // Builds a mood from its brightness, saturation and dim levels.
     const fn new(brightness: f32, saturation: f32, dim: f32) -> Self {
-        Self {
-            brightness,
-            saturation,
-            dim,
-        }
+        Self { brightness, saturation, dim }
     }
 
     pub const CALM: Mood = Mood::new(1.0, 1.0, 0.0);
@@ -1361,13 +344,12 @@ impl Mood {
     pub const REMOVED: Mood = Mood::new(0.85, 0.4, 0.14);
 
     // Returns this mood eased in over about a second from the one shown before.
-    fn eased(self, ctx: &egui::Context) -> Self {
+    fn eased(self, k: &mut Kit) -> Self {
         let filter = Spec::new(1000, Curve::Out);
-        let id = egui::Id::unique("peebify-mood");
         Self {
-            brightness: motion::tween(ctx, id.with("b"), self.brightness, filter),
-            saturation: motion::tween(ctx, id.with("s"), self.saturation, filter),
-            dim: motion::tween(ctx, id.with("d"), self.dim, Spec::new(900, Curve::Out)),
+            brightness: k.tween(("mood", 0, 0), self.brightness, filter),
+            saturation: k.tween(("mood", 0, 1), self.saturation, filter),
+            dim: k.tween(("mood", 0, 2), self.dim, Spec::new(900, Curve::Out)),
         }
     }
 }
@@ -1389,60 +371,374 @@ pub enum Badge {
 }
 
 #[derive(Default)]
-pub struct Rail<'a> {
+pub struct Rail {
     pub step: Option<Step>,
     pub progress: f32,
     pub error: bool,
     pub muted: bool,
     pub badge: Badge,
-    pub logo: Option<&'a egui::TextureHandle>,
     pub identity: String,
 }
 
-// ------------ Window And Theme ------------
-// Creating the borderless window, its icon, fonts and the dark theme.
+// ------------ The Window And Its Run ------------
+// A setup window runs on the toolkit's own thread: it opens hidden, draws its first screen, shows once that is on
+// screen and reports to the caller's thread when it opened, failed or closed with an exit code.
 
-// Returns a fixed size borderless window with the setup icon when it could be loaded.
-pub fn viewport(size: [f32; 2]) -> egui::ViewportBuilder {
-    let mut builder = egui::ViewportBuilder::default()
-        .with_inner_size(size)
-        .with_decorations(false)
-        .with_transparent(false)
-        .with_resizable(false);
-    if let Some(icon) = load_icon() {
-        builder = builder.with_icon(std::sync::Arc::new(icon));
-    }
-    builder
+pub trait View: 'static {
+    // Draws the screen for this frame and acts on what the user did since the last one.
+    fn frame(&mut self, k: &mut Kit);
+
+    // Returns the exit code to hand back once the window closes.
+    fn code(&self) -> i32;
 }
 
-// Returns the backdrop color as the opaque clear color of the window.
-pub fn clear_color() -> [f32; 4] {
-    let [r, g, b, _] = BG.to_normalized_gamma_f32();
-    [r, g, b, 1.0]
+pub type Make = Box<dyn FnOnce(&mut Ui) -> Box<dyn View> + Send>;
+
+enum Signal {
+    Opened,
+    Failed(String),
+    Closed(i32),
+}
+
+const READY_WAIT: Duration = Duration::from_secs(5);
+const STOP_WAIT: Duration = Duration::from_secs(2);
+const READY_POLL: Duration = Duration::from_millis(40);
+const PICTURE_WAIT: Duration = Duration::from_millis(1500);
+const OPEN_LIMIT: Duration = Duration::from_secs(6);
+const OPEN_WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct Host {
+    window: Option<WindowId>,
+    view: Option<Box<dyn View>>,
+    book: Book,
+    taken: Taken,
+    start: Option<Instant>,
+    frames: bool,
+    wake: Option<(f64, Delay)>,
+    closable: bool,
+    caption: Vec<Rect>,
+    shown: bool,
+    done: bool,
+    drawing: bool,
+    signal: Option<mpsc::Sender<Signal>>,
 }
 
 #[derive(Default)]
-pub struct Chrome {
-    applied: bool,
+struct Taken {
+    clicks: Vec<NodeId>,
+    keys: Vec<Key>,
 }
 
-impl Chrome {
-    // Styles setup's own windows once, trying again on later frames until it works.
-    pub fn apply(&mut self) {
-        if !self.applied {
-            self.applied = crate::win::style_own_windows();
+#[derive(Clone)]
+pub struct Waker(Poster, Arc<AtomicBool>);
+
+impl Waker {
+    // Asks the window for a new frame from any thread, folding asks that come before the last one was drawn.
+    pub fn wake(&self) {
+        if self.1.swap(true, Ordering::SeqCst) {
+            return;
         }
+        let queued = self.1.clone();
+        self.0.post(move |ui| {
+            queued.store(false, Ordering::SeqCst);
+            redraw(ui);
+        });
     }
 }
 
-// Returns the decoded app icon pixels, read once from the exe, or empty when that failed.
-fn logo_rgba() -> &'static (Vec<u8>, u32, u32) {
-    static LOGO: std::sync::OnceLock<(Vec<u8>, u32, u32)> = std::sync::OnceLock::new();
-    LOGO.get_or_init(|| {
-        icon_png()
-            .and_then(decode_rgba)
-            .unwrap_or((Vec::new(), 0, 0))
-    })
+// Returns a handle that asks the window for a frame from another thread.
+pub fn waker(ui: &mut Ui) -> Waker {
+    Waker(ui.poster(), Arc::new(AtomicBool::new(false)))
+}
+
+// Opens a setup window, runs it until it closes and returns its exit code, or why it could not open.
+pub fn run_window(title: &'static str, size: (f32, f32), make: Make) -> Result<i32, String> {
+    if !surface::composition_available() {
+        return Err("the composition engine is not available on this version of Windows".into());
+    }
+    let running = peebify_ui::thread::start(|_| {}).ok_or("the window thread could not start")?;
+    if !running.wait_ready(READY_WAIT) {
+        running.stop(STOP_WAIT);
+        return Err("the window thread did not come up".into());
+    }
+    let (signal, signals) = mpsc::channel();
+    running.poster().post(move |ui| open(ui, title, size, make, signal));
+    let mut opened = false;
+    let result = loop {
+        let next =
+            if opened { signals.recv().map_err(|_| true) } else { signals.recv_timeout(OPEN_WAIT).map_err(is_gone) };
+        match next {
+            Ok(Signal::Opened) => opened = true,
+            Ok(Signal::Failed(why)) => break Err(why),
+            Ok(Signal::Closed(code)) => break Ok(code),
+            Err(true) => break Err("the window thread ended without a result".into()),
+            Err(false) => {
+                running.poster().post(abandon);
+                break Err("the window took too long to open".into());
+            }
+        }
+    };
+    running.stop(STOP_WAIT);
+    result
+}
+
+// Tells whether a wait for the window ended because its thread went away rather than by running out of time.
+fn is_gone(error: mpsc::RecvTimeoutError) -> bool {
+    matches!(error, mpsc::RecvTimeoutError::Disconnected)
+}
+
+// Closes a window that opened after its caller stopped waiting, so it never shows.
+fn abandon(ui: &mut Ui) {
+    let host = ui.slot::<Host>();
+    host.done = true;
+    host.signal = None;
+    if let Some(window) = host.window {
+        surface::close(ui, window);
+    }
+}
+
+// Opens the window hidden on the primary monitor, makes its view and starts watching for its first drawing.
+fn open(ui: &mut Ui, title: &'static str, size: (f32, f32), make: Make, signal: mpsc::Sender<Signal>) {
+    let spec = FixedSpec { title, rect: centred(size), icon: app_icon(), border: Some(BORDER_COLOR) };
+    let Some(window) = frame::open_fixed(ui, &spec, on_window) else {
+        let _ = signal.send(Signal::Failed("the window could not be created".into()));
+        return;
+    };
+    peebify_ui::access::install(ui, window);
+    frame::draw_hidden(ui, window);
+    Stage::of(ui).prepare_devices();
+    let view = make(ui);
+    *ui.slot::<Host>() = Host {
+        window: Some(window),
+        view: Some(view),
+        start: Some(Instant::now()),
+        signal: Some(signal),
+        ..Host::default()
+    };
+    redraw(ui);
+    ui.after(READY_POLL, check_ready);
+}
+
+// Shows the window once its first screen is drawn, or closes it and reports a failure when it never is.
+fn check_ready(ui: &mut Ui) {
+    let host = ui.slot::<Host>();
+    let (Some(window), Some(start)) = (host.window, host.start) else {
+        return;
+    };
+    if host.shown || host.done {
+        return;
+    }
+    let pictures = host.book.images.values().all(|reported| *reported) || start.elapsed() >= PICTURE_WAIT;
+    let drawn = Stage::of(ui).scene(window).is_some_and(|scene| scene.drawn(scene.root()));
+    if drawn && pictures {
+        ui.slot::<Host>().shown = true;
+        frame::show(ui, window, true);
+        ui.after(Duration::ZERO, bring_forward);
+        if let Some(signal) = &ui.slot::<Host>().signal {
+            let _ = signal.send(Signal::Opened);
+        }
+        redraw(ui);
+    } else if start.elapsed() >= OPEN_LIMIT {
+        let host = ui.slot::<Host>();
+        host.done = true;
+        if let Some(signal) = host.signal.take() {
+            let _ = signal.send(Signal::Failed("the window never finished drawing its first screen".into()));
+        }
+        surface::close(ui, window);
+    } else {
+        ui.mark();
+        ui.after(READY_POLL, check_ready);
+    }
+}
+
+// Brings the window forward once its queued show has run.
+fn bring_forward(ui: &mut Ui) {
+    if let Some(window) = ui.slot::<Host>().window {
+        frame::foreground(ui, window);
+    }
+}
+
+// Takes the window's events: input for the next frame, frames and sizes, and close requests when closing is allowed.
+fn on_window(ui: &mut Ui, _window: WindowId, event: WindowEvent) {
+    match event {
+        WindowEvent::Close => {
+            if ui.slot::<Host>().closable {
+                finish(ui);
+            }
+        }
+        WindowEvent::Input(event) => {
+            take(ui.slot::<Host>(), event);
+            redraw(ui);
+        }
+        WindowEvent::Frame(_) | WindowEvent::Resized | WindowEvent::Rescaled | WindowEvent::Activated(_) => redraw(ui),
+        WindowEvent::Maximized(_) | WindowEvent::Moved | WindowEvent::Restore => {}
+    }
+}
+
+// Keeps what an input event means for the next frame: clicks, keys and finished pictures.
+fn take(host: &mut Host, event: Event) {
+    match event {
+        Event::Click { node, .. } => host.taken.clicks.push(node),
+        Event::Access { node, action: peebify_ui::event::Action::Click } => host.taken.clicks.push(node),
+        Event::Key(key) if key.down => host.taken.keys.push(key),
+        Event::Image { node, .. } => {
+            if let Some(reported) = host.book.images.get_mut(&node) {
+                *reported = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+// Closes the window and hands its exit code to the caller's thread, once.
+fn finish(ui: &mut Ui) {
+    let host = ui.slot::<Host>();
+    if host.done {
+        return;
+    }
+    host.done = true;
+    let code = host.view.as_ref().map_or(crate::exit::OK, |view| view.code());
+    let (window, frames) = (host.window, host.frames);
+    if let Some(signal) = host.signal.take() {
+        let _ = signal.send(Signal::Closed(code));
+    }
+    if let Some(window) = window {
+        if frames {
+            pacer::frames(ui, window, false);
+        }
+        surface::close(ui, window);
+    }
+}
+
+// Draws one frame of the view and carries out what it asked for: frames, a wake-up, a resize or closing.
+fn redraw(ui: &mut Ui) {
+    let host = ui.slot::<Host>();
+    if host.drawing || host.done {
+        return;
+    }
+    let (Some(window), Some(mut view), Some(start)) = (host.window, host.view.take(), host.start) else {
+        return;
+    };
+    host.drawing = true;
+    let mut book = std::mem::take(&mut host.book);
+    let taken = std::mem::take(&mut host.taken);
+    let input = !(taken.clicks.is_empty() && taken.keys.is_empty());
+    let shown = host.shown;
+    let now = start.elapsed().as_secs_f64();
+    let client = window::client(ui, window);
+    let scale = window::scale(ui, window);
+    book.turn += 1;
+    let mut kit = Kit {
+        ui,
+        window,
+        book: &mut book,
+        taken: &taken,
+        now,
+        size: (client.w.max(1.0), client.h.max(1.0)),
+        scale,
+        alpha: 1.0,
+        parent: None,
+        wanted: HashMap::new(),
+        busy: false,
+        wake: None,
+        close: false,
+        closable: false,
+        caption: Vec::new(),
+        tip: None,
+        resize: None,
+        minimize: false,
+        shown,
+    };
+    kit.parent = Stage::of(kit.ui).scene(window).map(|scene| (scene.root(), 0.0, 0.0));
+    view.frame(&mut kit);
+    kit.draw_tip();
+    kit.settle();
+    let after =
+        (kit.busy, kit.wake, kit.close, kit.closable, std::mem::take(&mut kit.caption), kit.resize, kit.minimize);
+    let (busy, wake, close, closable, caption, resize, minimize) = after;
+    let wake = if input { Some(now) } else { wake };
+    let host = ui.slot::<Host>();
+    host.book = book;
+    host.view = Some(view);
+    host.closable = closable;
+    host.drawing = false;
+    let caption_changed = host.caption != caption;
+    let frames_changed = host.frames != busy;
+    host.frames = busy;
+    if caption_changed {
+        host.caption = caption.clone();
+        frame::set_caption(ui, window, &caption);
+    }
+    if frames_changed {
+        pacer::frames(ui, window, busy);
+    }
+    schedule(ui, wake, now);
+    if let Some((w, h)) = resize {
+        frame::resize(ui, window, w, h);
+    }
+    if minimize {
+        frame::minimize(ui, window);
+    }
+    if close {
+        finish(ui);
+    }
+}
+
+// Sets the one timed wake-up the view asked for, replacing an earlier one at a different time.
+fn schedule(ui: &mut Ui, at: Option<f64>, now: f64) {
+    let kept = ui.slot::<Host>().wake;
+    if let (Some(at), Some((old, _))) = (at, kept) {
+        if (old - at).abs() < 0.001 {
+            return;
+        }
+    }
+    if let Some((_, delay)) = kept {
+        ui.cancel(delay);
+    }
+    let delay = at.map(|at| {
+        let wait = Duration::from_secs_f64((at - now).max(0.0));
+        (at, ui.after(wait, wake_up))
+    });
+    ui.slot::<Host>().wake = delay;
+}
+
+// Runs the frame a timed wake-up was for.
+fn wake_up(ui: &mut Ui) {
+    ui.slot::<Host>().wake = None;
+    redraw(ui);
+}
+
+// Returns the window's rectangle at the given CSS size, centred on the primary monitor at that monitor's scale.
+fn centred(size: (f32, f32)) -> Px {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let area = if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        info.rcMonitor
+    } else {
+        RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+    };
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    let scale = match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } {
+        Ok(()) if dpi_x > 0 => dpi_x as f32 / 96.0,
+        _ => 1.0,
+    };
+    let (w, h) = ((size.0 * scale).round() as i32, (size.1 * scale).round() as i32);
+    Px { x: area.left + (area.right - area.left - w) / 2, y: area.top + (area.bottom - area.top - h) / 2, w, h }
+}
+
+// Returns setup's app icon as a window icon handle, or none when it could not be loaded.
+fn app_icon() -> Option<isize> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR};
+    let module = unsafe { GetModuleHandleW(None) }.ok()?;
+    let name = PCWSTR(APP_ICON_ID as usize as *const u16);
+    let icon = unsafe { LoadImageW(Some(module.into()), name, IMAGE_ICON, 256, 256, LR_DEFAULTCOLOR) }.ok()?;
+    Some(icon.0 as isize)
 }
 
 // Returns the largest image of the exe's app icon from its resources, if there is one.
@@ -1471,203 +767,1439 @@ fn icon_png() -> Option<&'static [u8]> {
     }
 }
 
-// Decodes an image with Windows Imaging into RGBA pixels and its size.
-fn decode_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(bytes))?;
-        let decoder = factory
-            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-            .ok()?;
-        let frame = decoder.GetFrame(0).ok()?;
-        let rgba = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame).ok()?;
-        let (mut w, mut h) = (0u32, 0u32);
-        rgba.GetSize(&mut w, &mut h).ok()?;
-        let mut buf = vec![0u8; w as usize * h as usize * 4];
-        rgba.CopyPixels(std::ptr::null(), w * 4, &mut buf).ok()?;
-        Some((buf, w, h))
-    }
-}
+// ------------ The Frame Kit ------------
+// Each frame the view names every node it wants by a key; the kit keeps one scene node per key, changes only what
+// differs, puts them in the order they were named and drops the ones left out. Rectangles are in window px.
 
-// Returns the app icon as window icon data, or nothing when it could not be decoded.
-fn load_icon() -> Option<egui::IconData> {
-    let (rgba, width, height) = logo_rgba();
-    if rgba.is_empty() {
-        return None;
-    }
-    Some(egui::IconData {
-        rgba: rgba.clone(),
-        width: *width,
-        height: *height,
-    })
-}
+pub type Id = (&'static str, u32);
+type Slot = (&'static str, u32, u8);
 
-// ------------ Warm Start ------------
-// Reading the fonts and decoding the wallpapers takes a noticeable moment, so a thread starts on it before the
-// window is created and the first frame takes the results. Anything it did not get is loaded the usual way.
-const FONT_FILES: [&str; 3] = ["segoeui.ttf", "seguisb.ttf", "consola.ttf"];
-const FALLBACK_FONT: &str = "arial.ttf";
-const WALLS: [(&str, &[u8]); 2] = [("wall", WALLPAPER_JPG), ("wall-blur", WALLPAPER_BLUR_JPG)];
+const QUIET: Input =
+    Input { hit: Hit::None, focus: Focus::None, cursor: Cursor::Default, disabled: false, drag: false, inert: false };
+const SCROLL: ScrollLook = ScrollLook { axis: Axis::Vertical, bar: Bar::Hover(6.0), fade: 0.0, contain: true };
+const TIP_DELAY: f64 = 0.5;
+const TIP_WIDTH: f32 = 500.0;
+const VK_RETURN: u16 = 0x0D;
+const VK_ESCAPE: u16 = 0x1B;
+const VK_SPACE: u16 = 0x20;
+
+struct Kept {
+    id: NodeId,
+    parent: NodeId,
+    kind: Discriminant<Content>,
+    rect: Rect,
+    content: Content,
+    input: Input,
+    access: Option<Access>,
+    opacity: f32,
+    seen: u64,
+}
 
 #[derive(Default)]
-struct Warm {
-    fonts: Vec<(&'static str, Vec<u8>)>,
-    walls: Vec<(&'static str, egui::ColorImage, egui::ColorImage)>,
+struct Book {
+    kept: HashMap<Slot, Kept>,
+    order: HashMap<NodeId, Vec<NodeId>>,
+    tweens: HashMap<Slot, motion::Tween>,
+    hovered: HashMap<Slot, f64>,
+    images: HashMap<NodeId, bool>,
+    turn: u64,
 }
 
-static WARMING: std::sync::Mutex<Option<std::thread::JoinHandle<Warm>>> = std::sync::Mutex::new(None);
-static WARMED: std::sync::Mutex<Option<Warm>> = std::sync::Mutex::new(None);
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Resp {
+    pub hovered: bool,
+    pub pressed: bool,
+    pub focused: bool,
+    pub ring: bool,
+    pub clicked: bool,
+}
 
-// Starts a thread that reads the fonts and decodes the wallpapers before the window opens.
-fn prewarm() {
-    let handle = std::thread::Builder::new().name("setup-warm".into()).spawn(|| Warm {
-        fonts: FONT_FILES
-            .iter()
-            .filter_map(|file| Some((*file, std::fs::read(font_dir().join(file)).ok()?)))
-            .collect(),
-        walls: WALLS
-            .iter()
-            .filter_map(|(key, bytes)| {
-                let (color, gray) = decode_wall(bytes)?;
-                Some((*key, color, gray))
-            })
-            .collect(),
-    });
-    if let (Ok(handle), Ok(mut slot)) = (handle, WARMING.lock()) {
-        *slot = Some(handle);
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sense {
+    Click,
+    Inert,
+    Off,
+    Hover,
+}
+
+pub struct Kit<'a> {
+    ui: &'a mut Ui,
+    window: WindowId,
+    book: &'a mut Book,
+    taken: &'a Taken,
+    pub now: f64,
+    pub size: (f32, f32),
+    scale: f32,
+    alpha: f32,
+    parent: Option<(NodeId, f32, f32)>,
+    wanted: HashMap<NodeId, Vec<NodeId>>,
+    busy: bool,
+    wake: Option<f64>,
+    close: bool,
+    closable: bool,
+    caption: Vec<Rect>,
+    tip: Option<(Rect, String)>,
+    resize: Option<(f32, f32)>,
+    minimize: bool,
+    shown: bool,
+}
+
+impl Kit<'_> {
+    // Tells whether the window is on screen yet.
+    pub fn shown(&self) -> bool {
+        self.shown
     }
-}
 
-// Takes one prepared item from the warm start, waiting for it to finish the first time.
-fn warmed<T>(take: impl FnOnce(&mut Warm) -> Option<T>) -> Option<T> {
-    let handle = WARMING.lock().ok()?.take();
-    let mut warmed = WARMED.lock().ok()?;
-    if let Some(warm) = handle.and_then(|h| h.join().ok()) {
-        *warmed = Some(warm);
+    // Asks for frames until the next one, for something that moves every frame.
+    pub fn busy(&mut self) {
+        self.busy = true;
     }
-    warmed.as_mut().and_then(take)
-}
 
-// Returns the Windows fonts folder, falling back to the usual path.
-fn font_dir() -> std::path::PathBuf {
-    std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("windir"))
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-        .join("Fonts")
-}
+    // Asks for a frame after the given time.
+    pub fn wake_in(&mut self, wait: Duration) {
+        self.wake_at(self.now + wait.as_secs_f64());
+    }
 
-// Loads Segoe UI, its semibold and Consolas, or Arial when Segoe is missing, into the egui font families.
-fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let font_dir = font_dir();
-    let mut load = |name: &str, file: &str| -> bool {
-        let warm = warmed(|w| {
-            let at = w.fonts.iter().position(|(f, _)| *f == file)?;
-            Some(w.fonts.swap_remove(at).1)
-        });
-        match warm.or_else(|| std::fs::read(font_dir.join(file)).ok()) {
-            Some(bytes) => {
-                fonts
-                    .font_data
-                    .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
-                true
-            }
-            None => false,
+    // Asks for a frame at the given time on the window's clock.
+    fn wake_at(&mut self, at: f64) {
+        self.wake = Some(self.wake.map_or(at, |kept| kept.min(at)));
+    }
+
+    // Closes the window after this frame, past any close hold.
+    pub fn close(&mut self) {
+        self.close = true;
+    }
+
+    // Sets whether Windows may close the window now, as from the taskbar or Alt+F4.
+    pub fn set_closable(&mut self, closable: bool) {
+        self.closable = closable;
+    }
+
+    // Asks for a new window size in CSS px, keeping its top-left corner.
+    pub fn resize(&mut self, width: f32, height: f32) {
+        self.resize = Some((width, height));
+    }
+
+    // Returns the window's Windows handle.
+    pub fn hwnd(&mut self) -> Option<isize> {
+        window::hwnd(self.ui, self.window)
+    }
+
+    // Tells whether the given key went down since the last frame, ignoring repeats.
+    pub fn pressed(&self, vk: u16) -> bool {
+        self.taken.keys.iter().any(|key| key.vk == vk && !key.repeat)
+    }
+
+    // Tells whether Escape went down since the last frame.
+    pub fn escape(&self) -> bool {
+        self.pressed(VK_ESCAPE)
+    }
+
+    // Tells whether Enter went down since the last frame while nothing has focus.
+    pub fn enter_unfocused(&mut self) -> bool {
+        self.pressed(VK_RETURN) && self.scene().is_some_and(|scene| focus::focused(scene).is_none())
+    }
+
+    // Returns the window's scene.
+    fn scene(&mut self) -> Option<&mut Scene> {
+        Stage::of(self.ui).scene(self.window)
+    }
+
+    // Returns a tween's value toward its target, asking for frames while it moves.
+    pub fn tween(&mut self, slot: Slot, target: f32, spec: Spec) -> f32 {
+        let reduced = motion::reduced();
+        let old = self.book.tweens.get(&slot).copied();
+        let tween = motion::retarget(old, target, spec, self.now, reduced);
+        self.book.tweens.insert(slot, tween);
+        if tween.running(self.now, reduced) {
+            self.busy = true;
         }
+        tween.value(self.now, reduced)
+    }
+
+    // Draws what the body adds with every colour and picture faded by the given opacity.
+    pub fn faded<R>(&mut self, opacity: f32, body: impl FnOnce(&mut Self) -> R) -> R {
+        let kept = self.alpha;
+        self.alpha *= opacity.clamp(0.0, 1.0);
+        let result = body(self);
+        self.alpha = kept;
+        result
+    }
+
+    // Returns a colour faded by the opacity in force.
+    fn fade(&self, color: Color) -> Color {
+        Color { a: (color.a * self.alpha).clamp(0.0, 1.0), ..color }
+    }
+
+    // Returns the size of a text in CSS px.
+    pub fn measure(&mut self, look: &TextLook) -> (f32, f32) {
+        let measured = Stage::of(self.ui).measure(look, self.scale);
+        (measured.width, measured.height)
+    }
+
+    // Keeps the node for a slot under the current parent with this rectangle and content, telling whether it is new.
+    fn node(&mut self, slot: Slot, rect: Rect, content: Content) -> Option<(NodeId, bool)> {
+        let (parent, x, y) = self.parent?;
+        let rect = Rect { x: rect.x - x, y: rect.y - y, w: rect.w.max(0.0), h: rect.h.max(0.0) };
+        let kind = std::mem::discriminant(&content);
+        let turn = self.book.turn;
+        let scene = Stage::of(self.ui).scene(self.window)?;
+        let (id, fresh) = match self.book.kept.get_mut(&slot) {
+            Some(kept) if kept.parent == parent && kept.kind == kind => {
+                if kept.rect != rect {
+                    scene.set_rect(kept.id, rect);
+                    kept.rect = rect;
+                }
+                if kept.content != content {
+                    scene.set_content(kept.id, content.clone());
+                    kept.content = content;
+                }
+                kept.seen = turn;
+                (kept.id, false)
+            }
+            _ => {
+                if let Some(old) = self.book.kept.remove(&slot) {
+                    scene.remove(old.id);
+                    forget(self.book, old.id);
+                }
+                let id = scene.add(parent, content.clone());
+                scene.set_rect(id, rect);
+                scene.set_input(id, QUIET);
+                if matches!(content, Content::Image(_)) {
+                    self.book.images.insert(id, false);
+                }
+                self.book.order.entry(parent).or_default().push(id);
+                let kept =
+                    Kept { id, parent, kind, rect, content, input: QUIET, access: None, opacity: 1.0, seen: turn };
+                self.book.kept.insert(slot, kept);
+                (id, true)
+            }
+        };
+        let wanted = self.wanted.entry(parent).or_default();
+        if !wanted.contains(&id) {
+            wanted.push(id);
+        }
+        Some((id, fresh))
+    }
+
+    // Returns the scene and the kept record of a slot named this frame.
+    fn pair(&mut self, slot: Slot) -> Option<(&mut Scene, &mut Kept)> {
+        let kept = self.book.kept.get_mut(&slot)?;
+        let scene = Stage::of(self.ui).scene(self.window)?;
+        Some((scene, kept))
+    }
+
+    // Sets how a slot's node takes the pointer and keyboard, when that changed.
+    fn set_input(&mut self, slot: Slot, input: Input) {
+        if let Some((scene, kept)) = self.pair(slot) {
+            if kept.input != input {
+                scene.set_input(kept.id, input);
+                kept.input = input;
+            }
+        }
+    }
+
+    // Sets what a slot's node tells screen readers, when that changed.
+    fn set_access(&mut self, slot: Slot, access: Access) {
+        if let Some((scene, kept)) = self.pair(slot) {
+            if kept.access.as_ref() != Some(&access) {
+                scene.set_access(kept.id, access.clone());
+                kept.access = Some(access);
+            }
+        }
+    }
+
+    // Sets a slot's node opacity, when that changed.
+    fn set_opacity(&mut self, slot: Slot, opacity: f32) {
+        if let Some((scene, kept)) = self.pair(slot) {
+            if (kept.opacity - opacity).abs() > 0.0005 {
+                scene.set(kept.id, Property::Opacity, opacity);
+                kept.opacity = opacity;
+            }
+        }
+    }
+
+    // Draws a box with a fill, an optional inside border and round corners.
+    pub fn boxed(&mut self, slot: Slot, rect: Rect, fill: Fill, border: Option<(f32, Color)>, radius: f32) {
+        let fill = match fill {
+            Fill::Solid(color) => Fill::Solid(self.fade(color)),
+            Fill::Linear { angle, stops } => {
+                Fill::Linear { angle, stops: stops.into_iter().map(|(at, color)| (at, self.fade(color))).collect() }
+            }
+            other => other,
+        };
+        let border =
+            border.map(|(width, color)| Border { width, color: self.fade(color), sides: Sides::all(), dashed: false });
+        let look = BoxLook { fill, border, radius: Corners::all(radius.max(0.0)), shadows: Vec::new() };
+        self.node(slot, rect, Content::Box(look));
+    }
+
+    // Fills a rectangle with one colour.
+    pub fn rect(&mut self, slot: Slot, rect: Rect, color: Color, radius: f32) {
+        self.boxed(slot, rect, Fill::Solid(color), None, radius);
+    }
+
+    // Paints a vertical or horizontal gradient through the given stops.
+    pub fn gradient(&mut self, slot: Slot, rect: Rect, vertical: bool, stops: &[(f32, Color)]) {
+        let angle = if vertical { 180.0 } else { 90.0 };
+        self.boxed(slot, rect, Fill::Linear { angle, stops: stops.to_vec() }, None, 0.0);
+    }
+
+    // Fills a circle.
+    pub fn circle(&mut self, slot: Slot, center: (f32, f32), radius: f32, color: Color) {
+        let r = radius.max(0.0);
+        self.rect(slot, Rect { x: center.0 - r, y: center.1 - r, w: 2.0 * r, h: 2.0 * r }, color, r);
+    }
+
+    // Strokes a circle whose line is centred on the given radius.
+    pub fn circle_stroke(&mut self, slot: Slot, center: (f32, f32), radius: f32, width: f32, color: Color) {
+        let r = radius + width / 2.0;
+        let rect = Rect { x: center.0 - r, y: center.1 - r, w: 2.0 * r, h: 2.0 * r };
+        self.boxed(slot, rect, Fill::None, Some((width, color)), r);
+    }
+
+    // Strokes one or more polylines given in window px.
+    pub fn lines(&mut self, slot: Slot, strokes: &[&[(f32, f32)]], width: f32, color: Color) {
+        let points = strokes.iter().flat_map(|stroke| stroke.iter());
+        let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (x, y) in points {
+            (left, top, right, bottom) = (left.min(*x), top.min(*y), right.max(*x), bottom.max(*y));
+        }
+        if left > right {
+            return;
+        }
+        let pad = width.max(1.0);
+        let (x0, y0) = (left - pad, top - pad);
+        let rect = Rect { x: x0, y: y0, w: right - left + 2.0 * pad, h: bottom - top + 2.0 * pad };
+        let data = path_data(strokes, (x0, y0));
+        let look = PathLook {
+            shape: Shape::Data(data),
+            view: (rect.w, rect.h),
+            stroke: Some((width, self.fade(color))),
+            fill: None,
+            round: false,
+            fixed_stroke: true,
+        };
+        self.node(slot, rect, Content::Path(look));
+    }
+
+    // Draws a text with its top-left corner at the given point and returns its measured size.
+    pub fn text(&mut self, slot: Slot, x: f32, y: f32, look: TextLook, reader: bool) -> (f32, f32) {
+        let mut look = look;
+        look.color = self.fade(look.color);
+        let (width, height) = self.measure(&look);
+        let w = look.wrap.unwrap_or(width.ceil() + 1.0);
+        if let Some((_, fresh)) = self.node(slot, Rect { x, y, w, h: height }, Content::Text(look)) {
+            if fresh && !reader {
+                self.set_access(slot, Access { hidden: true, ..Access::new(Role::Label, "") });
+            }
+        }
+        (width, height)
+    }
+
+    // Draws a picture into a rectangle at the given opacity.
+    pub fn image(&mut self, slot: Slot, rect: Rect, look: ImageLook, opacity: f32) {
+        let opacity = (opacity * self.alpha).clamp(0.0, 1.0);
+        if self.node(slot, rect, Content::Image(look)).is_some() {
+            self.set_opacity(slot, opacity);
+        }
+    }
+
+    // Draws the body inside a group at the given rectangle, clipped to it when a radius is given.
+    pub fn group<R>(
+        &mut self,
+        slot: Slot,
+        rect: Rect,
+        clip: Option<f32>,
+        body: impl FnOnce(&mut Self, bool) -> R,
+    ) -> Option<R> {
+        let (id, fresh) = self.node(slot, rect, Content::Group)?;
+        if fresh {
+            if let (Some(radius), Some(scene)) = (clip, self.scene()) {
+                scene.set_clip(id, Clip::Rounded(Corners::all(radius)));
+            }
+        }
+        let kept = self.parent;
+        self.parent = Some((id, rect.x, rect.y));
+        let result = body(self, fresh);
+        self.parent = kept;
+        Some(result)
+    }
+
+    // Starts a slow back and forth on the group just made, unless Windows animations are off.
+    fn drift(&mut self, slot: Slot, offset: (f32, f32)) {
+        if motion::reduced() {
+            return;
+        }
+        let Some((scene, kept)) = self.pair(slot) else {
+            return;
+        };
+        let timed = Timed { curve: motion::toolkit(Curve::Sine), ms: 40_000 };
+        scene.set_origin(kept.id, (0.5, 0.5));
+        scene.repeat(kept.id, Property::Scale, 1.0, 1.06, timed, true);
+        scene.repeat(kept.id, Property::OffsetX, 0.0, offset.0, timed, true);
+        scene.repeat(kept.id, Property::OffsetY, 0.0, offset.1, timed, true);
+    }
+
+    // Draws content in a viewport that scrolls vertically over content of the given height.
+    pub fn scroll<R>(&mut self, slot: Slot, rect: Rect, content: f32, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        let (id, _) = self.node(slot, rect, Content::Scroll(SCROLL))?;
+        let kept = self.parent;
+        self.parent = Some((id, rect.x, rect.y));
+        let inner = (slot.0, slot.1, slot.2.wrapping_add(100));
+        let result = self.node(inner, Rect { h: content, ..rect }, Content::Group).map(|(list, _)| {
+            self.parent = Some((list, rect.x, rect.y));
+            body(self)
+        });
+        self.parent = kept;
+        result
+    }
+
+    // Adds a node that takes the pointer and keyboard over a rectangle and returns its state this frame.
+    pub fn hit(&mut self, slot: Slot, rect: Rect, radius: f32, sense: Sense, access: Access) -> Resp {
+        let look = BoxLook { radius: Corners::all(radius), ..BoxLook::default() };
+        let Some((id, fresh)) = self.node(slot, rect, Content::Box(look)) else {
+            return Resp::default();
+        };
+        let input = match sense {
+            Sense::Click => Input { hit: Hit::Box, focus: Focus::Stop, cursor: Cursor::Pointer, ..QUIET },
+            Sense::Inert => Input { hit: Hit::Box, focus: Focus::Stop, inert: true, ..QUIET },
+            Sense::Off => Input { hit: Hit::Box, focus: Focus::Stop, disabled: true, ..QUIET },
+            Sense::Hover => Input { hit: Hit::Box, ..QUIET },
+        };
+        self.set_input(slot, input);
+        if sense != Sense::Hover {
+            self.set_access(slot, access);
+        }
+        let Some(scene) = self.scene() else {
+            return Resp::default();
+        };
+        if fresh {
+            focus::set_ring(scene, id, Some(Ring { color: Color { a: 0.0, ..WHITE }, offset: 0.0 }));
+        }
+        let state = scene.state(id);
+        let keyed = state.focused
+            && self.taken.keys.iter().any(|key| !key.repeat && (key.vk == VK_RETURN || key.vk == VK_SPACE));
+        let clicked = sense == Sense::Click && (self.taken.clicks.contains(&id) || keyed);
+        Resp {
+            hovered: state.hovered,
+            pressed: state.pressed,
+            focused: state.focused,
+            ring: state.focused && state.keyboard,
+            clicked,
+        }
+    }
+
+    // Draws the keyboard focus ring around a control while it has keyboard focus.
+    pub fn focus_ring(&mut self, slot: Slot, rect: Rect, radius: f32, on: bool) {
+        if on {
+            let ring = expand(rect, 3.5);
+            self.boxed(slot, ring, Fill::None, Some((1.5, tx(0.75))), radius + 3.5);
+        }
+    }
+
+    // Shows a hover note under a control after it has been hovered for half a second.
+    pub fn tooltip(&mut self, slot: Slot, anchor: Rect, hovered: bool, note: &str) {
+        if !hovered {
+            self.book.hovered.remove(&slot);
+            return;
+        }
+        let since = *self.book.hovered.entry(slot).or_insert(self.now);
+        if self.now - since >= TIP_DELAY {
+            self.tip = Some((anchor, note.to_string()));
+        } else {
+            self.wake_at(since + TIP_DELAY);
+        }
+    }
+
+    // Draws the hover note asked for this frame above everything else.
+    fn draw_tip(&mut self) {
+        let Some((anchor, note)) = self.tip.take() else {
+            return;
+        };
+        const PAD: f32 = 6.0;
+        let font = sans(12.5);
+        let (natural, _) = self.measure(&line(&note, font, TEXT));
+        let look = plain_wrapped(&note, font, TEXT, natural.ceil().min(TIP_WIDTH) + 1.0);
+        let (_, height) = self.measure(&look);
+        let w = look.wrap.unwrap_or(natural) + 2.0 * PAD;
+        let h = height + 2.0 * PAD;
+        let (width, tall) = self.size;
+        let x = anchor.x.min(width - w - 4.0).max(4.0);
+        let below = anchor.y + anchor.h + 4.0;
+        let y = if below + h <= tall - 4.0 { below } else { (anchor.y - 4.0 - h).max(4.0) };
+        let rect = Rect { x, y, w, h };
+        let shadow =
+            Shadow { dx: 6.0, dy: 10.0, blur: 8.0, spread: 0.0, color: with_alpha(BLACK, 96.0 / 255.0), inset: false };
+        let border = Border { width: 1.0, color: rgb(60, 60, 60), sides: Sides::all(), dashed: false };
+        let plate =
+            BoxLook { fill: Fill::Solid(BG), border: Some(border), radius: Corners::all(6.0), shadows: vec![shadow] };
+        self.node(("tip", 0, 0), rect, Content::Box(plate));
+        self.text(("tip", 0, 1), x + PAD, y + PAD, look, true);
+    }
+
+    // Removes every node not named this frame and puts the named ones in the order they were named.
+    fn settle(&mut self) {
+        let turn = self.book.turn;
+        let Some(scene) = Stage::of(self.ui).scene(self.window) else {
+            return;
+        };
+        let gone: Vec<Slot> =
+            self.book.kept.iter().filter(|(_, kept)| kept.seen != turn).map(|(slot, _)| *slot).collect();
+        for slot in gone {
+            if let Some(old) = self.book.kept.remove(&slot) {
+                scene.remove(old.id);
+                forget(self.book, old.id);
+            }
+        }
+        for (parent, wanted) in std::mem::take(&mut self.wanted) {
+            let actual = self.book.order.entry(parent).or_default();
+            if *actual != wanted {
+                let same = actual.iter().zip(&wanted).take_while(|(a, b)| a == b).count();
+                for id in &wanted[same..] {
+                    scene.reorder(*id, usize::MAX);
+                }
+                *actual = wanted;
+            }
+        }
+        let book = &mut *self.book;
+        let kept = &book.kept;
+        book.hovered.retain(|slot, _| kept.contains_key(slot));
+    }
+
+    // Puts text on the clipboard through the window.
+    pub fn copy_text(&mut self, body: &str) {
+        if let Some(hwnd) = self.hwnd() {
+            set_clipboard(hwnd, body);
+        }
+    }
+}
+
+// Drops what the book knows about a removed node.
+fn forget(book: &mut Book, id: NodeId) {
+    book.images.remove(&id);
+    book.order.remove(&id);
+    for list in book.order.values_mut() {
+        list.retain(|kept| *kept != id);
+    }
+}
+
+// Returns SVG path data for polylines, moved so the given point is the origin.
+fn path_data(strokes: &[&[(f32, f32)]], origin: (f32, f32)) -> String {
+    let mut data = String::new();
+    for stroke in strokes {
+        for (i, (x, y)) in stroke.iter().enumerate() {
+            let verb = if i == 0 { 'M' } else { 'L' };
+            data.push_str(&format!("{verb}{:.3} {:.3} ", x - origin.0, y - origin.1));
+        }
+    }
+    data.trim_end().to_string()
+}
+
+// Returns a rectangle grown by the given amount on every side.
+fn expand(rect: Rect, by: f32) -> Rect {
+    Rect { x: rect.x - by, y: rect.y - by, w: rect.w + 2.0 * by, h: rect.h + 2.0 * by }
+}
+
+// Returns a rectangle of the given size centred on a point.
+fn centred_on(center: (f32, f32), w: f32, h: f32) -> Rect {
+    Rect { x: center.0 - w / 2.0, y: center.1 - h / 2.0, w, h }
+}
+
+// Returns the first part of a polyline up to the given fraction of its length.
+fn partial_path(points: &[(f32, f32)], fraction: f32) -> Vec<(f32, f32)> {
+    let distance = |a: (f32, f32), b: (f32, f32)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    let total: f32 = points.windows(2).map(|w| distance(w[0], w[1])).sum();
+    let mut left = total * fraction.clamp(0.0, 1.0);
+    let mut out = vec![points[0]];
+    for w in points.windows(2) {
+        let len = distance(w[0], w[1]);
+        if left >= len {
+            out.push(w[1]);
+            left -= len;
+        } else {
+            if left > 0.0 {
+                let k = left / len;
+                out.push((w[0].0 + (w[1].0 - w[0].0) * k, w[0].1 + (w[1].1 - w[0].1) * k));
+            }
+            break;
+        }
+    }
+    out
+}
+
+// ------------ Clipboard ------------
+// Copying error details for the user.
+
+// Puts Unicode text on the clipboard, owned by the given window.
+fn set_clipboard(hwnd: isize, body: &str) {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    let units: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(Some(HWND(hwnd as _))).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) {
+            let target = GlobalLock(memory).cast::<u16>();
+            if target.is_null() {
+                let _ = GlobalFree(Some(memory));
+            } else {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
+                let _ = GlobalUnlock(memory);
+                if SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0))).is_err() {
+                    let _ = GlobalFree(Some(memory));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+// ------------ Backdrop And Titlebar ------------
+// The backdrop: the wallpaper with its slow drift, the per screen mood (brightness, saturation, dim) and the frosted
+// pane, then the drag strips and the minimize and close buttons.
+
+// Returns the wallpaper picture, sharp or blurred, in colour or gray.
+fn wall_look(blur: f32, gray: bool, focus: (f32, f32)) -> ImageLook {
+    let mut look = ImageLook::of(Source::Embedded { key: "setup-wallpaper", bytes: WALLPAPER_JPG });
+    (look.fit, look.at, look.blur, look.gray) = (Fit::Cover, focus, blur, gray);
+    look
+}
+
+// Returns the wallpaper rectangle for a window at the given scale, centred on it.
+fn wall_rect(window: Rect, scale: f32) -> Rect {
+    centred_on((window.x + window.w / 2.0, window.y + window.h / 2.0), window.w * scale, window.h * scale)
+}
+
+// Paints the wallpaper shaded a little, with the mood's brightness and saturation, blending gray and colour copies.
+fn paint_wall(k: &mut Kit, name: &'static str, window: Rect, scale: f32, blur: f32, mood: Mood) {
+    let rect = wall_rect(window, scale);
+    let drift = (-0.014 * window.w * 1.06 * scale, -0.008 * window.h * 1.06 * scale);
+    k.group((name, 0, 0), rect, None, |k, fresh| {
+        if fresh {
+            k.drift((name, 0, 0), drift);
+        }
+        let saturation = mood.saturation.clamp(0.0, 1.0);
+        k.image((name, 0, 1), rect, wall_look(blur, true, WALL_FOCUS), 1.0);
+        k.image((name, 0, 2), rect, wall_look(blur, false, WALL_FOCUS), saturation);
+        let level = (mood.brightness.min(1.0) * 255.0).round() / 255.0;
+        k.rect((name, 0, 3), rect, with_alpha(BLACK, 1.0 - level), 0.0);
+        k.rect((name, 0, 5), rect, scrim_color(WALL_SHADE), 0.0);
+        let lift = ((mood.brightness - 1.0) * 0.45).max(0.0);
+        k.rect((name, 0, 4), rect, with_alpha(WHITE, lift), 0.0);
+    });
+}
+
+// Returns the backdrop colour at the given opacity, for scrims and dimming.
+fn scrim_color(alpha: f32) -> Color {
+    with_alpha(BG, alpha)
+}
+
+// Paints the full backdrop: wallpaper, frosted pane with its edge line, and the mood's dim.
+fn paint_backdrop(k: &mut Kit, window: Rect, panel: Rect, mood: Mood) {
+    let mood = mood.eased(k);
+    k.rect(("backdrop", 0, 0), window, BG, 0.0);
+    paint_wall(k, "wall", window, 1.0, 0.0, mood);
+    k.group(("pane", 0, 0), panel, Some(0.0), |k, _| {
+        paint_wall(k, "pane-wall", window, 1.08, PANE_BLUR, mood);
+        let tint = [
+            (0.0, with_alpha(PANEL_TINT, 0.20)),
+            (0.26, with_alpha(PANEL_TINT, 0.55)),
+            (1.0, with_alpha(PANEL_TINT, 0.62)),
+        ];
+        k.gradient(("pane", 0, 2), panel, false, &tint);
+        let edge = [(0.0, tx(0.0)), (0.16, tx(0.18)), (0.84, tx(0.18)), (1.0, tx(0.0))];
+        k.gradient(("pane", 0, 3), Rect { w: 1.0, ..panel }, true, &edge);
+    });
+    k.rect(("backdrop", 0, 2), window, scrim_color(mood.dim), 0.0);
+}
+
+// Returns where a titlebar button sits, counting slots in from the right edge.
+fn titlebar_button_rect(window: Rect, slot: f32) -> Rect {
+    Rect { x: window.x + window.w - 10.0 - 30.0 * (slot + 1.0), y: window.y + 9.0, w: 30.0, h: 24.0 }
+}
+
+// Draws one titlebar button with its hover and focus look, telling whether it was clicked.
+fn titlebar_button(
+    k: &mut Kit,
+    name: &'static str,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    hover_fill: Color,
+    icon: impl FnOnce(&mut Kit, Slot, (f32, f32), Color),
+) -> bool {
+    let sense = if enabled { Sense::Click } else { Sense::Off };
+    let response = k.hit((name, 0, 0), rect, 5.0, sense, Access::new(Role::Button, label));
+    let presence = k.tween((name, 0, 1), if enabled { 1.0 } else { 0.3 }, Spec::new(300, Curve::Ease));
+    k.faded(presence, |k| {
+        let hot = enabled && response.hovered;
+        k.rect((name, 0, 2), rect, if hot { hover_fill } else { with_alpha(hover_fill, 0.0) }, 5.0);
+        let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        icon(k, (name, 0, 3), center, if hot { WHITE } else { tx(0.55) });
+        k.focus_ring((name, 0, 4), rect, 5.0, response.ring);
+    });
+    enabled && response.clicked
+}
+
+// Draws the minimize button and minimizes the window when it is clicked.
+fn minimize_button(k: &mut Kit, window: Rect) {
+    let hover = with_alpha(WHITE, 18.0 / 255.0);
+    let bar = |k: &mut Kit, slot: Slot, c: (f32, f32), color: Color| {
+        k.lines(slot, &[&[(c.0 - 4.5, c.1), (c.0 + 4.5, c.1)]], 1.4, color);
     };
-
-    let regular = load("peebify-ui", FONT_FILES[0]);
-    let semibold = load(SEMIBOLD, FONT_FILES[1]);
-    let mono = load(MONO, FONT_FILES[2]);
-    let fallback = !regular && load("peebify-fallback", FALLBACK_FONT);
-
-    let mut chain = Vec::new();
-    if regular {
-        chain.push("peebify-ui".to_owned());
+    if titlebar_button(k, "minimize", titlebar_button_rect(window, 1.0), "Minimize", true, hover, bar) {
+        k.minimize = true;
     }
-    if fallback {
-        chain.push("peebify-fallback".to_owned());
-    }
-    fonts.families.insert(egui::FontFamily::Proportional, chain.clone());
-    let mut mono_chain = chain.clone();
-    if mono {
-        mono_chain.insert(0, MONO.to_owned());
-    }
-    fonts.families.insert(egui::FontFamily::Monospace, mono_chain);
-    if semibold {
-        chain.insert(0, SEMIBOLD.to_owned());
-    }
-    fonts
-        .families
-        .insert(egui::FontFamily::Name(SEMIBOLD.into()), chain);
-
-    ctx.set_fonts(fonts);
 }
 
-// Returns white semibold text at the given size.
-pub fn semibold(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text)
-        .size(size)
-        .family(egui::FontFamily::Name(SEMIBOLD.into()))
-        .color(Color32::WHITE)
+// Draws the close button, faded and inert while closing is not allowed, and closes on click.
+fn close_button(k: &mut Kit, window: Rect, enabled: bool) {
+    let hover = Color { r: 0xe0, g: 0x65, b: 0x5f, a: 190.0 / 255.0 };
+    let cross = |k: &mut Kit, slot: Slot, c: (f32, f32), color: Color| {
+        let r = 4.0;
+        let one: &[(f32, f32)] = &[(c.0 - r, c.1 - r), (c.0 + r, c.1 + r)];
+        let two: &[(f32, f32)] = &[(c.0 - r, c.1 + r), (c.0 + r, c.1 - r)];
+        k.lines(slot, &[one, two], 1.4, color);
+    };
+    if titlebar_button(k, "close", titlebar_button_rect(window, 0.0), "Close", enabled, hover, cross) {
+        k.close();
+    }
 }
 
-// Returns the semibold font at the given size.
-pub fn semibold_font(size: f32) -> egui::FontId {
-    egui::FontId::new(size, egui::FontFamily::Name(SEMIBOLD.into()))
+// ------------ Step Rail And Layouts ------------
+// The left rail with the animated Setup, Install and Ready stepper, the error tag and the logo badge, and the split
+// layout built around it.
+
+const STEP_ROW: f32 = 17.0;
+const STEP_LINK: f32 = 16.0;
+const DOT: f32 = 7.0;
+const STEPS: [(Step, &str); 3] = [(Step::Setup, "Setup"), (Step::Install, "Install"), (Step::Ready, "Ready")];
+
+// Paints a step's label to the right of its dot, centred in the row.
+fn paint_label(k: &mut Kit, slot: Slot, pos: (f32, f32), label: &str, color: Color) {
+    let look = line(label, sans(text::MD), color);
+    let (_, height) = k.measure(&look);
+    k.text(slot, pos.0 + DOT + 11.0, pos.1 + (STEP_ROW - height) / 2.0, look, true);
 }
 
-// Returns the monospace font used for paths and error details at the given size.
-pub fn mono_font(size: f32) -> egui::FontId {
-    egui::FontId::new(size, egui::FontFamily::Monospace)
+// Paints the Setup, Install and Ready stepper with animated dots, labels and filling links.
+fn paint_stepper(k: &mut Kit, x: f32, y: f32, step: Step, progress: f32) {
+    let dot_fade = Spec::new(260, Curve::Ease).after(120);
+    let dot_pop = Spec::new(520, Curve::Spring).after(120);
+    let grow = Spec::new(420, Curve::Out);
+    let fills = [
+        k.tween(("stepper", 0, 0), motion::flag(step >= Step::Install), grow),
+        match step {
+            Step::Install => k.tween(("stepper", 0, 1), progress, Spec::new(160, Curve::Linear)),
+            Step::Ready => k.tween(("stepper", 0, 1), 1.0, grow),
+            Step::Setup => k.tween(("stepper", 0, 1), 0.0, grow),
+        },
+    ];
+    let mut row_y = y;
+    for (i, (this, label)) in STEPS.into_iter().enumerate() {
+        let n = i as u32 + 1;
+        let on = motion::flag(this == step);
+        let center = (x + DOT / 2.0, row_y + STEP_ROW / 2.0);
+        k.circle_stroke(("step-ring", n, 0), center, DOT / 2.0 - 0.5, 1.0, with_alpha(WHITE, 0.70));
+        let fade = k.tween(("step-dot", n, 0), on, dot_fade);
+        let pop = k.tween(("step-dot", n, 1), on, dot_pop);
+        let scale = if motion::reduced() { 1.0 } else { 0.2 + 0.8 * pop };
+        k.circle(("step-dot", n, 2), center, (DOT / 2.0 * scale).max(0.0), with_alpha(WHITE, fade));
+        let lit = k.tween(("step-label", n, 0), on, Spec::new(400, Curve::Ease));
+        paint_label(k, ("step-label", n, 1), (x, row_y), label, lerp_color(with_alpha(WHITE, 0.80), WHITE, lit));
+        row_y += STEP_ROW;
+        if let Some(fill) = fills.get(i) {
+            let link = Rect { x: x + 3.0, y: row_y, w: 1.0, h: STEP_LINK };
+            k.rect(("step-link", n, 0), link, with_alpha(WHITE, 0.40), 0.0);
+            let lit = Rect { h: STEP_LINK * fill.clamp(0.0, 1.0), ..link };
+            k.rect(("step-link", n, 1), lit, if *fill > 0.001 { WHITE } else { with_alpha(WHITE, 0.0) }, 0.0);
+            row_y += STEP_LINK;
+        }
+    }
+}
+
+// Returns the fade, scale and stroke progress of a badge popping in or out.
+fn badge_pop(k: &mut Kit, name: &'static str, show: bool, delay: u32) -> (f32, f32, f32) {
+    let on = motion::flag(show);
+    let fade = if show { Spec::new(220, Curve::Ease).after(delay) } else { Spec::new(160, Curve::Ease) };
+    let pop = if show { Spec::new(600, Curve::Spring).after(delay) } else { Spec::new(0, Curve::Linear).after(180) };
+    let stroke =
+        if show { Spec::new(420, Curve::InOut).after(delay + 220) } else { Spec::new(0, Curve::Linear).after(180) };
+    let fade = k.tween((name, 0, 10), on, fade).clamp(0.0, 1.0);
+    let pop = k.tween((name, 0, 11), on, pop);
+    let scale = if motion::reduced() { 1.0 } else { 0.4 + 0.6 * pop };
+    (fade, scale, k.tween((name, 0, 12), on, stroke).clamp(0.0, 1.0))
+}
+
+// Paints the logo badge: a green check when done, an amber mark for warnings, or a red cross when failed.
+fn paint_badge(k: &mut Kit, center: (f32, f32), badge: Badge) {
+    let ring = rgb(14, 15, 24);
+    let icon = |x: f32, y: f32, scale: f32| {
+        let f = (10.0 / 24.0) * scale;
+        (center.0 + (x - 12.0) * f, center.1 + (y - 12.0) * f)
+    };
+    let kinds = [
+        (Badge::Done, "badge-ok", 360, rgb(0x6e, 0xe7, 0xb7), rgb(0x0b, 0x2a, 0x1f)),
+        (Badge::Warnings, "badge-warn", 280, rgb(0xfc, 0xd3, 0x4d), rgb(0x2a, 0x20, 0x05)),
+        (Badge::Failed, "badge-err", 200, rgb(0xf8, 0x71, 0x71), rgb(0x2a, 0x0d, 0x0d)),
+    ];
+    for (kind, name, delay, fill, ink) in kinds {
+        let (fade, scale, stroke) = badge_pop(k, name, badge == kind, delay);
+        if fade <= 0.001 {
+            continue;
+        }
+        k.faded(fade, |k| {
+            k.circle((name, 0, 0), center, 10.0 * scale, ring);
+            k.circle((name, 0, 1), center, 8.0 * scale, fill);
+            let pen = 1.6 * scale;
+            match kind {
+                Badge::Done => {
+                    let check = [icon(20.0, 6.0, scale), icon(9.0, 17.0, scale), icon(4.0, 12.0, scale)];
+                    let drawn = partial_path(&check, stroke);
+                    if drawn.len() > 1 {
+                        k.lines((name, 0, 2), &[&drawn], pen, ink);
+                    }
+                }
+                Badge::Warnings => {
+                    k.lines((name, 0, 2), &[&[icon(12.0, 6.5, scale), icon(12.0, 13.0, scale)]], pen, ink);
+                    k.circle((name, 0, 3), icon(12.0, 17.5, scale), 0.95 * scale, ink);
+                }
+                _ => {
+                    let one: &[(f32, f32)] = &[icon(17.0, 7.0, scale), icon(7.0, 17.0, scale)];
+                    let two: &[(f32, f32)] = &[icon(7.0, 7.0, scale), icon(17.0, 17.0, scale)];
+                    k.lines((name, 0, 2), &[one, two], pen, ink);
+                }
+            }
+        });
+    }
+}
+
+// Returns the app logo picture, in colour or gray, with the rail's rounded corners.
+fn logo_look(gray: bool, radius: f32) -> Option<ImageLook> {
+    let bytes = icon_png()?;
+    let mut look = ImageLook::of(Source::Embedded { key: "setup-logo", bytes });
+    (look.fit, look.radius, look.gray) = (Fit::Fill, Corners::all(radius), gray);
+    Some(look)
+}
+
+// Paints the left rail: the stepper or error tag on top, then logo, badge, name and identity below.
+fn paint_rail(k: &mut Kit, rail_rect: Rect, rail: &Rail) {
+    let x = rail_rect.x + RAIL_PAD_X;
+    let y = rail_rect.y + RAIL_PAD_TOP;
+    let shade = |alpha: f32| scrim_color(alpha);
+    let top_band = Rect { h: 170.0, ..rail_rect };
+    k.gradient(("rail-shade", 0, 0), top_band, true, &[(0.0, shade(0.30)), (1.0, shade(0.0))]);
+    let bottom_band = Rect { y: rail_rect.y + rail_rect.h - 190.0, h: 190.0, ..rail_rect };
+    k.gradient(("rail-shade", 0, 1), bottom_band, true, &[(0.0, shade(0.0)), (1.0, shade(0.36))]);
+    if rail.error {
+        k.circle(("rail-error", 0, 0), (x + DOT / 2.0, y + STEP_ROW / 2.0), DOT / 2.0, DANGER);
+        paint_label(k, ("rail-error", 0, 1), (x, y), "Error", DANGER);
+    } else if let Some(step) = rail.step {
+        paint_stepper(k, x, y, step, rail.progress.clamp(0.0, 1.0));
+    }
+
+    const LOGO: f32 = 34.0;
+    const NAME_H: f32 = 21.0;
+    const IDENT_H: f32 = 15.0;
+    let block_h = LOGO + 11.0 + NAME_H + IDENT_H;
+    let top = rail_rect.y + rail_rect.h - RAIL_PAD_BOTTOM - block_h;
+    let logo_rect = Rect { x, y: top, w: LOGO, h: LOGO };
+    if let (Some(color), Some(gray)) = (logo_look(false, 9.0), logo_look(true, 9.0)) {
+        let muted = k.tween(("rail-logo", 0, 0), motion::flag(rail.muted), Spec::new(700, Curve::Out));
+        k.image(("rail-logo", 0, 1), logo_rect, color, 1.0);
+        k.image(("rail-logo", 0, 2), logo_rect, gray, 0.8 * muted);
+        k.rect(("rail-logo", 0, 3), logo_rect, with_alpha(BLACK, 0.15 * muted), 9.0);
+    }
+    paint_badge(k, (logo_rect.x + LOGO - 3.0, logo_rect.y + LOGO - 3.0), rail.badge);
+    let name = line(crate::consts::PRODUCT_NAME, semibold(15.5), WHITE);
+    k.text(("rail-name", 0, 0), x, top + LOGO + 11.0, name, true);
+    let ident = line(&rail.identity, sans(text::SM), with_alpha(WHITE, 0.88));
+    k.text(("rail-ident", 0, 0), x, top + LOGO + 11.0 + NAME_H, ident, true);
+}
+
+// Lays out a screen with the backdrop, titlebar and left rail, returning the body's column in the panel beside it.
+pub fn split(k: &mut Kit, mood: Mood, closable: bool, rail: &Rail) -> Col {
+    let (w, h) = k.size;
+    let window = Rect { x: 0.0, y: 0.0, w, h };
+    let panel = Rect { x: RAIL_W, y: 0.0, w: w - RAIL_W, h };
+    paint_backdrop(k, window, panel, mood);
+    let rail_rect = Rect { x: 0.0, y: 0.0, w: RAIL_W, h };
+    k.caption = vec![rail_rect, Rect { h: 42.0, ..panel }];
+    minimize_button(k, window);
+    close_button(k, window, closable);
+    paint_rail(k, rail_rect, rail);
+    k.set_closable(closable);
+    Col { x: panel.x + PANEL_PAD_X, y: PANEL_PAD_TOP, w: panel.w - 2.0 * PANEL_PAD_X, bottom: h - PANEL_PAD_BOTTOM }
+}
+
+// Lays out the compact update window with its blurred wallpaper, dim and titlebar, returning the padded body.
+pub fn compact(k: &mut Kit, dim: f32, closable: bool, pads: (f32, f32, f32)) -> Col {
+    let (w, h) = k.size;
+    let window = Rect { x: 0.0, y: 0.0, w, h };
+    k.rect(("backdrop", 0, 0), window, BG, 0.0);
+    k.image(("backdrop", 0, 1), expand(window, 30.0), wall_look(6.7, false, (0.20, 0.40)), 1.0);
+    k.gradient(("backdrop", 0, 2), window, false, &[(0.0, scrim_color(0.60)), (1.0, scrim_color(0.88))]);
+    let dim = k.tween(("splash-dim", 0, 0), dim, Spec::new(900, Curve::Out));
+    k.rect(("backdrop", 0, 3), window, scrim_color(dim), 0.0);
+    k.caption = vec![Rect { h: 42.0, ..window }];
+    minimize_button(k, window);
+    close_button(k, window, closable);
+    k.set_closable(closable);
+    let (pad_x, pad_top, pad_bottom) = pads;
+    Col { x: pad_x, y: pad_top, w: w - 2.0 * pad_x, bottom: h - pad_bottom }
+}
+
+// ------------ Shared Widgets ------------
+// Text, cards, checkboxes, the folder field, the buttons, the percent figure and the progress bar, laid top-down in a
+// column the way the screens read, with the button row at its bottom.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Col {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub bottom: f32,
+}
+
+impl Col {
+    // Moves the column's cursor down by the given amount.
+    pub fn space(&mut self, amount: f32) {
+        self.y += amount;
+    }
+
+    // Returns the height left between the cursor and the column's bottom.
+    pub fn available(&self) -> f32 {
+        self.bottom - self.y
+    }
+
+    // Returns the column narrowed from both sides by the given padding, starting at the cursor.
+    fn inset(&self, pad: f32) -> Col {
+        Col { x: self.x + pad, y: self.y + pad, w: self.w - 2.0 * pad, bottom: self.bottom - pad }
+    }
 }
 
 // Adds a semibold page title after the given gap.
-pub fn page_title(ui: &mut egui::Ui, gap: f32, text: &str, size: f32) {
-    ui.scope(|g| {
-        g.add_space(gap);
-        g.label(semibold(text, size));
+pub fn page_title(k: &mut Kit, c: &mut Col, title: &str) {
+    c.space(PAGE_TITLE_GAP);
+    let look = plain_wrapped(title, semibold(PAGE_TITLE_SIZE), WHITE, c.w);
+    let (_, height) = k.text(("page-title", 0, 0), c.x, c.y, look, true);
+    c.space(height);
+}
+
+// Adds a wrapping paragraph no wider than the given width or the column.
+pub fn paragraph(k: &mut Kit, c: &mut Col, id: Id, body: &str, size: f32, color: Color, max_width: f32) {
+    let look = wrapped(body, sans(size), color, max_width.min(c.w), 1.55);
+    let (_, height) = k.text((id.0, id.1, 0), c.x, c.y, look, true);
+    c.space(height);
+}
+
+// Adds a small line of text in the given colour, wrapping at the column.
+pub fn caption(k: &mut Kit, c: &mut Col, id: Id, body: &str, color: Color) {
+    let (_, height) = k.text((id.0, id.1, 0), c.x, c.y, plain_wrapped(body, sans(12.0), color, c.w), true);
+    c.space(height);
+}
+
+// Returns the small upper-case caption look in muted text.
+fn meta_look(label: &str, width: f32) -> TextLook {
+    TextLook { tracking_em: 0.04, ..plain_wrapped(&label.to_uppercase(), sans(text::MICRO), tx(0.55), width) }
+}
+
+// Adds a small upper-case caption in muted text.
+pub fn meta_label(k: &mut Kit, c: &mut Col, id: Id, label: &str) {
+    let (_, height) = k.text((id.0, id.1, 0), c.x, c.y, meta_look(label, c.w), true);
+    c.space(height);
+}
+
+// Returns the bullet text look for a row of the given width.
+fn bullet_look(body: &str, width: f32) -> TextLook {
+    wrapped(body, sans(text::MD), tx(0.72), width - 16.0, 1.5)
+}
+
+// Returns the height of a bullet row of the given width.
+fn bullet_height(k: &mut Kit, body: &str, width: f32) -> f32 {
+    k.measure(&bullet_look(body, width)).1.max(text::MD * 1.5)
+}
+
+// Adds a row with a coloured dot and wrapping text beside it.
+pub fn bullet_row(k: &mut Kit, c: &mut Col, id: Id, color: Color, body: &str) {
+    let line_h = text::MD * 1.5;
+    k.circle((id.0, id.1, 0), (c.x + 3.0, c.y + line_h / 2.0), 3.0, color);
+    let (_, height) = k.text((id.0, id.1, 1), c.x + 6.0 + ITEM_GAP + 10.0, c.y, bullet_look(body, c.w), true);
+    c.space(height.max(line_h));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tone {
+    Notice,
+    Danger,
+    Plain,
+}
+
+impl Tone {
+    // Returns the border and fill colours for this card tone.
+    fn colors(self) -> (Color, Color) {
+        match self {
+            Tone::Notice => (with_alpha(NOTICE, 0.26), with_alpha(NOTICE, 0.06)),
+            Tone::Danger => (with_alpha(DANGER, 0.24), with_alpha(DANGER, 0.06)),
+            Tone::Plain => (tx(0.12), tx(0.04)),
+        }
+    }
+}
+
+// Draws a rounded card in the given tone and padding around the body, which lays out in the card's own column.
+pub fn card(
+    k: &mut Kit,
+    c: &mut Col,
+    id: Id,
+    tone: Tone,
+    pad: f32,
+    overflow: f32,
+    body: impl FnOnce(&mut Kit, &mut Col),
+) {
+    let (stroke, fill) = tone.colors();
+    let slot = (id.0, id.1, 0);
+    let top = c.y;
+    k.boxed(slot, Rect { x: c.x, y: top, w: c.w + overflow, h: 0.0 }, Fill::Solid(fill), Some((1.0, stroke)), 8.0);
+    let mut inner = c.inset(pad + 1.0);
+    body(k, &mut inner);
+    let height = inner.y - top + pad + 1.0;
+    k.boxed(slot, Rect { x: c.x, y: top, w: c.w + overflow, h: height }, Fill::Solid(fill), Some((1.0, stroke)), 8.0);
+    c.space(height);
+}
+
+// Returns the detail text look used for error details at the given width.
+fn detail_look(body: &str, width: f32) -> TextLook {
+    wrapped(body, mono(text::SM), tx(0.60), width, 17.0 / text::SM)
+}
+
+// Draws a card with a caption and scrollable text for details like errors.
+pub fn detail_box(k: &mut Kit, c: &mut Col, id: Id, tone: Tone, label: &str, body: &str, max_height: f32) {
+    card(k, c, id, tone, 12.0, 0.0, |k, card| {
+        meta_label(k, card, (id.0, id.1 + 1), label);
+        card.space(5.0);
+        let look = detail_look(body, card.w);
+        let (_, height) = k.measure(&look);
+        let view = Rect { x: card.x, y: card.y, w: card.w, h: height.min(max_height) };
+        k.scroll((id.0, id.1, 2), view, height, |k| {
+            k.text((id.0, id.1, 3), view.x, view.y, look, true);
+        });
+        card.space(view.h);
     });
 }
 
-// Adds a small line of text in the given color.
-pub fn caption(ui: &mut egui::Ui, body: impl Into<String>, color: Color32) {
-    ui.label(RichText::new(body).size(12.0).color(color));
+// Returns a checkbox's size for its label.
+pub fn checkbox_size(k: &mut Kit, label: &str) -> (f32, f32) {
+    let (w, h) = k.measure(&line(label, sans(text::BASE), WHITE));
+    (17.0 + 11.0 + w, 17.0f32.max(h))
 }
 
-// Installs the fonts and the dark Peebify theme for setup's widgets.
-pub fn apply_theme(ctx: &egui::Context) {
-    install_fonts(ctx);
-    let mut style = (*ctx.global_style()).clone();
-    let mut visuals = egui::Visuals::dark();
-    visuals.override_text_color = Some(TEXT);
-    visuals.panel_fill = Color32::TRANSPARENT;
-    visuals.window_fill = BG;
-    visuals.selection.bg_fill = Color32::from_white_alpha(52);
-    visuals.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
-    for w in [
-        &mut visuals.widgets.noninteractive,
-        &mut visuals.widgets.inactive,
-        &mut visuals.widgets.hovered,
-        &mut visuals.widgets.active,
-        &mut visuals.widgets.open,
-    ] {
-        w.corner_radius = CornerRadius::same(4);
-        w.bg_fill = Color32::TRANSPARENT;
-        w.weak_bg_fill = Color32::TRANSPARENT;
-        w.bg_stroke = egui::Stroke::new(1.0, tx(0.16));
+// Draws an animated checkbox with its label at the given corner, flipping the value when clicked.
+pub fn checkbox(k: &mut Kit, id: Id, at: (f32, f32), checked: &mut bool, label: &str) -> f32 {
+    const BOX: f32 = 17.0;
+    const GAP: f32 = 11.0;
+    const RADIUS: f32 = 4.0;
+    let (w, h) = checkbox_size(k, label);
+    let rect = Rect { x: at.0, y: at.1, w, h };
+    let access = Access { checked: Some(*checked), ..Access::new(Role::Checkbox, label) };
+    let response = k.hit((id.0, id.1, 0), rect, 0.0, Sense::Click, access);
+    if response.clicked {
+        *checked = !*checked;
     }
-    visuals.widgets.noninteractive.weak_bg_fill = PANEL_TINT;
-    visuals.extreme_bg_color = tx(0.05);
-    style.visuals = visuals;
-    style.interaction.selectable_labels = false;
-    style.spacing.button_padding = egui::vec2(16.0, 8.0);
-    style.spacing.item_spacing.y = 6.0;
-    ctx.set_global_style(style);
+    let on = motion::flag(*checked);
+    let hover = k.tween((id.0, id.1, 10), motion::flag(response.hovered), Spec::plain(150));
+    let fill = k.tween((id.0, id.1, 11), on, Spec::new(160, Curve::Ease));
+    let pop = k.tween((id.0, id.1, 12), on, Spec::new(380, Curve::Spring));
+    let draw_spec = if *checked { Spec::new(280, Curve::InOut).after(80) } else { Spec::new(120, Curve::Ease) };
+    let draw = k.tween((id.0, id.1, 13), on, draw_spec);
+    let scale = if *checked && !motion::reduced() { 0.9 + 0.1 * pop } else { 1.0 };
+    let center = (rect.x + BOX / 2.0, rect.y + rect.h / 2.0);
+    let box_rect = centred_on(center, BOX * scale, BOX * scale);
+    let idle_border = tx(0.32 + 0.23 * hover);
+    let fill_color = lerp_color(with_alpha(WHITE, 14.0 * hover / 255.0), WHITE, fill);
+    let border = lerp_color(idle_border, WHITE, fill);
+    k.boxed((id.0, id.1, 1), box_rect, Fill::Solid(fill_color), Some((1.0, border)), RADIUS);
+    let origin = (center.0 - 5.5 * scale, center.1 - 4.5 * scale);
+    let at = |x: f32, y: f32| (origin.0 + x * scale, origin.1 + y * scale);
+    let points = partial_path(&[at(1.5, 4.6), at(4.5, 7.5), at(9.5, 1.5)], draw);
+    if draw > 0.001 && points.len() > 1 {
+        k.lines((id.0, id.1, 2), &[&points], 2.0 * scale, INK);
+    }
+    let look = line(label, sans(text::BASE), lerp_color(tx(0.90), WHITE, hover));
+    let (_, text_h) = k.measure(&look);
+    k.text((id.0, id.1, 3), rect.x + BOX + GAP, center.1 - text_h / 2.0, look, false);
+    k.focus_ring((id.0, id.1, 4), box_rect, RADIUS, response.ring);
+    h
+}
+
+#[derive(Clone, Copy)]
+pub struct Pill {
+    text: Color,
+    text_hover: Color,
+    fill: Color,
+    fill_hover: Color,
+    stroke: Color,
+    stroke_hover: Color,
+    pad: f32,
+    height: f32,
+    min_width: f32,
+}
+
+// Returns the outlined, see-through pill style with the given padding and size.
+fn secondary_pill(pad: f32, height: f32, min_width: f32) -> Pill {
+    Pill {
+        text: tx(0.78),
+        text_hover: WHITE,
+        fill: tx(0.0),
+        fill_hover: tx(0.06),
+        stroke: tx(0.20),
+        stroke_hover: tx(0.34),
+        pad,
+        height,
+        min_width,
+    }
+}
+
+// Returns the outlined button every action but Uninstall uses.
+pub fn secondary() -> Pill {
+    secondary_pill(20.0, 38.0, 0.0)
+}
+
+// Returns the outlined secondary button no narrower than the given width.
+pub fn wide_secondary(min_width: f32) -> Pill {
+    secondary_pill(20.0, 38.0, min_width)
+}
+
+// Returns the red-tinted button for destructive actions such as Uninstall.
+pub fn danger() -> Pill {
+    Pill {
+        text: DANGER_TEXT,
+        text_hover: DANGER_TEXT,
+        fill: with_alpha(DANGER, 0.09),
+        fill_hover: with_alpha(DANGER, 0.18),
+        stroke: with_alpha(DANGER, 0.70),
+        stroke_hover: with_alpha(DANGER, 0.95),
+        pad: 24.0,
+        height: 38.0,
+        min_width: 0.0,
+    }
+}
+
+// Returns a pill button's width for its label.
+pub fn pill_width(k: &mut Kit, label: &str, pill: Pill) -> f32 {
+    let (w, _) = k.measure(&line(label, semibold(text::BODY), WHITE));
+    (w + pill.pad * 2.0).max(pill.min_width)
+}
+
+// Draws a rounded button in the given pill colours at its top-left corner, with hover and press motion.
+pub fn pill_button(k: &mut Kit, id: Id, at: (f32, f32), label: &str, pill: Pill, sense: Sense) -> Resp {
+    let w = pill_width(k, label, pill);
+    let rect = Rect { x: at.0, y: at.1, w, h: pill.height };
+    let response = k.hit((id.0, id.1, 0), rect, 8.0, sense, Access::new(Role::Button, label));
+    let enabled = sense == Sense::Click;
+    let t = k.tween((id.0, id.1, 10), motion::flag(enabled && response.hovered), Spec::plain(150));
+    let pressed = k.tween((id.0, id.1, 11), motion::flag(enabled && response.pressed), Spec::plain(120));
+    let shown = if motion::reduced() {
+        rect
+    } else {
+        centred_on(
+            (rect.x + w / 2.0, rect.y + pill.height / 2.0),
+            w * (1.0 - 0.03 * pressed),
+            pill.height * (1.0 - 0.03 * pressed),
+        )
+    };
+    k.faded(if enabled { 1.0 } else { 0.5 }, |k| {
+        let fill = Fill::Solid(lerp_color(pill.fill, pill.fill_hover, t));
+        k.boxed((id.0, id.1, 1), shown, fill, Some((1.0, lerp_color(pill.stroke, pill.stroke_hover, t))), 8.0);
+        let look = line(label, semibold(text::BODY), lerp_color(pill.text, pill.text_hover, t));
+        let (tw, th) = k.measure(&look);
+        let center = (shown.x + shown.w / 2.0, shown.y + shown.h / 2.0);
+        k.text((id.0, id.1, 2), center.0 - tw / 2.0, center.1 - th / 2.0, look, false);
+        k.focus_ring((id.0, id.1, 3), shown, 8.0, response.ring);
+    });
+    response
+}
+
+// Returns a text link's size for its label.
+pub fn link_size(k: &mut Kit, label: &str) -> (f32, f32) {
+    let (w, h) = k.measure(&line(label, sans(12.0), WHITE));
+    (w, h + 4.0)
+}
+
+// Draws an underlined text link at its top-left corner that brightens on hover.
+pub fn link(k: &mut Kit, id: Id, at: (f32, f32), label: &str) -> Resp {
+    let (w, h) = link_size(k, label);
+    let rect = Rect { x: at.0, y: at.1, w, h };
+    let response = k.hit((id.0, id.1, 0), rect, 2.0, Sense::Click, Access::new(Role::Link, label));
+    let hovered = response.hovered;
+    k.text((id.0, id.1, 1), rect.x, rect.y, line(label, sans(12.0), if hovered { tx(0.85) } else { tx(0.60) }), false);
+    let underline = Rect { x: rect.x, y: rect.y + h - 1.5, w, h: 1.0 };
+    k.rect((id.0, id.1, 2), underline, if hovered { tx(0.55) } else { tx(0.28) }, 0.0);
+    k.focus_ring((id.0, id.1, 3), rect, 2.0, response.ring);
+    response
+}
+
+// Returns the large percent figure and its small sign.
+fn percent_looks(percent: f32) -> (TextLook, TextLook) {
+    let figure = (percent.max(0.0).round() as i32).to_string();
+    (line(&figure, semibold(28.0), WHITE), line("%", sans(14.0), tx(0.55)))
+}
+
+// Returns the percent figure's width and height.
+pub fn percent_size(k: &mut Kit, percent: f32) -> (f32, f32) {
+    let (figure, sign) = percent_looks(percent);
+    let (fw, fh) = k.measure(&figure);
+    let (sw, sh) = k.measure(&sign);
+    (fw + sw, fh.max(sh))
+}
+
+// Draws a percent as a large figure with a smaller, dimmer percent sign, both resting on the given bottom line.
+pub fn percent_figure(k: &mut Kit, id: Id, x: f32, bottom: f32, percent: f32) {
+    let (figure, sign) = percent_looks(percent);
+    let (fw, fh) = k.measure(&figure);
+    let (_, sh) = k.measure(&sign);
+    k.text((id.0, id.1, 0), x, bottom - fh, figure, true);
+    k.text((id.0, id.1, 1), x + fw, bottom - sh, sign, false);
+}
+
+// Returns how far down a block of the given height sits in the space left above a reserved strip.
+pub fn float_space(c: &Col, reserve: f32, share: f32, height: f32) -> f32 {
+    ((c.available() - reserve - height) * share).max(0.0)
+}
+
+pub const BAR_STEADY: Spec = Spec::new(160, Curve::Linear);
+
+// Draws the progress bar with an eased fill and sheen, or a sliding band when the fraction is negative.
+pub fn progress_bar(k: &mut Kit, c: &mut Col, id: Id, fraction: f32, spec: Spec) {
+    const HEIGHT: f32 = 6.0;
+    const RADIUS: f32 = 3.0;
+    let rect = Rect { x: c.x, y: c.y, w: c.w, h: HEIGHT };
+    c.space(HEIGHT);
+    k.rect((id.0, id.1, 0), rect, tx(0.10), RADIUS);
+    let access = Access {
+        value: (fraction >= 0.0).then(|| peebify_ui::event::Value::Number {
+            now: f64::from(fraction.clamp(0.0, 1.0) * 100.0),
+            min: 0.0,
+            max: 100.0,
+            step: 1.0,
+        }),
+        ..Access::new(Role::ProgressBar, "Progress")
+    };
+    k.set_access((id.0, id.1, 0), access);
+    if fraction < 0.0 {
+        let width = rect.w * 0.3;
+        let travel = rect.w + width;
+        let t = ((k.now % 1.4) / 1.4) as f32;
+        let x = rect.x - width + travel * t;
+        let left = x.max(rect.x);
+        let right = (x + width).min(rect.x + rect.w);
+        let band = Rect { x: left, y: rect.y, w: (right - left).max(0.0), h: HEIGHT };
+        k.rect((id.0, id.1, 1), band, if band.w > 0.5 { WHITE } else { tx(0.0) }, RADIUS);
+        k.busy();
+        return;
+    }
+    let eased = k.tween((id.0, id.1, 10), fraction.clamp(0.0, 1.0), spec);
+    let fill = Rect { w: (rect.w * eased).max(rect.w * 0.015).max(HEIGHT), ..rect };
+    k.rect((id.0, id.1, 2), fill, WHITE, RADIUS);
+    if motion::reduced() {
+        return;
+    }
+    let band = fill.w * 0.35;
+    let t = ((k.now % 1.6) / 1.6) as f32;
+    let x = fill.x + band * (-1.0 + 3.86 * Curve::Sine.at(t));
+    let clip = Rect { x: fill.x + 1.0, w: (fill.w - 2.0).max(0.0), ..fill };
+    k.group((id.0, id.1, 3), clip, Some(0.0), |k, _| {
+        let sheen = Rect { x, y: fill.y, w: band, h: HEIGHT };
+        let stops = [(0.0, with_alpha(INK, 0.0)), (0.5, with_alpha(INK, 0.22)), (1.0, with_alpha(INK, 0.0))];
+        k.gradient((id.0, id.1, 4), sheen, false, &stops);
+    });
+    k.busy();
+}
+
+// Returns the top of the button row at the column's bottom.
+pub fn action_top(c: &Col) -> f32 {
+    c.bottom - ACTION_ROW
+}
+
+// Returns the top of an item of the given height centred in the button row.
+pub fn action_center(c: &Col, height: f32) -> f32 {
+    action_top(c) + (ACTION_ROW - height) / 2.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ClosesOnceShown(u32);
+
+    impl View for ClosesOnceShown {
+        fn frame(&mut self, k: &mut Kit) {
+            k.text(("probe", 0, 0), 20.0, 20.0, line("Setup", semibold(16.0), WHITE), true);
+            self.0 += 1;
+            if k.shown() {
+                k.close();
+            }
+        }
+
+        fn code(&self) -> i32 {
+            7
+        }
+    }
+
+    #[test]
+    fn a_window_with_text_draws_its_first_screen_shows_and_returns_its_code() {
+        let began = Instant::now();
+        let result = run_window("Peebify Setup Test", (320.0, 160.0), Box::new(|_| Box::new(ClosesOnceShown(0))));
+        assert_eq!(result, Ok(7));
+        assert!(began.elapsed() < OPEN_LIMIT, "the window showed only after {:?}", began.elapsed());
+    }
+
+    struct SplitProbe;
+
+    impl View for SplitProbe {
+        fn frame(&mut self, k: &mut Kit) {
+            let rail = Rail {
+                step: Some(Step::Setup),
+                progress: 0.0,
+                error: false,
+                muted: false,
+                badge: Badge::None,
+                identity: String::new(),
+            };
+            split(k, Mood::CALM, true, &rail);
+        }
+
+        fn code(&self) -> i32 {
+            7
+        }
+    }
+
+    #[test]
+    fn the_titlebar_buttons_take_clicks_while_the_strip_beside_them_drags() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetClientRect, IsWindowVisible, PostMessageW, SendMessageW, WM_CLOSE, WM_NCHITTEST,
+        };
+        let title = "Peebify Setup Hit Test";
+        let (told, heard) = std::sync::mpsc::channel();
+        let prober = std::thread::spawn(move || {
+            let hwnd = loop {
+                let found = unsafe { FindWindowW(None, w!("Peebify Setup Hit Test")) }.unwrap_or_default();
+                if !found.0.is_null() && unsafe { IsWindowVisible(found) }.as_bool() {
+                    break found;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            std::thread::sleep(Duration::from_millis(800));
+            let mut client = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut client) };
+            let scale = (client.right - client.left) as f32 / 820.0;
+            let ask = |x: f32, y: f32| {
+                let mut at = POINT { x: (x * scale) as i32, y: (y * scale) as i32 };
+                let _ = unsafe { ClientToScreen(hwnd, &mut at) };
+                let lparam = ((at.y as isize & 0xFFFF) << 16) | (at.x as isize & 0xFFFF);
+                unsafe { SendMessageW(HWND(hwnd.0), WM_NCHITTEST, Some(WPARAM(0)), Some(LPARAM(lparam))) }.0
+            };
+            let answers = (ask(795.0, 21.0), ask(765.0, 21.0), ask(500.0, 21.0), ask(100.0, 100.0));
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            let _ = told.send(answers);
+        });
+        let result = run_window(title, (820.0, 540.0), Box::new(|_| Box::new(SplitProbe)));
+        let _ = prober.join();
+        assert_eq!(result, Ok(7));
+        let (close, minimize, strip, rail) = heard.recv().expect("the probe's answers");
+        let (client, caption) = (1isize, 2isize);
+        assert_eq!((close, minimize, strip, rail), (client, client, caption, caption));
+    }
+
+    #[test]
+    fn curves_start_at_zero_end_at_one_and_the_spring_overshoots() {
+        for curve in [Curve::Linear, Curve::Ease, Curve::Out, Curve::Spring, Curve::InOut, Curve::Sine] {
+            assert_eq!(curve.at(0.0), 0.0);
+            assert_eq!(curve.at(1.0), 1.0);
+            assert_eq!(curve.at(-3.0), 0.0);
+        }
+        assert!((0..16).map(|t| Curve::Spring.at(t as f32 / 16.0)).any(|v| v > 1.0));
+        assert!((Curve::Sine.at(0.5) - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_tween_starts_at_its_first_target_and_turns_back_from_where_it_stands() {
+        let spec = Spec::new(1000, Curve::Linear);
+        let first = motion::retarget(None, 0.3, spec, 0.0, false);
+        assert_eq!(first.value(0.0, false), 0.3);
+        assert!(!first.running(0.0, true) || first.value(0.0, true) == 0.3);
+        let rising = motion::retarget(Some(motion::retarget(None, 0.0, spec, 0.0, false)), 1.0, spec, 1.0, false);
+        assert!((rising.value(1.5, false) - 0.5).abs() < 1e-4);
+        let back = motion::retarget(Some(rising), 0.0, spec, 1.5, false);
+        assert!((back.value(1.5, false) - 0.5).abs() < 1e-4);
+        assert!(back.running(2.0, false) && !back.running(2.6, false));
+    }
+
+    #[test]
+    fn with_animations_off_tweens_become_short_fades_but_hover_keeps_its_time() {
+        let spring = Spec::new(600, Curve::Spring).after(300);
+        assert!((spring.total(true) - 0.16).abs() < 1e-6);
+        assert!((spring.total(false) - 0.9).abs() < 1e-6);
+        assert!((Spec::plain(150).total(true) - 0.15).abs() < 1e-6);
+        assert_eq!(Spec::new(0, Curve::Linear).after(180).total(true), 0.18);
+    }
+
+    #[test]
+    fn colours_blend_through_their_premultiplied_parts() {
+        assert_eq!(lerp_color(tx(0.40), WHITE, 0.0), tx(0.40));
+        assert_eq!(lerp_color(tx(0.40), WHITE, 1.0), WHITE);
+        let clear_to_white = lerp_color(with_alpha(WHITE, 0.0), WHITE, 0.5);
+        assert_eq!((clear_to_white.r, clear_to_white.a), (255, 0.5));
+        assert_eq!(tx(0.55), Color { r: 0xe9, g: 0xe9, b: 0xed, a: 0.55 });
+    }
+
+    #[test]
+    fn a_partial_check_mark_stops_part_way_along_its_length() {
+        let points = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)];
+        assert_eq!(partial_path(&points, 0.0), vec![(0.0, 0.0)]);
+        assert_eq!(partial_path(&points, 0.25), vec![(0.0, 0.0), (5.0, 0.0)]);
+        assert_eq!(partial_path(&points, 1.0), points.to_vec());
+    }
+
+    #[test]
+    fn titlebar_buttons_sit_in_from_the_right_edge() {
+        let window = Rect { x: 0.0, y: 0.0, w: 820.0, h: 540.0 };
+        assert_eq!(titlebar_button_rect(window, 0.0), Rect { x: 780.0, y: 9.0, w: 30.0, h: 24.0 });
+        assert_eq!(titlebar_button_rect(window, 1.0), Rect { x: 750.0, y: 9.0, w: 30.0, h: 24.0 });
+        let grown = wall_rect(window, 1.08);
+        assert!((grown.x + 32.8).abs() < 1e-3 && (grown.w - 885.6).abs() < 1e-3);
+    }
+
+    #[test]
+    fn polylines_become_path_data_from_their_own_corner() {
+        let one: &[(f32, f32)] = &[(10.0, 20.0), (14.5, 20.0)];
+        let two: &[(f32, f32)] = &[(10.0, 24.0), (12.0, 22.0)];
+        assert_eq!(path_data(&[one, two], (9.0, 19.0)), "M1.000 1.000 L5.500 1.000 M1.000 5.000 L3.000 3.000");
+    }
+
+    #[test]
+    fn a_floating_block_takes_its_share_of_the_room_left_and_never_less_than_none() {
+        let body = Col { x: 350.0, y: 100.0, w: 432.0, bottom: 510.0 };
+        assert_eq!(float_space(&body, ACTIONS_RESERVE, 0.5, 52.0), 150.0);
+        assert_eq!(float_space(&body, 34.0, 1.0, 53.0), 323.0);
+        assert_eq!(float_space(&body, ACTIONS_RESERVE, 0.5, 900.0), 0.0);
+        assert_eq!(action_top(&body), 472.0);
+        assert_eq!(action_center(&body, 20.0), 481.0);
+    }
+
+    #[test]
+    fn the_body_column_sits_inside_the_panel_padding() {
+        let inner =
+            Col { x: RAIL_W + PANEL_PAD_X, y: PANEL_PAD_TOP, w: WINDOW.0 - RAIL_W - 2.0 * PANEL_PAD_X, bottom: 510.0 };
+        assert_eq!((inner.x, inner.w, inner.x + inner.w), (350.0, 432.0, 782.0));
+        let card = inner.inset(16.0);
+        assert_eq!((card.x, card.y, card.w), (366.0, 50.0, 400.0));
+    }
 }

@@ -9,16 +9,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use peebify_helpers::shaders::d3d12::{InputElement, NONE};
 use peebify_helpers::shaders::dxbc::{self, bind, primitive, Container, Stage};
 use peebify_helpers::shaders::pack::{Key, Record};
-use peebify_helpers::shaders::warm_states::{self, Reason, Replay, D3d11};
+use peebify_helpers::shaders::warm_states::{self, D3d11, Reason, Replay};
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
-use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use crate::warm::note;
 
@@ -110,21 +108,14 @@ fn buffer(
         StructureByteStride: stride,
     };
     let zeros = vec![0u8; bytes as usize];
-    let init = D3D11_SUBRESOURCE_DATA {
-        pSysMem: zeros.as_ptr().cast(),
-        SysMemPitch: 0,
-        SysMemSlicePitch: 0,
-    };
+    let init = D3D11_SUBRESOURCE_DATA { pSysMem: zeros.as_ptr().cast(), SysMemPitch: 0, SysMemSlicePitch: 0 };
     let mut out = None;
     unsafe { device.CreateBuffer(&desc, Some(&init), Some(&mut out))? };
     out.ok_or_else(windows::core::Error::empty)
 }
 
 // Creates a 1x1 dummy texture view of the declared dimension, defaulting to a 2D one.
-fn texture_srv(
-    device: &ID3D11Device,
-    dimension: u32,
-) -> windows::core::Result<ID3D11ShaderResourceView> {
+fn texture_srv(device: &ID3D11Device, dimension: u32) -> windows::core::Result<ID3D11ShaderResourceView> {
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let srv_bind = D3D11_BIND_SHADER_RESOURCE.0 as u32;
     let resource: ID3D11Resource = match dimension {
@@ -200,30 +191,18 @@ fn texture_srv(
     match dimension {
         2 => desc.Anonymous.Texture1D = D3D11_TEX1D_SRV { MostDetailedMip: 0, MipLevels: 1 },
         3 => {
-            desc.Anonymous.Texture1DArray = D3D11_TEX1D_ARRAY_SRV {
-                MostDetailedMip: 0,
-                MipLevels: 1,
-                FirstArraySlice: 0,
-                ArraySize: 2,
-            }
+            desc.Anonymous.Texture1DArray =
+                D3D11_TEX1D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, FirstArraySlice: 0, ArraySize: 2 }
         }
         5 => {
-            desc.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_SRV {
-                MostDetailedMip: 0,
-                MipLevels: 1,
-                FirstArraySlice: 0,
-                ArraySize: 2,
-            }
+            desc.Anonymous.Texture2DArray =
+                D3D11_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, FirstArraySlice: 0, ArraySize: 2 }
         }
         8 => desc.Anonymous.Texture3D = D3D11_TEX3D_SRV { MostDetailedMip: 0, MipLevels: 1 },
         9 => desc.Anonymous.TextureCube = D3D11_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: 1 },
         10 => {
-            desc.Anonymous.TextureCubeArray = D3D11_TEXCUBE_ARRAY_SRV {
-                MostDetailedMip: 0,
-                MipLevels: 1,
-                First2DArrayFace: 0,
-                NumCubes: 2,
-            }
+            desc.Anonymous.TextureCubeArray =
+                D3D11_TEXCUBE_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, First2DArrayFace: 0, NumCubes: 2 }
         }
         _ => desc.Anonymous.Texture2D = D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
     }
@@ -285,11 +264,7 @@ fn buffer_srv(
         ViewDimension: D3D11_SRV_DIMENSION_BUFFEREX,
         Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0::default(),
     };
-    desc.Anonymous.BufferEx = D3D11_BUFFEREX_SRV {
-        FirstElement: 0,
-        NumElements: elements,
-        Flags: flags,
-    };
+    desc.Anonymous.BufferEx = D3D11_BUFFEREX_SRV { FirstElement: 0, NumElements: elements, Flags: flags };
     let mut view = None;
     unsafe { device.CreateShaderResourceView(resource, Some(&desc), Some(&mut view))? };
     view.ok_or_else(windows::core::Error::empty)
@@ -308,11 +283,7 @@ fn buffer_uav(
         ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
         Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0::default(),
     };
-    desc.Anonymous.Buffer = D3D11_BUFFER_UAV {
-        FirstElement: 0,
-        NumElements: elements,
-        Flags: flags,
-    };
+    desc.Anonymous.Buffer = D3D11_BUFFER_UAV { FirstElement: 0, NumElements: elements, Flags: flags };
     let mut view = None;
     unsafe { device.CreateUnorderedAccessView(resource, Some(&desc), Some(&mut view))? };
     view.ok_or_else(windows::core::Error::empty)
@@ -333,21 +304,11 @@ impl Dummies {
         let structured = buffer(device, DUMMY_BYTES, srv_uav, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16)?;
         let raw = buffer(device, DUMMY_BYTES, srv_uav, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0)?;
         let structured_srv = buffer_srv(device, &structured, DXGI_FORMAT_UNKNOWN, DUMMY_BYTES / 16, 0)?;
-        let raw_srv = buffer_srv(
-            device,
-            &raw,
-            DXGI_FORMAT_R32_TYPELESS,
-            DUMMY_BYTES / 4,
-            D3D11_BUFFEREX_SRV_FLAG_RAW.0 as u32,
-        )?;
+        let raw_srv =
+            buffer_srv(device, &raw, DXGI_FORMAT_R32_TYPELESS, DUMMY_BYTES / 4, D3D11_BUFFEREX_SRV_FLAG_RAW.0 as u32)?;
         let uav_structured = buffer_uav(device, &structured, DXGI_FORMAT_UNKNOWN, DUMMY_BYTES / 16, 0)?;
-        let uav_raw = buffer_uav(
-            device,
-            &raw,
-            DXGI_FORMAT_R32_TYPELESS,
-            DUMMY_BYTES / 4,
-            D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
-        )?;
+        let uav_raw =
+            buffer_uav(device, &raw, DXGI_FORMAT_R32_TYPELESS, DUMMY_BYTES / 4, D3D11_BUFFER_UAV_FLAG_RAW.0 as u32)?;
         let uav_texture = {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: 1,
@@ -457,10 +418,7 @@ impl Dummies {
                     bind::BYTEADDRESS if slot < MAX_SRV => out.srv.push((slot, self.raw_srv.clone())),
                     bind::UAV_TYPED if slot < MAX_UAV => out.uav.push((slot, self.uav_texture.clone())),
                     bind::UAV_BYTEADDRESS if slot < MAX_UAV => out.uav.push((slot, self.uav_raw.clone())),
-                    bind::UAV_STRUCTURED
-                    | bind::UAV_APPEND
-                    | bind::UAV_CONSUME
-                    | bind::UAV_STRUCTURED_COUNTER
+                    bind::UAV_STRUCTURED | bind::UAV_APPEND | bind::UAV_CONSUME | bind::UAV_STRUCTURED_COUNTER
                         if slot < MAX_UAV =>
                     {
                         out.uav.push((slot, self.uav_structured.clone()))
@@ -499,7 +457,12 @@ fn element_format(component_type: u32, components: u32) -> DXGI_FORMAT {
     let table = match component_type {
         1 => [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32A32_UINT],
         2 => [DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32A32_SINT],
-        _ => [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT],
+        _ => [
+            DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32G32_FLOAT,
+            DXGI_FORMAT_R32G32B32_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+        ],
     };
     table[components.clamp(1, 4) as usize - 1]
 }
@@ -553,7 +516,8 @@ impl Replayer {
     pub fn replay(&mut self, item: &Record, blobs: &HashMap<Key, &[u8]>) -> Replay {
         let vs_key = draw_vs_key(item);
         match warm_states::d3d11_item(item, |key| blobs.get(key).copied()) {
-            Ok(D3d11::Draw(vs, None)) if warm_states::zero_pixel_behind(self.vendor_id, &vs) => match self.zero_pixel() {
+            Ok(D3d11::Draw(vs, None)) if warm_states::zero_pixel_behind(self.vendor_id, &vs) => match self.zero_pixel()
+            {
                 Some(bytes) => self.draw(vs_key, &vs, Container::parse(&bytes).as_ref()),
                 None => self.draw(vs_key, &vs, None),
             },
@@ -848,7 +812,12 @@ impl Replayer {
     // outputs fit the consumer's inputs; an item without one is unbuildable, and a run notes the first 10 reasons.
 
     // Finds a pass-through vertex shader for the stage and draws with it, unbuildable when none fits.
-    fn fed(&mut self, consumer: &Container, stage: Stage, draw: impl FnOnce(&mut Self, &Container) -> Replay) -> Replay {
+    fn fed(
+        &mut self,
+        consumer: &Container,
+        stage: Stage,
+        draw: impl FnOnce(&mut Self, &Container) -> Replay,
+    ) -> Replay {
         match self.pass_through(consumer, stage) {
             Ok(bytes) => match Container::parse(&bytes) {
                 Some(vs) => draw(self, &vs),

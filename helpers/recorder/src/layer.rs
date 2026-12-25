@@ -442,7 +442,6 @@ unsafe extern "system" fn create_instance(
     result
 }
 
-
 // Creates the device through the next layer, notes what it turned on and keeps its calls.
 unsafe extern "system" fn create_device(
     physical: vk::PhysicalDevice,
@@ -1033,10 +1032,7 @@ unsafe fn stage(
 }
 
 // Reads an optional state block through the reader, refusing one that chains in anything or sets reserved flags.
-unsafe fn block<T>(
-    state: *const T,
-    read: impl FnOnce(&T) -> Option<Vec<u32>>,
-) -> Result<Option<Vec<u32>>, usize> {
+unsafe fn block<T>(state: *const T, read: impl FnOnce(&T) -> Option<Vec<u32>>) -> Result<Option<Vec<u32>>, usize> {
     match state.as_ref() {
         None => Ok(None),
         Some(state) => read(state).map(Some).ok_or(SKIP_UNSUPPORTED),
@@ -1278,9 +1274,8 @@ unsafe fn compute(
     at: usize,
     info: &vk::ComputePipelineCreateInfo,
 ) -> Result<records::Compute, usize> {
-    let known_chain = chain(info.p_next)
-        .iter()
-        .all(|(kind, _)| *kind == vk::StructureType::PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
+    let known_chain =
+        chain(info.p_next).iter().all(|(kind, _)| *kind == vk::StructureType::PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
     if !known_chain || info.flags.as_raw() & LIBRARY_FLAG != 0 {
         return Err(SKIP_UNSUPPORTED);
     }
@@ -1307,6 +1302,22 @@ fn save(made: Result<Record<'static>, usize>) {
     }
 }
 
+// Saves each pipeline of a list that the driver made, unless recording has stopped.
+unsafe fn save_made<I>(
+    device: vk::Device,
+    infos: &[I],
+    made: &[vk::Pipeline],
+    read: impl Fn(usize, &I) -> Result<Record<'static>, usize>,
+) {
+    if writer::stopped() {
+        return;
+    }
+    let at = dispatch(device.as_raw());
+    for (info, _) in infos.iter().zip(made).filter(|(_, made)| **made != vk::Pipeline::null()) {
+        save(read(at, info));
+    }
+}
+
 // Creates graphics pipelines through the next layer and saves each one the driver made.
 unsafe extern "system" fn create_graphics_pipelines(
     device: vk::Device,
@@ -1323,14 +1334,9 @@ unsafe extern "system" fn create_graphics_pipelines(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     let result = next(device, cache, count, infos, allocator, out);
-    if !writer::stopped() {
-        let at = dispatch(device.as_raw());
-        for (info, made) in slice(infos, count as usize).iter().zip(slice(out, count as usize)) {
-            if *made != vk::Pipeline::null() {
-                save(graphics(&link, at, info).map(|pipeline| Record::VkGraphics(Box::new(pipeline))));
-            }
-        }
-    }
+    save_made(device, slice(infos, count as usize), slice(out, count as usize), |at, info| {
+        graphics(&link, at, info).map(|pipeline| Record::VkGraphics(Box::new(pipeline)))
+    });
     result
 }
 
@@ -1350,14 +1356,9 @@ unsafe extern "system" fn create_compute_pipelines(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     let result = next(device, cache, count, infos, allocator, out);
-    if !writer::stopped() {
-        let at = dispatch(device.as_raw());
-        for (info, made) in slice(infos, count as usize).iter().zip(slice(out, count as usize)) {
-            if *made != vk::Pipeline::null() {
-                save(compute(&link, at, info).map(|pipeline| Record::VkCompute(Box::new(pipeline))));
-            }
-        }
-    }
+    save_made(device, slice(infos, count as usize), slice(out, count as usize), |at, info| {
+        compute(&link, at, info).map(|pipeline| Record::VkCompute(Box::new(pipeline)))
+    });
     result
 }
 

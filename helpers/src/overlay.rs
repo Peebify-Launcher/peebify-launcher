@@ -113,8 +113,7 @@ pub mod shared {
 
         // Tells whether the section was set up by a helper of this same layout version.
         pub fn is_valid(&self) -> bool {
-            self.magic.load(Ordering::Acquire) == MAGIC
-                && self.layout_version.load(Ordering::Relaxed) == LAYOUT_VERSION
+            self.magic.load(Ordering::Acquire) == MAGIC && self.layout_version.load(Ordering::Relaxed) == LAYOUT_VERSION
         }
 
         // Empties the error message.
@@ -218,11 +217,7 @@ pub mod hotkeys {
     impl Default for Registrations {
         // Starts with nothing registered and a generation that forces the first sync to register.
         fn default() -> Self {
-            Self {
-                registered: [false; HOTKEY_COUNT],
-                generation: u32::MAX,
-                suspended: false,
-            }
+            Self { registered: [false; HOTKEY_COUNT], generation: u32::MAX, suspended: false }
         }
     }
 
@@ -312,17 +307,9 @@ pub mod hotkeys {
 
     // Formats a binding like the settings show it, such as Ctrl+Alt+P.
     fn accelerator_label(vk: u32, mods: u32) -> String {
-        const NAMES: [(u32, &str); 4] = [
-            (0x0002, "Ctrl"),
-            (0x0001, "Alt"),
-            (0x0004, "Shift"),
-            (0x0008, "Win"),
-        ];
-        let mut parts: Vec<String> = NAMES
-            .iter()
-            .filter(|(bit, _)| mods & bit != 0)
-            .map(|(_, name)| (*name).to_string())
-            .collect();
+        const NAMES: [(u32, &str); 4] = [(0x0002, "Ctrl"), (0x0001, "Alt"), (0x0004, "Shift"), (0x0008, "Win")];
+        let mut parts: Vec<String> =
+            NAMES.iter().filter(|(bit, _)| mods & bit != 0).map(|(_, name)| (*name).to_string()).collect();
         parts.push(key_name(vk));
         parts.join("+")
     }
@@ -408,10 +395,18 @@ pub mod hotkeys {
 }
 
 // ------------ Overlay Helper Log ------------
-// Writes overlay-helper.log in the launcher's logs folder and rolls it over past 1 MB.
+// Writes overlay-helper.log in the logs folder the launcher names and rolls it over past 1 MB. With none named, it
+// writes no file.
 #[cfg(all(windows, feature = "overlay-runtime"))]
 pub mod telemetry {
     const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
+    static LOGS_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+    // Sets the launcher's logs folder the helper log goes in, keeping the first one.
+    pub fn use_dir(dir: std::path::PathBuf) {
+        let _ = LOGS_DIR.set(dir);
+    }
 
     // Moves the helper log aside once it has grown past 1 MB.
     pub fn rotate_log() {
@@ -435,24 +430,16 @@ pub mod telemetry {
     pub fn log_line(message: &str) {
         eprintln!("[overlay-helper] {message}");
         let Some(path) = log_path() else { return };
-        let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        else {
+        let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
             return;
         };
         use std::io::Write;
         let _ = writeln!(file, "[{}] {message}", stamp());
     }
 
-    // Returns the helper log path in the launcher's logs folder, creating the folder.
+    // Returns the helper log path in the launcher's logs folder, or nothing when the launcher named no folder.
     fn log_path() -> Option<std::path::PathBuf> {
-        let roaming = std::env::var_os("APPDATA")?;
-        let dir = std::path::PathBuf::from(roaming)
-            .join("Peebify Launcher")
-            .join("logs");
-        std::fs::create_dir_all(&dir).ok()?;
+        let dir = LOGS_DIR.get().filter(|dir| dir.is_dir())?;
         Some(dir.join("overlay-helper.log"))
     }
 
@@ -469,13 +456,7 @@ pub mod telemetry {
     fn format_stamp(now: &windows_sys::Win32::Foundation::SYSTEMTIME) -> String {
         format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-            now.wYear,
-            now.wMonth,
-            now.wDay,
-            now.wHour,
-            now.wMinute,
-            now.wSecond,
-            now.wMilliseconds
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds
         )
     }
 
@@ -530,39 +511,22 @@ pub mod section {
     pub type SectionView = crate::common::section::SectionView<OverlayShared>;
 
     pub mod watchdog {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-        };
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
 
-        pub struct Launcher(HANDLE);
-
-        unsafe impl Send for Launcher {}
-
-        impl Drop for Launcher {
-            // Closes the wake event.
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    unsafe { CloseHandle(self.0) };
-                }
-            }
-        }
+        use crate::common::process::Owned;
 
         // Opens the launcher process for waiting, or none when the pid is zero or cannot be opened.
-        pub fn open(pid: u32) -> Option<Launcher> {
+        pub fn open(pid: u32) -> Option<Owned> {
             if pid == 0 {
                 return None;
             }
             let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-            (!handle.is_null()).then_some(Launcher(handle))
+            (!handle.is_null()).then_some(Owned(handle))
         }
 
         // Tells whether the watched launcher has exited, and false when none is watched.
-        pub fn gone(launcher: &Option<Launcher>) -> bool {
-            let Some(launcher) = launcher else {
-                return false;
-            };
-            unsafe { WaitForSingleObject(launcher.0, 0) == WAIT_OBJECT_0 }
+        pub fn gone(launcher: &Option<Owned>) -> bool {
+            launcher.as_ref().is_some_and(|launcher| !launcher.alive())
         }
     }
 }

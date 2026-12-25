@@ -2,6 +2,7 @@
 // The commands behind a game's Install, Repair, Clean up, Move and Uninstall buttons, plus the disk space and default install folder lookups.
 // Each one resolves the game profile, refuses if something else is already using the game, and hands the real work to the operation queue.
 
+use crate::backend::command::Download;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,12 +15,13 @@ use crate::backend::downloads::engine::{JobCore, JobKind};
 use crate::backend::downloads::install::GameDownloadManager;
 use crate::backend::downloads::manifest;
 use crate::backend::downloads::queue::{OperationQueue, Phase, SavedJob, Update};
-use crate::backend::downloads::repair::{GameRepairManager, CLEANUP_KIND};
+use crate::backend::downloads::repair::{CleanupPreview, GameRepairManager, CLEANUP_KIND};
+use crate::backend::library::game_profiles::GameProfile;
 use crate::backend::library::{file_ops, game_profiles, steam};
 use crate::backend::system::fs_util::dialog::{pick_folder, Pick};
 use crate::backend::system::fs_util::manifest_key;
 use crate::backend::system::host::{self, App};
-use crate::backend::{arg_str, err_response, named_known_profile, ok_response, ok_with, resolve_profile};
+use crate::backend::{err_response, named_known_profile, ok_response, refusal_text, reply_result, resolve_profile};
 
 // ------------ Engine Pools ------------
 // Keeps one download manager and one repair manager per game, and the running clean-ups, along with the shared operation queue, so every command here talks to the same running jobs.
@@ -56,16 +58,10 @@ impl EnginePools {
     }
 
     // Returns the game's download manager, creating it on first use and refreshing its profile.
-    fn download_manager(
-        &self,
-        app: &App,
-        profile: &'static Value,
-    ) -> Arc<GameDownloadManager> {
+    fn download_manager(&self, app: &App, profile: &'static GameProfile) -> Arc<GameDownloadManager> {
         let id = game_profiles::profile_id(profile).to_string();
         let mut pool = self.downloads.lock();
-        let mgr = pool
-            .entry(id)
-            .or_insert_with(|| GameDownloadManager::new(app.clone(), profile));
+        let mgr = pool.entry(id).or_insert_with(|| GameDownloadManager::new(app.clone(), profile));
         mgr.set_profile(profile);
         Arc::clone(mgr)
     }
@@ -81,12 +77,10 @@ impl EnginePools {
     }
 
     // Returns the game's repair manager, creating it on first use and refreshing its profile.
-    fn repair_manager(&self, app: &App, profile: &'static Value) -> Arc<GameRepairManager> {
+    fn repair_manager(&self, app: &App, profile: &'static GameProfile) -> Arc<GameRepairManager> {
         let id = game_profiles::profile_id(profile).to_string();
         let mut pool = self.repairs.lock();
-        let mgr = pool
-            .entry(id)
-            .or_insert_with(|| GameRepairManager::new(app.clone(), profile));
+        let mgr = pool.entry(id).or_insert_with(|| GameRepairManager::new(app.clone(), profile));
         mgr.set_profile(profile);
         Arc::clone(mgr)
     }
@@ -99,22 +93,14 @@ fn pools(app: &App) -> Arc<EnginePools> {
 
 // Reads the game's configured install folder, or an empty string when none is set.
 fn configured_game_path(app: &App, profile_id: &str) -> String {
-    app.backend()
-        .config
-        .get(&format!("games.{profile_id}.gamePath"))
-        .as_str()
-        .unwrap_or("")
-        .to_string()
+    app.backend().config.get(&format!("games.{profile_id}.gamePath")).as_str().unwrap_or("").to_string()
 }
 
-// Returns the Steam app id when the folder holds the game's Steam copy, or nothing otherwise.
-pub(in crate::backend) async fn steam_copy_at(path: &str, profile: &'static Value) -> Option<String> {
+// Returns the Steam app id when the folder is the copy Steam itself keeps in its library, or nothing otherwise.
+pub(in crate::backend) async fn steam_copy_at(path: &str, profile: &'static GameProfile) -> Option<String> {
     steam::app_id(profile)?;
     let path = PathBuf::from(path);
-    host::spawn_blocking(move || steam::detect(&path, profile))
-        .await
-        .ok()
-        .flatten()
+    host::spawn_blocking(move || steam::in_library(&path, profile)).await.ok().flatten()
 }
 
 // ------------ Pending Install Tracking ------------
@@ -133,7 +119,7 @@ fn record_pending_install(app: &App, profile_id: &str, path: &str, version_type:
         json!({
             "path": path,
             "versionType": version_type,
-            "startedAt": chrono::Utc::now().to_rfc3339(),
+            "startedAt": jiff::Timestamp::now().to_string(),
         }),
     );
     app.backend().config.flush();
@@ -176,59 +162,41 @@ pub(super) fn clear_update_incomplete(app: &App, profile_id: &str) {
 }
 
 // Points the unfinished install record at the new folder when the game's folder was moved.
-pub(in crate::backend) fn follow_moved_pending_install(
-    app: &App,
-    profile_id: &str,
-    old_path: &str,
-    new_path: &str,
-) {
-    let key = format!("{}.path", pending_install_key(profile_id));
-    let recorded = app.backend().config.get(&key);
-    if recorded.as_str().is_some_and(|p| crate::backend::system::fs_util::same_path(p, old_path)) {
-        crate::backend::system::config::set_config_value(app, &key, json!(new_path));
-        app.backend().config.flush();
+pub(in crate::backend) fn follow_moved_pending_install(game: &mut Value, old_path: &str, new_path: &str) {
+    if let Some(path) = game.get_mut("pendingInstall").and_then(|p| p.get_mut("path")) {
+        if path.as_str().is_some_and(|p| crate::backend::system::fs_util::same_path(p, old_path)) {
+            *path = json!(new_path);
+        }
     }
 }
 
 // Deletes the files a partial install left behind and returns how many files and bytes went.
 pub(in crate::backend) async fn discard_partial_install(install_path: &Path, profile_id: &str) -> (u64, u64) {
     let (path, id) = (install_path.to_path_buf(), profile_id.to_string());
-    host::spawn_blocking(move || super::validator::discard_partial_install_for(&path, &id))
-        .await
-        .unwrap_or((0, 0))
+    host::spawn_blocking(move || super::validator::discard_partial_install_for(&path, &id)).await.unwrap_or((0, 0))
 }
 
 // Discards a cancelled install's partial files and logs how much was removed.
 async fn discard_cancelled_install(profile_id: &str, install_path: &Path) {
     let (files, bytes) = discard_partial_install(install_path, profile_id).await;
     if files > 0 {
-        log::info!(
-            "Cancelled {profile_id} install: discarded {files} file(s), {:.2} GB.",
-            bytes as f64 / 1e9
-        );
+        log::info!("Cancelled {profile_id} install: discarded {files} file(s), {:.2} GB.", bytes as f64 / 1e9);
     }
 }
 
 // Tells why a requested install path is refused, requiring a full path ending in the game's folder.
-fn renderer_install_path_refusal(profile: &Value, path: &str) -> Option<String> {
+fn renderer_install_path_refusal(profile: &GameProfile, path: &str) -> Option<String> {
     use std::path::Component;
     let target = Path::new(path);
-    let plain = target.is_absolute()
-        && !target
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir));
+    let plain =
+        target.is_absolute() && !target.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir));
     if !plain {
         return Some("The install folder must be a full path.".to_string());
     }
     let folder = game_profiles::install_folder_name(profile);
-    let leaf = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let leaf = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     if folder.is_empty() || !leaf.eq_ignore_ascii_case(&folder) {
-        return Some(format!(
-            "Pick the install location again. Peebify installs into a \"{folder}\" folder."
-        ));
+        return Some(format!("Pick the install location again. Peebify installs into a \"{folder}\" folder."));
     }
     None
 }
@@ -247,7 +215,7 @@ fn with_game_folder(picked: &str, folder: &str) -> String {
 }
 
 // Finds the folder that really holds the game's exe for publishers that install one level down.
-fn nested_install_dir(profile: &Value, base: &Path) -> Option<PathBuf> {
+fn nested_install_dir(profile: &GameProfile, base: &Path) -> Option<PathBuf> {
     if !manifest::publisher(profile).policy(base).nested {
         return None;
     }
@@ -307,9 +275,7 @@ fn refuse_beside_download(app: &App, game_id: &str, op_type: &str) -> Option<Val
         )));
     }
     if pools.queue.has_job_for(game_id) {
-        log::info!(
-            "Refusing {op_type} for {game_id} because another operation for it is running or queued."
-        );
+        log::info!("Refusing {op_type} for {game_id} because another operation for it is running or queued.");
         return Some(err_response(format!(
             "{name} already has an operation in progress. Let it finish or cancel it on the Downloads page, then try again."
         )));
@@ -317,7 +283,7 @@ fn refuse_beside_download(app: &App, game_id: &str, op_type: &str) -> Option<Val
     None
 }
 
-type QueuedRun = std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'static>>;
+pub(in crate::backend) type QueuedRun = std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'static>>;
 
 // Queues the run and waits for its reply, or returns the refusal when it may not be queued.
 async fn run_queued(
@@ -330,11 +296,14 @@ async fn run_queued(
     run: QueuedRun,
 ) -> Value {
     match enqueue_or_refuse(app, game_id, op_type, kind, status_event, restart, run) {
-        Ok(rx) => rx
-            .await
-            .unwrap_or_else(|_| err_response("Queued operation was dropped.")),
+        Ok(rx) => rx.await.unwrap_or_else(|_| err_response("Queued operation was dropped.")),
         Err(reply) => reply,
     }
+}
+
+// Queues a move of the game's folder and waits for its reply, or returns the refusal when it may not be queued.
+pub(in crate::backend) async fn queue_move(app: &App, game_id: &str, run: QueuedRun) -> Value {
+    run_queued(app, game_id, "move", "move", "move-progress", None, run).await
 }
 
 // Queues a game operation after the uninstall and busy checks, announcing Queued when it must wait.
@@ -392,13 +361,11 @@ fn drive_offline_error(name: &str, game_path: &str) -> Option<String> {
     if Path::new(&root).is_dir() {
         return None;
     }
-    Some(format!(
-        "The drive that holds {name} ({root}) is not connected. Reconnect it and try again."
-    ))
+    Some(format!("The drive that holds {name} ({root}) is not connected. Reconnect it and try again."))
 }
 
 // Tells why the game cannot be worked on, using the given text when no folder is set.
-async fn install_blocker(profile: &'static Value, game_path: &str, empty: &str) -> Option<String> {
+async fn install_blocker(profile: &'static GameProfile, game_path: &str, empty: &str) -> Option<String> {
     if game_path.is_empty() {
         return Some(empty.to_string());
     }
@@ -406,13 +373,11 @@ async fn install_blocker(profile: &'static Value, game_path: &str, empty: &str) 
 }
 
 // Checks off the main thread whether the game's folder is missing and returns why.
-async fn missing_install(profile: &'static Value, game_path: &str) -> Option<String> {
+async fn missing_install(profile: &'static GameProfile, game_path: &str) -> Option<String> {
     let path = game_path.to_string();
-    host::spawn_blocking(move || {
-        missing_install_error(game_profiles::display_name(profile), &path)
-    })
-    .await
-    .unwrap_or(None)
+    host::spawn_blocking(move || missing_install_error(game_profiles::display_name(profile), &path))
+        .await
+        .unwrap_or(None)
 }
 
 // Returns the message for a missing game folder, naming an unplugged drive when that is the cause.
@@ -432,6 +397,7 @@ fn missing_install_error(name: &str, game_path: &str) -> Option<String> {
 
 const LIVE_VERSION: &str = "default";
 const PREDOWNLOAD: &str = "predownload";
+const UPDATE_TOO_OLD: &str = "updateTooOld";
 const DOWNLOAD_OPS: [&str; 2] = ["download", PREDOWNLOAD];
 const REPAIR_OPS: [&str; 1] = ["repair"];
 
@@ -450,33 +416,32 @@ async fn whole_download_question(app: &App, profile_id: &str) -> Option<Value> {
     let gap = checked.get("tooOldToPatch").filter(|gap| !gap.is_null())?;
     log::info!("{profile_id}: the update is too old to patch, so it waits for the user to confirm the whole download.");
     let mut asked = err_response("This version is too old to patch, so the whole game is downloaded again.");
-    asked["code"] = json!("updateTooOld");
+    asked["code"] = json!(UPDATE_TOO_OLD);
     asked["downloadBytes"] = gap["downloadBytes"].clone();
     Some(asked)
 }
 
 // Starts a game's install or update after checking the folder, then records the final game path.
 pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Result<Value, String> {
-    let opts = args.first().cloned().unwrap_or(Value::Null);
-    let requested_game_id = opts
-        .get("gameId")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let version_type = opts
-        .get("versionType")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default")
-        .to_string();
+    download(app, Download::from_options(args.first().unwrap_or(&Value::Null))).await
+}
+
+// Tells whether a download writes into the game's own folder, which waits until nothing else uses it.
+fn into_own_folder(was_installed: bool, previous: &str, selected: &str) -> bool {
+    was_installed || (!previous.is_empty() && crate::backend::system::fs_util::same_path(selected, previous))
+}
+
+// Starts an install or update with the same options for live requests and restored jobs.
+pub(in crate::backend) async fn download(app: &App, request: Download) -> Result<Value, String> {
+    let mut version_type = request.version_type;
+    if version_type.is_empty() {
+        version_type = LIVE_VERSION.to_owned();
+    }
     if let Some(refusal) = unsupported_channel(&version_type) {
         return Ok(err_response(refusal));
     }
-    let start_paused = starts_paused(&opts);
-    if crate::backend::debug_quiet_run() {
-        log::info!("A quiet debug run never downloads, so {opts} was not started.");
-        return Ok(err_response("A quiet debug run never downloads."));
-    }
-    let profile = match resolve_profile(app, requested_game_id.as_deref()) {
+    let start_paused = request.start_paused;
+    let profile = match resolve_profile(app, Some(&request.game_id)) {
         Ok(profile) => profile,
         Err(refusal) => return Ok(refusal),
     };
@@ -490,7 +455,7 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
     }
 
     if version_type == PREDOWNLOAD {
-        let live = opts.get("stageUpdate") == Some(&Value::Bool(true));
+        let live = request.stage_update;
         return Ok(start_predownload(app, profile, start_paused, live).await);
     }
 
@@ -498,7 +463,7 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
         log::info!("A download for {profile_id} is already running or queued, so the new request joins it.");
         return Ok(super::queue::already_queued(&profile_id));
     }
-    if opts.get("confirmedFull").and_then(Value::as_bool) != Some(true) {
+    if !request.confirmed_full {
         if let Some(asked) = whole_download_question(app, &profile_id).await {
             return Ok(asked);
         }
@@ -513,29 +478,17 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
         false
     } else {
         let prev = previous_path.clone();
-        host::spawn_blocking(move || {
-            game_profiles::validate_game_path_for_profile(&prev, profile).is_valid
-        })
-        .await
-        .unwrap_or(false)
+        host::spawn_blocking(move || game_profiles::validate_game_path_for_profile(&prev, profile).is_valid)
+            .await
+            .unwrap_or(false)
     };
 
-    let mut selected_path = opts
-        .get("installPath")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| previous_path.clone());
+    let mut selected_path = request.install_path.filter(|s| !s.is_empty()).unwrap_or_else(|| previous_path.clone());
 
-    let recorded_pending = state
-        .config
-        .get(&format!("{}.path", pending_install_key(&profile_id)))
-        .as_str()
-        .map(str::to_string);
+    let recorded_pending =
+        state.config.get(&format!("{}.path", pending_install_key(&profile_id))).as_str().map(str::to_string);
     let known_path = crate::backend::system::fs_util::same_path(&selected_path, &previous_path)
-        || recorded_pending
-            .as_deref()
-            .is_some_and(|p| crate::backend::system::fs_util::same_path(p, &selected_path));
+        || recorded_pending.as_deref().is_some_and(|p| crate::backend::system::fs_util::same_path(p, &selected_path));
     if !selected_path.is_empty() && !known_path {
         if let Some(refusal) = renderer_install_path_refusal(profile, &selected_path) {
             log::warn!("Refusing to download {profile_id} into {selected_path}: {refusal}");
@@ -544,9 +497,7 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
     }
 
     if was_installed && !crate::backend::system::fs_util::same_path(&selected_path, &previous_path) {
-        let pending_path = state
-            .config
-            .get(&format!("{}.path", pending_install_key(&profile_id)));
+        let pending_path = state.config.get(&format!("{}.path", pending_install_key(&profile_id)));
         if pending_path.as_str().is_some_and(|p| crate::backend::system::fs_util::same_path(p, &selected_path)) {
             log::info!(
                 "{profile_id} is installed at {previous_path}, so its stale unfinished-install path {selected_path} is not used."
@@ -556,13 +507,11 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
     }
 
     if selected_path.is_empty() {
-        let picked = pick_folder(
-            Pick {
-                title: "Select Installation Folder".into(),
-                default_path: crate::backend::system::config::browse_start_dir(app, profile),
-                ..Pick::default()
-            },
-        )
+        let picked = pick_folder(Pick {
+            title: "Select Installation Folder".into(),
+            default_path: crate::backend::system::config::browse_start_dir(app, profile),
+            ..Pick::default()
+        })
         .await?;
         match picked {
             Some(p) => {
@@ -584,19 +533,19 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
         }
     }
 
-    if let Some(offline) = drive_offline_error(game_profiles::display_name(profile), &selected_path)
-    {
+    if let Some(offline) = drive_offline_error(game_profiles::display_name(profile), &selected_path) {
         log::warn!("Refusing to download {profile_id}: {offline}");
         return Ok(err_response(offline));
     }
 
-    if !was_installed && file_ops::inside_launcher_payload(Path::new(&selected_path)) {
+    let own_folder = into_own_folder(was_installed, &previous_path, &selected_path);
+    if !own_folder && file_ops::inside_launcher_payload(Path::new(&selected_path)) {
         log::warn!("Refusing to download {profile_id} into the launcher's own folder: {selected_path}");
         return Ok(err_response(file_ops::LAUNCHER_PAYLOAD));
     }
 
-    let defer_if_busy = opts.get("deferIfBusy") == Some(&Value::Bool(true));
-    if was_installed && !defer_if_busy {
+    let defer_if_busy = request.defer_if_busy;
+    if own_folder && !defer_if_busy {
         if let Some(refusal) = file_ops::refuse_if_running(app, profile).await {
             return Ok(refusal);
         }
@@ -644,10 +593,8 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
                     });
                 }
             }
-            if was_installed {
-                if let Some(message) =
-                    file_ops::running_refusal(&app, profile).await
-                {
+            if own_folder {
+                if let Some(message) = file_ops::running_refusal(&app, profile).await {
                     if !had_pending {
                         forget_pending_install(&app, &game_id);
                     }
@@ -672,7 +619,8 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
                         "error": message,
                     });
                 }
-            } else {
+            }
+            if !was_installed {
                 crate::backend::system::fs_util::create_shared_root_for(
                     &install_path,
                     &game_profiles::system_drive_games_root(),
@@ -691,9 +639,7 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
                     forget_pending_install(&app, &game_id);
                 })
             };
-            let result = manager
-                .download_game_with(&install_path, in_place, Some(on_complete))
-                .await;
+            let result = manager.download_game_with(&install_path, in_place, Some(on_complete)).await;
             if result.get("cancelled") == Some(&Value::Bool(true)) {
                 if !was_installed {
                     discard_cancelled_install(&game_id, &install_path).await;
@@ -715,7 +661,7 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
         "gameId": profile_id,
         "versionType": version_type,
         "installPath": selected_path,
-        "confirmedFull": opts.get("confirmedFull") == Some(&Value::Bool(true)),
+        "confirmedFull": request.confirmed_full,
         "deferIfBusy": defer_if_busy,
         "startPaused": start_paused,
     });
@@ -725,8 +671,7 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
         return Ok(result);
     }
 
-    if result.get("deferredBusy").is_some_and(Value::is_string)
-        || result.get("gameRunning") == Some(&Value::Bool(true))
+    if result.get("deferredBusy").is_some_and(Value::is_string) || result.get("gameRunning") == Some(&Value::Bool(true))
     {
         return Ok(result);
     }
@@ -741,11 +686,7 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
             .unwrap_or_else(|| selected_path.clone());
 
         let base = PathBuf::from(&selected_path);
-        let resolved =
-            host::spawn_blocking(move || nested_install_dir(profile, &base))
-                .await
-                .ok()
-                .flatten();
+        let resolved = host::spawn_blocking(move || nested_install_dir(profile, &base)).await.ok().flatten();
         if let Some(resolved) = resolved {
             final_path = resolved.to_string_lossy().to_string();
         }
@@ -785,11 +726,7 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
             forget_pending_install(app, &profile_id);
         }
         if !cancelled && !was_installed && path_was_empty {
-            crate::backend::system::config::set_config_value(
-                app,
-                &format!("games.{profile_id}.gamePath"),
-                json!(""),
-            );
+            crate::backend::system::config::set_config_value(app, &format!("games.{profile_id}.gamePath"), json!(""));
         }
     }
 
@@ -797,7 +734,7 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
 }
 
 // Queues a pre-download of the next version, or with live of the released update, into the staging and waits for it.
-async fn start_predownload(app: &App, profile: &'static Value, start_paused: bool, live: bool) -> Value {
+async fn start_predownload(app: &App, profile: &'static GameProfile, start_paused: bool, live: bool) -> Value {
     let profile_id = game_profiles::profile_id(profile).to_string();
     let pools = pools(app);
     if pools.queue.has_op_for(&profile_id, PREDOWNLOAD) {
@@ -826,8 +763,7 @@ async fn start_predownload(app: &App, profile: &'static Value, start_paused: boo
     });
     let restart =
         json!({ "gameId": profile_id, "versionType": PREDOWNLOAD, "startPaused": start_paused, "stageUpdate": live });
-    let result =
-        run_queued(app, &profile_id, PREDOWNLOAD, PREDOWNLOAD, "download-progress", Some(restart), run).await;
+    let result = run_queued(app, &profile_id, PREDOWNLOAD, PREDOWNLOAD, "download-progress", Some(restart), run).await;
     if result["success"] == Value::Bool(true) && result.get("alreadyQueued").is_none() && !live {
         use crate::backend::system::platform::{notify, open_link, Toast};
         use crate::views::text::{t, tv, Arg};
@@ -853,38 +789,27 @@ fn cancel_predownload(app: &App, profile_id: &str) -> bool {
         return false;
     }
     if let Some(mgr) = pools.existing_download_manager(profile_id) {
-        mgr.cancel_download();
+        mgr.cancel();
     }
     true
 }
 
-// Resolves the game named by the first argument and returns its profile and id.
-fn profile_arg(app: &App, args: &[Value]) -> Result<(&'static Value, &'static str), Value> {
-    let profile = resolve_profile(app, arg_str(args, 0))?;
+// Resolves the named game, or the active one for an empty id, and returns its profile and id.
+fn profile_arg(app: &App, game_id: &str) -> Result<(&'static GameProfile, &'static str), String> {
+    let profile = resolve_profile(app, Some(game_id)).map_err(|refusal| refusal_text(&refusal))?;
     Ok((profile, game_profiles::profile_id(profile)))
 }
 
 // Cancels the game's queued job of that kind and tells whether one was removed.
-fn cancel_queued(
-    app: &App,
-    profile_id: &str,
-    kind: &str,
-    event: &str,
-    percentage: bool,
-) -> bool {
+fn cancel_queued(app: &App, profile_id: &str, kind: &str, event: &str, percentage: bool) -> bool {
     let pools = pools(app);
     if !pools.queue.cancel_pending(profile_id, Some(kind)) {
         return false;
     }
-    let running = pools
-        .queue
-        .current_meta()
-        .is_some_and(|m| m.game_id == profile_id)
-        || pools.queue.has_parked(profile_id);
+    let running =
+        pools.queue.current_meta().is_some_and(|m| m.game_id == profile_id) || pools.queue.has_parked(profile_id);
     if running {
-        log::info!(
-            "Removed a queued {kind} for {profile_id} while another of its operations runs."
-        );
+        log::info!("Removed a queued {kind} for {profile_id} while another of its operations runs.");
         return true;
     }
     let mut payload = json!({ "status": "Cancelled", "gameId": profile_id });
@@ -898,69 +823,55 @@ fn cancel_queued(
 }
 
 // Pauses the game's running download, doing nothing when there is none.
-pub(in crate::backend) async fn pause_download(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (_, profile_id) = match profile_arg(app, args) {
-        Ok(resolved) => resolved,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn pause_download(app: &App, game_id: &str) -> Result<(), String> {
+    let (_, profile_id) = profile_arg(app, game_id)?;
     if super::queue::pause_restoring(app, profile_id, &DOWNLOAD_OPS, true) {
-        return Ok(ok_response());
+        return Ok(());
     }
     if let Some(mgr) = pools(app).existing_download_manager(profile_id) {
         mgr.pause_download();
     }
-    Ok(ok_response())
+    Ok(())
 }
 
 // Lets the game's download and repair keep running while a game is being played.
-pub(in crate::backend) async fn keep_going_while_playing(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (_, profile_id) = match profile_arg(app, args) {
-        Ok(resolved) => resolved,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn keep_going_while_playing(app: &App, game_id: &str) -> Result<(), String> {
+    let (_, profile_id) = profile_arg(app, game_id)?;
     let pools = pools(app);
     if let Some(mgr) = pools.existing_download_manager(profile_id) {
         mgr.keep_downloading_while_playing();
     }
     if let Some(mgr) = pools.existing_repair_manager(profile_id) {
-        mgr.keep_repairing_while_playing();
+        mgr.keep_while_playing();
     }
-    Ok(ok_response())
+    Ok(())
 }
 
 // Resumes the game's download unless it is parked behind a prioritized job.
-pub(in crate::backend) async fn resume_download(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (_, profile_id) = match profile_arg(app, args) {
-        Ok(resolved) => resolved,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn resume_download(app: &App, game_id: &str) -> Result<(), String> {
+    let (_, profile_id) = profile_arg(app, game_id)?;
     if super::queue::pause_restoring(app, profile_id, &DOWNLOAD_OPS, false) {
-        return Ok(ok_response());
+        return Ok(());
     }
     let pools = pools(app);
     if pools.queue.has_parked(profile_id) {
-        log::info!(
-            "resume-download for {profile_id}: parked behind a prioritized op, it resumes when that finishes."
-        );
-        return Ok(ok_response());
+        log::info!("resume-download for {profile_id}: parked behind a prioritized op, it resumes when that finishes.");
+        return Ok(());
     }
     if let Some(mgr) = pools.existing_download_manager(profile_id) {
         mgr.resume_download();
     }
-    Ok(ok_response())
+    Ok(())
 }
 
 // Cancels the game's queued or running download and forgets its unfinished install.
-pub(in crate::backend) async fn cancel_download(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (profile, profile_id) = match profile_arg(app, args) {
-        Ok(resolved) => resolved,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn cancel_download(app: &App, game_id: &str) -> Result<(), String> {
+    let (profile, profile_id) = profile_arg(app, game_id)?;
     if super::queue::cancel_restoring(app, profile_id, &DOWNLOAD_OPS, "download-progress") {
-        return Ok(ok_response());
+        return Ok(());
     }
     if cancel_predownload(app, profile_id) {
-        return Ok(ok_response());
+        return Ok(());
     }
     manifest::publisher(profile).forget_pending(app, profile_id);
     let pools = pools(app);
@@ -968,51 +879,37 @@ pub(in crate::backend) async fn cancel_download(app: &App, args: &[Value]) -> Re
         forget_pending_install(app, profile_id);
     }
     if cancel_queued(app, profile_id, "download", "download-progress", true) {
-        return Ok(ok_response());
+        return Ok(());
     }
     match pools.existing_download_manager(profile_id) {
-        Some(mgr) => mgr.cancel_download(),
+        Some(mgr) => mgr.cancel(),
         None => log::info!("cancel-download for {profile_id}: nothing to cancel."),
     }
-    Ok(ok_response())
+    Ok(())
 }
 
 // Moves the game to the front of the queue and parks the running job when it can pause.
-pub(in crate::backend) async fn prioritize_download(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match resolve_profile(app, arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
-    let profile_id = game_profiles::profile_id(profile);
+pub(crate) async fn prioritize_download(app: &App, game_id: &str) -> Result<Option<String>, String> {
+    let (profile, profile_id) = profile_arg(app, game_id)?;
     let pools = pools(app);
-    if pools
-        .queue
-        .current_meta()
-        .map(|m| m.game_id == profile_id)
-        .unwrap_or(false)
-    {
-        return Ok(ok_response());
+    if pools.queue.current_meta().map(|m| m.game_id == profile_id).unwrap_or(false) {
+        return Ok(None);
     }
     if !pools.queue.prioritize(profile_id) {
-        return Ok(ok_response());
+        return Ok(None);
     }
     let Some(active) = pools.queue.current_meta() else {
-        return Ok(ok_response());
+        return Ok(None);
     };
     if active.game_id == profile_id {
-        return Ok(ok_response());
+        return Ok(None);
     }
-    let defer = |other: &str| -> Result<Value, String> {
+    let defer = |other: &str| -> Result<Option<String>, String> {
         log::info!(
             "Moved {profile_id} to the front of the queue; it starts after the current {other} for {} finishes.",
             active.game_id
         );
-        Ok(ok_with(json!({
-            "deferred": format!(
-                "{} starts after the current {other} finishes.",
-                game_profiles::display_name(profile)
-            ),
-        })))
+        Ok(Some(format!("{} starts after the current {other} finishes.", game_profiles::display_name(profile))))
     };
     match active.op_type.as_str() {
         "download" | PREDOWNLOAD => {
@@ -1024,12 +921,8 @@ pub(in crate::backend) async fn prioritize_download(app: &App, args: &[Value]) -
                     "Moved {profile_id} to the front of the queue; it starts after {} finishes unpacking.",
                     active.game_id
                 );
-                return Ok(ok_with(json!({
-                    "deferred": format!(
-                        "{} starts after the current install finishes unpacking.",
-                        game_profiles::display_name(profile)
-                    ),
-                })));
+                let name = game_profiles::display_name(profile);
+                return Ok(Some(format!("{name} starts after the current install finishes unpacking.")));
             }
             let was_paused = mgr.is_paused();
             mgr.pause_download();
@@ -1056,7 +949,7 @@ pub(in crate::backend) async fn prioritize_download(app: &App, args: &[Value]) -
         }
         other => return defer(other),
     }
-    Ok(ok_response())
+    Ok(None)
 }
 
 // ------------ Repair, Clean-up, Move And Uninstall Commands ------------
@@ -1067,7 +960,12 @@ pub(in crate::backend) async fn prioritize_download(app: &App, args: &[Value]) -
 // Full and quick repair, plus pause, resume and cancel for repairs and moves.
 
 // Checks the game can be repaired and queues a full or quick repair, ignoring a duplicate request.
-async fn handle_repair_request(app: &App, mode: &str, game_id: Option<&str>, start_paused: bool) -> Value {
+pub(in crate::backend) async fn handle_repair_request(
+    app: &App,
+    mode: &str,
+    game_id: Option<&str>,
+    start_paused: bool,
+) -> Value {
     let profile = match resolve_profile(app, game_id) {
         Ok(profile) => profile,
         Err(refusal) => return refusal,
@@ -1075,9 +973,7 @@ async fn handle_repair_request(app: &App, mode: &str, game_id: Option<&str>, sta
     let profile_id = game_profiles::profile_id(profile).to_string();
     let game_path = configured_game_path(app, &profile_id);
     if game_path.is_empty() {
-        log::warn!(
-            "Repair attempted without a configured game path (mode: {mode}, game: {profile_id})."
-        );
+        log::warn!("Repair attempted without a configured game path (mode: {mode}, game: {profile_id}).");
         return err_response("Game path is not configured.");
     }
     if !game_profiles::is_managed(profile) {
@@ -1092,10 +988,7 @@ async fn handle_repair_request(app: &App, mode: &str, game_id: Option<&str>, sta
     }
 
     let pools = pools(app);
-    let repair_active = pools
-        .queue
-        .current_meta()
-        .is_some_and(|m| m.game_id == profile_id && m.op_type == "repair");
+    let repair_active = pools.queue.current_meta().is_some_and(|m| m.game_id == profile_id && m.op_type == "repair");
     if repair_active || pools.queue.has_pending(&profile_id, Some("repair")) {
         log::info!("A repair for {profile_id} is already running or queued; ignoring the new {mode} request.");
         return ok_response();
@@ -1146,86 +1039,62 @@ async fn handle_repair_request(app: &App, mode: &str, game_id: Option<&str>, sta
     }
 }
 
-// Starts a full repair of the game.
-pub(in crate::backend) async fn start_repair(app: &App, args: &[Value]) -> Result<Value, String> {
-    Ok(handle_repair_request(app, "full", arg_str(args, 0), false).await)
-}
-
-// Starts a quick repair of the game.
-pub(in crate::backend) async fn start_quick_repair(app: &App, args: &[Value]) -> Result<Value, String> {
-    Ok(handle_repair_request(app, "quick", arg_str(args, 0), false).await)
-}
-
 // Cancels the game's queued or running repair.
-pub(in crate::backend) async fn cancel_repair(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (_, profile_id) = match profile_arg(app, args) {
-        Ok(resolved) => resolved,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn cancel_repair(app: &App, game_id: &str) -> Result<(), String> {
+    let (_, profile_id) = profile_arg(app, game_id)?;
     if super::queue::cancel_restoring(app, profile_id, &REPAIR_OPS, "repair-progress") {
-        return Ok(ok_response());
+        return Ok(());
     }
     if cancel_queued(app, profile_id, "repair", "repair-progress", false) {
-        return Ok(ok_response());
+        return Ok(());
     }
     let mgr = pools(app).repairs.lock().get(profile_id).cloned();
     match mgr {
-        Some(mgr) => mgr.cancel_repair(),
+        Some(mgr) => mgr.cancel(),
         None => log::info!("cancel-repair for {profile_id}: nothing to cancel."),
     }
-    Ok(ok_response())
+    Ok(())
 }
 
 // Cancels the game's queued or running folder move.
-pub(in crate::backend) async fn cancel_move(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (_, profile_id) = match profile_arg(app, args) {
-        Ok(resolved) => resolved,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn cancel_move(app: &App, game_id: &str) -> Result<(), String> {
+    let (_, profile_id) = profile_arg(app, game_id)?;
     if cancel_queued(app, profile_id, "move", "move-progress", true) {
-        return Ok(ok_response());
+        return Ok(());
     }
     if !file_ops::cancel_running_move(profile_id) {
         log::info!("cancel-move for {profile_id}: no move to cancel.");
     }
-    Ok(ok_response())
+    Ok(())
 }
 
 // Pauses the game's running repair, doing nothing when there is none.
-pub(in crate::backend) async fn pause_repair(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (_, profile_id) = match profile_arg(app, args) {
-        Ok(resolved) => resolved,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn pause_repair(app: &App, game_id: &str) -> Result<(), String> {
+    let (_, profile_id) = profile_arg(app, game_id)?;
     if super::queue::pause_restoring(app, profile_id, &REPAIR_OPS, true) {
-        return Ok(ok_response());
+        return Ok(());
     }
     if let Some(mgr) = pools(app).repairs.lock().get(profile_id) {
         mgr.pause_repair();
     }
-    Ok(ok_response())
+    Ok(())
 }
 
 // Resumes the game's repair unless it is parked behind a prioritized job.
-pub(in crate::backend) async fn resume_repair(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (_, profile_id) = match profile_arg(app, args) {
-        Ok(resolved) => resolved,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn resume_repair(app: &App, game_id: &str) -> Result<(), String> {
+    let (_, profile_id) = profile_arg(app, game_id)?;
     if super::queue::pause_restoring(app, profile_id, &REPAIR_OPS, false) {
-        return Ok(ok_response());
+        return Ok(());
     }
     let pools = pools(app);
     if pools.queue.has_parked(profile_id) {
-        log::info!(
-            "resume-repair for {profile_id}: parked behind a prioritized op, it resumes when that finishes."
-        );
-        return Ok(ok_response());
+        log::info!("resume-repair for {profile_id}: parked behind a prioritized op, it resumes when that finishes.");
+        return Ok(());
     }
     if let Some(mgr) = pools.repairs.lock().get(profile_id) {
         mgr.resume_repair();
     }
-    Ok(ok_response())
+    Ok(())
 }
 
 // ------------ Clean-up Commands ------------
@@ -1233,42 +1102,32 @@ pub(in crate::backend) async fn resume_repair(app: &App, args: &[Value]) -> Resu
 // while it waits or runs.
 
 // Returns the game a clean-up command names with its folder, or the refusal when it is unmanaged or not there.
-async fn cleanup_target(app: &App, args: &[Value]) -> Result<(&'static Value, String), Value> {
-    let profile = resolve_profile(app, arg_str(args, 0))?;
-    let profile_id = game_profiles::profile_id(profile).to_string();
+async fn cleanup_target(app: &App, game_id: &str) -> Result<(&'static GameProfile, String), String> {
+    let (profile, profile_id) = profile_arg(app, game_id)?;
     if !game_profiles::is_managed(profile) {
         let name = game_profiles::display_name(profile);
-        return Err(err_response(format!("{name} clean-up is not managed by Peebify Launcher yet.")));
+        return Err(format!("{name} clean-up is not managed by Peebify Launcher yet."));
     }
-    let game_path = configured_game_path(app, &profile_id);
+    let game_path = configured_game_path(app, profile_id);
     if let Some(problem) = install_blocker(profile, &game_path, "Game path is not configured.").await {
         log::warn!("Refusing to clean up {profile_id}: {problem}");
-        return Err(err_response(problem));
+        return Err(problem);
     }
     Ok((profile, game_path))
 }
 
 // Lists the files a clean-up of the game's folder would remove, with their sizes, removing nothing.
-pub(in crate::backend) async fn preview_cleanup(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (profile, game_path) = match cleanup_target(app, args).await {
-        Ok(target) => target,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn preview_cleanup(app: &App, game_id: &str) -> Result<CleanupPreview, String> {
+    let (profile, game_path) = cleanup_target(app, game_id).await?;
     let job = JobCore::new(app.clone(), JobKind::Cleanup, profile);
-    Ok(super::repair::preview_clean_up(&job, Path::new(&game_path)).await)
+    super::repair::preview_clean_up(&job, Path::new(&game_path)).await
 }
 
 // Queues a clean-up of the game's folder after checking the install, limited to the confirmed files if listed.
-pub(in crate::backend) async fn clean_game_files(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (profile, _) = match cleanup_target(app, args).await {
-        Ok(target) => target,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn clean_game_files(app: &App, game_id: &str, paths: Vec<String>) -> Result<JobOutcome, String> {
+    let (profile, _) = cleanup_target(app, game_id).await?;
     let profile_id = game_profiles::profile_id(profile).to_string();
-    let confirmed: Option<HashSet<String>> = args
-        .get(1)
-        .and_then(Value::as_array)
-        .map(|paths| paths.iter().filter_map(Value::as_str).map(manifest_key).collect());
+    let confirmed: Option<HashSet<String>> = Some(paths.iter().map(|path| manifest_key(path)).collect());
 
     let app_for_job = app.clone();
     let id = profile_id.clone();
@@ -1292,87 +1151,108 @@ pub(in crate::backend) async fn clean_game_files(app: &App, args: &[Value]) -> R
         pools.cleanups.lock().remove(&id);
         reply
     });
-    Ok(run_queued(app, &profile_id, CLEANUP_KIND, CLEANUP_KIND, "download-progress", None, run).await)
+    job_outcome(run_queued(app, &profile_id, CLEANUP_KIND, CLEANUP_KIND, "download-progress", None, run).await)
 }
 
 // Cancels the game's queued or running clean-up.
-pub(in crate::backend) async fn cancel_cleanup(app: &App, args: &[Value]) -> Result<Value, String> {
-    let (_, profile_id) = match profile_arg(app, args) {
-        Ok(resolved) => resolved,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn cancel_cleanup(app: &App, game_id: &str) -> Result<(), String> {
+    let (_, profile_id) = profile_arg(app, game_id)?;
     if cancel_queued(app, profile_id, CLEANUP_KIND, "download-progress", true) {
-        return Ok(ok_response());
+        return Ok(());
     }
     let job = pools(app).cleanups.lock().get(profile_id).cloned();
     match job {
         Some(job) => job.cancel(),
         None => log::info!("cancel-cleanup for {profile_id}: nothing to cancel."),
     }
-    Ok(ok_response())
+    Ok(())
 }
 
 // ------------ Move And Uninstall Commands ------------
 // Moving a game's folder, uninstalling it, its leftover folder and the custom install folder picker.
 
 // Asks where to move the game and queues the move, refusing a running game or a Steam copy.
-pub(in crate::backend) async fn move_game_location(app: &App, args: &[Value]) -> Result<Value, String> {
-    let profile = match named_known_profile(arg_str(args, 0)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
-    if let Some(refusal) = file_ops::refuse_if_running(app, profile).await {
-        return Ok(refusal);
+pub(crate) async fn move_game_location(app: &App, game_id: &str) -> Result<JobOutcome, String> {
+    let profile = named_known_profile(Some(game_id)).map_err(|refusal| refusal_text(&refusal))?;
+    if let Some(refusal) = file_ops::running_refusal(app, profile).await {
+        return Err(refusal);
     }
     let profile_id = game_profiles::profile_id(profile).to_string();
     if let Some(refusal) = refuse_beside_download(app, &profile_id, "move") {
-        return Ok(refusal);
+        return Err(refusal_text(&refusal));
     }
     let old_path = configured_game_path(app, &profile_id);
     if old_path.is_empty() {
-        return Ok(err_response("Current game path is not set."));
+        return Err("Current game path is not set.".to_string());
     }
     if let Some(app_id) = steam_copy_at(&old_path, profile).await {
         log::info!("Refusing to move {profile_id} because it is the Steam copy (app {app_id}).");
-        return Ok(err_response(format!(
+        return Err(format!(
             "{} is installed through Steam. Move it from Steam under Properties, Installed Files, then use Locate to point Peebify at the new folder.",
             game_profiles::display_name(profile)
-        )));
+        ));
     }
 
     let new_path = match file_ops::pick_move_destination(profile, &old_path).await? {
         Ok(path) => path,
-        Err(early_response) => return Ok(early_response),
+        Err(early_response) => return job_outcome(early_response),
     };
 
     let app_for_job = app.clone();
     let run = Box::pin(async move {
-        file_ops::run_move(&app_for_job, profile, PathBuf::from(old_path), new_path).await
+        file_ops::run_move(&app_for_job, profile, PathBuf::from(old_path), new_path, None).await
     });
-    Ok(run_queued(app, &profile_id, "move", "move", "move-progress", None, run).await)
+    job_outcome(queue_move(app, &profile_id, run).await)
 }
 
 // Uninstalls the named game.
-pub(in crate::backend) async fn uninstall_game(app: &App, args: &[Value]) -> Result<Value, String> {
-    let target = arg_str(args, 0).map(str::to_string);
-    Ok(file_ops::uninstall_game(app, target.as_deref()).await)
+pub(crate) async fn uninstall_game(app: &App, game_id: &str) -> Result<JobOutcome, String> {
+    job_outcome(file_ops::uninstall_game(app, Some(game_id).filter(|id| !id.is_empty())).await)
 }
 
 // Opens the folder an uninstall left behind for the named game.
-pub(in crate::backend) async fn open_leftover_folder(args: &[Value]) -> Result<Value, String> {
-    Ok(file_ops::open_leftover_folder(arg_str(args, 0)).await)
+pub(crate) async fn open_leftover_folder(game_id: &str) -> Result<(), String> {
+    reply_result(file_ops::open_leftover_folder(Some(game_id).filter(|id| !id.is_empty())).await).map(drop)
 }
 
-// Shows a folder picker for a custom install folder and returns the pick or that it was cancelled.
-pub(in crate::backend) async fn select_install_directory(_app: &App) -> Result<Value, String> {
-    let path = pick_folder(
-        Pick {
-            title: "Select Custom Installation Folder".into(),
-            ..Pick::default()
-        },
-    )
-    .await?;
-    Ok(json!({ "canceled": path.is_none(), "path": path }))
+// Shows a folder picker for a custom install folder and returns the pick, or none when it was cancelled.
+pub(crate) async fn select_install_directory() -> Result<Option<String>, String> {
+    pick_folder(Pick { title: "Select Custom Installation Folder".into(), ..Pick::default() }).await
+}
+
+// ------------ Typed Job Replies ------------
+// A queued job's reply as the UI sees it: accepted or finished, cancelled, or waiting on the whole-download question.
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum JobOutcome {
+    Accepted,
+    Cancelled,
+    TooOldToPatch { download_bytes: f64 },
+}
+
+// Reads a queued job's reply into its outcome, or its error when it failed or the reply has no success flag.
+fn job_outcome(reply: Value) -> Result<JobOutcome, String> {
+    if reply.get("code").and_then(Value::as_str) == Some(UPDATE_TOO_OLD) {
+        let download_bytes = reply.get("downloadBytes").and_then(Value::as_f64).unwrap_or(0.0);
+        return Ok(JobOutcome::TooOldToPatch { download_bytes });
+    }
+    match reply.get("success").and_then(Value::as_bool) {
+        Some(true) => Ok(JobOutcome::Accepted),
+        Some(false) if reply.get("cancelled") == Some(&Value::Bool(true)) => Ok(JobOutcome::Cancelled),
+        Some(false) => Err(refusal_text(&reply)),
+        None => Err("The job gave an invalid reply.".to_string()),
+    }
+}
+
+// Starts an install, update or pre-download from the UI and reads its reply.
+pub(crate) async fn begin_download(app: &App, request: Download) -> Result<JobOutcome, String> {
+    job_outcome(download(app, request).await?)
+}
+
+// Starts a quick or full repair of the game from the UI and reads its reply.
+pub(crate) async fn repair(app: &App, game_id: &str, quick: bool) -> Result<JobOutcome, String> {
+    let mode = if quick { "quick" } else { "full" };
+    job_outcome(handle_repair_request(app, mode, Some(game_id), false).await)
 }
 
 // ------------ Restoring The Saved Queue ------------
@@ -1452,8 +1332,8 @@ async fn restore_facts(app: &App, job: &SavedJob) -> RestoreFacts {
         .map(str::to_string);
     let game_path = configured_game_path(app, &job.game_id);
     let probe = game_path.clone();
-    let present = !game_path.is_empty()
-        && host::spawn_blocking(move || Path::new(&probe).is_dir()).await.unwrap_or(false);
+    let present =
+        !game_path.is_empty() && host::spawn_blocking(move || Path::new(&probe).is_dir()).await.unwrap_or(false);
     let game_dir = present.then_some(game_path);
     let asks = (job.op_type == PREDOWNLOAD || job.kind == "update") && game_dir.is_some();
     let check = if asks {
@@ -1502,10 +1382,9 @@ async fn until_queued(app: &App, job: &SavedJob, mut task: tokio::task::JoinHand
 
 // Cancels a restored job the user cancelled while it was being queued again.
 async fn cancel_restored(app: &App, job: &SavedJob) {
-    let args = [json!(job.game_id)];
     let cancelled = match job.op_type.as_str() {
-        "repair" => cancel_repair(app, &args).await,
-        _ => cancel_download(app, &args).await,
+        "repair" => cancel_repair(app, &job.game_id).await,
+        _ => cancel_download(app, &job.game_id).await,
     };
     if let Err(e) = cancelled {
         log::warn!("Could not cancel the restored {} for {}: {e}", job.kind, job.game_id);
@@ -1515,13 +1394,13 @@ async fn cancel_restored(app: &App, job: &SavedJob) {
 // Queues the jobs saved before the last exit again in their old order, dropping those that no longer apply.
 pub(crate) async fn restore_saved_queue(app: &App) {
     let mut restored = 0;
-    while let Some(next) = super::queue::next_restoring() {
+    while let Some(next) = super::queue::next_restoring(app) {
         let facts = restore_facts(app, &next).await;
         if let Some(reason) = restore_refusal(&next, &facts) {
             super::queue::drop_restored(app, &next, reason);
             continue;
         }
-        let Some(job) = super::queue::restoring_job(&next.game_id, &next.op_type) else {
+        let Some(job) = super::queue::restoring_job(app, &next.game_id, &next.op_type) else {
             continue;
         };
         log::info!(
@@ -1532,7 +1411,7 @@ pub(crate) async fn restore_saved_queue(app: &App) {
         );
         let task = host::spawn(start_restored(app.clone(), job.clone(), restore_args(&job, &facts)));
         match until_queued(app, &job, task).await {
-            Ok(()) if super::queue::finish_restoring(&job.game_id, &job.op_type) => restored += 1,
+            Ok(()) if super::queue::finish_restoring(app, &job.game_id, &job.op_type) => restored += 1,
             Ok(()) => cancel_restored(app, &job).await,
             Err(reason) => super::queue::drop_restored(app, &job, &reason),
         }
@@ -1560,15 +1439,12 @@ struct MediaTally {
 }
 
 // Measures the game's install, mods, shaders and saved media, plus the drive's free space.
-pub(in crate::backend) async fn get_game_storage(app: &App, args: &[Value]) -> Result<Value, String> {
-    let Some(game_id) = arg_str(args, 0).filter(|id| game_profiles::is_known_game_id(id)) else {
-        return Ok(err_response("Unknown game."));
-    };
+pub(crate) async fn get_game_storage(app: &App, game_id: &str) -> Result<GameStorage, String> {
+    if !game_profiles::is_known_game_id(game_id) {
+        return Err("Unknown game.".to_string());
+    }
     let game_id = game_id.to_string();
-    let profile = match named_known_profile(Some(&game_id)) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+    let profile = named_known_profile(Some(&game_id)).map_err(|refusal| refusal_text(&refusal))?;
     let game_path = configured_game_path(app, game_profiles::profile_id(profile));
     let mods = crate::backend::mods::files::storage_dir(app, &game_id);
     let capture_root = crate::backend::overlay::capture_dir(app);
@@ -1577,7 +1453,7 @@ pub(in crate::backend) async fn get_game_storage(app: &App, args: &[Value]) -> R
         game_profiles::shader_profile(profile).map(|_| crate::backend::shaders::status::game_dir(app, &game_id));
     let (handle, gpu) = (app.clone(), app.backend().shaders.gpu());
 
-    let measured = host::spawn_blocking(move || {
+    host::spawn_blocking(move || {
         let game_dir = PathBuf::from(&game_path);
         let has_game = !game_path.is_empty() && game_dir.is_dir();
         let size = |dir: &Path| crate::backend::system::fs_util::directory_size(dir);
@@ -1588,14 +1464,10 @@ pub(in crate::backend) async fn get_game_storage(app: &App, args: &[Value]) -> R
             if has_game && dir.starts_with(&game_dir) {
                 game_bytes = game_bytes.saturating_sub(bytes);
             }
-            json!({ "bytes": bytes, "installed": installed, "enabled": enabled })
+            ModsStorage { bytes: bytes as f64, installed: installed as f64, enabled: enabled as f64 }
         });
 
-        let media = if media_dir.is_dir() {
-            tally_media(&media_dir)
-        } else {
-            MediaTally::default()
-        };
+        let media = if media_dir.is_dir() { tally_media(&media_dir) } else { MediaTally::default() };
 
         let shaders = shader_dir.map(|dir| {
             let on_disk = dir.is_dir();
@@ -1607,35 +1479,68 @@ pub(in crate::backend) async fn get_game_storage(app: &App, args: &[Value]) -> R
             let driver = gpu.as_ref().filter(|_| windows.is_some());
             let driver = driver.and_then(|gpu| crate::backend::shaders::cache::on_disk(gpu.vendor, &state.cache_keys));
             let cache = driver.or(state.cache_bytes).unwrap_or(0) + windows.unwrap_or(0);
-            json!({ "bytes": bytes, "cacheBytes": cache, "windowsBytes": windows.unwrap_or(0) })
+            ShadersStorage { bytes: bytes as f64, cache_bytes: cache as f64, windows_bytes: windows.unwrap_or(0) as f64 }
         });
 
-        let unknown = has_game.then(|| super::validator::Record::load(&game_dir).unknown()).flatten();
+        let unknown = has_game.then(|| super::validator::Record::summary_at(&game_dir).unknown).flatten();
         let probe = if has_game { game_dir.clone() } else { capture_root };
         let disk = crate::backend::system::fs_util::disk_space_for(&probe);
         let drive = crate::backend::system::fs_util::drive_root(&probe.to_string_lossy()).unwrap_or_default();
 
-        json!({
-            "gamePath": if has_game { game_path } else { String::new() },
-            "gameBytes": game_bytes,
-            "mods": mods,
-            "shaders": shaders,
-            "media": {
-                "bytes": media.bytes,
-                "screenshots": media.screenshots,
-                "clips": media.clips,
+        GameStorage {
+            game_path: if has_game { game_path } else { String::new() },
+            game_bytes: game_bytes as f64,
+            mods,
+            shaders,
+            media: MediaStorage {
+                bytes: media.bytes as f64,
+                screenshots: media.screenshots as f64,
+                clips: media.clips as f64,
             },
-            "unknownFiles": unknown.map(|unknown| unknown.files),
-            "unknownBytes": unknown.map(|unknown| unknown.bytes),
-            "drive": drive.trim_end_matches('\\'),
-            "free": disk.map(|(free, _)| free),
-            "total": disk.map(|(_, total)| total),
-        })
+            unknown_files: unknown.map(|unknown| unknown.files as f64),
+            unknown_bytes: unknown.map(|unknown| unknown.bytes as f64),
+            drive: drive.trim_end_matches('\\').to_string(),
+            free: disk.map(|(free, _)| free as f64),
+            total: disk.map(|(_, total)| total as f64),
+        }
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
 
-    Ok(ok_with(measured))
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ModsStorage {
+    pub bytes: f64,
+    pub installed: f64,
+    pub enabled: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ShadersStorage {
+    pub bytes: f64,
+    pub cache_bytes: f64,
+    pub windows_bytes: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct MediaStorage {
+    pub bytes: f64,
+    pub screenshots: f64,
+    pub clips: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GameStorage {
+    pub game_path: String,
+    pub game_bytes: f64,
+    pub mods: Option<ModsStorage>,
+    pub shaders: Option<ShadersStorage>,
+    pub media: MediaStorage,
+    pub drive: String,
+    pub free: Option<f64>,
+    pub total: Option<f64>,
+    pub unknown_files: Option<f64>,
+    pub unknown_bytes: Option<f64>,
 }
 
 // Adds up the bytes, screenshots and clips in a media folder, skipping hidden folders.
@@ -1680,33 +1585,34 @@ fn media_kind(path: &Path) -> Option<MediaKind> {
 // The free space and default install folder commands, and the startup scan that adopts a game it finds already sitting in one of the default folders.
 
 // Returns free and total space for the drive holding the given path, falling back to user data.
-pub(in crate::backend) async fn get_disk_space(app: &App, args: &[Value]) -> Result<Value, String> {
-    let target = arg_str(args, 0).unwrap_or("");
-    let probe = crate::backend::system::fs_util::existing_probe_dir(Path::new(target))
+pub(crate) async fn get_disk_space(app: &App, path: Option<String>) -> Result<DiskSpace, String> {
+    let target = path.unwrap_or_default();
+    let probe = crate::backend::system::fs_util::existing_probe_dir(Path::new(&target))
         .or_else(|| crate::backend::system::fs_util::existing_probe_dir(&app.backend().user_data))
-        .or_else(|| std::env::var("USERPROFILE").ok());
+        .or_else(|| crate::backend::system::host::profile_dir().map(|home| home.to_string_lossy().into_owned()));
     let Some(probe) = probe else {
-        return Ok(err_response("Could not resolve a probe path."));
+        return Err("Could not resolve a probe path.".to_string());
     };
 
     match crate::backend::system::fs_util::disk_free_total(&probe) {
-        Ok((free, total)) => Ok(ok_with(
-            json!({ "free": free, "total": total, "path": probe }),
-        )),
+        Ok((free, total)) => Ok(DiskSpace { free: free as f64, total: total as f64, path: Some(probe) }),
         Err(e) => {
             log::error!("Failed to read disk space: {e}");
-            Ok(err_response(e))
+            Err(e)
         }
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DiskSpace {
+    pub free: f64,
+    pub total: f64,
+    pub path: Option<String>,
+}
+
 // Tells whether the config records an unfinished install with a path for the game.
 fn has_pending_install(config: &crate::backend::system::config::LauncherConfig, profile_id: &str) -> bool {
-    config
-        .get(&pending_install_key(profile_id))
-        .get("path")
-        .and_then(Value::as_str)
-        .is_some_and(|p| !p.is_empty())
+    config.get(&pending_install_key(profile_id)).get("path").and_then(Value::as_str).is_some_and(|p| !p.is_empty())
 }
 
 // Adds games found in the default install folders to the library and returns their ids.
@@ -1725,9 +1631,7 @@ pub(crate) async fn adopt_default_location_installs(app: &App) -> Vec<String> {
             continue;
         }
         let profile = game_profiles::profile(id);
-        let found = host::spawn_blocking(move || game_profiles::install_in_default_dirs(profile))
-            .await
-            .unwrap_or(None);
+        let found = host::spawn_blocking(move || game_profiles::install_in_default_dirs(profile)).await.unwrap_or(None);
         let Some(path) = found else {
             continue;
         };
@@ -1747,19 +1651,12 @@ pub(crate) async fn adopt_default_location_installs(app: &App) -> Vec<String> {
 }
 
 // Reports whether the game's folder is missing, too deep or not writable, with the message to show.
-pub(in crate::backend) async fn get_install_path_health(
-    app: &App,
-    args: &[Value],
-) -> Result<Value, String> {
-    let (profile, profile_id) = match profile_arg(app, args) {
-        Ok(resolved) => resolved,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn get_install_path_health(app: &App, game_id: &str) -> Result<InstallPathHealth, String> {
+    let (profile, profile_id) = profile_arg(app, game_id)?;
     let game_path = configured_game_path(app, profile_id);
 
-    let too_deep = (!game_path.is_empty())
-        .then(|| game_profiles::path_budget_error(Path::new(&game_path), profile))
-        .flatten();
+    let too_deep =
+        (!game_path.is_empty()).then(|| game_profiles::path_budget_error(Path::new(&game_path), profile)).flatten();
     let (not_writable, missing) = if game_path.is_empty() {
         (false, None)
     } else {
@@ -1772,47 +1669,46 @@ pub(in crate::backend) async fn get_install_path_health(
         .await
         .unwrap_or((false, None))
     };
-    let message = missing.clone().or_else(|| too_deep.clone()).or_else(|| {
-        not_writable.then(|| crate::backend::system::fs_util::not_writable_message(Path::new(&game_path)))
-    });
+    let message = missing
+        .clone()
+        .or_else(|| too_deep.clone())
+        .or_else(|| not_writable.then(|| crate::backend::system::fs_util::not_writable_message(Path::new(&game_path))));
 
-    Ok(ok_with(json!({
-        "gameId": profile_id,
-        "path": game_path,
-        "tooDeep": too_deep.is_some(),
-        "notWritable": not_writable,
-        "missing": missing.is_some(),
-        "message": message,
-    })))
+    Ok(InstallPathHealth {
+        path: game_path,
+        too_deep: too_deep.is_some(),
+        not_writable,
+        missing: missing.is_some(),
+        message: message.unwrap_or_default(),
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct InstallPathHealth {
+    pub path: String,
+    pub too_deep: bool,
+    pub not_writable: bool,
+    pub missing: bool,
+    pub message: String,
 }
 
 // Returns the first writable default install folder for the game, or why none could be used.
-pub(in crate::backend) async fn get_default_install_path(
-    app: &App,
-    args: &[Value],
-) -> Result<Value, String> {
-    let opts = args.first().cloned().unwrap_or(Value::Null);
-    let profile = match resolve_profile(app, opts.get("gameId").and_then(|v| v.as_str())) {
-        Ok(profile) => profile,
-        Err(refusal) => return Ok(refusal),
-    };
+pub(crate) async fn get_default_install_path(app: &App, game_id: &str) -> Result<DefaultInstallPath, String> {
+    let (profile, _) = profile_arg(app, game_id)?;
 
     let attempts = game_profiles::default_install_dirs(profile);
     let mut last_error: Option<String> = None;
     for (_, dir) in &attempts {
         match crate::backend::system::fs_util::preview_writable(dir) {
             Ok(()) => {
-                return Ok(ok_with(json!({
-                    "path": dir.to_string_lossy(),
-                    "maxRootLength": game_profiles::max_install_root_len(profile),
-                    "folderName": game_profiles::install_folder_name(profile),
-                })));
+                return Ok(DefaultInstallPath {
+                    path: dir.to_string_lossy().into_owned(),
+                    max_root_length: game_profiles::max_install_root_len(profile) as f64,
+                    folder_name: Some(game_profiles::install_folder_name(profile)),
+                });
             }
             Err(e) => {
-                log::warn!(
-                    "Default install path candidate {} unwritable: {e}",
-                    dir.display()
-                );
+                log::warn!("Default install path candidate {} unwritable: {e}", dir.display());
                 last_error = Some(e);
             }
         }
@@ -1820,13 +1716,19 @@ pub(in crate::backend) async fn get_default_install_path(
 
     let message = match &last_error {
         Some(e) if e.to_lowercase().contains("denied") || e.to_lowercase().contains("access") => {
-            "Could not create the default install folder. Pick a folder you have write access to."
-                .to_string()
+            "Could not create the default install folder. Pick a folder you have write access to.".to_string()
         }
         Some(e) => e.clone(),
         None => "Could not resolve a writable default install path.".to_string(),
     };
-    Ok(err_response(message))
+    Err(message)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DefaultInstallPath {
+    pub path: String,
+    pub max_root_length: f64,
+    pub folder_name: Option<String>,
 }
 
 // ------------ Tests ------------
@@ -1841,6 +1743,14 @@ mod tests {
     // Where a renderer may install, missing installs, and measuring a game's storage.
 
     #[test]
+    fn a_damaged_game_is_guarded_like_an_installed_one_while_its_files_are_written() {
+        assert!(into_own_folder(true, r"D:\Games\WuWa", r"E:\Games\WuWa"));
+        assert!(into_own_folder(false, r"D:\Games\WuWa", "d:/games/wuwa"), "its exe is gone, its files are not");
+        assert!(!into_own_folder(false, r"D:\Games\WuWa", r"E:\Games\WuWa"));
+        assert!(!into_own_folder(false, "", ""));
+    }
+
+    #[test]
     fn only_the_live_version_and_the_next_ones_pre_download_may_be_fetched() {
         assert!(unsupported_channel("default").is_none());
         assert!(unsupported_channel("predownload").is_none());
@@ -1851,14 +1761,8 @@ mod tests {
     #[test]
     fn renderer_install_paths_must_name_the_games_own_folder() {
         let profile = game_profiles::profile("wuwa");
-        assert_eq!(
-            renderer_install_path_refusal(profile, r"D:\Games\Wuthering Waves"),
-            None
-        );
-        assert_eq!(
-            renderer_install_path_refusal(profile, r"D:\Games\wuthering waves\"),
-            None
-        );
+        assert_eq!(renderer_install_path_refusal(profile, r"D:\Games\Wuthering Waves"), None);
+        assert_eq!(renderer_install_path_refusal(profile, r"D:\Games\wuthering waves\"), None);
         for bad in [
             r"D:\Projects",
             r"C:\",
@@ -1867,10 +1771,7 @@ mod tests {
             r"D:\x\..\Wuthering Waves",
             r"D:\Games\Wuthering Waves\..",
         ] {
-            assert!(
-                renderer_install_path_refusal(profile, bad).is_some(),
-                "{bad} was accepted"
-            );
+            assert!(renderer_install_path_refusal(profile, bad).is_some(), "{bad} was accepted");
         }
         for dir in game_profiles::default_install_dirs(profile) {
             assert_eq!(renderer_install_path_refusal(profile, &dir.1.to_string_lossy()), None);
@@ -1891,10 +1792,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn an_unplugged_drive_is_told_apart_from_a_missing_folder() {
-        let Some(letter) = ('D'..='Z')
-            .rev()
-            .find(|l| !Path::new(&format!("{l}:\\")).exists())
-        else {
+        let Some(letter) = ('D'..='Z').rev().find(|l| !Path::new(&format!("{l}:\\")).exists()) else {
             return;
         };
         let path = format!("{letter}:\\Games\\Wuthering Waves");

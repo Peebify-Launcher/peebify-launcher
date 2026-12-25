@@ -2,8 +2,8 @@
 // The connection budget, per-server caps, speed limit and clients that every running job shares.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -25,6 +25,31 @@ pub fn cores() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get())
 }
 
+// Runs work on this thread below normal priority while a game plays, putting the priority back afterwards.
+#[cfg(windows)]
+pub fn beside_game<T>(playing: bool, work: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+
+    if !playing {
+        return work();
+    }
+    let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+    let lowered = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } != 0;
+    let result = work();
+    if lowered {
+        unsafe { SetThreadPriority(GetCurrentThread(), before) };
+    }
+    result
+}
+
+// Runs work as it is where there are no thread priorities to lower.
+#[cfg(not(windows))]
+pub fn beside_game<T>(_playing: bool, work: impl FnOnce() -> T) -> T {
+    work()
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
     pub stall_timeout: Duration,
@@ -38,7 +63,7 @@ pub struct RuntimeConfig {
     pub host_outage_budget: Duration,
     pub parked_recheck: Duration,
     pub hold_grace: Duration,
-    #[doc(hidden)]
+    #[cfg(test)]
     pub skip_final_checkpoint: bool,
 }
 
@@ -57,6 +82,7 @@ impl Default for RuntimeConfig {
             host_outage_budget: Duration::from_secs(5 * 60),
             parked_recheck: Duration::from_secs(15),
             hold_grace: Duration::from_secs(10),
+            #[cfg(test)]
             skip_final_checkpoint: false,
         }
     }
@@ -80,10 +106,7 @@ impl Drop for Slot {
         let Some(permit) = self.permit.take() else {
             return;
         };
-        let owed = self
-            .budget
-            .owed
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        let owed = self.budget.owed.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if owed.is_ok() {
             permit.forget();
             self.budget.issued.fetch_sub(1, Ordering::SeqCst);
@@ -110,14 +133,8 @@ impl Budget {
 
     // Waits for a free slot and holds it until the returned slot is dropped.
     pub async fn acquire(self: &Arc<Self>) -> Slot {
-        let permit = Arc::clone(&self.slots)
-            .acquire_owned()
-            .await
-            .expect("budget semaphores are never closed");
-        Slot {
-            permit: Some(permit),
-            budget: Arc::clone(self),
-        }
+        let permit = Arc::clone(&self.slots).acquire_owned().await.expect("budget semaphores are never closed");
+        Slot { permit: Some(permit), budget: Arc::clone(self) }
     }
 
     // Grows the budget at once or shrinks it as slots in use come back.
@@ -129,10 +146,8 @@ impl Budget {
         }
         if size > before {
             let mut grow = size - before;
-            let repaid = self
-                .owed
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(grow)))
-                .unwrap_or(0);
+            let repaid =
+                self.owed.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(grow))).unwrap_or(0);
             grow -= repaid.min(grow);
             if grow > 0 {
                 self.issued.fetch_add(grow, Ordering::SeqCst);
@@ -237,11 +252,6 @@ impl TransferRuntime {
     pub fn apply_settings(&self, settings: Settings) {
         *self.settings.lock() = settings;
         self.recompute();
-    }
-
-    // Returns the settings last applied.
-    pub fn settings(&self) -> Settings {
-        *self.settings.lock()
     }
 
     // Records whether a game is running and adjusts limits for the while-gaming setting.
@@ -372,13 +382,7 @@ impl Default for RateLimiter {
 impl RateLimiter {
     // Creates an unlimited limiter with an empty bucket.
     pub fn new() -> Self {
-        Self {
-            limit: AtomicU64::new(0),
-            bucket: Mutex::new(Bucket {
-                tokens: 0.0,
-                last: Instant::now(),
-            }),
-        }
+        Self { limit: AtomicU64::new(0), bucket: Mutex::new(Bucket { tokens: 0.0, last: Instant::now() }) }
     }
 
     // Sets the limit in bytes per second, emptying the bucket only when the limit changed.
@@ -453,9 +457,7 @@ mod tests {
             "two returned slots paid what was owed"
         );
         drop(c);
-        let d = tokio::time::timeout(Duration::from_millis(20), budget.acquire())
-            .await
-            .expect("one slot is left");
+        let d = tokio::time::timeout(Duration::from_millis(20), budget.acquire()).await.expect("one slot is left");
         budget.resize(2);
         let e = tokio::time::timeout(Duration::from_millis(20), budget.acquire())
             .await
@@ -469,22 +471,27 @@ mod tests {
         TransferRuntime::new(
             reqwest::Client::new(),
             reqwest::Client::new(),
-            RuntimeConfig {
-                hold_grace: Duration::ZERO,
-                ..RuntimeConfig::default()
-            },
+            RuntimeConfig { hold_grace: Duration::ZERO, ..RuntimeConfig::default() },
         )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn work_beside_a_game_runs_below_normal_and_the_priority_comes_back() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        assert_eq!(beside_game(false, priority), THREAD_PRIORITY_NORMAL);
+        assert_eq!(beside_game(true, || beside_game(true, priority)), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
     }
 
     #[tokio::test]
     async fn slow_while_gaming_caps_connections_and_speed_and_pause_sets_the_hold() {
         let _hold = crate::testing::hold_lock();
         let rt = runtime();
-        rt.apply_settings(Settings {
-            speed_limit: 0,
-            connections: 0,
-            while_gaming: WhileGaming::Slow,
-        });
+        rt.apply_settings(Settings { speed_limit: 0, connections: 0, while_gaming: WhileGaming::Slow });
         assert_eq!(rt.connections(), AUTO_CONNECTIONS);
         assert_eq!(rt.limiter.limit(), 0);
         rt.set_playing(true);
@@ -492,11 +499,7 @@ mod tests {
         assert_eq!(rt.limiter.limit(), GAMING_SLOW_BYTES_PER_SEC);
         assert!(!crate::control::GAMING_HOLD.is_held());
 
-        rt.apply_settings(Settings {
-            speed_limit: 1_000_000,
-            connections: 8,
-            while_gaming: WhileGaming::Pause,
-        });
+        rt.apply_settings(Settings { speed_limit: 1_000_000, connections: 8, while_gaming: WhileGaming::Pause });
         assert_eq!(rt.connections(), 8);
         assert_eq!(rt.limiter.limit(), 1_000_000);
         assert!(crate::control::GAMING_HOLD.is_held());
@@ -509,9 +512,7 @@ mod tests {
         let rt = runtime();
         let connections = || rt.host_cap("cdn").budget.size();
         assert_eq!(connections(), PER_HOST_CONNECTIONS);
-        rt.hosts.lock().get("cdn").unwrap().changed_at.lock().clone_from(
-            &(Instant::now() - HOST_CUT_COOLDOWN),
-        );
+        rt.hosts.lock().get("cdn").unwrap().changed_at.lock().clone_from(&(Instant::now() - HOST_CUT_COOLDOWN));
         rt.host_overloaded("cdn");
         assert_eq!(connections(), PER_HOST_CONNECTIONS / 2);
         rt.host_overloaded("cdn");

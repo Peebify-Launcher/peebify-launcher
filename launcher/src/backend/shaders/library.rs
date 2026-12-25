@@ -4,15 +4,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use peebify_helpers::shaders::d3d12::NONE;
-use peebify_helpers::shaders::pack::{self, Key, Layout11, Record, View};
+use peebify_helpers::shaders::pack::{self, Key, Layout11, Record, Session, View, SESSION_LAYERS};
 use peebify_transfer::fsx::{replace_retrying, retry_while_locked};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -36,6 +36,8 @@ const PARK_AT: usize = 256 << 20;
 const PARK_AT_LOW_MEMORY: usize = 64 << 20;
 const LOW_MEMORY: u64 = 2 << 30;
 const PARK_EVERY: Duration = Duration::from_secs(60);
+const COUNT_TAIL: usize = 32;
+const COUNT_VERSION: u32 = 1;
 
 // Returns the SHA-1 key a shader or record is stored under.
 pub fn key_of(bytes: &[u8]) -> Key {
@@ -230,7 +232,11 @@ fn noted_change(old: Option<&FileEntry>, new: Option<&FileEntry>, other: bool) -
 // Returns how many bytes of new shaders to hold in memory before parking them, less when memory is low.
 fn park_at() -> usize {
     let low = peebify_helpers::shaders::physical_memory().is_some_and(|(_, available)| available < LOW_MEMORY);
-    if low { PARK_AT_LOW_MEMORY } else { PARK_AT }
+    if low {
+        PARK_AT_LOW_MEMORY
+    } else {
+        PARK_AT
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -276,7 +282,9 @@ pub struct Library {
     park_at: usize,
 }
 
-static PACK_COUNTS: LazyLock<Mutex<HashMap<PathBuf, (u64, i64, Counted)>>> = LazyLock::new(Default::default);
+type PackCounts = HashMap<PathBuf, (u64, i64, Counted)>;
+
+static PACK_COUNTS: LazyLock<Mutex<PackCounts>> = LazyLock::new(Default::default);
 
 pub(super) const KEEP_NEWEST: usize = 2;
 
@@ -296,11 +304,6 @@ pub(super) fn keep_newest<K: Eq + std::hash::Hash + Clone, V, T: Ord>(
     }
 }
 
-// Trims the saved pack counts to the two newest packs.
-pub(super) fn trim_counts() {
-    keep_newest(&mut PACK_COUNTS.lock(), KEEP_NEWEST, |(_, at, _)| *at);
-}
-
 // Returns a file's last change time in milliseconds, or 0 when it cannot be read.
 pub(super) fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
     meta.modified()
@@ -310,12 +313,14 @@ pub(super) fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+// Returns a file's size in bytes, or zero when it cannot be read.
+pub(super) fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
 // Returns a path relative to the data folder with forward slashes.
 fn relative_name(path: &Path, data_dir: &Path) -> String {
-    path.strip_prefix(data_dir)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    path.strip_prefix(data_dir).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
 // Returns the folders that could not be listed, or nothing when the data folder itself could not be.
@@ -387,10 +392,7 @@ pub(super) fn writer_tmp(path: &Path) -> PathBuf {
 
 // Scans a pack in the game's folder, empty when it is missing or unreadable.
 pub(super) fn pack_scan(dir: &Path, file: &str) -> pack::Scan {
-    std::fs::File::open(dir.join(file))
-        .ok()
-        .and_then(|mut f| pack::scan_pack(&mut f).ok())
-        .unwrap_or_default()
+    std::fs::File::open(dir.join(file)).ok().and_then(|mut f| pack::scan_pack(&mut f).ok()).unwrap_or_default()
 }
 
 // Returns the keys of the shaders a pack in the game's folder holds.
@@ -398,42 +400,144 @@ pub(super) fn pack_keys(dir: &Path, file: &str) -> HashSet<Key> {
     pack_scan(dir, file).blobs
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Default)]
 struct Counted {
     shaders: usize,
     pipelines: usize,
     states: usize,
     good: u64,
+    tail: [u8; COUNT_TAIL],
 }
 
-// Counts the shaders, pipelines and ray tracing objects in a pack, reusing the count until it changes.
+// Returns where a pack's count is kept between runs, beside the pack.
+pub(super) fn count_path(pack: &Path) -> PathBuf {
+    let mut name = pack.as_os_str().to_owned();
+    name.push(".count");
+    PathBuf::from(name)
+}
+
+// Reads the count an earlier run kept for a pack with its size and time then, or nothing when the pack's end is lost.
+fn kept_count(path: &Path) -> Option<(u64, i64, Counted)> {
+    let bytes = std::fs::read(count_path(path)).ok()?;
+    let (version, len, at, counted): (u32, u64, i64, Counted) = serde_json::from_slice(&bytes).ok()?;
+    let torn = tail_before(path, counted.good).is_ok_and(|tail| tail != counted.tail);
+    (version == COUNT_VERSION && !torn).then_some((len, at, counted))
+}
+
+// Keeps a pack's count in memory and beside the pack, so the next start need not read the pack again.
+fn keep_count(path: &Path, (len, at): (u64, i64), counted: Counted) {
+    PACK_COUNTS.lock().insert(path.to_path_buf(), (len, at, counted));
+    let kept = serde_json::to_vec(&(COUNT_VERSION, len, at, counted)).map_err(std::io::Error::from);
+    if let Err(e) = kept.and_then(|bytes| std::fs::write(count_path(path), bytes)) {
+        log::debug!("shaders: the count of {} was not kept: {e}", path.display());
+    }
+}
+
+// Counts what a pack holds, going on from its last count as it grows, and gives none for one that cannot be read now.
 fn pack_counted(path: &Path) -> Counted {
     let Ok(meta) = std::fs::metadata(path) else {
         return Counted::default();
     };
     let stamp = (meta.len(), mtime_ms(&meta));
-    if let Some(&(len, at, counted)) = PACK_COUNTS.lock().get(path) {
+    let cached = PACK_COUNTS.lock().get(path).copied();
+    let cached = cached.or_else(|| kept_count(path));
+    if let Some((len, at, counted)) = cached {
         if (len, at) == stamp {
+            PACK_COUNTS.lock().insert(path.to_path_buf(), (len, at, counted));
             return counted;
         }
     }
-    let (mut shaders, mut pipelines, mut states) = (0, 0, 0);
-    let good = std::fs::File::open(path)
-        .and_then(|file| {
-            pack::walk(file, MAX_ITEM_BYTES, |found| match found {
-                pack::Found::Blob { .. } => shaders += 1,
-                pack::Found::Item { raw, .. } if raw[0] == pack::TAG_LAYOUT11 => {}
-                pack::Found::Item { raw, .. } => {
-                    pipelines += 1;
-                    states += usize::from(raw[0] == pack::TAG_STATE12);
-                }
-                pack::Found::Session(_) => {}
-            })
-        })
-        .unwrap_or(0);
-    let counted = Counted { shaders, pipelines, states, good };
-    PACK_COUNTS.lock().insert(path.to_path_buf(), (stamp.0, stamp.1, counted));
+    let grown = cached.and_then(|(len, _, counted)| grown_count(path, stamp.0, len, counted));
+    let whole = || {
+        let mut counted = Counted::default();
+        counted.good = count_walk(std::fs::File::open(path)?, &mut counted)?;
+        counted.tail = tail_before(path, counted.good).unwrap_or_default();
+        Ok::<Counted, std::io::Error>(counted)
+    };
+    let Some(counted) = grown.or_else(|| whole().ok()) else {
+        return Counted::default();
+    };
+    keep_count(path, stamp, counted);
     counted
+}
+
+// Adds a pack walk's shaders, pipelines and ray tracing objects to a count and gives the walk's good length.
+fn count_walk(reader: impl Read + Seek, counted: &mut Counted) -> std::io::Result<u64> {
+    pack::walk(reader, MAX_ITEM_BYTES, |found| match found {
+        pack::Found::Blob { .. } => counted.shaders += 1,
+        pack::Found::Item { raw, .. } if raw[0] == pack::TAG_LAYOUT11 => {}
+        pack::Found::Item { raw, .. } => {
+            counted.pipelines += 1;
+            counted.states += usize::from(raw[0] == pack::TAG_STATE12);
+        }
+        pack::Found::Session(_) => {}
+    })
+}
+
+// Returns the last bytes before a pack's good length, which tell a grown pack from a replaced one.
+fn tail_before(path: &Path, good: u64) -> std::io::Result<[u8; COUNT_TAIL]> {
+    let mut tail = [0u8; COUNT_TAIL];
+    let from = good.saturating_sub(COUNT_TAIL as u64);
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    file.read_exact(&mut tail[..(good - from) as usize])?;
+    Ok(tail)
+}
+
+// Counts only what was added after a cached count, or gives nothing unless the pack grew past it unchanged.
+fn grown_count(path: &Path, len: u64, before: u64, counted: Counted) -> Option<Counted> {
+    let from = counted.good;
+    if len <= before || from < pack::HEADER_LEN as u64 || tail_before(path, from).ok()? != counted.tail {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut grown = counted;
+    let good = count_walk(Resumed { file, from, at: 0, len: len - from }, &mut grown).ok()?;
+    grown.good = from + good.checked_sub(pack::HEADER_LEN as u64)?;
+    grown.tail = tail_before(path, grown.good).unwrap_or_default();
+    Some(grown)
+}
+
+// ------------ Resumed Walks ------------
+// A pack seen from a record boundary on, read as a pack header followed by the file's bytes from there.
+struct Resumed {
+    file: std::fs::File,
+    from: u64,
+    at: u64,
+    len: u64,
+}
+
+impl Read for Resumed {
+    // Reads the made-up header first, then the file's bytes from the boundary.
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let head = pack::HEADER_LEN as u64;
+        let read = if self.at < head {
+            let header = pack::header();
+            let part = &header[self.at as usize..];
+            let n = part.len().min(buf.len());
+            buf[..n].copy_from_slice(&part[..n]);
+            n
+        } else {
+            self.file.seek(SeekFrom::Start(self.from + self.at - head))?;
+            self.file.read(buf)?
+        };
+        self.at += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for Resumed {
+    // Moves within the made-up header and the file's bytes from the boundary.
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let total = pack::HEADER_LEN as u64 + self.len;
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(by) => total.checked_add_signed(by),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+        };
+        self.at = at.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        Ok(self.at)
+    }
 }
 
 // ------------ The Library ------------
@@ -499,7 +603,8 @@ impl Library {
 
     // Tells whether the file notes still match the game's files, so a scan would find nothing new.
     pub fn index_matches(dir: &Path, data_dir: &Path) -> bool {
-        let noted = std::fs::read(dir.join(INDEX_FILE)).ok().and_then(|b| serde_json::from_slice::<NotedIndex>(&b).ok());
+        let noted =
+            std::fs::read(dir.join(INDEX_FILE)).ok().and_then(|b| serde_json::from_slice::<NotedIndex>(&b).ok());
         let Some(noted) = noted.filter(|i| i.version == INDEX_VERSION && i.reader == unity::READER_VERSION) else {
             return false;
         };
@@ -519,9 +624,10 @@ impl Library {
             }
             present.insert(rel);
         }
-        noted.files.iter().all(|(rel, file)| {
-            present.contains(rel) || file.state == FileState::Empty || under_any(rel, &unlisted)
-        })
+        noted
+            .files
+            .iter()
+            .all(|(rel, file)| present.contains(rel) || file.state == FileState::Empty || under_any(rel, &unlisted))
     }
 
     // Reads the recorded and shared packs into shaders by key, pipelines (this PC's first), Vulkan's and layouts.
@@ -607,11 +713,6 @@ impl Library {
         [RECORDING_FILE, SHARED_FILE].iter().map(|file| pack_counted(&dir.join(file)).pipelines).sum()
     }
 
-    // Returns how many pipelines the shared pack holds.
-    pub fn shared_pipelines(dir: &Path) -> usize {
-        pack_counted(&dir.join(SHARED_FILE)).pipelines
-    }
-
     // Returns how many ray tracing state objects the recording, and the shared pack when used, hold.
     pub fn ray_tracing_objects(dir: &Path, use_shared: bool) -> usize {
         recorded_files(use_shared).iter().map(|file| pack_counted(&dir.join(file)).states).sum()
@@ -620,7 +721,7 @@ impl Library {
     // Adds a session marker to the recording after its last good record, or returns false if none can be read.
     pub fn mark_session(dir: &Path, label: &str, flags: u8) -> std::io::Result<bool> {
         let path = dir.join(RECORDING_FILE);
-        let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let len = file_len(&path);
         let counted = pack_counted(&path);
         let good = counted.good;
         if len > 0 && good == 0 {
@@ -639,9 +740,70 @@ impl Library {
         file.sync_data()?;
         drop(file);
         let meta = std::fs::metadata(&path)?;
-        let counted = Counted { good: good + bytes.len() as u64, ..counted };
-        PACK_COUNTS.lock().insert(path, (meta.len(), mtime_ms(&meta), counted));
+        let good = good + bytes.len() as u64;
+        let counted = Counted { good, tail: tail_before(&path, good).unwrap_or_default(), ..counted };
+        keep_count(&path, (meta.len(), mtime_ms(&meta)), counted);
         Ok(true)
+    }
+
+    // Keeps one game version's sessions and the shaders their pipelines name in the recording, returning what went.
+    pub fn keep_version(dir: &Path, label: &str) -> std::io::Result<usize> {
+        let path = dir.join(RECORDING_FILE);
+        let view = match View::open(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+            opened => opened?,
+        };
+        let bytes = view.bytes();
+        let of_version = |session: Option<&Session>| session.is_some_and(|session| session.label == label);
+        let (mut current, mut named, mut older) = (false, HashSet::new(), Vec::new());
+        let (mut kept, mut gone) = (0, 0);
+        pack::walk(Cursor::new(bytes), MAX_ITEM_BYTES, |found| match found {
+            pack::Found::Session(session) => current = of_version(session.as_ref()),
+            pack::Found::Blob { key, .. } if !current => older.push(key),
+            pack::Found::Item { .. } if !current => gone += 1,
+            pack::Found::Item { raw, .. } => {
+                kept += 1;
+                named.extend(pack::decode_framed(&raw).iter().flat_map(Record::keys));
+            }
+            pack::Found::Blob { .. } => kept += 1,
+        })?;
+        let spared = older.iter().filter(|key| named.contains(*key)).count();
+        gone += older.len() - spared;
+        if gone == 0 {
+            return Ok(0);
+        }
+        if kept + spared == 0 {
+            drop(view);
+            retry_while_locked(|| std::fs::remove_file(&path))?;
+            let _ = std::fs::remove_file(count_path(&path));
+            return Ok(gone);
+        }
+        let tmp = write_tmp(&path, WRITE_BUFFER, |out| {
+            out.write_all(&pack::header())?;
+            let (mut current, mut mark, mut wrote) = (false, Vec::new(), Ok(()));
+            pack::walk(Cursor::new(bytes), MAX_ITEM_BYTES, |found| {
+                let entry = match &found {
+                    pack::Found::Session(session) => {
+                        current = of_version(session.as_ref());
+                        let (label, flags) = session.as_ref().map_or(("", SESSION_LAYERS), |s| (&s.label, s.flags));
+                        mark = pack::session_record(label, flags);
+                        return;
+                    }
+                    pack::Found::Blob { key, at, len } if current || named.contains(key) => {
+                        &bytes[*at as usize - BLOB_HEAD..(at + len) as usize]
+                    }
+                    pack::Found::Item { raw, .. } if current => raw.as_slice(),
+                    _ => return,
+                };
+                if wrote.is_ok() {
+                    wrote = out.write_all(&std::mem::take(&mut mark)).and_then(|()| out.write_all(entry));
+                }
+            })?;
+            wrote
+        })?;
+        drop(view);
+        replace_tmp(&tmp, &path)?;
+        Ok(gone)
     }
 
     // Returns a shader's bytes by key from the library or the recordings, or nothing when it is unknown.
@@ -988,12 +1150,7 @@ impl Library {
         self.keep_unlisted(&mut next, &unlisted_names);
         self.load_recording();
         let had = self.blobs.len();
-        let wanted: HashSet<Key> = next
-            .files
-            .values()
-            .flat_map(|e| e.groups.iter().flatten())
-            .map(|k| k.0)
-            .collect();
+        let wanted: HashSet<Key> = next.files.values().flat_map(|e| e.groups.iter().flatten()).map(|k| k.0).collect();
         let mut blobs = HashMap::with_capacity(wanted.len());
         let mut kept = 0;
         for key in &wanted {
@@ -1476,6 +1633,137 @@ mod tests {
     }
 
     #[test]
+    fn a_new_game_version_keeps_only_its_own_sessions_and_the_shaders_their_pipelines_name() {
+        use peebify_helpers::shaders::d3d12::ComputePso;
+        let dir = std::env::temp_dir().join(format!("peebify-shader-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(RECORDING_FILE);
+        let blob = |key: u8| pack::encode(&Record::Blob { key: [key; 20], bytes: &[key; 9] });
+        let pso = |cs: u8| {
+            pack::encode(&Record::Compute12(ComputePso {
+                root_signature: [9; 20],
+                shader: [cs; 20],
+                node_mask: 0,
+                flags: 0,
+            }))
+        };
+        let mark = |label: &str, flags: u8| pack::session_record(label, flags);
+        let (unmarked, layered) = ([blob(1), blob(2)].concat(), [blob(9), blob(3), pso(3)].concat());
+        let own = [blob(4), pso(2), pso(4)].concat();
+        let file =
+            [pack::header(), unmarked, mark("3.8.0", SESSION_LAYERS), layered, mark("4.0.0", 0), own.clone()].concat();
+        std::fs::write(&path, &file).unwrap();
+
+        assert_eq!(Library::keep_version(&dir, "4.0.0").unwrap(), 3, "two shaders and a pipeline were older");
+        let kept = [pack::header(), blob(2), mark("3.8.0", SESSION_LAYERS), blob(9), mark("4.0.0", 0), own].concat();
+        assert_eq!(std::fs::read(&path).unwrap(), kept, "an older shader stays under the session that recorded it");
+        assert_eq!(Library::keep_version(&dir, "4.0.0").unwrap(), 0, "a second look finds nothing");
+        assert_eq!(std::fs::read(&path).unwrap(), kept);
+
+        assert!(pack_counted(&path).shaders > 0 && count_path(&path).exists());
+        assert_eq!(Library::keep_version(&dir, "4.1.0").unwrap(), 5);
+        assert!(!path.exists(), "nothing of the new version is recorded yet");
+        assert!(!count_path(&path).exists(), "its count goes with it");
+        assert_eq!(Library::keep_version(&dir, "4.1.0").unwrap(), 0, "a game without a recording is fine");
+        std::fs::write(&path, b"someone's work").unwrap();
+        assert_eq!(Library::keep_version(&dir, "4.1.0").unwrap(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone's work", "an unreadable file is left to the recorder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_growing_pack_is_counted_on_from_where_it_ended_and_a_replaced_or_cut_one_from_the_start() {
+        let dir = std::env::temp_dir().join(format!("peebify-shader-grown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(RECORDING_FILE);
+        let whole = |path: &Path| {
+            let mut counted = Counted::default();
+            counted.good = count_walk(File::open(path).unwrap(), &mut counted).unwrap();
+            (counted.shaders, counted.pipelines, counted.good)
+        };
+        let seen = |path: &Path| {
+            let counted = pack_counted(path);
+            (counted.shaders, counted.pipelines, counted.good)
+        };
+        let mut file = pack::header();
+        file.extend(pack::encode(&Record::Blob { key: [1; 20], bytes: b"DXBC-one" }));
+        std::fs::write(&path, &file).unwrap();
+        assert_eq!(seen(&path), (1, 0, file.len() as u64));
+
+        file.extend(pack::encode(&Record::Blob { key: [2; 20], bytes: b"DXBC-two" }));
+        file.extend(pack::encode(&Record::Vertex { vs: [2; 20] }));
+        file.extend(&pack::encode(&Record::Blob { key: [3; 20], bytes: b"cut" })[..9]);
+        std::fs::write(&path, &file).unwrap();
+        assert_eq!(seen(&path), whole(&path), "the grown part is added to the cached count");
+        assert_eq!(seen(&path).0, 2);
+
+        let mut other = pack::header();
+        for key in 4..8 {
+            other.extend(pack::encode(&Record::Blob { key: [key; 20], bytes: b"DXBC-other-shader" }));
+        }
+        std::fs::write(&path, &other).unwrap();
+        assert_eq!(seen(&path), (4, 0, other.len() as u64), "a bigger file put in its place is read whole");
+
+        std::fs::write(&path, &other[..other.len() / 2]).unwrap();
+        assert_eq!(seen(&path), whole(&path), "a cut file is read whole");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pack_counted_before_a_restart_is_read_again_only_past_where_it_grew() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("peebify-shader-counted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(RECORDING_FILE);
+        let restart = || assert!(PACK_COUNTS.lock().remove(&path).is_some());
+        let blob = |key: u8| pack::encode(&Record::Blob { key: [key; 20], bytes: &[key; 40] });
+        let file = [pack::header(), blob(1), blob(2), blob(3)].concat();
+        std::fs::write(&path, &file).unwrap();
+        assert_eq!(pack_counted(&path).shaders, 3);
+        let changed = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let mut unreadable = file.clone();
+        unreadable[..pack::HEADER_LEN].fill(b'x');
+        std::fs::write(&path, &unreadable).unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(changed).unwrap();
+        restart();
+        assert_eq!(pack_counted(&path).shaders, 3, "an unchanged pack is not walked again");
+
+        std::fs::write(&path, [unreadable, blob(4)].concat()).unwrap();
+        restart();
+        assert_eq!(pack_counted(&path).shaders, 4, "only what was added is walked");
+
+        std::fs::write(&path, [file, blob(5), blob(6)].concat()).unwrap();
+        std::fs::write(count_path(&path), b"[1,").unwrap();
+        restart();
+        assert_eq!(pack_counted(&path).shaders, 5, "a damaged count is taken again from the pack");
+
+        let mut torn = std::fs::read(&path).unwrap();
+        let (end, changed) = (torn.len(), std::fs::metadata(&path).unwrap().modified().unwrap());
+        torn[end - blob(6).len()..].fill(0);
+        std::fs::write(&path, &torn).unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(changed).unwrap();
+        restart();
+        assert_eq!(pack_counted(&path).shaders, 4, "a pack whose end was lost in a power cut is walked again");
+
+        restart();
+        let alone = || File::options().read(true).share_mode(0).open(&path).unwrap();
+        let held = alone();
+        assert_eq!(pack_counted(&path).shaders, 4, "a pack another program holds keeps its count");
+        drop(held);
+        restart();
+        std::fs::remove_file(count_path(&path)).unwrap();
+        let held = alone();
+        pack_counted(&path);
+        drop(held);
+        assert_eq!(pack_counted(&path).shaders, 4, "a pack that could not be read is not kept as empty");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_recorded_and_shared_pipelines_are_counted_apart_from_their_shaders() {
         use peebify_helpers::shaders::d3d12::{state, ComputePso, StateObject, Subobject};
         let dir = std::env::temp_dir().join(format!("peebify-shader-pipelines-{}", std::process::id()));
@@ -1492,7 +1780,8 @@ mod tests {
         assert_eq!(Library::pack_pipelines(&dir), 2);
         std::fs::write(dir.join(SHARED_FILE), [pack::header(), pack::encode(&pso(3))].concat()).unwrap();
         assert_eq!((Library::pack_pipelines(&dir), Library::pack_shaders(&dir, RECORDING_FILE)), (3, 1));
-        assert_eq!((Library::shared_pipelines(&dir), Library::ray_tracing_objects(&dir, true)), (1, 0));
+        let pipelines = || pack_counted(&dir.join(SHARED_FILE)).pipelines;
+        assert_eq!((pipelines(), Library::ray_tracing_objects(&dir, true)), (1, 0));
 
         let object = Record::State12(Box::new(StateObject {
             kind: state::RAYTRACING_PIPELINE,
@@ -1502,15 +1791,15 @@ mod tests {
         let layout = Record::Layout11(Box::new(Layout11 { vs: [1; 20], input: Vec::new() }));
         let shared = [pack::header(), pack::encode(&pso(3)), pack::encode(&object), pack::encode(&layout)].concat();
         std::fs::write(dir.join(SHARED_FILE), shared).unwrap();
-        assert_eq!(Library::shared_pipelines(&dir), 2, "a state object is a pipeline, a vertex layout isn't");
+        assert_eq!(pipelines(), 2, "a state object is a pipeline, a vertex layout isn't");
         assert_eq!((Library::ray_tracing_objects(&dir, true), Library::ray_tracing_objects(&dir, false)), (1, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn shared_shaders_count_and_load_only_while_downloading_is_on() {
-        use peebify_helpers::shaders::d3d12::ComputePso;
         use super::super::plan::PlanBudget;
+        use peebify_helpers::shaders::d3d12::ComputePso;
         let dir = std::env::temp_dir().join(format!("peebify-shader-shared-off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

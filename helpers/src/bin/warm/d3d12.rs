@@ -17,9 +17,9 @@ use peebify_helpers::shaders::d3d12::{ComputePso, Export, GraphicsPso, StateObje
 use peebify_helpers::shaders::pack::{Key, Record};
 use peebify_helpers::shaders::warm_states::{self, Reason, Replay};
 use windows::core::{Interface, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
 use windows::Win32::System::Threading::{
@@ -301,10 +301,7 @@ fn bytecode(blobs: &HashMap<Key, &[u8]>, key: &Key) -> Result<D3D12_SHADER_BYTEC
         return Ok(D3D12_SHADER_BYTECODE::default());
     }
     let bytes = blobs.get(key).ok_or(MISSING)?;
-    Ok(D3D12_SHADER_BYTECODE {
-        pShaderBytecode: bytes.as_ptr().cast(),
-        BytecodeLength: bytes.len(),
-    })
+    Ok(D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() })
 }
 
 // Copies the recorded raw bytes over a Direct3D description of the same size.
@@ -330,12 +327,7 @@ impl Replayer {
             }
             None => (create_device(adapter)?, None),
         };
-        Ok(Replayer {
-            device: ManuallyDrop::new(device),
-            roots: HashMap::new(),
-            blendable: HashMap::new(),
-            ags,
-        })
+        Ok(Replayer { device: ManuallyDrop::new(device), roots: HashMap::new(), blendable: HashMap::new(), ags })
     }
 
     // Creates or reuses the root signature for the key, caching each result unless the driver was starved.
@@ -408,8 +400,8 @@ impl Replayer {
             bytecode(blobs, &pso.shaders[3])?,
             bytecode(blobs, &pso.shaders[4])?,
         ];
-        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
-        desc.pRootSignature = ManuallyDrop::new(root);
+        let mut desc =
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(root), ..Default::default() };
         [desc.VS, desc.PS, desc.DS, desc.HS, desc.GS] = shaders;
         unsafe {
             overwrite(&mut desc.BlendState, &pso.blend);
@@ -417,10 +409,8 @@ impl Replayer {
             overwrite(&mut desc.DepthStencilState, &pso.depth_stencil);
         }
         desc.SampleMask = pso.sample_mask;
-        desc.InputLayout = D3D12_INPUT_LAYOUT_DESC {
-            pInputElementDescs: elements.as_ptr(),
-            NumElements: elements.len() as u32,
-        };
+        desc.InputLayout =
+            D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
         desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE(pso.ib_strip_cut as i32);
         desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE(pso.topology as i32);
         desc.NumRenderTargets = pso.num_render_targets;
@@ -468,11 +458,13 @@ impl Replayer {
     fn compute(&mut self, pso: &ComputePso, blobs: &HashMap<Key, &[u8]>) -> Result<(), Replay> {
         let root = self.root(&pso.root_signature, blobs)?;
         let cs = bytecode(blobs, &pso.shader)?;
-        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC::default();
-        desc.pRootSignature = ManuallyDrop::new(root);
-        desc.CS = cs;
-        desc.NodeMask = pso.node_mask;
-        desc.Flags = D3D12_PIPELINE_STATE_FLAGS(pso.flags as i32);
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(root),
+            CS: cs,
+            NodeMask: pso.node_mask,
+            Flags: D3D12_PIPELINE_STATE_FLAGS(pso.flags as i32),
+            ..Default::default()
+        };
         let made = unsafe { self.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
         unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
         made.map(drop).map_err(|e| refused(Reason::Pipeline, e))
@@ -543,10 +535,12 @@ impl Replayer {
                     ClosestHitShaderImport: held.optional(group.closest_hit.as_deref()),
                     IntersectionShaderImport: held.optional(group.intersection.as_deref()),
                 }),
-                Subobject::PipelineConfig1 { depth, flags } => Desc::PipelineConfig1(D3D12_RAYTRACING_PIPELINE_CONFIG1 {
-                    MaxTraceRecursionDepth: *depth,
-                    Flags: D3D12_RAYTRACING_PIPELINE_FLAGS(*flags as i32),
-                }),
+                Subobject::PipelineConfig1 { depth, flags } => {
+                    Desc::PipelineConfig1(D3D12_RAYTRACING_PIPELINE_CONFIG1 {
+                        MaxTraceRecursionDepth: *depth,
+                        Flags: D3D12_RAYTRACING_PIPELINE_FLAGS(*flags as i32),
+                    })
+                }
             }));
         }
         for (part, desc) in parts.iter_mut().zip(&descs) {

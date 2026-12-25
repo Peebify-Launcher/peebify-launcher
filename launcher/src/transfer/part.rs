@@ -66,10 +66,7 @@ impl PartIdentity {
             path: parsed.as_ref().map(|u| u.path().to_string()).unwrap_or_default(),
             etag: None,
             last_modified: None,
-            host: parsed
-                .as_ref()
-                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-                .unwrap_or_default(),
+            host: parsed.as_ref().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default(),
         }
     }
 
@@ -81,12 +78,7 @@ impl PartIdentity {
     // Adds the server's strong ETag and Last-Modified headers to the identity.
     pub fn with_validators(mut self, headers: &reqwest::header::HeaderMap) -> Self {
         let header = |name: reqwest::header::HeaderName| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
+            headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
         };
         self.etag = header(reqwest::header::ETAG).filter(|e| !e.starts_with("W/"));
         self.last_modified = header(reqwest::header::LAST_MODIFIED);
@@ -95,9 +87,7 @@ impl PartIdentity {
 
     // Tells whether a saved part still belongs to the current remote file and may be resumed.
     pub fn matches(&self, current: &PartIdentity) -> bool {
-        let differs = |a: &Option<String>, b: &Option<String>| {
-            matches!((a, b), (Some(a), Some(b)) if a != b)
-        };
+        let differs = |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if a != b);
         self.size == current.size
             && self.md5.eq_ignore_ascii_case(&current.md5)
             && (!current.md5.is_empty()
@@ -216,29 +206,18 @@ pub fn load_sidecar(file_path: &Path, expected_size: u64) -> Option<Sidecar> {
     let durable = match file.format.as_str() {
         SIDECAR_V2 => file.durable,
         SIDECAR_V1 => {
-            if file.segments.is_empty()
-                || !file
-                    .segments
-                    .iter()
-                    .all(|s| s.start <= s.end && s.done <= s.end - s.start)
+            if file.segments.is_empty() || !file.segments.iter().all(|s| s.start <= s.end && s.done <= s.end - s.start)
             {
                 return None;
             }
-            file.segments
-                .iter()
-                .map(|s| Span { start: s.start, end: s.start + s.done })
-                .collect()
+            file.segments.iter().map(|s| Span { start: s.start, end: s.start + s.done }).collect()
         }
         _ => return None,
     };
     if durable.iter().any(|s| s.start > s.end || s.end > expected_size) {
         return None;
     }
-    Some(Sidecar {
-        size: file.size,
-        durable: normalize(durable),
-        identity: file.identity,
-    })
+    Some(Sidecar { size: file.size, durable: normalize(durable), identity: file.identity })
 }
 
 // Saves a part's byte record in the current format.
@@ -325,14 +304,8 @@ mod tests {
         let wrong_size = load_sidecar(&file_path, 301);
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(
-            loaded.durable,
-            vec![Span { start: 0, end: 40 }, Span { start: 100, end: 200 }]
-        );
-        assert_eq!(
-            loaded.missing(),
-            vec![Span { start: 40, end: 100 }, Span { start: 200, end: 300 }]
-        );
+        assert_eq!(loaded.durable, vec![Span { start: 0, end: 40 }, Span { start: 100, end: 200 }]);
+        assert_eq!(loaded.missing(), vec![Span { start: 40, end: 100 }, Span { start: 200, end: 300 }]);
         assert_eq!(loaded.identity, None, "a sidecar from before identities still loads");
         assert!(wrong_size.is_none());
     }
@@ -378,13 +351,7 @@ mod tests {
     fn a_sparse_part_keeps_writes_in_place() {
         let dir = crate::testing::scratch_dir("sparse");
         let path = dir.join("x.part");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
+        let file = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path).unwrap();
         set_sparse(&file, true);
         file.set_len(4 << 20).unwrap();
         crate::fsx::write_all_at(&file, b"tail", (4 << 20) - 4).unwrap();
@@ -404,11 +371,7 @@ mod tests {
     fn a_part_resumes_only_for_the_version_it_was_started_for() {
         let url = "https://cdn-a.example.com/game/1.2/Client/a.pak?sign=1";
         let recorded = PartIdentity::expected(url, 100, "ABCDEF");
-        let same = PartIdentity::expected(
-            "https://cdn-b.example.com/game/1.2/Client/a.pak?sign=2",
-            100,
-            "abcdef",
-        );
+        let same = PartIdentity::expected("https://cdn-b.example.com/game/1.2/Client/a.pak?sign=2", 100, "abcdef");
         assert!(recorded.matches(&same), "a mirror or a new signature is the same file");
         assert!(!recorded.matches(&PartIdentity::expected(url, 100, "123456")));
         assert!(!recorded.matches(&PartIdentity::expected(url, 101, "ABCDEF")));
@@ -420,11 +383,7 @@ mod tests {
         assert!(!client.matches(&next));
         next.etag = None;
         assert!(client.matches(&next));
-        assert!(!client.matches(&PartIdentity::expected(
-            "https://cdn.example.com/1.1/client.zip",
-            100,
-            ""
-        )));
+        assert!(!client.matches(&PartIdentity::expected("https://cdn.example.com/1.1/client.zip", 100, "")));
         assert_eq!(client.if_range(), Some("\"v1\""));
     }
 
@@ -447,10 +406,7 @@ mod tests {
     fn only_strong_etags_are_kept_for_if_range() {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(reqwest::header::ETAG, "W/\"weak\"".parse().unwrap());
-        headers.insert(
-            reqwest::header::LAST_MODIFIED,
-            "Tue, 01 Sep 2026 10:00:00 GMT".parse().unwrap(),
-        );
+        headers.insert(reqwest::header::LAST_MODIFIED, "Tue, 01 Sep 2026 10:00:00 GMT".parse().unwrap());
         let identity = PartIdentity::default().with_validators(&headers);
         assert_eq!(identity.etag, None);
         assert_eq!(identity.if_range(), Some("Tue, 01 Sep 2026 10:00:00 GMT"));

@@ -1,5 +1,5 @@
 // ------------ Release Build ------------
-// Builds the whole setup exe: the helpers, the native launcher that records their hashes, then the installer stub.
+// Builds the whole setup exe: the helpers, then the native launcher that records their hashes and the installer stub.
 // The payload is attached to the stub, and the result is verified and signed when the release key is set up.
 
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ struct Helper {
 }
 
 const HELPER_ARTIFACTS: &[Helper] = &[
-    Helper { file: "peebify-elevated.exe", exports: &[], elevated: true },
+    Helper { file: "peebify-mods.exe", exports: &[], elevated: true },
     Helper { file: "peebify_helpers.dll", exports: &["WndProc"], elevated: false },
     Helper { file: "peebify-overlay-helper.exe", exports: &[], elevated: false },
     Helper { file: "peebify-shader-rec.exe", exports: &[], elevated: true },
@@ -49,17 +49,29 @@ const HELPER_ARTIFACTS: &[Helper] = &[
 
 const HASHED_DLLS: &[&str] = &["peebify_helpers.dll", "peebify_shader_recorder.dll"];
 
-const HELPER_BINS_BUILD: &[&str] = &["build", "--locked", "-p", "peebify-helpers", "--bins", "--release", "--features", "overlay-runtime"];
-const HELPER_STUB_BUILD: &[&str] =
-    &["rustc", "--locked", "-p", "peebify-helpers", "--lib", "--release", "--features", "stub", "--crate-type", "cdylib"];
+const HELPER_BINS_BUILD: &[&str] = &["build", "--locked", "-p", "peebify-helpers", "--bins", "--release"];
+const HELPER_STUB_BUILD: &[&str] = &[
+    "rustc",
+    "--locked",
+    "-p",
+    "peebify-helpers",
+    "--lib",
+    "--release",
+    "--no-default-features",
+    "--features",
+    "stub",
+    "--crate-type",
+    "cdylib",
+];
 const HELPER_RECORDER_BUILD: &[&str] = &["build", "--locked", "-p", "peebify-shader-recorder", "--release"];
-const LAUNCHER_BUILD: &[&str] = &["build", "--release", "--locked", "-p", "peebify-launcher"];
-const INSTALLER_BUILD: &[&str] = &["build", "--locked", "-p", "peebify-installer", "--profile", "installer"];
+const LAUNCHER_AND_INSTALLER_BUILD: &[&str] =
+    &["build", "--release", "--locked", "-p", "peebify-launcher", "-p", "peebify-installer"];
+const INSTALLER_BUILD: &[&str] = &["build", "--release", "--locked", "-p", "peebify-installer"];
 
 const FORBIDDEN_IMPORTS: &[&str] = &["vcruntime140", "msvcp140", "concrt140", "mfc140"];
 const PUBLIC_FILE_BUDGET: u64 = 384 * 1024;
 const PUBLIC_TOTAL_BUDGET: u64 = 5 * 1024 * 1024;
-const FLAGS: &[&str] = &["--skip-app-build", "--strict", "--helpers-only"];
+const FLAGS: &[&str] = &["--skip-app-build", "--strict"];
 
 // Prints the error under the build's tag and exits the build.
 fn fail(msg: &str) -> ! {
@@ -89,7 +101,6 @@ fn read(file: &Path) -> Vec<u8> {
 struct Options {
     skip_app_build: bool,
     strict: bool,
-    helpers_only: bool,
 }
 
 impl Options {
@@ -99,11 +110,7 @@ impl Options {
             fail(&format!("unknown option '{unknown}' (known: {})", FLAGS.join(", ")));
         }
         let has = |flag: &str| args.iter().any(|a| a == flag);
-        Options {
-            skip_app_build: has("--skip-app-build"),
-            strict: has("--strict"),
-            helpers_only: has("--helpers-only"),
-        }
+        Options { skip_app_build: has("--skip-app-build"), strict: has("--strict") }
     }
 }
 
@@ -208,7 +215,7 @@ impl Build {
         let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok();
         let built = modified.map_or_else(
             || "unknown".to_string(),
-            |t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            |t| format!("{:.3}", jiff::Timestamp::try_from(t).unwrap_or_default()),
         );
         say(&format!("launcher exe: {} (built {built})", file.display()));
         let marker: Vec<u8> = format!("{}\0", self.version).encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -240,7 +247,7 @@ impl Build {
         let total: u64 = files.iter().map(|(_, size)| size).sum();
         say(&format!("launcher/assets: {} files, {}", files.len(), crate::format_size(total)));
         let mut over: Vec<&(PathBuf, u64)> = files.iter().filter(|(_, size)| *size > PUBLIC_FILE_BUDGET).collect();
-        over.sort_by(|a, b| b.1.cmp(&a.1));
+        over.sort_by_key(|a| std::cmp::Reverse(a.1));
         let mut problems: Vec<String> = over
             .iter()
             .map(|(file, size)| {
@@ -294,7 +301,8 @@ impl Build {
 
     // Copies every built helper into the given folder.
     fn bundle_helpers(&self, destination: &Path) {
-        std::fs::create_dir_all(destination).unwrap_or_else(|e| fail(&format!("could not create {} ({e})", destination.display())));
+        std::fs::create_dir_all(destination)
+            .unwrap_or_else(|e| fail(&format!("could not create {} ({e})", destination.display())));
         for helper in HELPER_ARTIFACTS {
             copy(&self.target_release.join(helper.file), &destination.join(helper.file));
             say(&format!("bundled {}", helper.file));
@@ -352,13 +360,14 @@ fn copy(from: &Path, to: &Path) {
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir).unwrap_or_else(|e| fail(&format!("could not create {} ({e})", dir.display())));
     }
-    std::fs::copy(from, to).unwrap_or_else(|e| fail(&format!("could not copy {} to {} ({e})", from.display(), to.display())));
+    std::fs::copy(from, to)
+        .unwrap_or_else(|e| fail(&format!("could not copy {} to {} ({e})", from.display(), to.display())));
 }
 
 // Prints every payload file with its size, largest first, and the total.
 fn print_payload_table(dir: &Path) {
     let mut files = crate::list_files(dir);
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
     let total: u64 = files.iter().map(|(_, size)| size).sum();
     say(&format!("payload: {} files, {}", files.len(), crate::format_size(total)));
     for (file, size) in &files {
@@ -377,18 +386,12 @@ pub fn installer_name(version: &str) -> String {
 pub fn main(args: &[String]) {
     let opts = Options::parse(args);
     let root = crate::repo_root();
+    crate::tidy::run(&root);
     let release = version::read(&root).unwrap_or_else(|e| fail(&e));
     let target_release = crate::target_dir(&root).join("release");
     let b = Build { version: release.version, build_type: release.build_type, target_release, opts, root };
     let launcher_exe = b.target_release.join("peebify-launcher.exe");
     let assets_dir = b.root.join("launcher").join("assets");
-
-    if b.opts.helpers_only {
-        say(&format!("--helpers-only: building the helpers for {} into {}", b.version, b.target_release.display()));
-        b.build_helpers();
-        say(&format!("helpers built: {}", HELPER_ARTIFACTS.iter().map(|h| h.file).collect::<Vec<_>>().join(", ")));
-        return;
-    }
 
     b.assert_version_fields();
     if !release_signing::key_path().exists() {
@@ -403,11 +406,13 @@ pub fn main(args: &[String]) {
     say(&format!("building the helpers for {} first, so the launcher records their hashes", b.version));
     b.build_helpers();
 
+    let stamps = [("PEEBIFY_BUILD_TYPE", b.build_type.as_str()), ("PEEBIFY_VERSION", b.version.as_str())];
     if !b.opts.skip_app_build {
-        say(&format!("building {} for the {} channel", b.version, b.build_type));
-        b.cargo(LAUNCHER_BUILD, &[("PEEBIFY_BUILD_TYPE", b.build_type.as_str())]);
+        say(&format!("building {} for the {} channel, and the installer beside it", b.version, b.build_type));
+        b.cargo(LAUNCHER_AND_INSTALLER_BUILD, &stamps);
     } else {
         say("--skip-app-build: reusing existing launcher build");
+        b.cargo(INSTALLER_BUILD, &stamps);
     }
 
     if !launcher_exe.exists() {
@@ -420,7 +425,8 @@ pub fn main(args: &[String]) {
     let dist = b.root.join("dist");
     let payload_dir = dist.join("payload");
     let _ = std::fs::remove_dir_all(&payload_dir);
-    std::fs::create_dir_all(&payload_dir).unwrap_or_else(|e| fail(&format!("could not create {} ({e})", payload_dir.display())));
+    std::fs::create_dir_all(&payload_dir)
+        .unwrap_or_else(|e| fail(&format!("could not create {} ({e})", payload_dir.display())));
     copy(&launcher_exe, &payload_dir.join(MAIN_BINARY));
 
     for (src, dest) in RESOURCES {
@@ -442,8 +448,7 @@ pub fn main(args: &[String]) {
     say(&format!("payload check OK: {} expected entries, nothing else", expected.len()));
     b.assert_helper_digests(&payload_dir.join(MAIN_BINARY), &payload_dir.join("resources"));
 
-    b.cargo(INSTALLER_BUILD, &[("PEEBIFY_VERSION", b.version.as_str())]);
-    let stub = crate::target_dir(&b.root).join("installer").join("peebify-installer.exe");
+    let stub = b.target_release.join("peebify-installer.exe");
     if !stub.exists() {
         fail(&format!("installer stub not found at {}", stub.display()));
     }
@@ -451,7 +456,8 @@ pub fn main(args: &[String]) {
     b.assert_shippable(&stub);
 
     let out_dir = dist.join("installer");
-    std::fs::create_dir_all(&out_dir).unwrap_or_else(|e| fail(&format!("could not create {} ({e})", out_dir.display())));
+    std::fs::create_dir_all(&out_dir)
+        .unwrap_or_else(|e| fail(&format!("could not create {} ({e})", out_dir.display())));
     let out_exe = out_dir.join(installer_name(&b.version));
     let _ = std::fs::remove_file(&out_exe);
     print_payload_table(&payload_dir);
@@ -541,10 +547,11 @@ mod tests {
 
     #[test]
     fn only_the_vc_redistributable_imports_are_refused() {
-        let names: Vec<String> = ["KERNEL32.dll", "VCRUNTIME140.dll", "msvcp140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "ucrtbase.dll"]
-            .iter()
-            .map(|n| n.to_string())
-            .collect();
+        let names: Vec<String> =
+            ["KERNEL32.dll", "VCRUNTIME140.dll", "msvcp140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "ucrtbase.dll"]
+                .iter()
+                .map(|n| n.to_string())
+                .collect();
         assert_eq!(redist_imports(&names), ["VCRUNTIME140.dll", "msvcp140_1.dll"]);
     }
 
@@ -556,7 +563,8 @@ mod tests {
     #[test]
     fn the_elevated_helpers_match_the_launcher_build_script() {
         let script = include_str!("../../launcher/build.rs");
-        let list = script.split("const ELEVATED_HELPERS: &[&str] = &[").nth(1).and_then(|r| r.split("];").next()).unwrap();
+        let list =
+            script.split("const ELEVATED_HELPERS: &[&str] = &[").nth(1).and_then(|r| r.split("];").next()).unwrap();
         let mut expected: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
         let mut marked: Vec<&str> = HELPER_ARTIFACTS.iter().filter(|h| h.elevated).map(|h| h.file).collect();
         expected.sort_unstable();
@@ -577,6 +585,6 @@ mod tests {
     fn unknown_flags_are_not_silently_ignored() {
         assert!(FLAGS.contains(&"--strict"));
         let opts = Options::parse(&["--strict".to_string()]);
-        assert!(opts.strict && !opts.helpers_only && !opts.skip_app_build);
+        assert!(opts.strict && !opts.skip_app_build);
     }
 }

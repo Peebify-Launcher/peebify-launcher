@@ -1,6 +1,6 @@
 // ------------ Launcher Build Script ------------
 // Passes the build type on (build-type in Cargo.toml's peebify metadata), embeds peebify.rc (icon, version info and the
-// long path manifest) and, in a release build, records the SHA-256 of each elevated helper and of the DLLs they load.
+// long path manifest) and, in a release build, records the SHA-256 of each helper it runs and of the DLLs they load.
 
 use std::{
     env, fs,
@@ -12,7 +12,7 @@ use sha2::Digest;
 const RESOURCES: &str = "peebify.rc";
 const RESOURCE_INPUTS: &[&str] = &[RESOURCES, "icons/icon.ico", "windows-app.manifest"];
 
-const ELEVATED_HELPERS: &[&str] = &["peebify-elevated.exe", "peebify-shader-rec.exe"];
+const ELEVATED_HELPERS: &[&str] = &["peebify-mods.exe", "peebify-shader-rec.exe"];
 
 const HOOK_DLLS: &[&str] = &["peebify_helpers.dll", "peebify_shader_recorder.dll"];
 
@@ -78,7 +78,7 @@ fn helper_table(dir: &Path, names: &[&str]) -> Result<String, String> {
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(&path).map_err(|e| {
             format!(
-                "{name} is missing from {} ({e}). Build the helpers before the launcher (cargo build-exe does), so a release launcher knows the helpers it runs as administrator.",
+                "{name} is missing from {} ({e}). Build the helpers before the launcher (cargo build-exe does), so a release launcher knows the helpers it runs.",
                 dir.display()
             )
         })?;

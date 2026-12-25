@@ -2,14 +2,12 @@
 // Vector shapes: icons and SVG path data stroked or filled at physical size, and the lines and areas of charts.
 
 use std::cell::RefMut;
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use windows::UI::Composition::{
-    CompositionDrawingSurface, CompositionStretch, CompositionSurfaceBrush, ICompositionSurface, SpriteVisual, Visual,
-};
+use windows::core::{Interface, Result};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
@@ -23,7 +21,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
-use windows::core::{Interface, Result};
+use windows::UI::Composition::{
+    CompositionDrawingSurface, CompositionStretch, CompositionSurfaceBrush, ICompositionSurface, SpriteVisual, Visual,
+};
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
 use crate::compose::Compose;
@@ -843,7 +843,7 @@ pub(crate) fn restyle(c: &mut Compose, id: NodeId, scale: f32) {
     *c.kept::<Paths>() = paths;
 }
 
-// Animates nothing and returns false, since a video node has no animated properties.
+// Animates nothing and returns false, since a path node has no animated properties.
 pub(crate) fn animate(_c: &mut Compose, _id: NodeId, _property: Property, _value: f32, _motion: &Motion) -> bool {
     false
 }
@@ -861,8 +861,8 @@ pub(crate) fn discard(c: &mut Compose, id: NodeId) {
 
 #[cfg(test)]
 mod tests {
-    use Segment::{Close, Cubic, Line, Move};
     use windows::Win32::Graphics::Direct2D::{D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED};
+    use Segment::{Close, Cubic, Line, Move};
 
     use super::*;
 

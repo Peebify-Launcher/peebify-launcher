@@ -1,17 +1,16 @@
 // ------------ Composition Windows ------------
-// Windows drawn by the composition engine: the main window, the in-game drawer and the click-through overlay.
+// Windows drawn by the composition engine: the main window, a fixed window, the drawer and the click-through overlay.
 // Also the compositor made on first use, the table of open windows with the events their messages mean, and placing.
 
 use std::ffi::c_void;
 use std::time::Instant;
 
+use windows::core::{Error, Interface, Result, HRESULT};
 use windows::System::DispatcherQueueController;
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::{CompositionBorderMode, Compositor, ContainerVisual};
 use windows::Win32::Foundation::{COLORREF, ERROR_PROC_NOT_FOUND, E_POINTER, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::{DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
@@ -20,10 +19,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetLayeredWindowAttributes, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
     LWA_ALPHA, SET_WINDOW_POS_FLAGS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-    WM_MOVE, WM_SETICON, WM_SIZE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_MOVE, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_SYSMENU,
 };
-use windows::core::{Error, Interface, Result, HRESULT};
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{CompositionBorderMode, Compositor, ContainerVisual};
 
 use crate::event::Event;
 use crate::thread::{find_function, Message, Ui};
@@ -137,6 +138,49 @@ pub(crate) fn open_panel(
     open_framed(ui, &spec, |_| (), on)
 }
 
+// ------------ The Fixed Window's Recipe ------------
+// A window of one size: captioned for the taskbar and minimising, without a sizing frame or maximise, its whole area
+// client. Windows rounds its corners where it can and draws the given border colour.
+
+const FIXED_CLASS: &str = "PeebifyFixed";
+const FIXED_STYLE: u32 = WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0;
+
+// Keeps the frame out of a fixed window's area, rounds its corners, colours its border and sets its icon.
+fn before_fixed_show(hwnd: isize, icon: Option<isize>, border: Option<u32>) {
+    before_main_show(hwnd, icon);
+    let hwnd = HWND(hwnd as _);
+    let corner = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        if let Some(color) = border.map(COLORREF) {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &color as *const _ as *const c_void,
+                std::mem::size_of_val(&color) as u32,
+            );
+        }
+    }
+}
+
+// Opens a fixed-size window drawn by the composition engine, none if it cannot be made.
+pub(crate) fn open_fixed(
+    ui: &mut Ui,
+    title: &str,
+    rect: Px,
+    answers: Answers,
+    look: (Option<isize>, Option<u32>),
+    on: fn(&mut Ui, WindowId, WindowEvent),
+) -> Option<WindowId> {
+    let spec = Spec { class: FIXED_CLASS, title, style: FIXED_STYLE, ex_style: MAIN_EX_STYLE, rect, answers };
+    open_framed(ui, &spec, |hwnd| before_fixed_show(hwnd, look.0, look.1), on)
+}
+
 // ------------ The Compositor ------------
 // The thread's dispatcher queue and its compositor, made when the first composition window opens and kept. A target
 // that cannot be made is tried once more with a new compositor; the queue is never made twice.
@@ -233,6 +277,7 @@ pub enum WindowEvent {
     Activated(bool),
     Maximized(bool),
     Moved,
+    Restore,
     Close,
 }
 
@@ -268,6 +313,7 @@ impl Sizing {
             }
             WM_DPICHANGED => vec![WindowEvent::Rescaled],
             WM_ACTIVATE => vec![WindowEvent::Activated((message.wparam & 0xFFFF) as u32 != WA_INACTIVE)],
+            WM_SYSCOMMAND => vec![WindowEvent::Restore],
             WM_CLOSE => vec![WindowEvent::Close],
             WM_ENTERSIZEMOVE => {
                 (self.looping, self.moved) = (true, false);
@@ -547,6 +593,7 @@ mod tests {
         assert_eq!(heard(&mut sizing, WM_ACTIVATE, 1), [WindowEvent::Activated(true)]);
         assert_eq!(heard(&mut sizing, WM_ACTIVATE, 0x0001_0000), [WindowEvent::Activated(false)]);
         assert_eq!(heard(&mut sizing, WM_CLOSE, 0), [WindowEvent::Close]);
+        assert_eq!(heard(&mut sizing, WM_SYSCOMMAND, 0), [WindowEvent::Restore]);
         assert_eq!(heard(&mut sizing, WM_MOVE, 0), [WindowEvent::Moved]);
         assert!(heard(&mut sizing, WM_ENTERSIZEMOVE, 0).is_empty());
         assert!(heard(&mut sizing, WM_MOVE, 0).is_empty() && heard(&mut sizing, WM_MOVE, 0).is_empty());

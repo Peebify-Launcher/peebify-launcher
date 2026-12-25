@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use image_webp::{LoopCount, WebPDecoder};
 use png::{BlendOp, DisposeOp, OutputInfo, Transformations};
+use windows::core::{Interface, HSTRING};
 use windows::Win32::Graphics::Imaging::{
     GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder, IWICBitmapSource, IWICImagingFactory, IWICMetadataQueryReader,
     WICDecodeMetadataCacheOnDemand,
@@ -17,7 +18,6 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 use windows::Win32::System::Variant::{VT_UI1, VT_UI2, VT_UI4, VT_VECTOR};
-use windows::core::{Interface, HSTRING};
 
 use crate::decode::{self, decoded_size, shown_size, Decoded, Pixels, Want};
 use crate::thread::lock;
@@ -435,7 +435,8 @@ impl Board {
             let Some(line) = source.get(from..from + across * 4) else {
                 return;
             };
-            for (target, pixel) in self.data[at..at + across * 4].chunks_exact_mut(4).zip(line.chunks_exact(4)) {
+            let targets = self.data[at..at + across * 4].as_chunks_mut::<4>().0;
+            for (target, pixel) in targets.iter_mut().zip(line.as_chunks::<4>().0) {
                 let alpha = u32::from(pixel[3]);
                 if !over || alpha == 255 {
                     target.copy_from_slice(pixel);
@@ -847,7 +848,6 @@ mod tests {
     use image_webp::{ColorType, WebPEncoder};
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
-    use crate::Rect;
     use crate::decode::Filters;
     use crate::flush::tests::scene;
     use crate::image::film::{held_step, kick, making_room, rest, roll, rolling, seen, Playback, Show, Step};
@@ -855,6 +855,7 @@ mod tests {
     use crate::look::{Content, Display, Style};
     use crate::scene::Property;
     use crate::scroll::{Axis, Bar, ScrollLook};
+    use crate::Rect;
 
     use super::*;
 
@@ -904,7 +905,7 @@ mod tests {
     }
 
     fn straight(bgra: &[u8]) -> Vec<u8> {
-        bgra.chunks_exact(4).flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]]).collect()
+        bgra.as_chunks::<4>().0.iter().flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]]).collect()
     }
 
     // ------------ Building Files ------------

@@ -1,6 +1,6 @@
 // ------------ UI Thread ------------
 // The one thread that owns every native window: its mailbox, jobs, effects, turns, state slots and delays.
-// Delays run on the held clock while a driver holds it, and the stop waits only as long as it is told.
+// The stop waits only as long as it is told.
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering}
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -16,10 +17,10 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostMessageW, RegisterClassExW, SetTimer,
-    TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_TIMER, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostMessageW, RegisterClassExW,
+    SetTimer, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_TIMER,
+    WNDCLASSEXW,
 };
-use windows::core::{w, PCSTR, PCWSTR};
 
 const THREAD_NAME: &str = "native-ui";
 const MAILBOX_CLASS: PCWSTR = w!("PeebifyUiMailbox");
@@ -396,10 +397,13 @@ fn turn() {
         } else if ui.marked {
             passes += 1;
             ui.marked = false;
-            for hook in ui.turn_end.clone() {
+            for at in 0..ui.turn_end.len() {
+                let Some(hook) = ui.turn_end.get(at).copied() else {
+                    break;
+                };
                 hook(&mut ui);
             }
-        } else if ui.settle.clone().into_iter().any(|wants| wants(&mut ui)) {
+        } else if (0..ui.settle.len()).any(|at| ui.settle.get(at).copied().is_some_and(|wants| wants(&mut ui))) {
             ui.marked = true;
         } else if let Some(effect) = ui.effects.pop_front() {
             come_home(ui);
@@ -436,7 +440,6 @@ pub struct Ui {
     jobs: VecDeque<Job>,
     effects: VecDeque<Effect>,
     delays: HashMap<u32, Job>,
-    held: Vec<(u32, Instant)>,
     last_delay: u32,
     slots: HashMap<TypeId, Box<dyn Any>>,
     handlers: Vec<fn(&mut Ui, &Message)>,
@@ -467,7 +470,6 @@ impl Ui {
             jobs: VecDeque::new(),
             effects: VecDeque::new(),
             delays: HashMap::new(),
-            held: Vec::new(),
             last_delay: 0,
             slots: HashMap::new(),
             handlers: Vec::new(),
@@ -496,17 +498,19 @@ impl Ui {
 
     // Runs a job once after the given delay and returns a handle that can cancel it.
     pub fn after(&mut self, delay: Duration, job: impl FnOnce(&mut Ui) + 'static) -> Delay {
+        self.keep_delay(delay, Box::new(job))
+    }
+
+    // Sets the timer of a boxed job and keeps the job until it is due, compiled once for every caller of `after`.
+    fn keep_delay(&mut self, delay: Duration, job: Job) -> Delay {
         let mut id = self.last_delay.wrapping_add(1);
         while id == 0 || self.delays.contains_key(&id) {
             id = id.wrapping_add(1);
         }
         self.last_delay = id;
         let ms = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
-        if crate::clock::held() {
-            self.held.push((id, crate::clock::now() + delay));
-            self.delays.insert(id, Box::new(job));
-        } else if self.timers.set(id, ms) {
-            self.delays.insert(id, Box::new(job));
+        if self.timers.set(id, ms) {
+            self.delays.insert(id, job);
         } else {
             log::error!("A delay of {ms} ms could not be set on the native UI thread");
         }
@@ -515,29 +519,9 @@ impl Ui {
 
     // Cancels a delay that has not run yet, and does nothing for one that already ran.
     pub fn cancel(&mut self, delay: Delay) {
-        self.held.retain(|(id, _)| *id != delay.0);
         if self.delays.remove(&delay.0).is_some() {
             self.timers.kill(delay.0);
         }
-    }
-
-    // Queues every held delay that is due on the held clock and tells whether any was.
-    pub fn fire_due(&mut self) -> bool {
-        let now = crate::clock::now();
-        let mut due: Vec<(u32, Instant)> = self.held.iter().filter(|(_, at)| *at <= now).copied().collect();
-        due.sort_by_key(|(id, at)| (*at, *id));
-        self.held.retain(|(_, at)| *at > now);
-        for (id, _) in &due {
-            if let Some(job) = self.delays.remove(id) {
-                self.jobs.push_back(job);
-            }
-        }
-        !due.is_empty()
-    }
-
-    // Returns when the next held delay is due, or nothing when none is held.
-    pub fn next_due(&self) -> Option<Instant> {
-        self.held.iter().map(|(_, at)| *at).min()
     }
 
     // Asks for the turn-end hooks to run before this turn ends.
@@ -638,11 +622,15 @@ impl Ui {
 // Looks a function up by name in a system library, so one that an older Windows lacks costs a feature and never
 // stops the process at load.
 
-// Returns the address of a function in a system library, or nothing when this Windows lacks it.
+// Returns the address of a function in a system library, loading the library only once, or nothing when it lacks it.
 pub(crate) fn find_function(library: &str, name: &str) -> Option<usize> {
     let library: Vec<u16> = library.encode_utf16().chain([0]).collect();
     let name: Vec<u8> = name.bytes().chain([0]).collect();
-    let module = unsafe { LoadLibraryExW(PCWSTR(library.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
+    let loaded = unsafe { GetModuleHandleW(PCWSTR(library.as_ptr())) };
+    let module = match loaded {
+        Ok(module) => module,
+        Err(_) => unsafe { LoadLibraryExW(PCWSTR(library.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?,
+    };
     unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) }.map(|found| found as usize)
 }
 
@@ -741,11 +729,11 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindow};
     use windows::core::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindow};
 
-    use super::*;
     use super::seat::TimerCall;
+    use super::*;
 
     // ------------ UI Thread Tests ------------
     // The turn's rules through the fake mailbox, then a real thread and mailbox for the stop, the window kind and load.

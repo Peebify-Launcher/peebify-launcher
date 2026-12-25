@@ -19,25 +19,154 @@ pub enum FailureKind {
     DeviceGone,
     FileTooLarge,
     ShareLost,
+    Unsupported,
+    Gone,
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferError {
+    pub kind: FailureKind,
+    pub status: Option<u16>,
+    pub os_code: Option<i32>,
+    pub message: String,
+}
+
+impl TransferError {
+    // Creates an error of the given kind with no HTTP status or Windows error code.
+    pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self { kind, status: None, os_code: None, message: message.into() }
+    }
+
+    // Creates the error for a job the user cancelled, worded by the code that stopped it.
+    pub fn cancelled(message: &str) -> Self {
+        Self::new(FailureKind::Cancelled, message)
+    }
+
+    // Creates the error for a request or body that failed on the way, a stall or a connection cut short.
+    pub fn network(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Network, message)
+    }
+
+    // Creates the error for a server that answered with an HTTP status other than the one asked for.
+    pub fn http(status: u16, message: impl Into<String>) -> Self {
+        Self { status: Some(status), ..Self::new(FailureKind::Other, message) }
+    }
+
+    // Creates the error for a failed file operation, with its context and the kind its error code means.
+    pub fn io(context: &str, e: &std::io::Error) -> Self {
+        Self::io_worded(fmt_io(context, e), e)
+    }
+
+    // Creates the error for a failed file operation the caller worded, with the kind its error code means.
+    pub fn io_worded(message: impl Into<String>, e: &std::io::Error) -> Self {
+        Self { os_code: e.raw_os_error(), ..Self::new(io_kind(e), message) }
+    }
+
+    // Creates the error for a replace that failed, calling an in-use or denied file locked.
+    pub fn replace(context: &str, e: &std::io::Error) -> Self {
+        let error = Self::io(context, e);
+        match error.os_code {
+            Some(5 | 32 | 33) => Self { kind: FailureKind::Locked, ..error },
+            _ => error,
+        }
+    }
+
+    // Returns the error an IO error carries inside, or sorts a plain one by its code and otherwise as the given kind.
+    pub fn from_io(e: &std::io::Error, plain: FailureKind) -> Self {
+        if let Some(inner) = e.get_ref().and_then(|inner| inner.downcast_ref::<Self>()) {
+            return inner.clone();
+        }
+        let error = Self::io_worded(e.to_string(), e);
+        match error.kind {
+            FailureKind::Other => Self { kind: plain, ..error },
+            _ => error,
+        }
+    }
+
+    // Wraps the error in an IO error that carries it, for code that reads through std::io.
+    pub fn into_io(self) -> std::io::Error {
+        std::io::Error::other(self)
+    }
+
+    // Rewords the message, keeping the kind, status and error code.
+    pub fn reworded(self, wording: impl FnOnce(&str) -> String) -> Self {
+        Self { message: wording(&self.message), ..self }
+    }
+
+    // Returns the 4xx status of a refusal that retrying will not fix, leaving out timeouts and rate limits.
+    pub fn permanent_status(&self) -> Option<u16> {
+        self.status.filter(|code| crate::net::is_permanent_client_status(*code))
+    }
+
+    // Adds the FAT size limit hint to a disk full error when that limit is the real cause.
+    pub fn explain_disk_full(self, path: &Path, file_size: u64) -> Self {
+        if self.kind != FailureKind::DiskFull {
+            return self;
+        }
+        match fat_limit_message(path, file_size) {
+            Some(hint) => self.reworded(|message| format!("{hint} ({message})")),
+            None => self,
+        }
+    }
+}
+
+impl std::fmt::Display for TransferError {
+    // Shows the message the user reads.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TransferError {}
+
+impl From<TransferError> for String {
+    // Keeps only the message, for callers that still pass errors on as text.
+    fn from(error: TransferError) -> Self {
+        error.message
+    }
+}
+
+impl From<String> for TransferError {
+    // Takes a plain message as an unsorted failure, never reading a kind out of its wording.
+    fn from(message: String) -> Self {
+        Self::new(FailureKind::Other, message)
+    }
+}
+
+impl From<&str> for TransferError {
+    // Takes a plain message as an unsorted failure, never reading a kind out of its wording.
+    fn from(message: &str) -> Self {
+        Self::new(FailureKind::Other, message)
+    }
+}
+
+// Sorts an IO error by its Windows error code, or by its kind where Windows gives none.
+fn io_kind(e: &std::io::Error) -> FailureKind {
+    match e.raw_os_error() {
+        Some(112 | 39) => FailureKind::DiskFull,
+        Some(21 | 55 | 483 | 1167) => FailureKind::DeviceGone,
+        Some(223) => FailureKind::FileTooLarge,
+        Some(5) => FailureKind::AccessDenied,
+        Some(59 | 64) => FailureKind::ShareLost,
+        _ => match e.kind() {
+            std::io::ErrorKind::PermissionDenied => FailureKind::AccessDenied,
+            std::io::ErrorKind::StorageFull => FailureKind::DiskFull,
+            _ => FailureKind::Other,
+        },
+    }
 }
 
 pub const SHARE_LOST_ATTEMPTS: u32 = 3;
 
-// Sorts an error message into the kind of failure it is, from its wording and Windows error code.
-pub fn classify(message: &str) -> FailureKind {
+const CANCEL_PHRASES: [&str; 6] =
+    ["aborted by user", "cancelled by", "cancelled while", "repair aborted", "clean-up aborted", "download aborted"];
+
+// Sorts an error that reaches Peebify only as text, from code with no typed error, by its error code and wording.
+pub fn classify_text(message: &str) -> FailureKind {
     let msg = message.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| msg.contains(n));
 
-    if has(&[
-        "cancelled",
-        "canceled",
-        "aborted by user",
-        "repair aborted",
-        "download aborted",
-    ]) {
-        return FailureKind::Cancelled;
-    }
     let code = os_error_code(&msg);
     if matches!(code, Some(112) | Some(39)) || has(&["there is not enough space"]) {
         return FailureKind::DiskFull;
@@ -53,6 +182,9 @@ pub fn classify(message: &str) -> FailureKind {
     }
     if has(&["[os:5]", "(os error 5)", "access is denied"]) {
         return FailureKind::AccessDenied;
+    }
+    if is_cancel_message(&msg) {
+        return FailureKind::Cancelled;
     }
     if has(&["validation failed", "failed verification"]) {
         return FailureKind::Validation;
@@ -82,35 +214,30 @@ pub fn classify(message: &str) -> FailureKind {
     FailureKind::Other
 }
 
+// Tells whether a lowercased message is one of the cancel messages Peebify writes, ignoring folder names in it.
+fn is_cancel_message(msg: &str) -> bool {
+    let tail = msg.trim_end_matches(['.', ' ']);
+    let ends_in_word = |word: &str| tail.strip_suffix(word).is_some_and(|rest| !rest.ends_with(['\\', '/']));
+    ends_in_word("cancelled") || ends_in_word("canceled") || CANCEL_PHRASES.iter().any(|phrase| msg.contains(phrase))
+}
+
 // Reads the last Windows error code written into an error message, or nothing when there is none.
 pub fn os_error_code(message: &str) -> Option<i32> {
     ["(os error ", "[os:"].iter().find_map(|marker| {
         let start = message.rfind(marker)? + marker.len();
-        let digits: String = message[start..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
+        let digits: String = message[start..].chars().take_while(char::is_ascii_digit).collect();
         digits.parse().ok()
     })
 }
 
 // Gives the user message for a missing drive, a file too big for it, or a lost network drive.
-pub fn drive_failure_message(
-    kind: FailureKind,
-    dir: &Path,
-    file: &Path,
-    file_size: u64,
-) -> Option<String> {
+pub fn drive_failure_message(kind: FailureKind, dir: &Path, file: &Path, file_size: u64) -> Option<String> {
     match kind {
-        FailureKind::DeviceGone => Some(format!(
-            "The drive holding {} is no longer available. Reconnect it and try again.",
-            dir.display()
-        )),
+        FailureKind::DeviceGone => {
+            Some(format!("The drive holding {} is no longer available. Reconnect it and try again.", dir.display()))
+        }
         FailureKind::FileTooLarge => Some(fat_limit_message(file, file_size).unwrap_or_else(|| {
-            format!(
-                "{} is too large for the drive it is on. Pick an NTFS or exFAT drive.",
-                file.display()
-            )
+            format!("{} is too large for the drive it is on. Pick an NTFS or exFAT drive.", file.display())
         })),
         FailureKind::ShareLost => Some(format!(
             "The network drive holding {} stopped responding. Check the connection and try again.",
@@ -135,16 +262,18 @@ const LOCKED_RETRY: Duration = Duration::from_millis(50);
 const ZONE_STREAM: &str = ":Zone.Identifier";
 
 // Moves a temporary file over its destination, retrying briefly and naming a locked file in the error.
-pub fn finalize_replace(tmp_path: &Path, dest: &Path) -> Result<(), String> {
+pub fn replace_file(tmp_path: &Path, dest: &Path) -> Result<(), TransferError> {
     replace_retrying(tmp_path, dest).map_err(|e| {
-        fmt_io(
-            &format!(
-                "Could not replace {}. Is the game running, or is a file locked by antivirus?",
-                dest.display()
-            ),
+        TransferError::replace(
+            &format!("Could not replace {}. Is the game running, or is a file locked by antivirus?", dest.display()),
             &e,
         )
     })
+}
+
+// Moves a temporary file over its destination like replace_file, for callers that pass errors on as text.
+pub fn finalize_replace(tmp_path: &Path, dest: &Path) -> Result<(), String> {
+    replace_file(tmp_path, dest).map_err(String::from)
 }
 
 // Returns the path with a .tmp suffix added beside it.
@@ -154,19 +283,28 @@ pub fn tmp_sibling(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+// Writes bytes to a file without syncing it, creating its folder and removing the file when the write fails.
+pub fn write_unsynced(path: &Path, bytes: &[u8]) -> Result<std::fs::File, String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| fmt_io(&format!("Could not create {}", parent.display()), &e))?;
+    }
+    let write_error = |e: &std::io::Error| fmt_io(&format!("Could not write {}", path.display()), e);
+    let mut file = retry_while_locked(|| std::fs::File::create(path)).map_err(|e| write_error(&e))?;
+    match file.write_all(bytes) {
+        Ok(()) => Ok(file),
+        Err(e) => {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            Err(write_error(&e))
+        }
+    }
+}
+
 // Writes bytes to a temporary file, syncs it and moves it over the destination, creating its folder.
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| fmt_io(&format!("Could not create {}", parent.display()), &e))?;
-    }
     let tmp = tmp_sibling(dest);
-    let written = std::fs::File::create(&tmp).and_then(|mut file| {
-        use std::io::Write;
-        file.write_all(bytes)?;
-        file.sync_all()
-    });
-    if let Err(e) = written {
+    if let Err(e) = write_unsynced(&tmp, bytes)?.sync_all() {
         let _ = std::fs::remove_file(&tmp);
         return Err(fmt_io(&format!("Could not write {}", tmp.display()), &e));
     }
@@ -190,22 +328,15 @@ pub fn replace_retrying(tmp_path: &Path, dest: &Path) -> std::io::Result<()> {
                 if attempt >= REPLACE_ATTEMPTS || !retryable {
                     return Err(e);
                 }
-                log::warn!(
-                    "Replacing {} is blocked ({e}), retry {attempt}/{REPLACE_ATTEMPTS}",
-                    dest.display()
-                );
-                std::thread::sleep(Duration::from_millis(
-                    REPLACE_RETRY_BASE_MS * u64::from(attempt),
-                ));
+                log::warn!("Replacing {} is blocked ({e}), retry {attempt}/{REPLACE_ATTEMPTS}", dest.display());
+                std::thread::sleep(Duration::from_millis(REPLACE_RETRY_BASE_MS * u64::from(attempt)));
             }
         }
     }
 }
 
 // Runs a file operation again while the file is in use, ten times 50 ms apart, or a few slower times while denied.
-pub fn retry_while_locked<T>(
-    mut op: impl FnMut() -> std::io::Result<T>,
-) -> std::io::Result<T> {
+pub fn retry_while_locked<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut attempt = 0u32;
     loop {
         match op() {
@@ -228,8 +359,9 @@ pub fn retry_while_locked<T>(
 fn locked_retry_delay(e: &std::io::Error, attempt: u32) -> Option<Duration> {
     match e.raw_os_error() {
         Some(32) | Some(33) => (attempt <= LOCKED_RETRIES).then_some(LOCKED_RETRY),
-        Some(5) => (attempt < REPLACE_ATTEMPTS)
-            .then(|| Duration::from_millis(REPLACE_RETRY_BASE_MS * u64::from(attempt))),
+        Some(5) => {
+            (attempt < REPLACE_ATTEMPTS).then(|| Duration::from_millis(REPLACE_RETRY_BASE_MS * u64::from(attempt)))
+        }
         _ => None,
     }
 }
@@ -285,10 +417,7 @@ pub const FAT_MAX_FILE_BYTES: u64 = u32::MAX as u64;
 
 // Tells whether a file system name is one of the FAT family.
 fn is_fat_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_uppercase().as_str(),
-        "FAT" | "FAT12" | "FAT16" | "FAT32"
-    )
+    matches!(name.to_ascii_uppercase().as_str(), "FAT" | "FAT12" | "FAT16" | "FAT32")
 }
 
 // Returns the file system name of the volume holding a path, or nothing when Windows cannot say.
@@ -297,11 +426,7 @@ pub fn volume_fs_name(path: &Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
     let existing = path.ancestors().find(|p| p.exists())?;
-    let wide: Vec<u16> = existing
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let mut root = [0u16; 1024];
     if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
         return None;
@@ -345,17 +470,6 @@ pub fn fat_limit_message(path: &Path, file_size: u64) -> Option<String> {
     })
 }
 
-// Adds the FAT size limit hint to a disk full error when that limit is the real cause.
-pub fn explain_disk_full(path: &Path, file_size: u64, message: String) -> String {
-    if classify(&message) != FailureKind::DiskFull {
-        return message;
-    }
-    match fat_limit_message(path, file_size) {
-        Some(hint) => format!("{hint} ({message})"),
-        None => message,
-    }
-}
-
 // Writes the whole buffer at an offset in the file without moving its cursor.
 #[cfg(windows)]
 pub fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
@@ -363,10 +477,7 @@ pub fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> st
     while !buf.is_empty() {
         let written = file.seek_write(buf, offset)?;
         if written == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "wrote zero bytes",
-            ));
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "wrote zero bytes"));
         }
         buf = &buf[written..];
         offset += written as u64;
@@ -381,10 +492,7 @@ pub fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) 
     while !buf.is_empty() {
         let read = file.seek_read(buf, offset)?;
         if read == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "the file ended early",
-            ));
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the file ended early"));
         }
         buf = &mut buf[read..];
         offset += read as u64;
@@ -431,9 +539,7 @@ pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
             Component::Normal(part) => {
                 let name = part.to_string_lossy();
                 if name.contains(':') {
-                    return Err(format!(
-                        "refusing manifest path '{rel}': ':' is not allowed in a name"
-                    ));
+                    return Err(format!("refusing manifest path '{rel}': ':' is not allowed in a name"));
                 }
                 if let Some(problem) = unsafe_name_problem(&name) {
                     return Err(format!("refusing manifest path '{rel}': {problem}"));
@@ -446,26 +552,21 @@ pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
                 return Err(format!("refusing manifest path '{rel}': contains '..'"));
             }
             Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "refusing manifest path '{rel}': not a relative path"
-                ));
+                return Err(format!("refusing manifest path '{rel}': not a relative path"));
             }
         }
     }
 
     if pushed == 0 {
-        return Err(format!(
-            "refusing manifest path '{rel}': it names no file under the install"
-        ));
+        return Err(format!("refusing manifest path '{rel}': it names no file under the install"));
     }
 
     Ok(out)
 }
 
 const RESERVED_DEVICE_NAMES: [&str; 24] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "CONIN$",
-    "CONOUT$",
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "CONIN$", "CONOUT$",
 ];
 
 // Tells what is wrong with a file name Windows cannot use, or nothing when it is fine.
@@ -473,21 +574,14 @@ fn unsafe_name_problem(name: &str) -> Option<&'static str> {
     if name.trim_end_matches(['.', ' ']).is_empty() {
         return Some("a name made only of dots or spaces");
     }
-    if name
-        .chars()
-        .any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
-    {
+    if name.ends_with(['.', ' ']) {
+        return Some("a name ending in a dot or space, which Windows drops");
+    }
+    if name.chars().any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
         return Some("a name with characters Windows does not allow");
     }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    RESERVED_DEVICE_NAMES
-        .contains(&stem.as_str())
-        .then_some("a reserved device name")
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').to_ascii_uppercase();
+    RESERVED_DEVICE_NAMES.contains(&stem.as_str()).then_some("a reserved device name")
 }
 
 pub const STREAM_CHUNK_SIZE: usize = 1 << 20;
@@ -556,7 +650,7 @@ pub fn md5_file(
     should_cancel: &mut dyn FnMut() -> bool,
     on_progress: &mut dyn FnMut(u64),
 ) -> Result<String, String> {
-    checksum_file(path, "", should_cancel, on_progress)
+    checksum_file(path, "", should_cancel, on_progress).map_err(String::from)
 }
 
 // Returns a file checksum of the kind the expected value names, reporting progress and stopping on cancel.
@@ -565,18 +659,16 @@ pub fn checksum_file(
     expected: &str,
     should_cancel: &mut dyn FnMut() -> bool,
     on_progress: &mut dyn FnMut(u64),
-) -> Result<String, String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| fmt_io(&format!("Could not read {}", path.display()), &e))?;
+) -> Result<String, TransferError> {
+    let unreadable = |e: &std::io::Error| TransferError::io(&format!("Could not read {}", path.display()), e);
+    let mut file = std::fs::File::open(path).map_err(|e| unreadable(&e))?;
     let mut hasher = ContentHasher::for_expected(expected);
-    let mut hash_with = |buf: &mut [u8]| -> Result<(), String> {
+    let mut hash_with = |buf: &mut [u8]| -> Result<(), TransferError> {
         loop {
             if should_cancel() {
-                return Err(CANCELLED_MSG.to_string());
+                return Err(TransferError::cancelled(CANCELLED_MSG));
             }
-            let read = file
-                .read(buf)
-                .map_err(|e| fmt_io(&format!("Could not read {}", path.display()), &e))?;
+            let read = file.read(buf).map_err(|e| unreadable(&e))?;
             if read == 0 {
                 return Ok(());
             }
@@ -653,13 +745,7 @@ mod tests {
     fn positional_reads_return_what_positional_writes_put_down() {
         let dir = scratch("positional");
         let path = dir.join("p.bin");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
+        let file = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path).unwrap();
         write_all_at(&file, b"world", 6).unwrap();
         write_all_at(&file, b"hello ", 0).unwrap();
         let mut back = [0u8; 11];
@@ -683,20 +769,20 @@ mod tests {
 
     #[test]
     fn drive_failures_are_classified_by_code() {
-        let gone = fmt_io("Write error", &std::io::Error::from_raw_os_error(1167));
-        assert_eq!(classify(&gone), FailureKind::DeviceGone);
-        assert_eq!(classify("Write error: x (os error 21)"), FailureKind::DeviceGone);
-        assert_eq!(classify("Write error: x (os error 223)"), FailureKind::FileTooLarge);
-        assert_eq!(classify("Write error: x (os error 112)"), FailureKind::DiskFull);
-        assert_eq!(classify("Write error: x (os error 64)"), FailureKind::ShareLost);
-        assert_eq!(
-            classify("Stream error: error decoding response body (os error 64)"),
-            FailureKind::Network
-        );
+        let kind = |code| TransferError::io("Write error", &std::io::Error::from_raw_os_error(code)).kind;
+        assert_eq!(kind(1167), FailureKind::DeviceGone);
+        assert_eq!(kind(21), FailureKind::DeviceGone);
+        assert_eq!(kind(223), FailureKind::FileTooLarge);
+        assert_eq!(kind(112), FailureKind::DiskFull);
+        assert_eq!(kind(64), FailureKind::ShareLost);
+        let lost = std::io::Error::from_raw_os_error(1167);
+        let gone = TransferError::io("Write error", &lost);
+        assert_eq!((gone.os_code, gone.message), (Some(1167), fmt_io("Write error", &lost)));
+        assert_eq!(classify_text("Write error: x (os error 21)"), FailureKind::DeviceGone);
+        assert_eq!(classify_text("Stream error: error decoding response body (os error 64)"), FailureKind::Network);
         let dir = Path::new("E:\\g");
         let file = dir.join("a.pak");
-        assert!(drive_failure_message(FailureKind::DeviceGone, dir, &file, 1)
-            .is_some_and(|m| m.contains("E:\\g")));
+        assert!(drive_failure_message(FailureKind::DeviceGone, dir, &file, 1).is_some_and(|m| m.contains("E:\\g")));
         assert!(drive_failure_message(FailureKind::Other, dir, &file, 1).is_none());
     }
 
@@ -772,6 +858,30 @@ mod tests {
         assert_eq!(out.unwrap(), 3);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_waits_for_a_briefly_locked_temporary_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = scratch("atomic-locked");
+        let dest = dir.join("update-attempt.json");
+        let tmp = tmp_sibling(&dest);
+        let lock = std::fs::File::options().write(true).create_new(true).share_mode(0).open(&tmp).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(LOCKED_RETRY);
+            drop(lock);
+        });
+        let result = write_atomic(&dest, b"new");
+        release.join().unwrap();
+        let contents = std::fs::read(&dest);
+        let tmp_left = tmp.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        result.unwrap();
+        assert_eq!(contents.unwrap(), b"new");
+        assert!(!tmp_left);
+    }
+
     #[test]
     fn atomic_writes_replace_and_leave_no_tmp() {
         let dir = scratch("atomic");
@@ -793,8 +903,8 @@ mod tests {
     fn small_files_and_other_failures_skip_the_fat_hint() {
         let dir = std::env::temp_dir();
         assert_eq!(fat_limit_message(&dir, FAT_MAX_FILE_BYTES), None);
-        let other = "Write error: stream error".to_string();
-        assert_eq!(explain_disk_full(&dir, u64::MAX, other.clone()), other);
+        let other = TransferError::from("Write error: stream error");
+        assert_eq!(other.clone().explain_disk_full(&dir, u64::MAX), other);
     }
 
     #[cfg(windows)]
@@ -826,10 +936,7 @@ mod tests {
     #[test]
     fn backslash_and_slash_manifests_agree() {
         let root = Path::new(if cfg!(windows) { r"C:\game" } else { "/game" });
-        assert_eq!(
-            safe_join(root, "a/b/c.pak").unwrap(),
-            safe_join(root, r"a\b\c.pak").unwrap()
-        );
+        assert_eq!(safe_join(root, "a/b/c.pak").unwrap(), safe_join(root, r"a\b\c.pak").unwrap());
     }
 
     #[test]
@@ -858,20 +965,78 @@ mod tests {
     }
 
     #[test]
+    fn names_windows_would_trim_are_refused() {
+        let root = Path::new(r"C:\game");
+        assert!(safe_join(root, "Content/a.pak.").is_err());
+        assert!(safe_join(root, "Content/a.pak ").is_err());
+        assert!(safe_join(root, "Content./a.pak").is_err());
+        assert!(safe_join(root, r"Content \a.pak").is_err());
+        assert!(safe_join(root, "Content/ a.pak").is_ok());
+        assert!(safe_join(root, "Content/a.b.pak").is_ok());
+    }
+
+    #[test]
     fn locked_and_denied_failures_are_told_apart() {
-        let locked = fmt_io(
-            "Could not replace C:\\g\\a.pak. Is the game running, or is a file locked by antivirus?",
-            &std::io::Error::from_raw_os_error(32),
-        );
-        assert_eq!(classify(&format!("Finalize error for a.pak: {locked}")), FailureKind::Locked);
-        let av = fmt_io("Could not replace C:\\g\\a.pak", &std::io::Error::from_raw_os_error(5));
-        assert_eq!(classify(&av), FailureKind::Locked);
-        assert_eq!(
-            classify("Write error: Access is denied. (os error 5)"),
-            FailureKind::AccessDenied
-        );
-        assert_eq!(classify("Write error: something (os error 50)"), FailureKind::Other);
-        assert_eq!(classify("Download aborted by user."), FailureKind::Cancelled);
+        let os = std::io::Error::from_raw_os_error;
+        let locked = TransferError::replace("Could not replace C:\\g\\a.pak. Is the game running?", &os(32));
+        assert_eq!(locked.reworded(|e| format!("Finalize error for a.pak: {e}")).kind, FailureKind::Locked);
+        assert_eq!(TransferError::replace("Could not replace C:\\g\\a.pak", &os(5)).kind, FailureKind::Locked);
+        assert_eq!(TransferError::io("Write error", &os(5)).kind, FailureKind::AccessDenied);
+        assert_eq!(TransferError::io("Write error", &os(50)).kind, FailureKind::Other);
+        assert_eq!(TransferError::cancelled("Download aborted by user.").kind, FailureKind::Cancelled);
+        let av = fmt_io("Could not replace C:\\g\\a.pak", &os(5));
+        assert_eq!(classify_text(&av), FailureKind::Locked);
+        assert_eq!(classify_text("Write error: Access is denied. (os error 5)"), FailureKind::AccessDenied);
+    }
+
+    #[test]
+    fn folder_names_never_read_as_a_cancel() {
+        let full = fmt_io("Write error for D:\\Aborted\\Game\\a.pak", &std::io::Error::from_raw_os_error(112));
+        assert_eq!(classify_text(&full), FailureKind::DiskFull);
+        assert_eq!(classify_text("Write error: D:\\Cancelled\\Game\\a.pak (os error 112)"), FailureKind::DiskFull);
+        assert_eq!(classify_text("Could not create D:\\Games\\Cancelled"), FailureKind::Other);
+        assert_eq!(classify_text("Could not open D:\\Aborted\\Game\\a.pak"), FailureKind::Other);
+        assert_eq!(classify_text("Stream error: connection aborted"), FailureKind::Network);
+        for cancel in [
+            "cancelled",
+            "stream error for 'a.zip': cancelled",
+            "Operation cancelled by user.",
+            "Download was cancelled by the user.",
+            "Validation cancelled",
+            "Repair aborted",
+            "Clean-up aborted",
+            "Patching was cancelled",
+            "Cancelled while queued.",
+        ] {
+            assert_eq!(classify_text(cancel), FailureKind::Cancelled, "{cancel}");
+        }
+    }
+
+    #[test]
+    fn words_in_a_path_never_change_a_typed_failure() {
+        let path = "D:\\Games\\Cancelled\\HTTP 404\\Download aborted by user.";
+        let denied = TransferError::io(&format!("Could not create {path}"), &std::io::Error::from_raw_os_error(5));
+        assert_eq!((denied.kind, denied.status), (FailureKind::AccessDenied, None));
+        let missing = TransferError::io(&format!("Could not open {path}"), &std::io::Error::from_raw_os_error(3));
+        assert_eq!((missing.kind, missing.status), (FailureKind::Other, None));
+        let refused = TransferError::from(format!("refusing manifest path '{path}': contains '..'"));
+        assert_eq!((refused.kind, refused.status, refused.permanent_status()), (FailureKind::Other, None, None));
+        let busy = TransferError::http(503, "HTTP Error: 503 for URL https://cdn/cancelled/HTTP 404/a.pak");
+        assert_eq!((busy.kind, busy.status, busy.permanent_status()), (FailureKind::Other, Some(503), None));
+        let lost = TransferError::network("Request error: error sending request for url (https://cdn/aborted)");
+        assert_eq!(lost.kind, FailureKind::Network);
+    }
+
+    #[test]
+    fn a_typed_failure_passes_through_std_io_unchanged() {
+        let gone = TransferError::http(404, "HTTP Error: 404 for URL https://cdn/a.zip");
+        let carried = gone.clone().into_io();
+        assert_eq!(format!("read tail: {carried}"), format!("read tail: {gone}"));
+        assert_eq!(TransferError::from_io(&carried, FailureKind::Other), gone);
+        let plain = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the file ended early");
+        assert_eq!(TransferError::from_io(&plain, FailureKind::Validation).kind, FailureKind::Validation);
+        let full = TransferError::from_io(&std::io::Error::from_raw_os_error(112), FailureKind::Validation);
+        assert_eq!((full.kind, full.os_code), (FailureKind::DiskFull, Some(112)));
     }
 
     #[test]

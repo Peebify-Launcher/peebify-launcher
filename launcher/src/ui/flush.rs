@@ -113,8 +113,8 @@ pub(crate) enum Channel {
 pub(crate) trait Canvas {
     // Makes a node's visual under its parent, above the given sibling.
     fn make(&mut self, node: NodeId, content: &Content, parent: Option<NodeId>, above: Option<NodeId>) -> Result<()>;
-    // Moves a node's visual to sit above the given sibling.
-    fn restack(&mut self, node: NodeId, above: Option<NodeId>) -> Result<()>;
+    // Moves a node's visual under its parent to sit above the given sibling.
+    fn restack(&mut self, node: NodeId, parent: Option<NodeId>, above: Option<NodeId>) -> Result<()>;
     // Drops a node's visual.
     fn discard(&mut self, node: NodeId) -> Result<()>;
     // Redraws whatever depends on the scale after it changes.
@@ -137,10 +137,6 @@ pub(crate) trait Canvas {
     fn still(&mut self, node: NodeId) -> Result<()>;
     // Shows a drawn surface on a node, or empties the node when given none.
     fn ink(&mut self, node: NodeId, drawn: Option<&Drawn>) -> Result<()>;
-    // Poses every moving value at this instant, doing nothing unless the canvas needs it.
-    fn pose(&mut self, _now: Instant) -> Result<()> {
-        Ok(())
-    }
     // Returns the nodes showing an animated picture, none unless the canvas has them.
     fn reels(&mut self) -> Vec<NodeId> {
         Vec::new()
@@ -283,7 +279,7 @@ fn light(canvas: &mut dyn Canvas, complained: &mut bool, id: NodeId, node: &mut 
 
 // ------------ The Paint Pass ------------
 // Visuals are made, ordered, dropped, placed, sized, dressed and clipped, then drawn by the one redraw rule.
-// Groups show once their surfaces are drawn, and a driver can pose moving values at the kit's clock.
+// Groups show once their surfaces are drawn.
 
 impl Scene {
     // Tells whether any node in the scene draws into a surface.
@@ -306,12 +302,7 @@ impl Scene {
     pub(crate) fn drawn_at(&self, scale: f32) -> bool {
         let current = self.generation.map(|number| (number, scale));
         let fresh = |node: &Node| {
-            let inked = match &node.content {
-                Content::Text(_) => true,
-                Content::Box(look) => look.shaded(),
-                _ => false,
-            };
-            let drawn = !inked || (current.is_some() && node.drawn == current && !node.spoiled);
+            let drawn = !node.content.painted() || (current.is_some() && node.drawn == current && !node.spoiled);
             drawn && node.shaped && node.dressed && node.spot.is_some()
         };
         self.scale == scale && self.slots.iter().filter_map(|slot| slot.node.as_ref()).all(fresh)
@@ -342,9 +333,14 @@ impl Scene {
             if !node.made {
                 (node.made, node.restack) = (true, false);
                 tried(complained, "made", canvas.make(id, &node.content, parent, above));
+                if node.preparing {
+                    node.veiled = true;
+                    node.faded = Some(0.0);
+                    tried(complained, "hidden", canvas.put(id, Channel::Value(Property::Opacity), 0.0));
+                }
             } else if node.restack {
                 node.restack = false;
-                tried(complained, "ordered", canvas.restack(id, above));
+                tried(complained, "ordered", canvas.restack(id, parent, above));
             }
             let own = node.laid.unwrap_or(node.rect);
             let rect = Rect { x: origin.0 + own.x, y: origin.1 + own.y, ..own };
@@ -378,13 +374,12 @@ impl Scene {
             let tops = &node.on_top;
             let under = node.children.iter().filter(|child| !tops.contains(child));
             let order = under.chain(tops.iter().filter(|top| node.children.contains(top)));
-            let mut before = None;
-            let mut children = Vec::with_capacity(node.children.len());
+            let (mut before, first) = (None, walk.len());
             for child in order {
-                children.push((*child, Some(id), before, (rect.x, rect.y), (px.x, px.y)));
+                walk.push((*child, Some(id), before, (rect.x, rect.y), (px.x, px.y)));
                 before = Some(*child);
             }
-            walk.extend(children.into_iter().rev());
+            walk[first..].reverse();
         }
     }
 
@@ -476,7 +471,10 @@ impl Scene {
     // Shows groups whose surfaces are ready, begins waiting moves and lights, and settles finished values.
     pub(crate) fn reveal(&mut self, now: Instant) -> Vec<Later> {
         let open: Vec<bool> = (0..self.slots.len() as u32)
-            .map(|index| self.at(index).is_none_or(|node| !node.hide) || self.ready(index))
+            .map(|index| {
+                self.at(index)
+                    .is_none_or(|node| (!node.preparing || self.prepared(index)) && (!node.hide || self.ready(index)))
+            })
             .collect();
         let mut later = Vec::new();
         for ((index, slot), open) in self.slots.iter_mut().enumerate().zip(open) {
@@ -494,13 +492,15 @@ impl Scene {
                 }
                 continue;
             }
+            node.preparing = false;
             node.veiled = false;
             let mut legs = Vec::new();
             let asked = std::mem::take(&mut node.asked);
             for asked in &asked {
                 begin(canvas, complained, id, node, asked, now);
                 if let (Some(serial), Motion::Timed(timed)) = (asked.repeat, asked.motion) {
-                    legs.push(Later::Leg(id, serial, Duration::from_millis(u64::from(timed.ms))));
+                    let duration = Duration::from_millis(u64::from(timed.ms));
+                    legs.push(Later::Leg(id, serial, asked.delay + duration));
                 }
             }
             let lit = light(canvas, complained, id, node, now);
@@ -538,35 +538,6 @@ impl Scene {
             rest(self.canvas.as_mut(), &mut self.complained, id, node);
         }
     }
-
-    // Puts every moving value where the kit's clock says it is now.
-    pub(crate) fn pose(&mut self, now: Instant) {
-        let (canvas, complained) = (self.canvas.as_mut(), &mut self.complained);
-        for (index, slot) in self.slots.iter().enumerate() {
-            let Some(node) = slot.node.as_ref().filter(|node| !node.veiled) else {
-                continue;
-            };
-            let id = NodeId { index: index as u32, generation: slot.generation };
-            let fixed = [
-                (Channel::Value(Property::Opacity), &node.opacity),
-                (Channel::Value(Property::OffsetY), &node.lift),
-                (Channel::Hover, &node.hover),
-                (Channel::Press, &node.press),
-            ];
-            let moved = node.moved.iter().map(|(property, driven)| (Channel::Value(*property), driven));
-            let mut posed = false;
-            for (channel, driven) in fixed.into_iter().chain(moved) {
-                if !driven.legs.is_empty() {
-                    posed = true;
-                    tried(complained, "posed", canvas.put(id, channel, driven.at(now)));
-                }
-            }
-            if posed {
-                tried(complained, "posed", canvas.still(id));
-            }
-        }
-        tried(complained, "posed", canvas.pose(now));
-    }
 }
 
 // ------------ Tests ------------
@@ -577,8 +548,8 @@ pub(crate) mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use windows::Win32::Foundation::E_FAIL;
     use windows::core::Error;
+    use windows::Win32::Foundation::E_FAIL;
 
     use crate::look::{Border, Corners, Fill, Shadow, Sides};
     use crate::runs::Trim;
@@ -622,7 +593,7 @@ pub(crate) mod tests {
             self.note(format!("make {} in {:?} above {:?}", node.index, index(parent), index(above)))
         }
 
-        fn restack(&mut self, node: NodeId, above: Option<NodeId>) -> Result<()> {
+        fn restack(&mut self, node: NodeId, _: Option<NodeId>, above: Option<NodeId>) -> Result<()> {
             self.note(format!("restack {} above {:?}", node.index, index(above)))
         }
 
@@ -733,6 +704,43 @@ pub(crate) mod tests {
         keys
     }
 
+    #[test]
+    #[ignore = "run with cargo xtask benchmark"]
+    fn benchmark_recording_canvas() {
+        #[cfg(feature = "bench-alloc")]
+        let sample = crate::allocations::Sample::start();
+        let start = Instant::now();
+        let (mut scene, _book) = scene();
+        let labels: Vec<_> = (0..500).map(|_| scene.add(scene.root(), words("ready"))).collect();
+        scene.arrange(1.0);
+        let first = painted(&mut scene, Some(1), true);
+        let startup = start.elapsed();
+        #[cfg(feature = "bench-alloc")]
+        sample.finish("first paint");
+        assert_eq!(first.len(), labels.len());
+        println!("500 labels through first paint: {startup:?}");
+        let mut frames = Vec::with_capacity(500);
+        #[cfg(feature = "bench-alloc")]
+        let sample = crate::allocations::Sample::start();
+        for label in labels {
+            let start = Instant::now();
+            scene.set_content(label, words("playing"));
+            scene.arrange(1.0);
+            let changes = painted(&mut scene, Some(1), true);
+            frames.push(start.elapsed());
+            assert_eq!(changes.len(), 1);
+        }
+        #[cfg(feature = "bench-alloc")]
+        sample.finish("500 frame updates");
+        frames.sort_unstable();
+        println!("500 frame updates p50={:?} p95={:?} p99={:?}", frames[249], frames[474], frames[494]);
+        let start = Instant::now();
+        for _ in 0..1_000 {
+            assert!(painted(&mut scene, Some(1), true).is_empty());
+        }
+        println!("1000 unchanged paint checks: {:?}", start.elapsed());
+    }
+
     fn readout(scene: &mut Scene) -> [NodeId; 7] {
         let toast = scene.add(scene.root(), Content::Group);
         let plate = scene.add(toast, Content::Box(look(Some(TOAST_SHADOW))));
@@ -746,6 +754,27 @@ pub(crate) mod tests {
         scene.set_rect(toast, at(100.0, 200.0, 300.0, 38.0));
         scene.set_rect(plate, at(0.0, 0.0, 300.0, 38.0));
         [toast, plate, saved, badge, frame, dot, time]
+    }
+
+    #[test]
+    fn a_popup_waits_for_its_first_paint_but_stays_visible_during_later_updates() {
+        let (mut scene, book) = scene();
+        let now = Instant::now();
+        let popup = scene.add(scene.root(), Content::Group);
+        let label = scene.add(popup, words("Confirm"));
+        scene.prepare_reveal(popup);
+        scene.set(popup, Property::Opacity, 0.0);
+        moved(&mut scene, popup, &[(Property::Opacity, 1.0)]);
+        scene.arrange(1.5);
+        scene.paint(Some(1), true, &mut |_, _| Err(Health::Lost));
+        scene.reveal(now);
+        assert!(told(&book, "go").is_empty());
+        painted(&mut scene, Some(1), true);
+        scene.reveal(now);
+        assert_eq!(told(&book, "go"), ["go 1 Value(Opacity) 0->1"]);
+        scene.set_content(label, words("Saving"));
+        scene.reveal(now);
+        assert_eq!(told(&book, "put 1 Value(Opacity) 0").len(), 1);
     }
 
     #[test]
@@ -780,6 +809,22 @@ pub(crate) mod tests {
             assert_eq!(told(&book, "make")[1..], made);
             assert_eq!(told(&book, "restyle").len(), usize::from(scale != 1.0));
         }
+    }
+
+    #[test]
+    fn a_group_with_a_path_counts_as_drawn_once_its_text_is() {
+        let (mut scene, _book) = scene();
+        let group = scene.add(scene.root(), Content::Group);
+        let label = scene.add(group, words("0:07"));
+        let shape = crate::path::Shape::Icon(&["M18 6 6 18"]);
+        let stroke = Some((2.0, Color { r: 255, g: 255, b: 255, a: 1.0 }));
+        let icon =
+            crate::path::PathLook { shape, view: (24.0, 24.0), stroke, fill: None, round: true, fixed_stroke: false };
+        let icon = scene.add(group, Content::Path(icon));
+        scene.arrange(1.5);
+        assert!(scene.drawn(icon) && !scene.drawn(group));
+        assert_eq!(painted(&mut scene, Some(1), true), [scene.key(label.index)]);
+        assert!(scene.drawn(group) && scene.drawn(scene.root()));
     }
 
     #[test]
@@ -881,6 +926,57 @@ pub(crate) mod tests {
         assert_eq!(fades(&book).last().unwrap(), "put 1 Value(Opacity) 0");
         assert_eq!(told(&book, "still").len(), 2);
         assert!(!scene.sound());
+    }
+
+    #[test]
+    fn staggered_bars_keep_their_offsets_after_rest_and_turn_without_waiting() {
+        let (mut scene, _) = scene();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let bars = [0, 180, 360].map(|delay| {
+            let bar = scene.add(scene.root(), Content::Group);
+            let repeat = crate::scene::Repeat {
+                property: Property::ScaleY,
+                from: 0.35,
+                to: 1.0,
+                timed: Timed { ms: 550, ..EASE },
+                alternate: true,
+                delay: ms(delay),
+                serial: 0,
+                begun: false,
+                parked: false,
+            };
+            scene.start_repeat(bar, repeat, false);
+            bar
+        });
+        scene.arrange(1.0);
+        let legs = |scene: &mut Scene, at| {
+            scene
+                .reveal(at)
+                .into_iter()
+                .filter_map(|later| match later {
+                    Later::Leg(bar, serial, after) => Some((bar, serial, after)),
+                    Later::Tidy(..) => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = legs(&mut scene, now);
+        assert_eq!(first.iter().map(|leg| leg.2).collect::<Vec<_>>(), [ms(550), ms(730), ms(910)]);
+        let heights = bars.map(|bar| scene.value(bar, Property::ScaleY, now + ms(300)));
+        assert!(heights[0] > heights[1] && heights[1] > heights[2]);
+        scene.pause_repeats(true);
+        for &(bar, serial, _) in &first {
+            scene.next_leg(bar, serial);
+        }
+        let wake = now + ms(2000);
+        assert!(legs(&mut scene, wake).is_empty());
+        scene.pause_repeats(false);
+        assert_eq!(legs(&mut scene, wake), first);
+        let heights = bars.map(|bar| scene.value(bar, Property::ScaleY, wake + ms(300)));
+        assert!(heights[0] < heights[1] && heights[1] < heights[2]);
+        let (bar, serial, after) = first[2];
+        scene.next_leg(bar, serial);
+        assert_eq!(legs(&mut scene, wake + after), [(bar, serial, ms(550))]);
     }
 
     #[test]

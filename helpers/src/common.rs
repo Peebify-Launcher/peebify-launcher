@@ -1,15 +1,6 @@
 // ------------ Common Helpers ------------
-// What several helpers share: wide strings for Windows calls, JSON text escaping for the lines they print, and the
-// one-line result the elevated GPU tool leaves for the launcher.
-
-// ------------ The Elevated Helper ------------
-// One exe does every job that needs administrator rights; the launcher names the job as its first argument.
-
-pub const ELEVATED_EXE: &str = "peebify-elevated.exe";
-pub const MODE_FPS: &str = "fps";
-pub const MODE_MODS: &str = "mods";
-pub const MODE_SHIM: &str = "shim";
-pub const MODE_GPU: &str = "gpu";
+// What the helpers and the launcher share: wide strings for Windows calls, command lines, processes, shared memory
+// and JSON text escaping for the lines helpers print.
 
 // ------------ Error Buffer ------------
 // A fixed-size error message that lives in shared memory. One side writes it, the other reads it back, and long
@@ -41,11 +32,7 @@ pub mod errbuf {
 
     // Reads the message back up to its first zero byte, replacing any broken text.
     pub fn read(buffer: &[AtomicU8]) -> String {
-        let bytes: Vec<u8> = buffer
-            .iter()
-            .map(|b| b.load(Ordering::Relaxed))
-            .take_while(|b| *b != 0)
-            .collect();
+        let bytes: Vec<u8> = buffer.iter().map(|b| b.load(Ordering::Relaxed)).take_while(|b| *b != 0).collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
@@ -164,40 +151,40 @@ pub mod process {
     use std::ffi::{CStr, OsString};
     use std::fs::File;
     use std::io::{Read, Seek};
-    use std::time::{Duration, Instant};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, FILETIME, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, NTSTATUS, WPARAM,
+        CloseHandle, FILETIME, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, NTSTATUS, WAIT_OBJECT_0,
+        WPARAM,
     };
     use windows_sys::Win32::Security::Cryptography::{BCRYPT_ALG_HANDLE, BCRYPT_SHA256_ALG_HANDLE};
     use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+        VOLUME_NAME_NT,
     };
-    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_UNKNOWN;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, IsWow64Process2, OpenProcess, OpenProcessToken,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, PostThreadMessageW,
-        SendMessageTimeoutW, SetWindowsHookExW, UnhookWindowsHookEx, SMTO_ABORTIFHUNG, SMTO_BLOCK, WH_GETMESSAGE,
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, PostThreadMessageW, SendMessageTimeoutW,
+        SetWindowsHookExW, UnhookWindowsHookEx, SMTO_ABORTIFHUNG, SMTO_BLOCK, WH_GETMESSAGE,
     };
 
     use super::wide;
@@ -235,11 +222,7 @@ pub mod process {
         let mut found = Vec::new();
         if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
             loop {
-                let end = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
+                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
                 found.push((name, entry.th32ProcessID, entry.th32ParentProcessID));
                 if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
@@ -256,9 +239,7 @@ pub mod process {
         let own_session = session_of(std::process::id());
         list_processes()
             .into_iter()
-            .filter(|(exe, pid, _)| {
-                exe.eq_ignore_ascii_case(name) && in_own_session(own_session, session_of(*pid))
-            })
+            .filter(|(exe, pid, _)| exe.eq_ignore_ascii_case(name) && in_own_session(own_session, session_of(*pid)))
             .map(|(_, pid, _)| pid)
             .collect()
     }
@@ -327,10 +308,7 @@ pub mod process {
             1
         }
 
-        let mut search = Search {
-            pid,
-            found: Vec::new(),
-        };
+        let mut search = Search { pid, found: Vec::new() };
         unsafe { EnumWindows(Some(collect), &mut search as *mut Search as LPARAM) };
         search.found
     }
@@ -430,20 +408,27 @@ pub mod process {
 
     // Returns this process user's SID as text, or nothing when it cannot be read.
     pub fn user_sid() -> Option<String> {
-        use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-        use windows_sys::Win32::Security::{TokenUser, TOKEN_USER};
-
         let mut token: HANDLE = std::ptr::null_mut();
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
             return None;
         }
+        let sid = token_sid(token);
+        unsafe { CloseHandle(token) };
+        sid
+    }
+
+    // Returns the SID of the user a token opened for querying belongs to, as text, or nothing when it cannot be read.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn token_sid(token: HANDLE) -> Option<String> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows_sys::Win32::Security::{TokenUser, TOKEN_USER};
+
         let mut buffer = vec![0u64; 64];
         let mut size = 0u32;
         let read = unsafe {
             GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), (buffer.len() * 8) as u32, &mut size)
         };
-        unsafe { CloseHandle(token) };
         if read == 0 {
             return None;
         }
@@ -516,6 +501,26 @@ pub mod process {
         unsafe { GetExitCodeProcess(process, &mut code) != 0 && code == STILL_ACTIVE }
     }
 
+    pub struct Owned(pub HANDLE);
+
+    unsafe impl Send for Owned {}
+
+    impl Owned {
+        // Tells whether the process behind the handle is still running.
+        pub fn alive(&self) -> bool {
+            unsafe { WaitForSingleObject(self.0, 0) != WAIT_OBJECT_0 }
+        }
+    }
+
+    impl Drop for Owned {
+        // Closes the handle, when one was opened.
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
     // Tells whether a process with this id is still running.
     pub fn process_alive(pid: u32) -> bool {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -559,10 +564,7 @@ pub mod process {
     impl PinnedLibrary {
         // Opens the library and holds it so no one can change it, recording its real final path.
         pub fn open(path: &Path) -> std::io::Result<PinnedLibrary> {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .open(path)?;
+            let file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)?;
             if !file.metadata()?.is_file() {
                 return Err(std::io::Error::other("it is not a file"));
             }
@@ -575,17 +577,16 @@ pub mod process {
             &self.path
         }
 
-        // Opens and holds the library, refusing it unless its SHA-256 is the one this Peebify was built with.
+        // Opens and holds the library, refusing it unless it has the expected SHA-256.
         pub fn open_checked(path: &Path, expected: &[u8; 32]) -> Result<PinnedLibrary, String> {
-            let pinned = PinnedLibrary::open(path)
-                .map_err(|error| format!("Could not open {} ({error}).", path.display()))?;
+            let pinned =
+                PinnedLibrary::open(path).map_err(|error| format!("Could not open {} ({error}).", path.display()))?;
             let found = pinned
                 .sha256()
                 .map_err(|error| format!("Could not read {} to check it ({error}).", pinned.path().display()))?;
             if found != *expected {
                 return Err(format!(
-                    "{} does not match this version of Peebify (expected {}, found {}). Reinstall Peebify to \
-                     restore it.",
+                    "{} is not the copy Peebify checked (expected {}, found {}).",
                     pinned.path().display(),
                     super::sha256_hex(expected),
                     super::sha256_hex(&found)
@@ -610,12 +611,7 @@ pub mod process {
 
         // Loads the pinned library by its real path and returns its module handle.
         pub fn load(&self) -> std::io::Result<HMODULE> {
-            let path: Vec<u16> = self
-                .path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+            let path: Vec<u16> = self.path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
             let module = unsafe { LoadLibraryW(path.as_ptr()) };
             if module.is_null() {
                 return Err(std::io::Error::last_os_error());
@@ -668,14 +664,9 @@ pub mod process {
     // Opens the file's folder and fails when the folder is a link or resolves elsewhere.
     fn checked_folder(path: &Path) -> std::io::Result<(File, PathBuf, OsString)> {
         let redirected = || std::io::Error::other("its folder is a link or does not match its path");
-        let name = path
-            .file_name()
-            .ok_or_else(|| std::io::Error::other("it has no file name"))?
-            .to_os_string();
+        let name = path.file_name().ok_or_else(|| std::io::Error::other("it has no file name"))?.to_os_string();
         let path = std::path::absolute(path)?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("it has no folder"))?;
+        let parent = path.parent().ok_or_else(|| std::io::Error::other("it has no folder"))?;
 
         let folder = std::fs::OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
@@ -728,27 +719,14 @@ pub mod process {
         Ok(())
     }
 
-    type BCryptHashFn = unsafe extern "system" fn(
-        BCRYPT_ALG_HANDLE,
-        *const u8,
-        u32,
-        *const u8,
-        u32,
-        *mut u8,
-        u32,
-    ) -> NTSTATUS;
+    type BCryptHashFn =
+        unsafe extern "system" fn(BCRYPT_ALG_HANDLE, *const u8, u32, *const u8, u32, *mut u8, u32) -> NTSTATUS;
     type RawExport = unsafe extern "system" fn() -> isize;
 
     // Loads BCryptHash from the system's own bcrypt library.
     fn bcrypt_hash() -> std::io::Result<BCryptHashFn> {
         let name = wide("bcrypt.dll");
-        let module = unsafe {
-            LoadLibraryExW(
-                name.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
+        let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if module.is_null() {
             return Err(std::io::Error::last_os_error());
         }
@@ -837,8 +815,7 @@ pub mod process {
         }
 
         fn scratch(test: &str) -> PathBuf {
-            let folder =
-                std::env::temp_dir().join(format!("peebify-helpers-{test}-{}", std::process::id()));
+            let folder = std::env::temp_dir().join(format!("peebify-helpers-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&folder);
             std::fs::create_dir_all(&folder).unwrap();
             folder
@@ -867,9 +844,8 @@ pub mod process {
             assert_eq!(
                 pinned.sha256().unwrap(),
                 [
-                    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
-                    0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
-                    0xf2, 0x00, 0x15, 0xad,
+                    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+                    0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
                 ]
             );
             assert_eq!(pinned.sha256().unwrap(), pinned.sha256().unwrap());
@@ -890,8 +866,7 @@ pub mod process {
 
             let pinned = PinnedLibrary::open(&path).unwrap();
             let module = pinned.load().unwrap();
-            let export =
-                unsafe { GetProcAddress(module, c"GetFileVersionInfoSizeW".as_ptr() as *const u8) };
+            let export = unsafe { GetProcAddress(module, c"GetFileVersionInfoSizeW".as_ptr() as *const u8) };
             assert!(export.is_some());
             unsafe { FreeLibrary(module) };
             drop(pinned);
@@ -907,11 +882,7 @@ pub mod process {
             for (index, volume) in [VOLUME_NAME_GUID, VOLUME_NAME_NT].into_iter().enumerate() {
                 let path = folder.join(format!("pinned-version-{index}.dll"));
                 std::fs::copy(system.join("System32").join("version.dll"), &path).unwrap();
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .share_mode(FILE_SHARE_READ)
-                    .open(&path)
-                    .unwrap();
+                let file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
                 let name = final_name(&file, volume).unwrap();
                 let name = if volume == VOLUME_NAME_NT {
                     [utf16(r"\\?\GLOBALROOT"), name].concat()
@@ -919,10 +890,7 @@ pub mod process {
                     assert!(name.starts_with(&utf16(r"\\?\Volume{")));
                     name
                 };
-                let pinned = PinnedLibrary {
-                    file,
-                    path: PathBuf::from(OsString::from_wide(&name)),
-                };
+                let pinned = PinnedLibrary { file, path: PathBuf::from(OsString::from_wide(&name)) };
                 let module = pinned.load().unwrap();
                 unsafe { FreeLibrary(module) };
                 drop(pinned);
@@ -1045,22 +1013,10 @@ pub mod process {
 
         #[test]
         fn verbatim_prefixes_are_dropped_when_the_path_fits() {
-            assert_eq!(
-                without_verbatim_prefix(&utf16(r"\\?\C:\Peebify\a.dll")),
-                utf16(r"C:\Peebify\a.dll")
-            );
-            assert_eq!(
-                without_verbatim_prefix(&utf16(r"\\?\UNC\server\share\a.dll")),
-                utf16(r"\\server\share\a.dll")
-            );
-            assert_eq!(
-                without_verbatim_prefix(&utf16(r"\\?\Volume{1234}\a.dll")),
-                utf16(r"\\?\Volume{1234}\a.dll")
-            );
-            assert_eq!(
-                without_verbatim_prefix(&utf16(r"C:\a.dll")),
-                utf16(r"C:\a.dll")
-            );
+            assert_eq!(without_verbatim_prefix(&utf16(r"\\?\C:\Peebify\a.dll")), utf16(r"C:\Peebify\a.dll"));
+            assert_eq!(without_verbatim_prefix(&utf16(r"\\?\UNC\server\share\a.dll")), utf16(r"\\server\share\a.dll"));
+            assert_eq!(without_verbatim_prefix(&utf16(r"\\?\Volume{1234}\a.dll")), utf16(r"\\?\Volume{1234}\a.dll"));
+            assert_eq!(without_verbatim_prefix(&utf16(r"C:\a.dll")), utf16(r"C:\a.dll"));
             let long = format!(r"\\?\C:\{}\a.dll", "x".repeat(300));
             assert_eq!(without_verbatim_prefix(&utf16(&long)), utf16(&long));
         }
@@ -1096,66 +1052,36 @@ pub mod section {
         CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_INVALID_SECURITY_DESCR, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, TokenUser, ACL, PSID,
-        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ACL, PSID, SECURITY_ATTRIBUTES,
     };
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
-        FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+        CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
+        MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcess, OpenEventW, OpenProcessToken, ResetEvent, SetEvent, WaitForSingleObject,
-        SYNCHRONIZATION_SYNCHRONIZE,
+        CreateEventW, OpenEventW, ResetEvent, SetEvent, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT};
 
-    use super::process::is_elevated;
+    use super::process::{is_elevated, user_sid};
     use super::wide;
 
     const INVALID_HANDLE: HANDLE = -1isize as HANDLE;
 
-    // Returns the current process user's SID as text, or nothing when Windows will not tell.
-    fn current_user_sid() -> Option<String> {
-        let mut token: HANDLE = core::ptr::null_mut();
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return None;
-        }
-        let mut size = 0u32;
-        unsafe { GetTokenInformation(token, TokenUser, core::ptr::null_mut(), 0, &mut size) };
-        let mut buffer = vec![0u64; (size as usize).div_ceil(8).max(1)];
-        let read = unsafe {
-            GetTokenInformation(token, TokenUser, buffer.as_mut_ptr() as *mut c_void, size, &mut size)
-        };
-        unsafe { CloseHandle(token) };
-        if read == 0 {
-            return None;
-        }
-        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
-        let mut text: *mut u16 = core::ptr::null_mut();
-        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 || text.is_null() {
-            return None;
-        }
-        let length = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
-        let sid = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, length) });
-        unsafe { LocalFree(text as *mut c_void) };
-        Some(sid)
-    }
-
     const USER_QUERY_MAP_WRITE_READ: &str = "0x7";
     const USER_QUERY_MAP_READ: &str = "0x5";
 
+    // Builds an event's descriptor text: CreateEventW opens an existing event with every right, so the user gets them.
+    fn event_sddl(user_sid: &str) -> String {
+        format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)")
+    }
+
     // Builds the security descriptor text, giving the user read-only access when the creator is elevated.
     fn user_sddl(user_sid: &str, elevated: bool) -> String {
-        let (rights, label) = if elevated {
-            (USER_QUERY_MAP_READ, "HI")
-        } else {
-            (USER_QUERY_MAP_WRITE_READ, "ME")
-        };
+        let (rights, label) = if elevated { (USER_QUERY_MAP_READ, "HI") } else { (USER_QUERY_MAP_WRITE_READ, "ME") };
         format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{rights};;;{user_sid})S:(ML;;NW;;;{label})")
     }
 
@@ -1167,7 +1093,7 @@ pub mod section {
     impl Access {
         // Builds the access rules for a section open to the current user, or nothing if that fails.
         fn for_current_user() -> Option<Self> {
-            Self::from_sddl(&user_sddl(&current_user_sid()?, is_elevated()))
+            Self::from_sddl(&user_sddl(&user_sid()?, is_elevated()))
         }
 
         // Turns descriptor text into security attributes for creating an object, or nothing if it is invalid.
@@ -1243,11 +1169,6 @@ pub mod section {
             Self::create_with(T::NAME, core::ptr::null())
         }
 
-        // Opens the section if it exists, else creates it open to the current user, failing otherwise.
-        pub fn create_for_user() -> Result<Self, u32> {
-            Self::create_for_user_named(T::NAME)
-        }
-
         // Opens the section of this name if it exists, else creates it open to the current user, failing otherwise.
         pub fn create_for_user_named(name: &str) -> Result<Self, u32> {
             if let Ok(existing) = Self::open_named(name) {
@@ -1257,18 +1178,20 @@ pub mod section {
             Self::create_with(name, &access.attributes)
         }
 
+        // Opens the section of this name if it exists, else creates it so the user's normal processes may write it.
+        pub fn create_open_to(name: &str, user_sid: &str) -> Result<Self, u32> {
+            if let Ok(existing) = Self::open_named(name) {
+                return Ok(existing);
+            }
+            let access = Access::from_sddl(&user_sddl(user_sid, false)).ok_or(ERROR_INVALID_SECURITY_DESCR)?;
+            Self::create_with(name, &access.attributes)
+        }
+
         // Creates the section of this name with the given security and maps it, noting whether it was new.
         fn create_with(name: &str, attributes: *const SECURITY_ATTRIBUTES) -> Result<Self, u32> {
             let name = wide(name);
             let mapping = unsafe {
-                CreateFileMappingW(
-                    INVALID_HANDLE,
-                    attributes,
-                    PAGE_READWRITE,
-                    0,
-                    T::SIZE as u32,
-                    name.as_ptr(),
-                )
+                CreateFileMappingW(INVALID_HANDLE, attributes, PAGE_READWRITE, 0, T::SIZE as u32, name.as_ptr())
             };
             if mapping.is_null() {
                 return Err(unsafe { GetLastError() });
@@ -1280,11 +1203,6 @@ pub mod section {
         // Opens an existing section for reading and writing.
         pub fn open() -> Result<Self, u32> {
             Self::open_with(T::NAME, false)
-        }
-
-        // Opens an existing section for reading only.
-        pub fn open_read() -> Result<Self, u32> {
-            Self::open_with(T::NAME, true)
         }
 
         // Opens the existing section of this name for reading and writing.
@@ -1325,13 +1243,7 @@ pub mod section {
                 unsafe { CloseHandle(mapping) };
                 return Err(error);
             }
-            let section = Self {
-                mapping,
-                view,
-                created,
-                read_only,
-                layout: PhantomData,
-            };
+            let section = Self { mapping, view, created, read_only, layout: PhantomData };
             if created {
                 section.shared().initialize();
             }
@@ -1362,18 +1274,24 @@ pub mod section {
     impl Signal {
         // Creates or opens the named auto-reset event.
         pub fn open_or_create(name: &str) -> Result<Self, u32> {
-            Self::create(name, false)
+            Self::create(name, false, core::ptr::null())
         }
 
         // Creates or opens the named manual-reset event, which stays raised until reset.
         pub fn manual(name: &str) -> Result<Self, u32> {
-            Self::create(name, true)
+            Self::create(name, true, core::ptr::null())
         }
 
-        // Creates or opens the named event with the given reset mode.
-        fn create(name: &str, manual_reset: bool) -> Result<Self, u32> {
+        // Creates or opens the named manual-reset event so the user's normal processes may open it too.
+        pub fn manual_open_to(name: &str, user_sid: &str) -> Result<Self, u32> {
+            let access = Access::from_sddl(&event_sddl(user_sid)).ok_or(ERROR_INVALID_SECURITY_DESCR)?;
+            Self::create(name, true, &access.attributes)
+        }
+
+        // Creates or opens the named event with the given reset mode and security.
+        fn create(name: &str, manual_reset: bool, attributes: *const SECURITY_ATTRIBUTES) -> Result<Self, u32> {
             let name = wide(name);
-            let handle = unsafe { CreateEventW(core::ptr::null(), i32::from(manual_reset), 0, name.as_ptr()) };
+            let handle = unsafe { CreateEventW(attributes, i32::from(manual_reset), 0, name.as_ptr()) };
             if handle.is_null() {
                 return Err(unsafe { GetLastError() });
             }
@@ -1400,6 +1318,11 @@ pub mod section {
             unsafe { ResetEvent(self.0) };
         }
 
+        // Returns the event's handle, for waiting on it together with other handles.
+        pub fn raw(&self) -> HANDLE {
+            self.0
+        }
+
         // Waits up to the timeout and tells whether the event was raised.
         pub fn wait(&self, timeout_ms: u32) -> bool {
             unsafe { WaitForSingleObject(self.0, timeout_ms) == WAIT_OBJECT_0 }
@@ -1407,24 +1330,14 @@ pub mod section {
 
         // Waits for the event or window input, telling whether it was the event that woke it.
         pub fn wait_or_message(&self, timeout_ms: u32) -> bool {
-            let woke = unsafe {
-                MsgWaitForMultipleObjectsEx(1, &self.0, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-            };
+            let woke = unsafe { MsgWaitForMultipleObjectsEx(1, &self.0, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
             woke == WAIT_OBJECT_0
         }
     }
 
     // Blocks until window input arrives or the timeout passes.
     pub fn wait_for_message(timeout_ms: u32) {
-        unsafe {
-            MsgWaitForMultipleObjectsEx(
-                0,
-                core::ptr::null(),
-                timeout_ms,
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            )
-        };
+        unsafe { MsgWaitForMultipleObjectsEx(0, core::ptr::null(), timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
     }
 
     impl Drop for Signal {
@@ -1479,12 +1392,12 @@ pub mod section {
             if is_elevated() {
                 return;
             }
-            let user = current_user_sid().unwrap();
+            let user = user_sid().unwrap();
             let access = Access::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x5;;;{user})")).unwrap();
             let made = SectionView::<ReadProbe>::create_with(ReadProbe::NAME, &access.attributes).unwrap();
             assert!(made.created && !made.read_only);
             assert!(SectionView::<ReadProbe>::open().is_err());
-            let read = SectionView::<ReadProbe>::open_read().unwrap();
+            let read = SectionView::<ReadProbe>::open_read_named(ReadProbe::NAME).unwrap();
             assert!(read.read_only);
             assert_eq!(read.shared().0.load(Ordering::Relaxed), 7);
         }
@@ -1501,7 +1414,7 @@ pub mod section {
 
         #[test]
         fn the_current_user_gets_a_descriptor_that_windows_accepts() {
-            let user = current_user_sid().expect("the process has a user");
+            let user = user_sid().expect("the process has a user");
             assert!(user.starts_with("S-1-"));
             let access = Access::for_current_user().expect("the descriptor parses");
             let mut text: *mut u16 = core::ptr::null_mut();
@@ -1524,14 +1437,47 @@ pub mod section {
         }
 
         #[test]
+        fn an_event_open_to_the_user_carries_a_descriptor_windows_accepts() {
+            let sddl = event_sddl("S-1-5-21-1-2-3-1001");
+            assert_eq!(sddl, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;S-1-5-21-1-2-3-1001)S:(ML;;NW;;;ME)");
+            assert!(Access::from_sddl(&sddl).is_some());
+            let user = user_sid().unwrap();
+            let made = Signal::manual_open_to("Local\\Peebify.SectionTest.OpenEvent", &user).unwrap();
+            let again = Signal::manual("Local\\Peebify.SectionTest.OpenEvent").unwrap();
+            made.raise();
+            assert!(again.wait(0));
+        }
+
+        #[test]
+        fn a_section_open_to_the_user_is_made_once_and_then_opened() {
+            let user = user_sid().unwrap();
+            let made = SectionView::<OpenProbe>::create_open_to(OpenProbe::NAME, &user).unwrap();
+            assert!(made.created && !made.read_only);
+            made.shared().0.store(9, Ordering::Relaxed);
+            let again = SectionView::<OpenProbe>::create_open_to(OpenProbe::NAME, &user).unwrap();
+            assert!(!again.created);
+            assert_eq!(again.shared().0.load(Ordering::Relaxed), 9);
+        }
+
+        struct OpenProbe(AtomicU32);
+
+        impl Layout for OpenProbe {
+            const NAME: &'static str = "Local\\Peebify.SectionTest.OpenToUser";
+            const SIZE: usize = 64;
+            fn initialize(&self) {
+                self.0.store(7, Ordering::Relaxed);
+            }
+        }
+
+        #[test]
         fn a_section_made_for_the_user_opens_again_and_keeps_its_contents() {
-            let made = SectionView::<Probe>::create_for_user().unwrap();
+            let made = SectionView::<Probe>::create_for_user_named(Probe::NAME).unwrap();
             assert!(made.created);
             assert_eq!(made.shared().0.load(Ordering::Relaxed), 7);
             made.shared().0.store(9, Ordering::Relaxed);
             let opened = SectionView::<Probe>::open().unwrap();
             assert_eq!(opened.shared().0.load(Ordering::Relaxed), 9);
-            let again = SectionView::<Probe>::create_for_user().unwrap();
+            let again = SectionView::<Probe>::create_for_user_named(Probe::NAME).unwrap();
             assert!(!again.created);
         }
     }
@@ -1559,6 +1505,15 @@ pub fn checksum_argument(text: String) -> Result<[u8; 32], String> {
     parse_sha256(&text).ok_or_else(|| format!("bad checksum {text}"))
 }
 
+// Has Windows look for libraries loaded by name only in System32 and the exe's own folder, for the whole process.
+#[cfg(windows)]
+pub fn limit_dll_search() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR) };
+}
+
 // Turns the text into a zero-terminated wide string for Windows calls.
 pub fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(core::iter::once(0)).collect()
@@ -1578,23 +1533,15 @@ pub fn json_escape(text: &str) -> String {
     out
 }
 
-// Builds the one-line JSON result with the ok flag and the escaped message.
-pub fn result_line(ok: bool, message: &str) -> String {
-    format!(r#"{{"ok":{ok},"message":"{}"}}"#, json_escape(message))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_result_line_escapes_quotes_backslashes_and_control_characters() {
-        assert_eq!(result_line(true, ""), r#"{"ok":true,"message":""}"#);
-        assert_eq!(
-            result_line(false, "say \"hi\" in C:\\x\n\tnow\u{1}"),
-            r#"{"ok":false,"message":"say \"hi\" in C:\\x\u000a\u0009now\u0001"}"#
-        );
-        assert_eq!(result_line(false, "caf\u{e9}"), "{\"ok\":false,\"message\":\"caf\u{e9}\"}");
-        assert!(!result_line(false, "one\r\ntwo").contains(['\r', '\n']));
+    fn json_escape_escapes_quotes_backslashes_and_control_characters() {
+        assert_eq!(json_escape(""), "");
+        assert_eq!(json_escape("say \"hi\" in C:\\x\n\tnow\u{1}"), r#"say \"hi\" in C:\\x\u000a\u0009now\u0001"#);
+        assert_eq!(json_escape("caf\u{e9}"), "caf\u{e9}");
+        assert!(!json_escape("one\r\ntwo").contains(['\r', '\n']));
     }
 }
