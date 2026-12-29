@@ -1097,7 +1097,7 @@ struct Look {
     still: MediaSrc,
     socials: bool,
     actions: bool,
-    news: bool,
+    news: Option<bool>,
     playtime: bool,
     nav: Vec<(View, &'static [&'static str])>,
     games: Vec<(GameId, Option<Source>)>,
@@ -1131,7 +1131,7 @@ fn look_of(cx: &Cx<'_>, game: GameId) -> Look {
         still: still_of(game, stores),
         socials: shown(stores, "hideSocials"),
         actions: shown(stores, "hideBottomRightButtons"),
-        news: shown(stores, "hideNewsPanel"),
+        news: shown(stores, "hideNewsPanel").then(news_open),
         playtime: shown(stores, "hidePlaytime"),
         nav: rail_nav(&stores.settings).into_iter().map(|(view, shape, ..)| (view, shape)).collect(),
         games,
@@ -1387,8 +1387,8 @@ fn chrome(scene: &mut Scene, stage: NodeId, look: &Look) -> NodeId {
         ..absolute(place, (Dim::Auto, Dim::Auto))
     };
     scene.set_style(corner, column);
-    if look.news {
-        plant_news(scene, corner, look);
+    if let Some(open) = look.news {
+        plant_news(scene, corner, look, open);
     }
     plant_start(scene, corner, look);
     plant_window_buttons(scene, root);
@@ -1547,8 +1547,8 @@ fn plant_actions(scene: &mut Scene, parent: NodeId, look: &Look) {
     }
 }
 
-// Plants the news card with the still as its banner and placeholder title lines.
-fn plant_news(scene: &mut Scene, parent: NodeId, look: &Look) {
+// Plants the news card with the still as its banner and, when it was left open, placeholder title lines.
+fn plant_news(scene: &mut Scene, parent: NodeId, look: &Look, open: bool) {
     let card = scene.add(parent, glass(Corners::all(11.0), Sides::all(), true));
     scene.set_style(card, Style { size: (px(NEWS_CARD.0), Dim::Auto), direction: Direction::Column, ..flow() });
     scene.set_clip(card, Clip::Rounded(Corners::all(11.0)));
@@ -1568,7 +1568,12 @@ fn plant_news(scene: &mut Scene, parent: NodeId, look: &Look) {
     let padding = Edges { top: 10.0, right: 15.0, bottom: 10.0, left: 15.0 };
     scene.set_style(head, Style { align: Align::Center, gap: (8.0, 0.0), padding, ..flow() });
     icon(scene, head, NEWSPAPER, 14.0, white(0.45));
-    text(scene, head, &look.words[0], 12.5, 600, white(0.85));
+    let title = text(scene, head, &look.words[0], 12.5, 600, white(0.85));
+    scene.set_style(title, Style { grow: 1.0, ..flow() });
+    icon(scene, head, if open { CHEVRON_UP } else { CHEVRON_DOWN }, 14.0, white(0.7));
+    if !open {
+        return;
+    }
     let body = scene.add(card, Content::Group);
     let padding = Edges { top: 4.0, right: 9.0, bottom: 10.0, left: 9.0 };
     let style = Style { direction: Direction::Column, padding, min: (Dim::Auto, px(106.0 + 14.0)), ..flow() };

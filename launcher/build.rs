@@ -1,6 +1,6 @@
 // ------------ Launcher Build Script ------------
-// Passes the build type on (build-type in Cargo.toml's peebify metadata), embeds peebify.rc (icon, version info and the
-// long path manifest) and, in a release build, records the SHA-256 of each helper it runs and of the DLLs they load.
+// Passes on the build type from Cargo.toml's peebify metadata, embeds peebify.rc and lists the games' pictures.
+// A release build also records the SHA-256 of each helper the launcher runs and of the DLLs they load.
 
 use std::{
     env, fs,
@@ -11,6 +11,8 @@ use sha2::Digest;
 
 const RESOURCES: &str = "peebify.rc";
 const RESOURCE_INPUTS: &[&str] = &[RESOURCES, "icons/icon.ico", "windows-app.manifest"];
+
+const PICTURES: &[&str] = &["icons/games", "icons/items"];
 
 const ELEVATED_HELPERS: &[&str] = &["peebify-mods.exe", "peebify-shader-rec.exe"];
 
@@ -26,6 +28,7 @@ fn main() {
     }
 
     write_helper_hashes();
+    write_pictures();
 
     if env::var("PEEBIFY_BUILD_TYPE").is_err() {
         if let Some(build_type) = build_type_from_manifest() {
@@ -107,5 +110,36 @@ fn write_helper_hashes() {
         ELEVATED_HELPERS.len()
     );
     let file = out_dir.join("helper_hashes.rs");
+    fs::write(&file, table).unwrap_or_else(|e| panic!("could not write {} ({e})", file.display()));
+}
+
+// Lists the files under a folder of the assets by their path in it.
+fn list(folder: &str, found: &mut Vec<String>) {
+    let entries = fs::read_dir(Path::new("assets").join(folder));
+    let entries = entries.unwrap_or_else(|e| panic!("could not list {folder} ({e})"));
+    for entry in entries.map_while(Result::ok) {
+        let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
+        if entry.path().is_dir() {
+            list(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+// Writes the table that builds the games' pictures and their indexes into the launcher, sorted by path.
+fn write_pictures() {
+    let mut files = Vec::new();
+    for folder in PICTURES {
+        println!("cargo:rerun-if-changed=assets/{folder}");
+        list(folder, &mut files);
+    }
+    files.sort();
+    let row = |path: &String| {
+        format!("    ({path:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/assets/{path}\"))),\n")
+    };
+    let rows: String = files.iter().map(row).collect();
+    let file = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set")).join("pictures.rs");
+    let table = format!("static PICTURES: [(&str, &[u8]); {}] = [\n{rows}];\n", files.len());
     fs::write(&file, table).unwrap_or_else(|e| panic!("could not write {} ({e})", file.display()));
 }

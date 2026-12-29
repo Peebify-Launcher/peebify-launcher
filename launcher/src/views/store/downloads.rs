@@ -35,8 +35,7 @@ pub fn job_speeds(jobs: &[QueueJob]) -> Vec<(String, SpeedSample)> {
     let active = jobs.iter().filter(|job| is_active_job(job) && job.phase != "queued");
     active
         .map(|job| {
-            let idle = job.paused || job.waiting_network || job.held_for_game;
-            let sample = if idle {
+            let sample = if is_idle_job(job) {
                 SpeedSample { network: 0.0, disk: 0.0 }
             } else {
                 SpeedSample { network: job.network_speed.max(0.0), disk: job.disk_speed.max(0.0) }

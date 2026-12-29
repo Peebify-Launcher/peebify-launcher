@@ -9,11 +9,11 @@ use serde_json::{json, Value};
 
 use crate::backend::library::game_profiles::{self, GameProfile, ModKind};
 use crate::backend::mods::{
-    claim_folder, disabled_name, display_name_of, forget_metadata, is_disabled_folder, is_valid_mod_folder,
-    load_library, mod_id_of, mods_root, notify_mods_changed, pin_library_root, publish_progress, read_library,
-    record_metadata, rename_metadata_locked, sanitize_folder_name, scan_mods, toolchain_root, update_library,
-    variant_for, write_library, xxmi, ModView, Toggled, KEPT_PREFIX, LIBRARY_LOCK, MAX_UNPACKED_BYTES, REPLACED_PREFIX,
-    SPENT_PREFIX, UNPACK_HEADROOM,
+    arrivals, claim_folder, disabled_name, display_name_of, forget_metadata, is_disabled_folder, is_valid_mod_folder,
+    load_library, mod_id_of, mods_root, notify_mods_changed, pin_library_root, publish_progress,
+    read_library, record_metadata, rename_metadata_locked, sanitize_folder_name, scan_mods, shader_fixes,
+    toolchain_root, update_library, variant_for, write_library, xxmi, ModView, Toggled, ADDED_KEY, INSTALLED_KEY,
+    KEPT_PREFIX, LIBRARY_LOCK, MAX_UNPACKED_BYTES, REPLACED_PREFIX, SPENT_PREFIX, UNPACK_HEADROOM,
 };
 use crate::backend::system::fs_util;
 use crate::backend::system::fs_util::dialog::Pick;
@@ -231,8 +231,155 @@ fn folders_to_place(
     Ok(vec![(top_folder(holder), true)])
 }
 
+// ------------ Mods Without An Ini ------------
+// Shader files go in as they are, and pictures named after the texture they replace get the ini that puts them in the
+// game. Everything else without an ini is refused with what it is, since the mod loader can't use it.
+
+const TEXTURE_TYPES: [&str; 4] = ["dds", "png", "jpg", "jpeg"];
+const NOTE_TYPES: [&str; 3] = ["txt", "md", "url"];
+
+// Returns the lower-case ending of a file name, without the dot.
+fn ending_of(name: &str) -> String {
+    name.rsplit_once('.').map(|(_, ending)| ending.to_lowercase()).unwrap_or_default()
+}
+
+// Tells whether files are nothing but pictures and notes, as pictures beside anything else belong to that.
+fn only_pictures<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
+    names.all(|name| {
+        let ending = ending_of(name);
+        TEXTURE_TYPES.contains(&ending.as_str()) || NOTE_TYPES.contains(&ending.as_str())
+    })
+}
+
+// Returns the hash of the texture a picture replaces, taken from a name like "Components-5 t=52c18227.dds".
+fn texture_hash(name: &str) -> Option<String> {
+    let name = name.to_lowercase();
+    let (stem, ending) = name.rsplit_once('.')?;
+    let hash = stem.split_whitespace().find_map(|part| part.strip_prefix("t="))?;
+    let plain = hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    (plain && TEXTURE_TYPES.contains(&ending)).then(|| hash.to_string())
+}
+
+// Writes the ini that puts pictures named after a texture in the game, one ini for every folder holding some.
+fn write_texture_inis(holder: &Path) -> Result<(), String> {
+    let name_of = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let files: Vec<(PathBuf, String)> =
+        fs_util::list_files(holder).into_iter().map(|(path, _)| (path.clone(), name_of(&path))).collect();
+    if !only_pictures(files.iter().map(|(_, name)| name.as_str())) {
+        return Ok(());
+    }
+    let mut folders: BTreeMap<PathBuf, BTreeMap<String, String>> = BTreeMap::new();
+    for (path, name) in files {
+        if let (Some(folder), Some(hash)) = (path.parent(), texture_hash(&name)) {
+            folders.entry(folder.to_path_buf()).or_default().entry(hash).or_insert(name);
+        }
+    }
+    for (folder, textures) in folders {
+        // The highest match_priority wins in 3DMigoto, and mods give the textures they replace themselves 0.
+        let sections = textures.iter().enumerate().map(|(index, (hash, name))| {
+            format!(
+                "[TextureOverrideTexture{index}]\r\nhash = {hash}\r\nmatch_priority = 1\r\n\
+                 this = ResourceTexture{index}\r\n\r\n[ResourceTexture{index}]\r\nfilename = {name}\r\n"
+            )
+        });
+        let text = sections.collect::<Vec<_>>().join("\r\n");
+        std::fs::write(folder.join("mod.ini"), text).map_err(|e| format!("Could not set up the textures: {e}"))?;
+    }
+    Ok(())
+}
+
+// Lists the replacement shaders under a folder.
+fn shaders_in(holder: &Path) -> Vec<PathBuf> {
+    let is_shader = |path: &PathBuf| shader_fixes::is_shader(&path.file_name().unwrap_or_default().to_string_lossy());
+    fs_util::list_files(holder).into_iter().map(|(path, _)| path).filter(is_shader).collect()
+}
+
+// Picks the folders to install when there are only shader files: one, or one each for versions of the same shaders.
+fn shader_folders(holder: &Path, in_parts: Option<bool>) -> Vec<(PathBuf, bool)> {
+    let above_fixes = |dir: &Path| {
+        let up = dir.parent().filter(|_| dir != holder && shader_fixes::is_fixes_folder(dir));
+        up.unwrap_or(dir).to_path_buf()
+    };
+    let shaders = shaders_in(holder);
+    let names: BTreeSet<_> =
+        shaders.iter().filter_map(|path| path.file_name()).map(|name| name.to_ascii_lowercase()).collect();
+    let folders: BTreeSet<PathBuf> = shaders.iter().filter_map(|path| path.parent()).map(above_fixes).collect();
+    let nested = folders.iter().any(|one| folders.iter().any(|other| one != other && one.starts_with(other)));
+    let versions = names.len() < shaders.len() && in_parts.is_none();
+    if folders.is_empty() {
+        Vec::new()
+    } else if !nested && (versions || in_parts == Some(true)) {
+        folders.into_iter().enumerate().map(|(index, folder)| (folder, index == 0)).collect()
+    } else {
+        vec![(above_fixes(&top_folder(holder)), true)]
+    }
+}
+
+// Copies the ShaderFixes files an archive keeps beside its mods into each mod, so they come and go with it.
+fn bring_shader_fixes(holder: &Path, picked: &[(PathBuf, bool)]) -> Result<(), String> {
+    let mut beside = shaders_in(holder);
+    let comes_along = |path: &PathBuf| picked.iter().any(|(root, _)| path.starts_with(root));
+    beside.retain(|path| path.parent().is_some_and(shader_fixes::is_fixes_folder) && !comes_along(path));
+    for (root, _) in picked {
+        let folder = root.join(shader_fixes::FOLDER);
+        for path in &beside {
+            let target = folder.join(path.file_name().unwrap_or_default());
+            if target.exists() {
+                continue;
+            }
+            std::fs::create_dir_all(&folder)
+                .and_then(|()| std::fs::copy(path, &target))
+                .map_err(|e| format!("Could not copy the mod's shader files: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+// Tells whether file names promise something to install: the kind's marking file, or what works without one.
+pub(super) fn may_hold_mod(kind: ModKind, paths: &[String]) -> bool {
+    let names = || paths.iter().map(|path| path.rsplit('/').next().unwrap_or(path));
+    let marked = |name: &str| {
+        let ending = ending_of(name);
+        ending == root_mark(kind) || super::IMPORT_EXTENSIONS.contains(&ending.as_str())
+    };
+    let textures = || only_pictures(names()) && names().any(|name| texture_hash(name).is_some());
+    names().any(marked) || (kind == ModKind::Xxmi && (names().any(shader_fixes::is_shader) || textures()))
+}
+
+// Says why nothing in an archive can be installed, going by the names of its files.
+pub(super) fn why_not_a_mod(kind: ModKind, paths: &[String]) -> String {
+    let has = |endings: &[&str]| {
+        paths.iter().any(|path| endings.iter().any(|ending| path.to_lowercase().ends_with(ending)))
+    };
+    let reason = match kind {
+        ModKind::Pak => None,
+        ModKind::Xxmi if has(&["overtone.mod.toml"]) => Some("This file is made for Overtone, another mod loader."),
+        ModKind::Xxmi if has(&[".bem"]) => Some("This file is made for Better Endfield, another mod loader."),
+        ModKind::Xxmi if has(&[".pak", ".utoc", ".ucas"]) => {
+            Some("This is a .pak mod, and this game's mod loader can't use those.")
+        }
+        ModKind::Xxmi if has(&[".exe", ".py", ".bat", ".ps1"]) => Some("This is a program, not a mod."),
+        ModKind::Xxmi if has(&[".dll", ".asi", ".bundle", ".pck"]) => {
+            Some("This changes the game's own files or code, which this game's mod loader can't do.")
+        }
+        ModKind::Xxmi if has(&[".blend", ".fbx"]) => Some("This is a 3D project for making mods, not a mod."),
+        ModKind::Xxmi if has(&[".dds", ".png", ".jpg", ".jpeg"]) => {
+            Some("These are only pictures, and nothing says what they replace in the game.")
+        }
+        ModKind::Xxmi => None,
+    };
+    let mark = root_mark(kind);
+    reason.map_or_else(
+        || format!("That file doesn't look like a mod. There was no .{mark} file inside it."),
+        str::to_string,
+    )
+}
+
+// ------------ Placing What Was Unpacked ------------
+// Moves what an archive held into the mods folder, and clears up what an earlier import left behind.
+
 // Tells whether a name is macOS archive metadata that mods never need.
-fn is_mac_metadata(name: &str) -> bool {
+pub(super) fn is_mac_metadata(name: &str) -> bool {
     name.eq_ignore_ascii_case("__MACOSX") || name.starts_with("._")
 }
 
@@ -337,14 +484,36 @@ const KEPT_FOR_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 const MAX_UNPACKED_ENTRIES: u64 = 200_000;
 
-// Restores or removes every leftover replaced mod copy for all mod loaders, whatever its age.
-pub(in crate::backend) fn sweep_replaced_copies(root: &Path) {
+// Waits until no mod is being placed, then settles the Mods folder of every mod loader in the background.
+pub(in crate::backend) fn settle_mods(app: &App) {
+    let app = app.clone();
+    host::spawn(async move {
+        let mut placing = Vec::new();
+        for id in game_profiles::GAME_IDS {
+            placing.push(lock_installs(id).await);
+        }
+        if let Err(e) = host::spawn_blocking(move || settle_folders(&toolchain_root(&app))).await {
+            log::warn!("mods: the mods folders could not be settled: {e}");
+        }
+    });
+}
+
+// Restores or removes every leftover replaced mod copy, whatever its age, and lets the player change every mod.
+fn settle_folders(root: &Path) {
     let variants: std::collections::BTreeSet<&str> = game_profiles::GAME_IDS
         .iter()
         .filter_map(|id| game_profiles::mod_variant(game_profiles::profile(id)))
         .collect();
     for variant in variants {
-        sweep_replaced_in(&xxmi::mods_dir(root, variant), std::time::Duration::ZERO);
+        let mods_dir = xxmi::mods_dir(root, variant);
+        sweep_replaced(&mods_dir, std::time::Duration::ZERO);
+        if !xxmi::variant_dir(root, variant).is_dir() {
+            continue;
+        }
+        match super::ready_mods_dir(root, variant) {
+            Ok(mods_dir) => super::give_mods(&mods_dir),
+            Err(e) => log::warn!("mods: {variant}: {e}"),
+        }
     }
 }
 
@@ -361,6 +530,17 @@ fn kept_copy_name(folder: &str, stamp_ms: i64) -> String {
 // Reads when a copy kept after an update was made, or nothing for any other name.
 fn kept_stamp(name: &str) -> Option<i64> {
     name.strip_prefix(KEPT_PREFIX)?.split_once('-')?.0.parse().ok()
+}
+
+// Sweeps the replaced copies beside a Mods folder with the rights that folder changes with.
+fn sweep_replaced(mods_dir: &Path, max_age: std::time::Duration) {
+    let sweep = || {
+        sweep_replaced_in(mods_dir, max_age);
+        Ok::<(), String>(())
+    };
+    if let Err(e) = super::as_player(mods_dir, sweep) {
+        log::warn!("mods: the replaced copies beside {} were not swept: {e}", mods_dir.display());
+    }
 }
 
 // Puts back replaced copies whose original is gone, removes old or spent ones, and copies kept past a week.
@@ -475,7 +655,7 @@ fn plain_archive_error(name: &str, raw: &str) -> String {
 
 // Returns the sentence for an archive locked with a password.
 fn locked_archive(name: &str) -> String {
-    format!("{name} is locked with a password, so Peebify can't open it. Unpack it yourself and import the folder.")
+    format!("{name} is password-protected, so unpack it first and import the folder into Peebify")
 }
 
 // Lists an archive with 7-Zip to total its unpacked size, stopping early once it is too big.
@@ -485,6 +665,7 @@ async fn archive_unpacked_size(seven_zip: &Path, archive: &Path) -> Result<Unpac
     let mut cmd = tokio::process::Command::new(seven_zip);
     cmd.arg("l")
         .arg("-slt")
+        .arg("-sccUTF-8")
         .arg(archive)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -496,15 +677,15 @@ async fn archive_unpacked_size(seven_zip: &Path, archive: &Path) -> Result<Unpac
     let stdout = child.stdout.take().ok_or("failed to capture 7z stdout")?;
     let mut stderr_pipe = child.stderr.take().ok_or("failed to capture 7z stderr")?;
     let stderr_task = host::spawn(async move {
-        let mut buf = String::new();
-        let _ = stderr_pipe.read_to_string(&mut buf).await;
-        buf
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
     });
 
     let mut tally = Unpacked::default();
-    let mut lines = tokio::io::BufReader::new(stdout).lines();
-    while let Some(line) = lines.next_line().await.map_err(|e| format!("7z stdout read failed: {e}"))? {
-        tally.read_line(&line);
+    let mut lines = tokio::io::BufReader::new(stdout).split(b'\n');
+    while let Some(line) = lines.next_segment().await.map_err(|e| format!("7z stdout read failed: {e}"))? {
+        tally.read_line(&String::from_utf8_lossy(&line));
         if tally.bytes > MAX_UNPACKED_BYTES || tally.entries > MAX_UNPACKED_ENTRIES {
             let _ = child.kill().await;
             return Ok(tally);
@@ -566,12 +747,13 @@ pub async fn install_archive(
     options: ArchiveOptions<'_>,
 ) -> Result<Vec<String>, String> {
     let root = toolchain_root(app);
-    let mods_dir = xxmi::mods_dir(&root, variant);
-    std::fs::create_dir_all(&mods_dir).map_err(|e| format!("Could not create the Mods folder: {e}"))?;
+    let (tools, loader) = (root.clone(), variant.to_string());
+    let mods_dir =
+        host::spawn_blocking(move || super::ready_mods_dir(&tools, &loader)).await.map_err(|e| e.to_string())??;
 
     let staging_root = mods_root(app).join(".staging");
     prune_stale_staging(&staging_root, std::time::Duration::from_secs(60 * 60 * 24));
-    sweep_replaced_in(&mods_dir, REPLACED_MAX_AGE);
+    sweep_replaced(&mods_dir, REPLACED_MAX_AGE);
     std::fs::create_dir_all(&staging_root).map_err(|e| format!("Could not create staging dir: {e}"))?;
     let staging = staging_root.join(uuid::Uuid::new_v4().simple().to_string());
     std::fs::create_dir(&staging).map_err(|e| format!("Could not create staging dir: {e}"))?;
@@ -653,7 +835,7 @@ const NESTED_LIMIT: usize = 8;
 fn nested_archives(staging: &Path, kind: ModKind) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     find_mod_roots(staging, 0, kind, &mut roots);
-    if !roots.is_empty() {
+    if !roots.is_empty() || (kind == ModKind::Xxmi && !shaders_in(staging).is_empty()) {
         return Vec::new();
     }
     let archives_in = |dir: &Path| -> Vec<PathBuf> {
@@ -707,7 +889,7 @@ async fn copy_in_folder(name: &str, folder: &Path, staging: &Path, mods_dir: &Pa
     let counted = match counted {
         Err(e) if e == "link" => {
             return Err(format!(
-            "{name} contains a shortcut link to another folder, which mods never need, so Peebify did not import it."
+            "Peebify didn't import {name} because it contains a link to another folder"
         ))
         }
         other => other?,
@@ -731,7 +913,7 @@ async fn refuse_links(name: &str, staging: &Path) -> Result<(), String> {
     };
     log::warn!("mods: refused {name}, which unpacked a link at {}", link.display());
     Err(format!(
-        "{name} contains a shortcut link to another folder, which mods never need, so Peebify did not install it."
+        "Peebify didn't install {name} because it contains a link to another folder"
     ))
 }
 
@@ -768,17 +950,32 @@ async fn extract_and_place(
     let _placing = lock_installs(game_id).await;
     let placed = host::spawn_blocking(move || {
         let label = blocking_label.as_deref();
-        place_extracted(&staging_dir, &target_dir, &archive_stem, label, disabled, kind, in_parts)
+        if super::is_players(&target_dir) {
+            super::give_mod(&staging_dir);
+        }
+        super::as_player(&target_dir, || {
+            place_extracted(&staging_dir, &target_dir, &archive_stem, label, disabled, kind, in_parts)
+        })
     })
     .await
     .map_err(|e| format!("Could not place the mod: {e}"))??;
 
-    let folders: Vec<PathBuf> =
-        placed.iter().filter(|_| kind == ModKind::Xxmi).map(|(folder, ..)| mods_dir.join(folder)).collect();
-    let variant_dir = mods_dir.parent().unwrap_or(mods_dir).to_path_buf();
+    let folders: Vec<PathBuf> = placed.iter().map(|(folder, ..)| mods_dir.join(folder)).collect();
+    let variant = variant_for(game_profiles::profile(game_id))?;
+    let variant_dir = xxmi::variant_dir(&toolchain_root(app), &variant);
     let rules = super::game_settings::Rules::of(game_profiles::profile(game_id), &variant_dir);
+    let home = mods_dir.to_path_buf();
     let tidied = host::spawn_blocking(move || {
-        folders.iter().map(|folder| super::game_settings::tidy(folder, &rules)).collect::<Vec<_>>()
+        let settled = folders.iter().map(|folder| {
+            let xxmi = kind == ModKind::Xxmi;
+            let tidy = || Ok::<_, String>(super::game_settings::tidy(folder, &rules));
+            let report = if xxmi { super::as_player(&home, tidy).unwrap_or_default() } else { Default::default() };
+            if !super::is_players(&home) {
+                super::give_mod(folder);
+            }
+            report
+        });
+        settled.collect::<Vec<_>>()
     })
     .await
     .unwrap_or_default();
@@ -844,18 +1041,27 @@ fn place_extracted(
     for holder in &holders {
         let mut roots = Vec::new();
         find_mod_roots(holder, 0, kind, &mut roots);
+        if roots.is_empty() && kind == ModKind::Xxmi {
+            write_texture_inis(holder)?;
+            find_mod_roots(holder, 0, kind, &mut roots);
+        }
         for root_path in roots.iter().filter(|_| kind == ModKind::Xxmi) {
             if let Some(name) = rogue_config_in(root_path) {
                 return Err(format!(
-                    "This archive contains a 3DMigoto config ({name}), not a mod, so Peebify did not install it."
+                    "Peebify skipped this archive because it contains a 3DMigoto configuration file ({name}) instead \
+                     of a mod"
                 ));
             }
         }
-        if roots.is_empty() {
-            continue;
-        }
         roots.sort();
-        let picked = folders_to_place(holder, roots, kind, in_parts)?;
+        let picked = match kind {
+            ModKind::Xxmi if roots.is_empty() => shader_folders(holder, in_parts),
+            _ if roots.is_empty() => continue,
+            _ => folders_to_place(holder, roots, kind, in_parts)?,
+        };
+        if kind == ModKind::Xxmi {
+            bring_shader_fixes(holder, &picked)?;
+        }
         let alone = picked.len() == 1;
         for (root_path, on) in picked {
             let named_by = if alone { holder } else { &root_path };
@@ -865,8 +1071,8 @@ fn place_extracted(
         }
     }
     if sources.is_empty() {
-        let mark = root_mark(kind);
-        return Err(format!("That file doesn't look like a mod. There was no .{mark} file inside it."));
+        let names = fs_util::list_files(staging).into_iter().map(|(path, _)| path.to_string_lossy().to_string());
+        return Err(why_not_a_mod(kind, &names.collect::<Vec<_>>()));
     }
 
     let mut placed = Vec::new();
@@ -951,6 +1157,13 @@ enum ToggleError {
     Failed(String),
 }
 
+impl From<String> for ToggleError {
+    // Makes a plain error text a failure that is not worth another try.
+    fn from(e: String) -> Self {
+        ToggleError::Failed(e)
+    }
+}
+
 impl ToggleError {
     // Returns the message a toggle failure carries, whether it was busy or failed outright.
     fn into_message(self) -> String {
@@ -1011,12 +1224,16 @@ pub(crate) struct GbEntry {
     pub thumbnail_url: Option<String>,
 }
 
-// Lists the game's installed mods that came from GameBanana, with their file ids and state.
+// Lists the game's installed mods that came from GameBanana, with their file ids.
 pub(crate) fn gamebanana_entries(app: &App, game_id: &str) -> Vec<GbEntry> {
+    gamebanana_entries_in(app, &read_library(app), game_id)
+}
+
+// Lists the game's installed GameBanana mods from a library already read.
+pub(crate) fn gamebanana_entries_in(app: &App, library: &Value, game_id: &str) -> Vec<GbEntry> {
     let Ok(mods_dir) = mods_dir_for(app, game_id) else {
         return Vec::new();
     };
-    let library = read_library(app);
     let Some(folders) = library[game_id].as_object() else {
         return Vec::new();
     };
@@ -1036,10 +1253,9 @@ pub(crate) fn gamebanana_entries(app: &App, game_id: &str) -> Vec<GbEntry> {
                 name: meta["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(display_name_of(folder)).to_string(),
                 gb_mod_id: source["gbModId"].as_u64()?,
                 gb_file_id: source["gbFileId"].as_u64()?,
-                installed_at: meta["installedAt"]
-                    .as_str()
-                    .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-                    .map(|t| t.as_second()),
+                installed_at: source[arrivals::UPLOADED].as_i64().or_else(|| {
+                    Some(meta["installedAt"].as_str()?.parse::<jiff::Timestamp>().ok()?.as_second())
+                }),
                 thumbnail_url: meta["thumbnailUrl"].as_str().map(str::to_string),
             })
         })
@@ -1049,7 +1265,9 @@ pub(crate) fn gamebanana_entries(app: &App, game_id: &str) -> Vec<GbEntry> {
 // Deletes just installed mod folders and their library entries.
 async fn discard_installed(app: &App, game_id: &str, mods_dir: &Path, folders: &[String]) {
     for folder in folders {
-        host::remove_dir(&mods_dir.join(folder)).await;
+        if let Err(e) = remove_dir_blocking(mods_dir, mods_dir.join(folder)).await {
+            log::warn!("mods: \"{folder}\" for {game_id} could not be removed: {e}");
+        }
         forget_metadata(app, game_id, folder);
     }
 }
@@ -1123,7 +1341,9 @@ pub(in crate::backend) async fn replace_mod(
     let new_path = mods_dir.join(&new_folder);
     let swap_old = old_path.clone();
     let (swap_folder, swap_holder) = (folder.to_string(), holder.clone());
-    let swapped = host::spawn_blocking(move || swap_in(&swap_holder, &swap_folder, &swap_old, &new_path))
+    let swap_dir = mods_dir.clone();
+    let swap = move || super::as_player(&swap_dir, || swap_in(&swap_holder, &swap_folder, &swap_old, &new_path));
+    let swapped = host::spawn_blocking(swap)
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r);
@@ -1155,6 +1375,9 @@ pub(in crate::backend) async fn replace_mod(
             });
         }
         merged["modId"] = json!(mod_id_of(game_id, folder, Some(&old_meta)));
+        if let Some(added) = [ADDED_KEY, INSTALLED_KEY].iter().find_map(|key| old_meta[*key].as_str()) {
+            merged[ADDED_KEY] = json!(added);
+        }
         merged["name"] = old_meta.get("name").cloned().unwrap_or_else(|| json!(display_name_of(folder)));
         if merged["thumbnailUrl"].is_null() {
             merged["thumbnailUrl"] = old_meta["thumbnailUrl"].clone();
@@ -1172,7 +1395,7 @@ pub(in crate::backend) async fn replace_mod(
         (old_file_id, earlier)
     };
     if let Some(earlier) = earlier.filter(|copy| kept_stamp(copy).is_some() && is_valid_mod_folder(copy)) {
-        if let Err(e) = remove_dir_with_retry(&holder.join(&earlier)) {
+        if let Err(e) = remove_dir_blocking(&mods_dir, holder.join(&earlier)).await {
             log::warn!("mods: the copy {earlier} kept by an earlier update could not be removed ({e})");
         }
     }
@@ -1336,7 +1559,7 @@ fn apply_enabled_now(
         let mut busy: Vec<(String, bool)> = Vec::new();
         let guard = LIBRARY_LOCK.lock();
         for (folder, enabled) in pending {
-            match toggle_one(mods_dir, &folder, enabled) {
+            match super::as_player(mods_dir, || toggle_one(mods_dir, &folder, enabled)) {
                 Ok(Some(moved)) => {
                     changed.push((moved.to.clone(), enabled));
                     moves.push(moved);
@@ -1412,8 +1635,10 @@ pub(crate) async fn delete_mod(
     }
     let folder = folder.as_str();
 
-    let path = match recyclable_mod_folder(&mods_dir, folder) {
-        Ok(path) => path,
+    let checked = recyclable_mod_folder(&mods_dir, folder)
+        .and_then(|path| hold_for_delete(&mods_dir, &path).map(|held| (path, held)));
+    let (path, _held) = match checked {
+        Ok(checked) => checked,
         Err(e) => {
             log::warn!("mods: refused to delete \"{folder}\" for {profile_id}: {e}");
             return Err(e);
@@ -1439,7 +1664,7 @@ pub(crate) async fn delete_mod(
     }
     let kept = kept_copy_of(&read_library(app)[profile_id.as_str()][folder]).map(str::to_string);
     if let (Some(kept), Some(holder)) = (kept, mods_dir.parent()) {
-        if let Err(e) = remove_dir_blocking(holder.join(&kept)).await {
+        if let Err(e) = remove_dir_blocking(&mods_dir, holder.join(&kept)).await {
             log::warn!("mods: the copy {kept} kept by an update stays until the weekly sweep ({e})");
         }
     }
@@ -1466,7 +1691,8 @@ fn recyclable_mod_folder(mods_dir: &Path, folder: &str) -> Result<PathBuf, Strin
         Err(e) => return Err(format!("Could not read that mod folder: {e}")),
     };
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err("That mod is a link to another folder, so Peebify won't delete it. Remove it yourself.".to_string());
+        return Err("Peebify can't delete this mod because it links to another folder, remove the link \
+                    manually".to_string());
     }
     let canonical = |dir: &Path| dir.canonicalize().map_err(|e| format!("Could not read the Mods folder: {e}"));
     let home = canonical(mods_dir)?;
@@ -1474,6 +1700,17 @@ fn recyclable_mod_folder(mods_dir: &Path, folder: &str) -> Result<PathBuf, Strin
         return Err("That folder isn't inside the Mods folder, so Peebify won't delete it.".to_string());
     }
     Ok(path)
+}
+
+// Holds the player's Mods folder in place while the shell recycles a mod in it, once their own rights may delete it.
+fn hold_for_delete(mods_dir: &Path, path: &Path) -> Result<Option<std::fs::File>, String> {
+    if !super::is_players(mods_dir) || !path.exists() {
+        return Ok(None);
+    }
+    let failed = |e: std::io::Error| fs_util::fmt_io("Could not delete that mod", &e);
+    let held = fs_util::hold_folder(mods_dir).map_err(failed)?;
+    super::as_player(mods_dir, || fs_util::check_deletable(path).map_err(failed))?;
+    Ok(Some(held))
 }
 
 // Tells whether the library still has an entry for the folder, assuming yes when it cannot be read.
@@ -1487,9 +1724,11 @@ fn asked_still_recorded(app: &App, game_id: &str, folder: &str) -> bool {
     }
 }
 
-// Removes a folder off the main thread, clearing read-only files if needed.
-async fn remove_dir_blocking(path: PathBuf) -> Result<(), String> {
-    host::spawn_blocking(move || remove_dir_with_retry(&path)).await.map_err(|e| e.to_string())?
+// Removes a folder in or beside a Mods folder off the main thread, with the rights that Mods folder changes with.
+async fn remove_dir_blocking(mods_dir: &Path, path: PathBuf) -> Result<(), String> {
+    let mods_dir = mods_dir.to_path_buf();
+    let remove = move || super::as_player(&mods_dir, || remove_dir_with_retry(&path));
+    host::spawn_blocking(remove).await.map_err(|e| e.to_string())?
 }
 
 // Removes a folder, and on access denied clears read-only flags and tries once more.
@@ -1547,6 +1786,7 @@ pub(crate) async fn set_mods_path(app: &App, pick: bool) -> Result<Option<String
     if !pick {
         pin_library_root(app);
         state.config.set("behavior.modsPath", Value::String(String::new()));
+        settle_mods(app);
         super::xxmi_tools::wake();
         super::refresh_pak_mods(app, super::pak_games());
         return Ok(Some(xxmi::root(&state.config, &state.user_data).to_string_lossy().into_owned()));
@@ -1583,6 +1823,7 @@ pub(crate) async fn set_mods_path(app: &App, pick: bool) -> Result<Option<String
     let folder = folder.to_string_lossy().to_string();
     pin_library_root(app);
     state.config.set("behavior.modsPath", Value::String(folder.clone()));
+    settle_mods(app);
     super::xxmi_tools::wake();
     super::refresh_pak_mods(app, super::pak_games());
     log::info!("mods: toolchain path set to {folder} (picked {path})");
@@ -1608,12 +1849,12 @@ fn choose_toolchain_folder(
     };
     if let Some((name, _)) = games.iter().find(|(_, game)| overlaps(game)) {
         return Err(format!(
-            "That folder overlaps the {name} install. Pick a folder outside your games for the mod tools."
+            "This folder overlaps the {name} installation, choose a folder outside your games for the mod tools"
         ));
     }
     if launcher_dir.is_some_and(overlaps) {
         return Err(
-            "That folder is part of Peebify's own install. Pick a different folder for the mod tools.".to_string()
+            "Choose a folder outside your Peebify installation for the mod tools".to_string()
         );
     }
     Ok(folder)
@@ -1635,7 +1876,7 @@ pub(in crate::backend) async fn remove_game_mods(app: &App, profile: &GameProfil
         let mut count = 0usize;
         let mut ids = Vec::new();
         for (path, mod_id) in &folders {
-            if remove_dir_with_retry(path).is_ok() {
+            if super::as_player(&mods_dir, || remove_dir_with_retry(path)).is_ok() {
                 count += 1;
                 ids.extend(mod_id.clone());
             }
@@ -1665,6 +1906,51 @@ mod tests {
     use crate::backend::mods::REPLACED_PREFIX;
 
     use super::*;
+
+    // ------------ Archive Listing Tests ------------
+
+    fn zip_of(names: &[(&[u8], u16)]) -> Vec<u8> {
+        const CRC_OF_X: u32 = 0x8CDC_1683;
+        let (mut zip, mut index) = (Vec::new(), Vec::new());
+        for (name, flags) in names {
+            let at = zip.len() as u32;
+            let mut shared = Vec::new();
+            for part in [20, *flags, 0, 0, 0x21] {
+                shared.extend(part.to_le_bytes());
+            }
+            for part in [CRC_OF_X, 1, 1] {
+                shared.extend(part.to_le_bytes());
+            }
+            shared.extend((name.len() as u32).to_le_bytes());
+            zip.extend([b"PK\x03\x04".as_slice(), &shared, name, b"x"].concat());
+            index.extend([b"PK\x01\x02\x14\x00".as_slice(), &shared, &[0; 10], &at.to_le_bytes(), name].concat());
+        }
+        let (count, at, size) = ((names.len() as u16).to_le_bytes(), zip.len() as u32, index.len() as u32);
+        zip.extend(index);
+        zip.extend([b"PK\x05\x06\0\0\0\0".as_slice(), &count, &count].concat());
+        zip.extend([size.to_le_bytes().as_slice(), &at.to_le_bytes(), &[0, 0]].concat());
+        zip
+    }
+
+    #[test]
+    fn an_archive_with_chinese_names_is_listed_and_unpacked() {
+        const UTF8: u16 = 0x800;
+        let dir = scratch("chinese-names");
+        let archive = dir.join("-__51f45.zip");
+        let gbk = b"\xb3\xa3\xcc\xac/mod.ini".as_slice();
+        std::fs::write(&archive, zip_of(&[("常态去帽子版/mod.ini".as_bytes(), UTF8), (gbk, 0)])).unwrap();
+        let listed = host::block_on(async {
+            let seven_zip = crate::backend::downloads::extract::resolve_bundled_7z_binary().await?;
+            let listed = archive_unpacked_size(&seven_zip, &archive).await?;
+            let into = dir.join("out");
+            std::fs::create_dir(&into).unwrap();
+            crate::backend::downloads::extract::run_7z_extract(&seven_zip, &archive, &into, |_| {}).await?;
+            Ok::<Unpacked, String>(listed)
+        });
+        assert_eq!(listed, Ok(Unpacked { bytes: 2, entries: 2, listing: true, encrypted: false }));
+        assert!(dir.join("out").join("常态去帽子版").join("mod.ini").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     // ------------ Pak Mod Import Tests ------------
 
@@ -1710,13 +1996,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ------------ Mods Without An Ini Tests ------------
+
+    const PS: &str = "f7ad0a4a8c4b2e11-ps_replace.txt";
+    const VS: &str = "0a1b2c3d4e5f6071-vs_replace.txt";
+
+    fn placed_from(name: &str, files: &[&str]) -> (PathBuf, Result<Vec<String>, String>) {
+        let dir = scratch(name);
+        let staging = staged(&dir, files);
+        let placed = place_extracted(&staging, &dir.join("Mods"), "Pack", None, false, ModKind::Xxmi, None);
+        (dir, placed.map(|placed| placed.into_iter().map(|(folder, ..)| folder).collect()))
+    }
+
     #[test]
-    fn an_ini_mod_still_needs_its_ini() {
-        let dir = scratch("pak-ini");
-        let staging = staged(&dir, &["x.pak"]);
-        let refused = place_extracted(&staging, &dir.join("Mods"), "Nope", None, false, ModKind::Xxmi, None);
-        assert_eq!(refused.unwrap_err(), "That file doesn't look like a mod. There was no .ini file inside it.");
+    fn an_archive_with_only_shader_files_becomes_one_mod() {
+        let (fixes, top) = (format!("ShaderFixes/{PS}"), PS.to_string());
+        let (named, plain) = (format!("HideUid/ShaderFixes/{PS}"), format!("p2/{PS}"));
+        let cases = [
+            ("shaders-fixes", vec![fixes.as_str(), "readme.txt"], "Pack", fixes.as_str()),
+            ("shaders-named", vec![named.as_str()], "Pack", fixes.as_str()),
+            ("shaders-top", vec![top.as_str(), VS], "Pack", top.as_str()),
+            ("shaders-plain", vec![plain.as_str()], "Pack", top.as_str()),
+        ];
+        for (name, files, folder, inside) in cases {
+            let (dir, placed) = placed_from(name, &files);
+            assert_eq!(placed.unwrap(), [folder], "{name}");
+            assert!(dir.join("Mods").join(folder).join(inside).is_file(), "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn versions_of_the_same_shaders_become_several_mods_with_only_the_first_on() {
+        let (hard, soft) = (format!("Hard/ShaderFixes/{PS}"), format!("Soft/ShaderFixes/{PS}"));
+        let (dir, placed) = placed_from("shaders-versions", &[&hard, &soft]);
+        assert_eq!(placed.unwrap(), ["Hard", "DISABLED Soft"]);
+        assert!(dir.join("Mods").join("DISABLED Soft").join("ShaderFixes").join(PS).is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shader_fixes_beside_an_ini_mod_come_along() {
+        let fixes = format!("ShaderFixes/{PS}");
+        let (dir, placed) = placed_from("shaders-beside", &[&fixes, "ShaderFixes/readme.txt", "Mods/feixue/mod.ini"]);
+        assert_eq!(placed.unwrap(), ["Pack"]);
+        let home = dir.join("Mods").join("Pack");
+        assert!(home.join("mod.ini").is_file() && home.join(&fixes).is_file());
+        assert!(!home.join("ShaderFixes").join("readme.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pictures_named_after_a_texture_get_their_ini() {
+        let file = "Components-5 t=52c18227.dds";
+        let (dir, placed) = placed_from("textures-one", &[file]);
+        assert_eq!(placed.unwrap(), ["Pack"]);
+        let ini = std::fs::read_to_string(dir.join("Mods").join("Pack").join("mod.ini")).unwrap();
+        let wanted = "[TextureOverrideTexture0]\r\nhash = 52c18227\r\nmatch_priority = 1\r\nthis = ResourceTexture0\r\n\
+                      \r\n[ResourceTexture0]\r\nfilename = Components-5 t=52c18227.dds\r\n";
+        assert_eq!(ini, wanted);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let versions = ["No/NoTattoo/Components-3 t=911dca0f.dds", "No/Tattoo/Components-3 t=911dca0f.dds"];
+        let (dir, placed) = placed_from("textures-versions", &versions);
+        assert_eq!(placed.unwrap(), ["NoTattoo", "DISABLED Tattoo"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_texture_hash_is_read_only_from_a_picture_named_with_one() {
+        let long = "c=2 f=BC7_UNORM_SRGB t=8798D8ED d=d42bc09203332180.dds";
+        assert_eq!(texture_hash(long).as_deref(), Some("8798d8ed"));
+        for name in ["face.dds", "a t=52c18227.txt", "a t=52c1.png", "a t=52c18227_1.dds", "t=zzzzzzzz.dds"] {
+            assert_eq!(texture_hash(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_the_loader_cannot_use_says_what_it_is() {
+        let cases = [
+            (vec!["A/overtone.mod.toml", "A/Meshes/Index.buf", "A/Components-0 t=74ccba7a.dds"], "Overtone"),
+            (vec!["skin.bem"], "Better Endfield"),
+            (vec!["x.pak"], ".pak mod"),
+            (vec!["fixer.py", "icon.png"], "a program"),
+            (vec!["plugin.dll"], "own files or code"),
+            (vec!["body.blend", "skin.png"], "3D project"),
+            (vec!["skin.png"], "only pictures"),
+            (vec!["readme.txt"], "no .ini file"),
+        ];
+        for (index, (files, reason)) in cases.into_iter().enumerate() {
+            let (dir, placed) = placed_from(&format!("refused-{index}"), &files);
+            let refusal = placed.unwrap_err();
+            assert!(refusal.contains(reason), "{files:?}: {refusal}");
+            assert!(!may_hold_mod(ModKind::Xxmi, &files.iter().map(|file| file.to_string()).collect::<Vec<_>>()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        for file in ["A/mod.INI", "inner.7z", &format!("a/{PS}"), "a/Components-5 t=52c18227.dds"] {
+            assert!(may_hold_mod(ModKind::Xxmi, &[file.to_string()]), "{file}");
+        }
+        assert!(!may_hold_mod(ModKind::Pak, &[PS.to_string()]));
     }
 
     // ------------ Importing Mod Archives Tests ------------

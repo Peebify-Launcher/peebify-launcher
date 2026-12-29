@@ -409,7 +409,7 @@ fn perform_update(
     let moved = |fraction: f32| plan.report(sink, Step::Install, 0.1 + fraction * 0.9);
     if let Err(e) = swap(dir, &staged, &backup, &replaceable, &mut installed, moved) {
         ilog!("update: swap failed ({e}), rolling back");
-        status(sink, "Update failed. Restoring the previous version…", plan.percent(Step::Install, 0.0));
+        status(sink, "The update failed, restoring the previous version…", plan.percent(Step::Install, 0.0));
         let restore = roll_back_swap(dir, &backup, &installed);
         let _ = std::fs::remove_dir_all(&staged);
         if let Err(re) = restore {

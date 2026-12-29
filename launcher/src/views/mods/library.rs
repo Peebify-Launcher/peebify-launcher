@@ -1,5 +1,5 @@
 // ------------ The Library ------------
-// The active profile's mods in two columns under the updates line; a row's hover ✕ takes it out of the profile.
+// The active profile's mods in two columns under the updates line; a GameBanana mod's name opens its page in Browse.
 // Files dropped on the window go into the mods list. The list dims while the game's mods are off.
 
 use super::*;
@@ -22,12 +22,14 @@ struct LibRow {
     update: Option<ActionButton>,
     toggle: Toggle,
     compact: bool,
+    pointed: bool,
 }
 
 pub(in crate::views) enum RowPress {
     Toggle(bool),
     Remove,
     Update,
+    Open,
 }
 
 // Returns the row card's box: a faint fill with a hairline.
@@ -51,25 +53,41 @@ impl LibRow {
         let side = if compact { 40.0 } else { 52.0 };
         let thumb = Thumb::sized(cx, node, view.entry.thumbnail_url.as_deref(), !view.entry.enabled, side);
         let words = column(cx, node, shrinking(1.0));
-        let name = put(cx, words, plain_text(), shrinking(0.0));
+        let max = (Dim::Pct(100.0), Dim::Auto);
+        let name = put(cx, words, plain_text(), Style { align_self: Some(Align::Start), max, ..shrinking(0.0) });
         let meta = put(cx, words, plain_text(), shrinking(0.0));
         let remove = IconButton::plant(cx, node, IconButtonProps::default());
         if let Some(scene) = cx.scene() {
             scene.set(remove.node, Property::Opacity, 0.0);
         }
         let toggle = Toggle::plant(cx, node, ToggleProps::default());
-        let mut row = LibRow { node, view: view.clone(), thumb, name, meta, remove, update: None, toggle, compact };
+        let (update, pointed) = (None, false);
+        let mut row = LibRow { node, view: view.clone(), thumb, name, meta, remove, update, toggle, compact, pointed };
         row.dress(cx, view);
         row
+    }
+
+    // Tells whether the row's name opens the mod's page, which only the Mods page does.
+    fn opens(&self) -> bool {
+        !self.compact && page_of(&self.view.entry).is_some()
+    }
+
+    // Writes the mod's name, underlined while the pointer is on one that opens a page.
+    fn write_name(&self, cx: &mut Cx) {
+        let entry = &self.view.entry;
+        let (size, ink) = (if self.compact { 13.5 } else { 14.0 }, white(if entry.enabled { 1.0 } else { 0.6 }));
+        let mut look = line_look(&entry.name, size, 500, ink);
+        if self.pointed && self.opens() {
+            look.runs = vec![Run { range: 0..look.text.len(), underline: true, ..Run::default() }];
+        }
+        write(cx, self.name, look);
     }
 
     // Draws the row for its mod, adding or dropping Update.
     fn dress(&mut self, cx: &mut Cx, view: RowView) {
         let entry = &view.entry;
-        let (name_size, meta_size) = if self.compact { (13.5, 12.0) } else { (14.0, 12.5) };
+        let meta_size = if self.compact { 12.0 } else { 12.5 };
         self.thumb.set(cx, entry.thumbnail_url.as_deref(), !entry.enabled);
-        let ink = white(if entry.enabled { 1.0 } else { 0.6 });
-        write(cx, self.name, line_look(&entry.name, name_size, 500, ink));
         write(cx, self.meta, line_look(&row_meta(entry), meta_size, 400, white(0.55)));
         let vars = [("name", Arg::Text(entry.name.clone())), ("profile", Arg::Text(view.profile.clone()))];
         self.remove.set(cx, bin_props(tv("mods.library.remove", &vars), X));
@@ -92,6 +110,15 @@ impl LibRow {
             ToggleProps { checked: entry.enabled, disabled: view.busy, aria: Some(entry.name.clone()), compact: false };
         self.toggle.set(cx, toggle);
         self.view = view;
+        self.write_name(cx);
+        let (input, role) = match self.opens() {
+            true => (pressable(Focus::Stop, false), Role::Link),
+            false => (Input::default(), Role::Label),
+        };
+        if let Some(scene) = cx.scene() {
+            scene.set_input(self.name, input);
+            scene.set_access(self.name, Access::new(role, &self.view.entry.name));
+        }
     }
 
     // Reveals the cross on hover and reports what the user pressed.
@@ -100,7 +127,14 @@ impl LibRow {
         match event {
             Event::Hover { node, on } if *node == self.node => reveal(cx, self.remove.node, *on),
             Event::Focus { node, .. } if *node == Some(self.remove.node) => reveal(cx, self.remove.node, true),
+            Event::Hover { node, on } if *node == self.name => {
+                self.pointed = *on;
+                self.write_name(cx);
+            }
             _ => {}
+        }
+        if self.opens() && activated(cx, self.name, event) {
+            return Some(RowPress::Open);
         }
         if let Some(on) = self.toggle.event(cx, event) {
             return Some(RowPress::Toggle(on));
@@ -152,7 +186,7 @@ pub(in crate::views) fn shelf(
         .map(|update| update.mod_id)
         .collect();
     let query = query.trim().to_lowercase();
-    let members = profile_members(store.by_name(), profile, &query);
+    let members = profile_members(listed_mods(cx.stores), profile, &query);
     let profile_name = profile.map(|profile| profile.name.clone()).unwrap_or_default();
     let views = members
         .shown
@@ -182,6 +216,7 @@ pub(in crate::views) fn press_row(cx: &mut Cx, id: GameId, entry: ModEntry, pres
             }
         }
         RowPress::Update => update_one(cx, id, entry),
+        RowPress::Open => {}
     }
 }
 
@@ -489,6 +524,9 @@ impl Library {
             return Some(PartOut::Browse);
         }
         let (entry, press) = self.rows.event(cx, event)?;
+        if let (RowPress::Open, Some(page)) = (&press, page_of(&entry)) {
+            return Some(PartOut::Page(page));
+        }
         press_row(cx, id, entry, press);
         Some(PartOut::Took)
     }

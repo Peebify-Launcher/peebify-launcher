@@ -940,6 +940,35 @@ pub(in crate::backend) fn merge_parts(entries: &[(String, String, u64, u64)]) ->
         .collect()
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ContentPack {
+    pub tag: String,
+    pub name: Option<String>,
+    pub language: Option<String>,
+    pub bytes: f64,
+    pub files: f64,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ContentPacks {
+    pub supported: bool,
+    pub packs: Vec<ContentPack>,
+}
+
+// Returns the parts of a game a player can leave out, with sizes and whether each is picked.
+pub(crate) async fn get_content_packs(app: &App, game_id: &str) -> Result<ContentPacks, String> {
+    if let Some(refusal) = crate::backend::unknown_game_refusal(Some(game_id)) {
+        return Err(crate::backend::refusal_text(&refusal));
+    }
+    let game_id = if game_id.is_empty() { app.backend().config.active_game_id() } else { game_id.to_string() };
+    let profile = game_profiles::profile(&game_id);
+    match manifest::publisher(profile).content_packs(app, profile).await {
+        Err(e) => Err(offline_or(e).await),
+        packs => packs,
+    }
+}
+
 // Returns the offline message when the internet cannot be reached, otherwise the error as it is.
 pub(in crate::backend) async fn offline_or(error: String) -> String {
     if !http::is_online_cached() || !http::is_online().await {

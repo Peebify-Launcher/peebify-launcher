@@ -210,7 +210,8 @@ mod uninstall {
         warn(
             sink,
             format!(
-                "Setup could not remove {} item(s) from {}. Close any program using them and delete them by hand.",
+                "Setup couldn't remove everything ({} left in {}), close any apps using those files and delete them \
+                 manually",
                 leftovers.len(),
                 dir.display()
             ),
@@ -507,8 +508,7 @@ mod uninstall {
             None => {
                 warn(
                     sink,
-                    "The install record was missing, so setup removed only the launcher's own \
-                 files and folders."
+                    "Setup couldn't find the install record, so it only removed Peebify's own files and folders"
                         .to_string(),
                 );
                 if !owned {
@@ -631,13 +631,13 @@ mod uninstall {
                 match game_dir_verdict(&game_dir) {
                     GameDirVerdict::Removable => {}
                     GameDirVerdict::Steam => {
-                        warn(sink, format!("Kept {} because Steam manages that folder.", game_dir.display()));
+                        warn(sink, format!("Kept {} because Steam manages this folder", game_dir.display()));
                         continue;
                     }
                     GameDirVerdict::Guarded => {
                         warn(
                             sink,
-                            format!("Kept {} because setup cannot safely delete that folder.", game_dir.display()),
+                            format!("Kept {} because setup couldn't safely remove this folder", game_dir.display()),
                         );
                         continue;
                     }
@@ -694,7 +694,7 @@ mod uninstall {
                 }
             }
         }
-        for old in [consts::old_data_dir(), consts::old_cache_dir()].into_iter().flatten() {
+        for old in [consts::own_dir(), consts::old_data_dir(), consts::old_cache_dir()].into_iter().flatten() {
             if !old.is_dir() || win::is_link(&old) {
                 continue;
             }
@@ -839,8 +839,8 @@ pub(crate) fn check_free_space(dir: &Path, payload: &Payload) -> Result<(), Stri
         return Ok(());
     }
     Err(format!(
-        "Not enough space to install here. Setup needs about {} and only {} is free. \
-         Free some space or choose a folder on another drive.",
+        "Setup needs about {} and this drive only has {} free, so free up some space or choose a folder on another \
+         drive",
         human_bytes(needed),
         human_bytes(free)
     ))
@@ -963,8 +963,8 @@ pub fn perform_install(
         warn(
             sink,
             format!(
-                "{} is installed, but Windows would not list it under Installed apps ({e}). \
-                 Run {} in the install folder to remove it.",
+                "{} is installed but doesn't appear in Installed apps ({e}). To uninstall it, run {} in the \
+                 installation folder",
                 consts::PRODUCT_NAME,
                 consts::UNINSTALLER_NAME
             ),
@@ -982,7 +982,7 @@ pub fn perform_install(
             Ok(()) => ilog!("install: wrote {}", lnk.display()),
             Err(e) => {
                 ilog!("install: {what} shortcut failed: {e}");
-                warn(sink, format!("The {what} shortcut could not be created ({e})."));
+                warn(sink, format!("Setup couldn't create the {what} shortcut ({e})"));
             }
         }
     };
@@ -997,12 +997,12 @@ pub fn perform_install(
             let from = old_manifest.map(|manifest| manifest.version).unwrap_or_default();
             moving::settle_in(dir, &from, &payload.manifest.version, false);
         } else {
-            status(sink, "Moving your earlier install…", 90.0);
+            status(sink, "Moving your previous installation…", 90.0);
             moving::move_over(old, dir, &payload.manifest.version, created_install);
         }
     }
     if let Some(earlier) = &earlier {
-        status(sink, "Moving your earlier install…", 90.0);
+        status(sink, "Moving your previous installation…", 90.0);
         moving::leave(earlier, dir);
     }
 
@@ -1126,7 +1126,7 @@ fn release_with(
     mut close: impl FnMut(&[u32]),
     mut wait: impl FnMut() -> bool,
 ) -> Result<(), String> {
-    const ATTACHED: &str = "Close your game first. Peebify is still attached to it.";
+    const ATTACHED: &str = "Close your game to continue, Peebify is still connected to it";
     let running = |name: &str| !pids_under(name).is_empty();
     let loaded_hook = || {
         consts::HOOK_DLLS
@@ -1169,7 +1169,7 @@ fn release_with(
     }
     if let Some(name) = consts::helper_names().find(|name| running(name)) {
         ilog!("install: {name} is still running and could not be closed");
-        return Err(format!("Close your game first. {name} from {} is still running.", consts::PRODUCT_NAME));
+        return Err(format!("Close your game to continue, {name} is still running from {}", consts::PRODUCT_NAME));
     }
     Ok(())
 }
@@ -1522,7 +1522,7 @@ mod tests {
         }
     }
 
-    const ATTACHED: &str = "Close your game first. Peebify is still attached to it.";
+    const ATTACHED: &str = "Close your game to continue, Peebify is still connected to it";
 
     fn hook_dll(dir: &Path) -> PathBuf {
         dir.join(consts::RESOURCES_DIR_NAME).join("peebify_helpers.dll")

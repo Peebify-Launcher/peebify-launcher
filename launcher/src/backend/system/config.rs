@@ -254,7 +254,8 @@ fn old_data_notice(reason: &str) -> ConfigNotice {
         warning: true,
         title: "Your data couldn't be opened".to_string(),
         text: format!(
-            "Peebify couldn't bring over the data from your earlier version, so it started empty. Nothing was deleted. Reason: {reason}. Restart Peebify to try again. Changes you make now won't be kept."
+            "Peebify couldn't load your data from the previous version ({reason}). Your data is still there, but \
+             changes you make now won't be saved, so restart Peebify to try again"
         ),
         save_blocked: true,
     }
@@ -371,7 +372,8 @@ impl LauncherConfig {
                 true,
                 "Settings can't be saved",
                 format!(
-                    "Peebify couldn't open its settings file, most likely because another program is using it, so {loaded}. Changes you make now won't be saved. Close that program and restart Peebify."
+                    "Peebify couldn't open your settings file, so {loaded}. Changes won't be saved until you close any \
+                     app using the file and restart Peebify"
                 ),
             )
         } else {
@@ -385,7 +387,7 @@ impl LauncherConfig {
                     false,
                     "Settings restored from a backup",
                     format!(
-                        "Peebify's settings file {problem}, so {loaded}. Changes from your last session may be missing."
+                        "Your settings file {problem}, so {loaded}. Some changes from your last session may be missing"
                     ),
                 )
             } else {
@@ -393,7 +395,7 @@ impl LauncherConfig {
                     true,
                     "Settings were reset",
                     format!(
-                        "Peebify's settings file {problem} and no backup of it could be used, so your settings were reset."
+                        "Peebify reset your settings because the file {problem} and there was no usable backup"
                     ),
                 )
             }
@@ -698,7 +700,7 @@ impl LauncherConfig {
         ] {
             let _ = std::fs::remove_file(self.user_data.join(cache));
         }
-        for dir in ["wallpaper-cache", "manifest-cache"] {
+        for dir in ["wallpaper-cache", "manifest-cache", "pictures"] {
             let path = self.user_data.join(dir);
             if path.exists() {
                 match std::fs::remove_dir_all(&path) {
@@ -707,6 +709,8 @@ impl LauncherConfig {
                 }
             }
         }
+
+        crate::backend::library::game_accounts::wipe(&self.user_data);
 
         *self.data.write() = fresh;
         self.dirty.store(true, Ordering::SeqCst);
@@ -829,10 +833,9 @@ pub(crate) fn game_infos(app: &App) -> Vec<GameEntry> {
         .map(|id| {
             let field = |name: &str| config.get(&format!("games.{id}.{name}"));
             let pending = field("pendingInstall");
-            let version_type = |pending: &Value| pending.get("versionType").filter(|v| is_set(v)).map(as_text);
             let pending_install = pending.get("path").filter(|path| is_set(path)).map(|path| PendingInstall {
                 path: as_text(path),
-                version_type: version_type(&pending).unwrap_or_else(|| "default".into()),
+                version_type: pending.get("versionType").filter(|v| is_set(v)).map_or_else(|| "default".into(), as_text),
             });
             GameEntry {
                 game_id: id,
@@ -902,6 +905,7 @@ const WRITABLE_GAME_KEYS: &[(&str, ValueKind)] = &[
     ("autoUpdateSchedule", ValueKind::Str),
     ("contentTags", ValueKind::StrArrayOrNull),
     ("customLauncherArgs", ValueKind::Str),
+    ("dx11NoticeOff", ValueKind::Bool),
     ("graphicsApi", ValueKind::Str),
     ("instantReplay", ValueKind::Bool),
     ("launchArgs", ValueKind::Str),
@@ -1152,7 +1156,7 @@ pub(crate) async fn browse_game_path(app: &App, game_id: String) -> Result<Picke
     refuse_locate_beside_job(app, profile)?;
 
     let selected = pick_folder(Pick {
-        title: format!("Select {} Installation Folder", game_profiles::display_name(profile)),
+        title: format!("Select the installation folder for {}", game_profiles::display_name(profile)),
         default_path: browse_start_dir(app, profile),
         ..Pick::default()
     })
@@ -1250,7 +1254,8 @@ pub(crate) async fn detect_default_game_path(app: &App, game_id: String) -> Resu
     }
     if unfinished {
         return Err(
-            "The install at Peebify's default location never finished. Install the game again to pick up where it stopped."
+            "The installation in Peebify's default folder didn't finish, install the game again to pick up where it \
+             stopped"
                 .to_string(),
         );
     }
@@ -1532,6 +1537,7 @@ fn default_behavior() -> Value {
         "modsEnabled": false,
         "modsPath": "",
         "modsPerPage": "16",
+        "modsSort": "name",
         "showNsfwMods": false,
 
         "overlayEnabled": false,
@@ -1882,7 +1888,7 @@ fn media_dialog_filters(section: &str) -> &'static [(&'static str, &'static [&'s
 
 // Opens the file dialog for a custom wallpaper or icon and remembers the file picked, or nothing when cancelled.
 pub(crate) async fn select_media_file(section: &'static str) -> Result<Option<String>, String> {
-    let title = if section == "wallpaper" { "Select Custom Wallpaper" } else { "Select Custom Game Icon" };
+    let title = if section == "wallpaper" { "Select custom wallpaper" } else { "Select custom game icon" };
     let picked =
         pick_file(Pick { title: title.into(), filters: media_dialog_filters(section), ..Pick::default() }).await?;
     if let Some(path) = &picked {
@@ -2086,7 +2092,8 @@ fn diagnostics_contents(files: Vec<(String, PathBuf)>, about: String) -> Vec<(St
     let mut contents: Vec<(String, Vec<u8>)> = files
         .into_iter()
         .filter_map(|(name, path)| {
-            let bytes = std::fs::read(path).ok()?;
+            let read = || std::fs::read(&path).ok();
+            let bytes = if name.starts_with("logs/") { super::platform::as_desktop_user(read)?? } else { read()? };
             Some((name, super::logger::mask_profile(&String::from_utf8_lossy(&bytes)).into_bytes()))
         })
         .collect();
@@ -2249,6 +2256,7 @@ mod tests {
     #[test]
     fn content_tags_accept_null_to_mean_every_pack() {
         assert!(renderer_may_write("games.nte.contentTags", &Value::Null).is_ok());
+        assert!(renderer_may_write(&crate::backend::mods::dx11_notice_key("wuwa"), &json!(true)).is_ok());
         assert_eq!(parse_content_tags(&Value::Null), None);
         assert!(renderer_may_write("games.nte.launchArgs", &Value::Null).is_err());
         assert!(renderer_may_write("games.nte.contentTags", &json!([1])).is_err());
@@ -2270,6 +2278,7 @@ mod tests {
             "overlayAudioDiscord",
             "modsEnabled",
             "modsPerPage",
+            "modsSort",
             "downloadSpeedLimit",
             "downloadConnections",
             "downloadWhileGaming",
@@ -3061,7 +3070,7 @@ mod config_tests {
         let notice = old_data_notice("the drive is full");
         assert!(notice.warning && notice.save_blocked, "it opens the dialog");
         assert!(notice.text.contains("the drive is full"), "{}", notice.text);
-        assert!(notice.text.contains("Nothing was deleted"), "{}", notice.text);
+        assert!(notice.text.contains("Your data is still there"), "{}", notice.text);
     }
 
     #[test]

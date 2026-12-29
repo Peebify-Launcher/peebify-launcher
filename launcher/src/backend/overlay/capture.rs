@@ -838,7 +838,7 @@ const THUMB_WIDTH: u32 = 480;
 const THUMB_QUALITY: u8 = 80;
 
 // Marks the folder hidden in Explorer, leaving it alone when it already is.
-fn hide_dir(dir: &Path) {
+pub(in crate::backend) fn hide_dir(dir: &Path) {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, INVALID_FILE_ATTRIBUTES,
     };
@@ -1059,7 +1059,8 @@ fn game_id_of(path: &Path) -> Option<String> {
 // Builds the message shown when Windows blocks saving to the capture folder.
 pub(in crate::backend::overlay) fn blocked_message(folder: &Path) -> String {
     format!(
-        "Windows would not let Peebify save to {}. If Controlled folder access is on, allow Peebify Launcher there, or choose another capture folder in Settings.",
+        "Windows blocked Peebify from saving to {}. If Controlled folder access is on, check its settings or choose \
+         another captures folder in Peebify",
         folder.display()
     )
 }

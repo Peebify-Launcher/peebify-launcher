@@ -254,7 +254,7 @@ impl ui::View for UninstallApp {
 }
 
 impl UninstallApp {
-    // Draws the choices page with the delete boxes and the Uninstall and Keep it buttons.
+    // Draws the choices page with the delete boxes and the Uninstall and Keep Peebify buttons.
     fn page_choose(&mut self, k: &mut Kit, c: &mut Col) {
         ui::page_title(k, c, "Uninstall");
 
@@ -262,12 +262,12 @@ impl UninstallApp {
         let mut g = *c;
         g.space(22.0);
         ui::card(k, &mut g, ("choices", 0), ui::Tone::Plain, 16.0, 0.0, |k, card| {
-            let height =
-                ui::checkbox(k, ("remove-data", 0), (card.x, card.y), &mut self.remove_data, "Delete settings & mods");
+            let label = "Delete local launcher data and mods";
+            let height = ui::checkbox(k, ("remove-data", 0), (card.x, card.y), &mut self.remove_data, label);
             card.space(height);
             if removable {
                 card.space(14.0);
-                let label = "Delete game files";
+                let label = "Delete installed game files";
                 let height = ui::checkbox(k, ("remove-games", 0), (card.x, card.y), &mut self.remove_games, label);
                 card.space(height);
                 self.game_list(k, card);
@@ -281,7 +281,8 @@ impl UninstallApp {
         let top = ui::action_top(c);
         let remove = ui::pill_button(k, ("uninstall", 0), (c.x, top), "Uninstall", ui::danger(), Sense::Click).clicked;
         let keep_x = c.x + ui::pill_width(k, "Uninstall", ui::danger()) + 8.0 + 10.0;
-        let keep = ui::pill_button(k, ("keep", 0), (keep_x, top), "Keep it", ui::secondary(), Sense::Click).clicked;
+        let keep =
+            ui::pill_button(k, ("keep", 0), (keep_x, top), "Keep Peebify", ui::secondary(), Sense::Click).clicked;
 
         if keep {
             k.close();
@@ -340,14 +341,18 @@ impl UninstallApp {
         ui::progress_block(k, c, "uninstall-progress", &label, percent);
     }
 
-    // Draws the finished page, showing the warnings and an Open log link when some items stayed.
+    // Draws the finished page, showing the warnings and an Open logs link when some items stayed.
     fn page_removed(&mut self, k: &mut Kit, c: &mut Col) {
         let partial = !self.warnings.is_empty();
-        let title = if partial { "Mostly done" } else { "All done" };
+        let title = if partial { "Uninstall incomplete" } else { "All done" };
         ui::page_title(k, c, title);
         let mut g = *c;
         g.space(12.0);
-        let body = if partial { "Some items could not be removed." } else { "Hope to see you again." };
+        let body = if partial {
+            "Setup couldn't remove everything, open the logs for details"
+        } else {
+            "Thanks for using Peebify"
+        };
         ui::paragraph(k, &mut g, ("removed-text", 0), body, ui::text::BODY, ui::tx(0.68), 380.0);
         if partial {
             g.space(20.0);
@@ -357,8 +362,8 @@ impl UninstallApp {
         let top = ui::action_top(c);
         let mut open_log = false;
         let close = if partial {
-            let (_, link_h) = ui::link_size(k, "Open log");
-            open_log = ui::link(k, ("removed-log", 0), (c.x, ui::action_center(c, link_h)), "Open log").clicked;
+            let (_, link_h) = ui::link_size(k, "Open logs");
+            open_log = ui::link(k, ("removed-log", 0), (c.x, ui::action_center(c, link_h)), "Open logs").clicked;
             let w = ui::pill_width(k, "Close", ui::secondary());
             ui::pill_button(k, ("removed-close", 0), (c.x + c.w - w, top), "Close", ui::secondary(), Sense::Click)
         } else {

@@ -11,7 +11,7 @@
   a repair that never finishes.
 
   It also asks for the segment heap, which hands memory back to Windows sooner after a
-  big download than the classic heap does.
+  big download or shader job than the classic heap does.
 -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>

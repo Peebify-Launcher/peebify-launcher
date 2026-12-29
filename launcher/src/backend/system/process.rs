@@ -235,7 +235,7 @@ fn verify_helper(path: &Path, table: &[(&str, [u8; 32])]) -> Result<HeldHelper, 
     if digest(&SHA256, &bytes).as_ref() != expected.as_slice() {
         log::warn!("{name} does not match the copy this launcher was built with, so it was not started");
         return Err(format!(
-            "{name} does not match this version of Peebify, so it was not started. Reinstall Peebify to restore it."
+            "{name} couldn't start because it doesn't match this version of Peebify, reinstall Peebify to restore it"
         ));
     }
     Ok(HeldHelper { _file: Some(file) })
@@ -1621,7 +1621,7 @@ mod tests {
         flipped[5] ^= 0x01;
         std::fs::write(&path, &flipped).unwrap();
         let changed = verify_helper(&path, &table).err().expect("a changed helper is refused");
-        assert!(changed.starts_with("peebify-test-helper.exe does not match"), "{changed}");
+        assert!(changed.starts_with("peebify-test-helper.exe couldn't start because it doesn't match"), "{changed}");
         assert!(!changed.contains(&*dir.to_string_lossy()), "{changed}");
 
         let unknown = verify_helper(&path, &[("peebify-other-helper.exe", digest(&flipped))])

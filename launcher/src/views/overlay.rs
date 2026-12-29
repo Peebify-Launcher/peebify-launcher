@@ -3151,7 +3151,7 @@ impl OverlayMods {
                 self.bump(cx);
             }
             SheetOut::Changed(_) => self.bump(cx),
-            SheetOut::Took | SheetOut::Close | SheetOut::Browse | SheetOut::Folder(_) => {}
+            SheetOut::Took | SheetOut::Close | SheetOut::Browse | SheetOut::Folder(_) | SheetOut::Place(..) => {}
         }
     }
 }
@@ -4267,7 +4267,7 @@ mod settings_tests {
         assert_eq!(helper_lines(Some(&status("idle", &[], &[], ""))).0, vec![t("overlay.settings.helperIdle")]);
         let (lines, error) = helper_lines(Some(&status("running", &["Alt+P", "Alt+S"], &["Alt+Nope"], "Lost.")));
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("Alt + P, Alt + S") && lines[0].contains("holds them"));
+        assert!(lines[0].contains("Alt + P, Alt + S") && lines[0].contains("Another app is using"));
         assert!(lines[1].contains("Alt + Nope") && lines[1].contains("as a shortcut"));
         assert_eq!(error.as_deref(), Some("Lost."));
     }

@@ -160,8 +160,8 @@ fn path_problem(health: Option<&InstallPathHealth>) -> Option<String> {
         .map(|health| health.message.clone())
 }
 
-// ------------ Voice Packs ------------
-// The spoken languages to install, for games that offer them; a new pick downloads now if installed.
+// ------------ Packs ------------
+// The spoken languages or extra packs to install, for games that offer them; the next update makes a change.
 // The answer is remembered per game, a game known to offer packs shows a loading row, and a failed read offers Retry.
 
 #[derive(Default)]
@@ -208,19 +208,13 @@ fn load_packs(cx: &mut Cx<'_>, id: GameId) {
     });
 }
 
-// Returns the chosen pack tags, or nothing when every pack is chosen.
-fn chosen_tags(next: &[ContentPack]) -> Option<Vec<String>> {
-    let chosen: Vec<String> = next.iter().filter(|pack| pack.selected).map(|pack| pack.tag.clone()).collect();
-    (chosen.len() != next.len()).then_some(chosen)
-}
-
 // Saves a new pack choice right away, remembering it on success and restoring the old one on failure.
 fn apply_packs(cx: &mut Cx<'_>, id: GameId, next: Vec<ContentPack>) {
     let packs = cx.ui.slot::<Packs>();
     let previous = packs.packs.replace(next.clone());
     packs.busy = true;
     heard(cx);
-    set_content_packs(cx, id, chosen_tags(&next), move |cx, _, saved| {
+    set_content_packs(cx, id, chosen_tags(id, &next), move |cx, _, saved| {
         if saved {
             let answer = ContentPacks { supported: true, packs: next };
             remember_answer(cx.ui, &reads::content_packs(id), answer);
@@ -235,10 +229,13 @@ fn apply_packs(cx: &mut Cx<'_>, id: GameId, next: Vec<ContentPack>) {
 }
 
 // Returns how many packs are chosen out of all and their total size, or that none are.
-fn pack_summary(packs: &[ContentPack]) -> String {
+fn pack_summary(kind: PackKind, packs: &[ContentPack]) -> String {
     let selected: Vec<&ContentPack> = packs.iter().filter(|pack| pack.selected).collect();
     if selected.is_empty() {
-        return t("settings.voicePacks.noneSelected");
+        return t(match kind {
+            PackKind::Voices => "settings.voicePacks.noneSelected",
+            PackKind::Extras => "settings.extraPacks.noneSelected",
+        });
     }
     let total: f64 = selected.iter().map(|pack| pack.bytes).sum();
     let vars = [
@@ -249,8 +246,11 @@ fn pack_summary(packs: &[ContentPack]) -> String {
     tv("settings.voicePacks.selectedSummary", &vars)
 }
 
-// Returns a pack's size and file count, with its tag when it has a language name.
+// Returns a pack's size and file count when it is known, with its tag when it has a language name.
 fn pack_details(pack: &ContentPack) -> String {
+    if pack.files == 0.0 {
+        return fmt_bytes(pack.bytes);
+    }
     let (size, count) = (Arg::Text(fmt_bytes(pack.bytes)), Arg::Number(pack.files));
     match pack.language {
         Some(_) => tv(
@@ -276,14 +276,19 @@ struct VoicePacks {
 impl VoicePacks {
     // Shows the loading or Retry card, or the pack list with Select all and one switch per pack.
     fn update(&mut self, cx: &mut Cx<'_>, id: GameId) {
+        let kind = game(id).packs.unwrap_or(PackKind::Voices);
+        let (about, mark, row_mark) = match kind {
+            PackKind::Voices => ("settings.voicePacks.description", LANGUAGES, VOLUME_2),
+            PackKind::Extras => ("settings.extraPacks.description", LAYERS, PACKAGE),
+        };
         let state = cx.ui.slot::<Packs>();
         let (loading, failed, busy) = (state.loading, state.failed, state.busy);
         let known = state.support.get(&id).copied().unwrap_or(false);
         let packs = state.packs.clone().filter(|packs| !packs.is_empty() && !loading && !failed);
         let card = |description: &str| CardProps {
-            title: t("common.voicePacks"),
+            title: kind.title(),
             description: Some(t(description)),
-            icon: icon(LANGUAGES),
+            icon: icon(mark),
             ..CardProps::default()
         };
         let shown = match (loading, failed) {
@@ -308,10 +313,10 @@ impl VoicePacks {
             return;
         };
         let props = ExpanderProps {
-            icon: Icon { shape: LANGUAGES, size: 18.0, spin: false },
-            title: t("common.voicePacks"),
-            summary: Some(pack_summary(&packs)),
-            description: Some(t("settings.voicePacks.description")),
+            icon: Icon { shape: mark, size: 18.0, spin: false },
+            title: kind.title(),
+            summary: Some(pack_summary(kind, &packs)),
+            description: Some(t(about)),
             disabled: false,
             open: None,
         };
@@ -341,13 +346,13 @@ impl VoicePacks {
             }
         }
         for ((_, row), pack) in list.rows.iter_mut().zip(&packs) {
-            let name = pack.language.clone().unwrap_or_else(|| pack.tag.clone());
+            let name = pack_name(pack);
             let toggle =
                 ToggleProps { checked: pack.selected, disabled: busy, aria: Some(name.clone()), compact: false };
             let card = CardProps {
                 title: name,
                 description: Some(pack_details(pack)),
-                icon: icon(VOLUME_2),
+                icon: icon(row_mark),
                 ..CardProps::default()
             };
             row.set(cx, Some((card, vec![Control::Toggle { id: "pack", props: toggle }])));
@@ -936,11 +941,12 @@ mod tests {
     }
 
     #[test]
-    fn a_pack_change_saves_every_tag_as_none_and_otherwise_the_chosen_ones() {
+    fn a_pack_list_says_what_none_chosen_means_and_a_bad_path_shows() {
         let pack = |tag: &str, selected: bool| ContentPack { tag: tag.into(), selected, ..ContentPack::default() };
-        assert_eq!(chosen_tags(&[pack("en", true), pack("ja", true)]), None);
-        assert_eq!(chosen_tags(&[pack("en", true), pack("ja", false)]), Some(vec!["en".to_string()]));
-        assert_eq!(pack_summary(&[pack("en", false)]), t("settings.voicePacks.noneSelected"));
+        let none = [pack("en", false)];
+        assert_eq!(pack_summary(PackKind::Voices, &none), t("settings.voicePacks.noneSelected"));
+        assert_eq!(pack_summary(PackKind::Extras, &none), t("settings.extraPacks.noneSelected"));
+        assert_eq!(pack_details(&ContentPack { bytes: 2e9, ..pack("pvp", true) }), fmt_bytes(2e9));
         assert!(path_problem(Some(&InstallPathHealth {
             missing: true,
             message: "Gone".into(),
@@ -999,7 +1005,7 @@ mod tests {
             Some(Control::Button { tip, props, .. }) => (tip, props.label),
             _ => (None, String::new()),
         };
-        let said = "Removes files left behind by older versions of the game.".to_string();
+        let said = "Removes files left over from older versions".to_string();
         assert_eq!(tip, (Some(said), t("maintenance.repair.cleanUp")));
     }
 }

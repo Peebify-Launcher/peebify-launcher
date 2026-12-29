@@ -376,7 +376,7 @@ impl GameRepairManager {
                     log::warn!("Only {} files found in {name}, checking next option...", files.len());
                 }
             }
-            Err("Quick Check failed: No valid local index found with sufficient files. Please run a Full Check."
+            Err("The local file index is missing or incomplete, so run a full repair to check every file"
                 .to_string())
         })
         .await
@@ -548,7 +548,7 @@ fn repair_failure(error: &TransferError) -> String {
     if let Some(code) = error.permanent_status() {
         let file = error.message.split_whitespace().last().map(file_of).unwrap_or_default();
         return format!(
-            "The download server has no usable copy of {file} (HTTP {code}). The file index is likely outdated (was the game updated?). Update the game first, or run a Full Repair."
+            "The download server couldn't provide {file} (HTTP {code}), check for a game update or run a full repair"
         );
     }
     if let Some(name) = Some(error.message.as_str())
@@ -557,7 +557,8 @@ fn repair_failure(error: &TransferError) -> String {
         .and_then(|rest| rest.strip_suffix(" that does not match its checksum. Try again later."))
     {
         return format!(
-            "{} doesn't match the file index even after re-downloading. The index is likely outdated (was the game updated?). Run a Full Repair, or update the game first.",
+            "{} still doesn't match the file index after downloading it again, check for a game update or run a full \
+             repair",
             file_of(name)
         );
     }
@@ -572,7 +573,8 @@ fn listed_in(manifest: &Manifest, files: &[Entry]) -> Result<Vec<Entry>, String>
     match files.len() - found.len() {
         0 => Ok(found),
         gone => Err(format!(
-            "{gone} file(s) the local index lists are no longer part of the game's file list. Run a Full Repair."
+            "The game's file list no longer includes some entries from the local index ({gone}), run a full repair to \
+             refresh it"
         )),
     }
 }
@@ -596,7 +598,7 @@ const STATE_FILES: &[&str] = &[
     "GENERAL_DATA.bin.bak",
     "UserEngine.ini",
 ];
-const STATE_DIRS: &[&str] = &["launcherDownloadConfig", super::engine::STAGE_DIR];
+const STATE_DIRS: &[&str] = &["launcherDownloadConfig", super::engine::STAGE_DIR, crate::backend::games::wwm::STAGING];
 const USER_DIRS: &[&str] = &[
     "Saved",
     "Persistent",
@@ -1530,13 +1532,13 @@ mod tests {
         let url = "https://cdn.example.com/game/Client/pakchunk1.pak?sign=x";
         let missing = repair_failure(&TransferError::http(404, format!("HTTP Error: 404 for URL {url}")));
         assert!(
-            missing.starts_with("The download server has no usable copy of pakchunk1.pak (HTTP 404)."),
+            missing.starts_with("The download server couldn't provide pakchunk1.pak (HTTP 404),"),
             "{missing}"
         );
         let mismatch =
             "The server sent a copy of Client/Content/a.pak that does not match its checksum. Try again later.";
         let stale = repair_failure(&TransferError::new(FailureKind::Validation, mismatch));
-        assert!(stale.starts_with("a.pak doesn't match the file index"), "{stale}");
+        assert!(stale.starts_with("a.pak still doesn't match the file index"), "{stale}");
         assert_eq!(repair_failure(&TransferError::cancelled("Repair aborted")), "Repair aborted");
         let quoted = TransferError::from(format!("Could not create D:\\HTTP Error: 404 for URL {url}"));
         assert_eq!(repair_failure(&quoted), quoted.message, "a status in a path is not a refusal");
@@ -1567,7 +1569,7 @@ mod tests {
         let found = listed_in(&manifest, &[recorded("client\\a.pak")]).unwrap();
         assert_eq!(found[0].url(), "https://cdn.example/Client/A.pak");
         let gone = listed_in(&manifest, &[recorded("client/a.pak"), recorded("old.pak")]).unwrap_err();
-        assert!(gone.starts_with("1 file(s)"), "{gone}");
+        assert!(gone.contains("local index (1)"), "{gone}");
     }
 
     // ------------ Clean-up Job Tests ------------

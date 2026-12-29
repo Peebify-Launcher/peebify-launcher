@@ -58,7 +58,8 @@ pub fn foreign_collisions(dir: &Path, staged_files: &[String]) -> Vec<String> {
 // Builds the message that names the clashing items and asks for an empty folder.
 pub fn collision_message(names: &[String]) -> String {
     format!(
-        "This folder already has {} named {}, which setup would replace. Choose an empty folder, or add \"{}\" to the end of the path.",
+        "This folder already contains {} named {} that setup would replace. Choose an empty folder or add \"{}\" to \
+         the end of the path",
         if names.len() == 1 { "an item" } else { "items" },
         names.join(" and "),
         consts::PRODUCT_NAME

@@ -1,10 +1,10 @@
 // ------------ Neverness to Everness ------------
-// Neverness to Everness: an encrypted resource list whose files come from md5-and-size URLs, whole or in blocks.
-// Turns it and the launcher feed into the manifest and pre-download, and answers the install preview and voice packs.
+// An encrypted resource list whose files come from md5-and-size URLs, whole or in blocks.
+// Builds the manifest and pre-download of the chosen edition (UHD or HD), and answers the install preview and voices.
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aes::cipher::block_padding::Pkcs7;
@@ -15,15 +15,20 @@ use serde_json::{json, Value};
 
 use peebify_transfer::Sealed;
 
+use super::quality::{
+    count_present, forget_quality_switch, installed_quality, launch_quality, note_quality_switch, selected_quality,
+    QualityBytes, QualityFiles,
+};
 use crate::backend::downloads::engine::{JobCore, JobKind};
-use crate::backend::downloads::install::{merge_parts, offline_or, Preview};
+use crate::backend::downloads::install::{merge_parts, ContentPack, ContentPacks, Preview};
 use crate::backend::downloads::manifest::{
-    md5_from_hex, Base, Cx, Delta, Entry, Hash, Manifest, Patch, Policy, Publisher, Segment, Source,
+    md5_from_hex, Base, Before, Cx, Delta, Entry, Hash, Leftover, Leftovers, Manifest, Patch, Policy, Publisher,
+    Segment, Source,
 };
 use crate::backend::downloads::validator::{self, Record, RecordEntry, Triage};
 use crate::backend::downloads::{extract, members};
-use crate::backend::library::game_profiles::{self, Endpoint, EndpointList, GameProfile, InstallMode};
-use crate::backend::system::fs_util::{manifest_key, md5_hex};
+use crate::backend::library::game_profiles::{self, Endpoint, EndpointList, GameProfile};
+use crate::backend::system::fs_util::{ini_key_value, manifest_key, md5_hex};
 use crate::backend::system::host::{self, App};
 use crate::backend::system::http;
 
@@ -34,7 +39,12 @@ const CONTAINER_HEADER_LEN: usize = 16;
 const CRYPTO_IV: &[u8; 16] = b"PatcherSDK000000";
 const BASE_TAG: &str = "baseTag";
 const LAUNCHER_DIR: &str = "NTEGlobal";
-const PATCHER_RECORD: &str = "UserData/Patcher/PatcherSDK";
+const GAME_DIR: &str = "Client/WindowsNoEditor";
+const GAME_EXE: &str = "Client/WindowsNoEditor/HT/Binaries/Win64/HTGame.exe";
+const EDITION_LIST: &str = "ClientConfig/GameListConfig.json";
+const UNFINISHED_MARK: &str = "peebify-unfinished-switch";
+const STREAMED_TAG: &str = "ManageResTag";
+const STREAMED_DIR: &str = "Client/WindowsNoEditor/HT/Content/TagPatchPaks/";
 const MAX_LIST_BYTES: u64 = 64 * 1024 * 1024;
 
 const MAX_BRANCH_HOPS: usize = 3;
@@ -159,13 +169,20 @@ struct Feed {
     pre_release: Option<String>,
 }
 
-// Reads the version feed, following branch redirects up to three hops, into the list's config.
-pub async fn fetch_config(profile: &GameProfile) -> Result<Config, String> {
+// Reads an edition's version feed, following branch redirects up to three hops, into the list's config.
+pub async fn fetch_config(profile: &GameProfile, quality: Option<&str>) -> Result<Config, String> {
     let mut roots = res_roots(profile);
     if roots.is_empty() {
         return Err("no nteResUrls for profile".to_string());
     }
     let mut branch = branch(profile);
+    if quality == Some(HD) {
+        let edition = fetch_edition(profile, HD).await?;
+        branch = edition.branch;
+        if !edition.roots.is_empty() {
+            roots = edition.roots;
+        }
+    }
     let mut visited = vec![branch.clone()];
     for _ in 0..=MAX_BRANCH_HOPS {
         let bases = bases_of(&roots, &branch);
@@ -241,11 +258,15 @@ fn safe_branch(branch: &str) -> bool {
     !branch.is_empty() && branch.len() <= 64 && branch.bytes().all(plain)
 }
 
-// Decodes the base64 ResConfig redirect, keeping a safe branch name and only https roots.
+// Decodes the base64 ResConfig redirect.
 fn parse_redirect(encoded: &str) -> Option<Redirect> {
     use base64::Engine;
     let raw = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
-    let config: Value = serde_json::from_slice(&raw).ok()?;
+    redirect_of(&serde_json::from_slice(&raw).ok()?)
+}
+
+// Reads the branch and roots a resource config names, keeping a safe branch name and only https roots.
+fn redirect_of(config: &Value) -> Option<Redirect> {
     let branch = config["branchName"].as_str().filter(|b| safe_branch(b))?.to_string();
     let roots = config["gameResUrl"]
         .as_array()
@@ -291,8 +312,10 @@ pub fn decode_container(raw: &[u8], key: &[u8; 16]) -> Result<Vec<u8>, String> {
     Ok(xml)
 }
 
+#[derive(Clone)]
 pub struct ResList {
     pub items: Vec<(String, Entry)>,
+    streamed: Vec<Box<str>>,
     sections: Vec<(String, String)>,
     diffs: Vec<Diff>,
 }
@@ -312,27 +335,45 @@ impl ResList {
         }
         totals
     }
+
+    // Sets the files the game fetches by itself apart from the ones to install.
+    fn leave_streamed(&mut self) {
+        let streams = |tag: &str, entry: &Entry| tag == STREAMED_TAG && entry.path.starts_with(STREAMED_DIR);
+        let left = self.items.iter().filter(|(tag, entry)| streams(tag, entry)).map(|(_, entry)| entry.path.clone());
+        self.streamed = left.collect();
+        self.items.retain(|(tag, entry)| !streams(tag, entry));
+    }
+
+    // Returns the list with every path moved into an edition's folder.
+    fn placed(&self, home: &str) -> ResList {
+        let mut list = self.clone();
+        let paths = list.items.iter_mut().map(|(_, entry)| &mut entry.path).chain(&mut list.streamed);
+        paths.for_each(|path| *path = format!("{home}{path}").into());
+        list
+    }
 }
 
-static RESLIST_CACHE: Mutex<Option<(String, std::time::Instant, Arc<ResList>)>> = Mutex::new(None);
+type KeptList = (String, std::time::Instant, Arc<ResList>);
+static RESLIST_CACHE: Mutex<Vec<KeptList>> = Mutex::new(Vec::new());
 static RESLIST_FETCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const RESLIST_KEPT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 // Returns the cached resource list when it was parsed for the same hash and base.
 fn cached_reslist(key: &str) -> Option<Arc<ResList>> {
-    RESLIST_CACHE.lock().as_ref().filter(|(cached, _, _)| cached == key).map(|(_, _, list)| Arc::clone(list))
+    RESLIST_CACHE.lock().iter().find(|(cached, _, _)| cached == key).map(|(_, _, list)| Arc::clone(list))
 }
 
-// Caches the resource list and drops it after ten minutes unless replaced sooner.
+// Caches the resource list beside the other edition's and drops it after ten minutes unless replaced sooner.
 fn keep_reslist(key: String, list: Arc<ResList>) {
     let at = std::time::Instant::now();
-    *RESLIST_CACHE.lock() = Some((key, at, list));
+    {
+        let mut cache = RESLIST_CACHE.lock();
+        cache.insert(0, (key, at, list));
+        cache.truncate(QUALITIES.len());
+    }
     host::spawn(async move {
         tokio::time::sleep(RESLIST_KEPT).await;
-        let mut cache = RESLIST_CACHE.lock();
-        if cache.as_ref().is_some_and(|(_, kept, _)| *kept == at) {
-            *cache = None;
-        }
+        RESLIST_CACHE.lock().retain(|(_, kept, _)| *kept != at);
     });
 }
 
@@ -371,6 +412,10 @@ async fn download_reslist(profile: &GameProfile, config: &Config, bases: &[Strin
         let text = String::from_utf8(xml).map_err(|e| format!("NTE resource list is not valid UTF-8: {e}"))?;
         let mut list = parse_reslist(&text, &bases[0])?;
         list.diffs = diffs;
+        // The official launcher excludes these too: the game downloads them itself while it runs.
+        if !launcher_bases(profile).is_empty() {
+            list.leave_streamed();
+        }
         return Ok(list);
     }
 
@@ -504,7 +549,7 @@ pub fn parse_reslist(xml: &str, base: &str) -> Result<ResList, String> {
     if items.is_empty() {
         return Err("NTE resource list contained no files".to_string());
     }
-    Ok(ResList { items, sections, diffs: Vec::new() })
+    Ok(ResList { items, streamed: Vec::new(), sections, diffs: Vec::new() })
 }
 
 // Returns the innermost group tag, or the base tag.
@@ -614,8 +659,21 @@ pub fn parse_launcher_manifest(xml: &str) -> Result<Vec<Entry>, String> {
         .collect())
 }
 
-// Reads Version.ini and the launcher manifest it names from the first feed that answers, or nothing without a feed.
+static LAUNCHER_CACHE: http::TtlCache<Vec<Entry>> = http::TtlCache::new(std::time::Duration::from_secs(120), 2);
+
+// Returns the launcher runtime files, reusing a two-minute copy.
 pub async fn fetch_launcher(profile: &GameProfile) -> Result<Vec<Entry>, String> {
+    let profile_id = game_profiles::profile_id(profile);
+    if let Some(files) = LAUNCHER_CACHE.get(profile_id) {
+        return Ok(files);
+    }
+    let files = read_launcher(profile).await?;
+    LAUNCHER_CACHE.set(profile_id, files.clone());
+    Ok(files)
+}
+
+// Reads Version.ini and the launcher manifest it names from the first feed that answers, or nothing without a feed.
+async fn read_launcher(profile: &GameProfile) -> Result<Vec<Entry>, String> {
     let bases = launcher_bases(profile);
     if bases.is_empty() {
         log::info!("nte: {} has no launcher feed, so only the game is installed.", game_profiles::profile_id(profile));
@@ -651,6 +709,118 @@ pub async fn fetch_launcher(profile: &GameProfile) -> Result<Vec<Entry>, String>
         }
     }
     Err(format!("Could not read the NTE launcher manifest: {last}"))
+}
+
+// ------------ Editions ------------
+// UHD and HD are two builds on their own feed branches, which the official launcher names in a file of its runtime.
+// It keeps each in its own folder, except a UHD install from before there were two, which stays in the main folder.
+
+const UHD: &str = "uhd";
+const HD: &str = "hd";
+const QUALITIES: [&str; 2] = [UHD, HD];
+
+// Returns the official launcher's short name for an edition.
+fn abbr(quality: &str) -> &'static str {
+    if quality == HD { "hd" } else { "fhd" }
+}
+
+// Finds an edition's branch and roots in the launcher's edition list.
+fn parse_edition(json: &[u8], quality: &str) -> Option<Redirect> {
+    let list: Value = serde_json::from_slice(json).ok()?;
+    let edition = list.as_array()?.iter().find(|edition| edition["abbr"] == abbr(quality))?;
+    redirect_of(&edition["resConfig"])
+}
+
+// Reads the branch and roots of an edition from the edition list published with the launcher runtime.
+async fn fetch_edition(profile: &GameProfile, quality: &str) -> Result<Redirect, String> {
+    let missing = || format!("The NTE launcher feed names no {} edition", quality.to_ascii_uppercase());
+    let launcher = fetch_launcher(profile).await?;
+    let listed = launcher.iter().find(|entry| entry.path.ends_with(EDITION_LIST)).ok_or_else(missing)?;
+    let archive = http::get_bytes(listed.url()).await?;
+    let name = listed.path.rsplit('/').next().unwrap_or_default();
+    let json = members::read_member(archive.to_vec(), name, MAX_LIST_BYTES)?;
+    if md5_hex(&json) != listed.hash.expected() {
+        return Err("The NTE edition list does not match its checksum".to_string());
+    }
+    parse_edition(&json, quality).ok_or_else(missing)
+}
+
+// Tells whether the main folder is where the UHD edition belongs, as in an install from before there were editions.
+fn in_main_folder(root: &Path) -> bool {
+    root.join(GAME_EXE).is_file() || (root.join(GAME_DIR).is_dir() && !root.join("fhd").join(GAME_EXE).is_file())
+}
+
+// Returns the folder an edition sits in, as a path prefix that is empty for the main folder.
+fn home(profile: &GameProfile, root: &Path, quality: Option<&str>) -> &'static str {
+    match quality {
+        _ if profile.resource_quality.is_none() => "",
+        Some(HD) => "hd/",
+        _ if in_main_folder(root) => "",
+        _ => "fhd/",
+    }
+}
+
+// Returns the editions whose game is on disk, believing the install record when a switch left both there.
+fn editions_on_disk(profile: &GameProfile, root: &Path) -> Vec<String> {
+    let homes = QUALITIES.map(|quality| (quality, home(profile, root, Some(quality))));
+    let there: Vec<_> = homes.into_iter().filter(|(_, home)| root.join(home).join(GAME_EXE).is_file()).collect();
+    let names = |found: &[(&str, &str)]| found.iter().map(|(quality, _)| quality.to_string()).collect();
+    if there.len() < 2 {
+        return names(&there);
+    }
+    let record = Record::load(root);
+    let exe = |home: &str| manifest_key(&format!("{home}{GAME_EXE}"));
+    let recorded = |home: &str| record.files().iter().any(|file| manifest_key(&file.path) == exe(home));
+    let held: Vec<_> = there.iter().copied().filter(|(_, home)| recorded(home)).collect();
+    names(if held.is_empty() { &there } else { &held })
+}
+
+// Returns the INI text with a key of a section set, adding the key or the section when it is missing.
+fn with_ini_value(text: &str, section: &str, key: &str, value: &str) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let line = format!("{key}={value}");
+    let mut lines: Vec<&str> = text.lines().collect();
+    let header = |line: &str| line.trim().strip_prefix('[').and_then(|l| l.strip_suffix(']')).map(str::to_string);
+    let named = |line: &&str| header(line).is_some_and(|name| name.eq_ignore_ascii_case(section));
+    let titled = format!("[{section}]");
+    match lines.iter().position(|line| named(line)) {
+        Some(at) => {
+            let end = lines[at + 1..].iter().position(|l| header(l).is_some()).map_or(lines.len(), |n| at + 1 + n);
+            let same = |l: &&str| ini_key_value(l.trim()).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key));
+            match lines[at + 1..end].iter().position(|line| same(line)) {
+                Some(n) => lines[at + 1 + n] = &line,
+                None => lines.insert(at + 1, &line),
+            }
+        }
+        None => lines.extend([titled.as_str(), &line]),
+    }
+    lines.join(newline) + newline
+}
+
+// Points the official launcher at an edition and at the folder it is in, leaving its other settings as they are.
+fn point_launcher_at(root: &Path, quality: &str) -> Result<(), String> {
+    if !root.join(LAUNCHER_DIR).is_dir() {
+        return Ok(());
+    }
+    let path = root.join(LAUNCHER_DIR).join("UserData/Config/Config.ini");
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("could not read {} ({e})", path.display())),
+    };
+    // One character per byte keeps text the launcher wrote in another encoding exactly as it was.
+    let text: String = raw.iter().map(|byte| char::from(*byte)).collect();
+    let main = if root.join(GAME_EXE).is_file() { "1" } else { "0" };
+    let set = with_ini_value(&text, "GENERAL", "previousGameExist", main);
+    let set = with_ini_value(&set, "MulClient", "Category", abbr(quality));
+    let bytes: Vec<u8> = set.chars().map(|c| c as u8).collect();
+    if bytes == raw {
+        return Ok(());
+    }
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| format!("could not create {} ({e})", folder.display()))?;
+    }
+    crate::backend::system::fs_util::write_atomic(&path, &bytes)
 }
 
 // ------------ Manifest ------------
@@ -697,10 +867,19 @@ fn update_patches(list: &ResList, manifest: &Manifest, record: &Record, base: &s
     chosen.deltas
 }
 
+// Returns the edition a job works on: the chosen one for an install, the one on disk for a repair.
+fn edition_for(cx: &Cx<'_>) -> Option<String> {
+    let selected = selected_quality(cx.app, cx.profile)?;
+    match cx.purpose {
+        JobKind::Install => Some(selected),
+        JobKind::Repair | JobKind::Cleanup => Some(launch_quality(cx.profile, cx.dir, &selected)),
+    }
+}
+
 // Builds the manifest of a config's version for the picked or installed groups, with patches for an install.
-async fn build(cx: &Cx<'_>, config: Config) -> Result<Manifest, String> {
+async fn build(cx: &Cx<'_>, config: Config, home: &str) -> Result<(Manifest, Vec<Box<str>>), String> {
     let (list, launcher) = tokio::join!(fetch_reslist(cx.profile, &config), fetch_launcher(cx.profile));
-    let (list, launcher) = (list?, launcher?);
+    let (list, launcher) = (list?.placed(home), launcher?);
     let selected = game_profiles::content_tags(game_profiles::profile_id(cx.profile));
     let picked = match cx.purpose {
         JobKind::Install => selected,
@@ -711,7 +890,7 @@ async fn build(cx: &Cx<'_>, config: Config) -> Result<Manifest, String> {
     if cx.purpose == JobKind::Install && !list.diffs.is_empty() {
         manifest.deltas = update_patches(&list, &manifest, &*cx.install_record().await, &base);
     }
-    Ok(manifest)
+    Ok((manifest, list.streamed))
 }
 
 // Returns the content groups the install record holds, or None when it holds none.
@@ -720,53 +899,114 @@ async fn installed_groups(cx: &Cx<'_>) -> Option<Vec<String>> {
     (!groups.is_empty()).then_some(groups)
 }
 
-// Deletes the official launcher's own record of the installed files, returning how many were found.
-fn forget_patcher_record(dir: &Path) -> usize {
-    let Ok(children) = std::fs::read_dir(dir) else {
-        return 0;
+// Returns the official launcher's own records of an edition's installed files.
+fn patcher_records(dir: &Path, quality: Option<&str>) -> Vec<PathBuf> {
+    let kept: &[&str] = match quality {
+        Some(HD) => &["UserData/Patcher/hd/PatcherSDK"],
+        _ => &["UserData/Patcher/PatcherSDK", "UserData/Patcher/fhd/PatcherSDK"],
     };
-    let mut forgotten = 0;
-    for child in children.flatten() {
-        let record = child.path().join(PATCHER_RECORD);
-        if !record.is_dir() {
-            continue;
-        }
-        forgotten += 1;
-        match std::fs::remove_dir_all(&record) {
+    let children = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    children.flat_map(|child| kept.iter().map(move |rel| child.path().join(rel))).filter(|dir| dir.is_dir()).collect()
+}
+
+// Deletes the official launcher's own records of an edition's files, returning how many were found.
+fn forget_patcher_record(dir: &Path, quality: Option<&str>) -> usize {
+    let records = patcher_records(dir, quality);
+    for record in &records {
+        match std::fs::remove_dir_all(record) {
             Ok(()) => log::info!("nte: removed {} so the official launcher checks the files again", record.display()),
             Err(e) => {
                 log::warn!("nte: could not remove {} ({e}); the official launcher may delete files", record.display())
             }
         }
     }
-    forgotten
+    records.len()
 }
 
-// Returns the resource version the official launcher's file record names, if it has one.
-fn patcher_record_version(dir: &Path) -> Option<String> {
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|child| {
-        let config = std::fs::read_to_string(child.path().join(PATCHER_RECORD).join("config.xml")).ok()?;
-        let start = config.find("<ResVersion>")? + "<ResVersion>".len();
-        let end = start + config[start..].find("</ResVersion>")?;
-        Some(config[start..end].trim().to_string())
-    })
+// Returns the resource versions the official launcher's records of an edition name.
+fn patcher_record_versions(dir: &Path, quality: Option<&str>) -> Vec<String> {
+    let configs = patcher_records(dir, quality).into_iter().map(|record| record.join("config.xml"));
+    let read = |path: PathBuf| std::fs::read_to_string(path).ok();
+    configs.filter_map(read).filter_map(|xml| xml_value(&xml, "ResVersion").map(str::to_string)).collect()
 }
 
-pub struct Nte;
+// Drops the official launcher's records of an edition when one names another version than the one installed.
+fn drop_stale_records(root: &Path, quality: Option<&str>, installed: Option<&str>) {
+    let recorded = patcher_record_versions(root, quality);
+    let Some(installed) = installed.filter(|installed| recorded.iter().any(|version| version != installed)) else {
+        return;
+    };
+    log::info!("nte: the official launcher's record says {} but {installed} is installed", recorded.join(", "));
+    forget_patcher_record(root, quality);
+}
+
+// Marks an edition's own folder as a switch still under way, so going back to the other edition removes it.
+fn mark_unfinished(root: &Path, home: &str) -> Result<(), String> {
+    let dir = root.join(home);
+    let failed = |e: std::io::Error| format!("Could not write to {} ({e}).", dir.display());
+    std::fs::create_dir_all(&dir).map_err(failed)?;
+    std::fs::write(dir.join(UNFINISHED_MARK), b"").map_err(failed)
+}
+
+// Names what the other edition left: all of it after a switch, else only a switch to it that never finished.
+fn other_edition(root: &Path, home: &str, switched: bool, recorded: &[RecordEntry]) -> Leftovers {
+    let mut left = Leftovers::default();
+    let others: &[&str] = if home == "hd/" { &["", "fhd/"] } else { &["hd/"] };
+    for other in others {
+        if !switched && (other.is_empty() || !root.join(other).join(UNFINISHED_MARK).is_file()) {
+            continue;
+        }
+        let folder = if other.is_empty() { "Client" } else { other.trim_end_matches('/') };
+        let inside = manifest_key(&format!("{folder}/"));
+        let theirs = recorded.iter().filter(|file| manifest_key(&file.path).starts_with(&inside));
+        left.files.extend(theirs.map(|file| Leftover::sized(file.path.as_str(), file.size)));
+        left.dirs.push(folder.into());
+    }
+    left
+}
+
+#[derive(Clone, Default)]
+struct Job {
+    quality: Option<String>,
+    home: &'static str,
+    streamed: Vec<Box<str>>,
+    chosen: bool,
+    switched: bool,
+}
+
+#[derive(Default)]
+pub struct Nte {
+    job: Mutex<Job>,
+}
 
 impl Publisher for Nte {
-    // Builds the manifest for the picked or installed groups, with patches for an update.
+    // Builds the manifest of the job's edition for the picked or installed groups, with patches for an update.
     fn manifest<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Manifest, String>> {
-        Box::pin(async move { build(cx, fetch_config(cx.profile).await?).await })
+        Box::pin(async move {
+            let quality = edition_for(cx);
+            let home = home(cx.profile, cx.dir, quality.as_deref());
+            let config = fetch_config(cx.profile, quality.as_deref()).await?;
+            let (manifest, streamed) = build(cx, config, home).await?;
+            let switched = cx.purpose == JobKind::Install && note_quality_switch(cx.app, cx.profile, cx.dir);
+            if switched && !home.is_empty() {
+                mark_unfinished(cx.dir, home)?;
+            }
+            let chosen = quality.is_some() && quality == selected_quality(cx.app, cx.profile);
+            *self.job.lock() = Job { quality, home, streamed, chosen, switched };
+            Ok(manifest)
+        })
     }
 
     // Builds the manifest of the version the open pre-release branch offers, with patches from the install.
     fn predownload<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Option<Manifest>, String>> {
         Box::pin(async move {
-            let Some(next) = fetch_pre_release(&fetch_config(cx.profile).await?).await? else {
+            let selected = selected_quality(cx.app, cx.profile);
+            let quality = installed_quality(cx.profile, cx.dir, selected.as_deref()).or(selected);
+            let Some(next) = fetch_pre_release(&fetch_config(cx.profile, quality.as_deref()).await?).await? else {
                 return Ok(None);
             };
-            Ok(Some(build(cx, next).await?))
+            let home = home(cx.profile, cx.dir, quality.as_deref());
+            Ok(Some(build(cx, next, home).await?.0))
         })
     }
 
@@ -777,16 +1017,16 @@ impl Publisher for Nte {
 
     // Returns the latest resource version from the version feed.
     fn latest<'a>(&'a self, profile: &'a GameProfile, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async move { Ok(json!({ "version": fetch_config(profile).await?.res_version })) })
+        Box::pin(async move { Ok(json!({ "version": fetch_config(profile, None).await?.res_version })) })
     }
 
-    // Sizes the game's download and install for the preview.
+    // Sizes the chosen edition's download and install for the preview.
     fn preview<'a>(
         &'a self,
         profile: &'a GameProfile,
-        _quality: Option<&'a str>,
+        quality: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Preview, String>> {
-        Box::pin(preview(profile))
+        Box::pin(preview(profile, quality))
     }
 
     // Always wants the latest version and keeps install records.
@@ -805,32 +1045,130 @@ impl Publisher for Nte {
         Box::pin(async move {
             validator::update_game_config_file(sealed, dir, &manifest.version)?;
             // NetEase's patcher deletes, unread, any file whose recorded version differs from the feed.
-            let dir = dir.to_path_buf();
-            let _ = host::spawn_blocking(move || forget_patcher_record(&dir)).await;
+            let (dir, job) = (dir.to_path_buf(), self.job.lock().clone());
+            let _ = host::spawn_blocking(move || {
+                let _ = std::fs::remove_file(dir.join(job.home).join(UNFINISHED_MARK));
+                forget_patcher_record(&dir, job.quality.as_deref())
+            })
+            .await;
             Ok(true)
         })
     }
 
-    // Drops the official launcher's file record when it names another version than the one installed.
-    fn before_launch(&self, _profile: &GameProfile, root: &Path) {
-        let (Some(recorded), Some(installed)) = (patcher_record_version(root), self.installed_version(root)) else {
-            return;
-        };
-        if recorded != installed {
-            log::info!("nte: the official launcher's record says {recorded} but {installed} is installed");
-            forget_patcher_record(root);
+    // Keeps the files the game fetches by itself, and names what the edition that is not chosen left.
+    fn leftovers<'a>(
+        &'a self,
+        cx: &'a Cx<'a>,
+        _manifest: &'a Manifest,
+        before: &'a Before,
+    ) -> BoxFuture<'a, Leftovers> {
+        Box::pin(async move {
+            let job = self.job.lock().clone();
+            let other = match job.chosen {
+                true => other_edition(cx.dir, job.home, job.switched, before.record.files()),
+                false => Leftovers::default(),
+            };
+            Leftovers { keep: job.streamed, ..other }
+        })
+    }
+
+    // Returns the chosen edition as the install's variant.
+    fn variant(&self, app: &App, profile: &GameProfile) -> Option<String> {
+        selected_quality(app, profile)
+    }
+
+    // Returns the editions whose game is on disk.
+    fn qualities_on_disk(&self, profile: &GameProfile, root: &Path) -> Vec<String> {
+        match profile.resource_quality {
+            Some(_) => editions_on_disk(profile, root),
+            None => Vec::new(),
         }
+    }
+
+    // Returns the download and install size of each edition.
+    fn quality_sizes<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+    ) -> BoxFuture<'a, Result<HashMap<String, QualityBytes>, String>> {
+        Box::pin(async move {
+            let mut sizes = HashMap::new();
+            for quality in QUALITIES {
+                let sized = preview(profile, Some(quality)).await?;
+                let (download_bytes, install_bytes) = (sized.download_bytes as f64, sized.install_bytes as f64);
+                sizes.insert(quality.to_string(), QualityBytes { download_bytes, install_bytes });
+            }
+            Ok(sizes)
+        })
+    }
+
+    // Counts the files in place of each asked edition.
+    fn quality_files<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        root: &'a Path,
+        asked: &'a [String],
+    ) -> BoxFuture<'a, Result<HashMap<String, QualityFiles>, String>> {
+        Box::pin(async move {
+            let mut files = HashMap::new();
+            for quality in asked {
+                let config = fetch_config(profile, Some(quality)).await?;
+                let list = fetch_reslist(profile, &config).await?;
+                let (dir, home) = (root.to_path_buf(), home(profile, root, Some(quality)));
+                let count = move || {
+                    let placed: Vec<Entry> = list.placed(home).items.into_iter().map(|(_, entry)| entry).collect();
+                    count_present(&dir, &placed)
+                };
+                files.insert(quality.clone(), host::spawn_blocking(count).await.map_err(|e| e.to_string())?);
+            }
+            Ok(files)
+        })
+    }
+
+    // Clears the pending edition switch note.
+    fn forget_pending(&self, app: &App, profile_id: &str) {
+        forget_quality_switch(app, profile_id);
+    }
+
+    // Points the official launcher at the edition on disk and drops its file record when that names another version.
+    fn before_launch(&self, app: &App, profile: &GameProfile, root: &Path) {
+        let quality = selected_quality(app, profile).map(|selected| launch_quality(profile, root, &selected));
+        if let Some(quality) = &quality {
+            if let Err(e) = point_launcher_at(root, quality) {
+                log::warn!("nte: the official launcher was not pointed at the {quality} edition: {e}");
+            }
+        }
+        drop_stale_records(root, quality.as_deref(), self.installed_version(root).as_deref());
+    }
+
+    // Returns the voice packs on offer with sizes and whether each is picked.
+    fn content_packs<'a>(
+        &'a self,
+        app: &'a App,
+        profile: &'a GameProfile,
+    ) -> BoxFuture<'a, Result<ContentPacks, String>> {
+        Box::pin(async move {
+            let config = fetch_config(profile, selected_quality(app, profile).as_deref()).await?;
+            let list = fetch_reslist(profile, &config).await?;
+            let selected = game_profiles::content_tags(game_profiles::profile_id(profile));
+            let totals = list.tag_totals().into_iter();
+            let packs = totals.filter_map(|(tag, bytes, files)| {
+                let language = Some(tag_language(&tag)?.to_string());
+                let selected = selected.as_ref().is_none_or(|list| list.contains(&tag));
+                Some(ContentPack { tag, name: None, language, bytes: bytes as f64, files: files as f64, selected })
+            });
+            Ok(ContentPacks { supported: true, packs: packs.collect() })
+        })
     }
 }
 
 // ------------ Install Preview ------------
-// The download and install size of the selected voice packs, and the packs on offer.
+// The download and install size of the selected voice packs.
 
-// Returns the download and install size per picked group and the launcher runtime.
-pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
+// Returns an edition's download and install size per picked group and the launcher runtime.
+pub(super) async fn preview(profile: &GameProfile, quality: Option<&str>) -> Result<Preview, String> {
     let (config_list, launcher) = tokio::join!(
         async {
-            let config = fetch_config(profile).await?;
+            let config = fetch_config(profile, quality).await?;
             let list = fetch_reslist(profile, &config).await?;
             Ok::<_, String>((config, list))
         },
@@ -866,60 +1204,6 @@ pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
         approximate: false,
         parts: merge_parts(&entries),
     })
-}
-
-// Returns the voice packs on offer with sizes and whether each is picked.
-pub(crate) async fn get_content_packs(app: &App, game_id: &str) -> Result<ContentPacks, String> {
-    if let Some(refusal) = crate::backend::unknown_game_refusal(Some(game_id)) {
-        return Err(crate::backend::refusal_text(&refusal));
-    }
-    let game_id = if game_id.is_empty() { app.backend().config.active_game_id() } else { game_id.to_string() };
-    let profile = game_profiles::profile(&game_id);
-    let profile_id = game_profiles::profile_id(profile).to_string();
-
-    if InstallMode::of(profile) != InstallMode::Netease {
-        return Ok(ContentPacks { supported: false, packs: Vec::new() });
-    }
-    let config = match fetch_config(profile).await {
-        Ok(config) => config,
-        Err(e) => return Err(offline_or(e).await),
-    };
-    let list = match fetch_reslist(profile, &config).await {
-        Ok(list) => list,
-        Err(e) => return Err(offline_or(e).await),
-    };
-
-    let selected = game_profiles::content_tags(&profile_id);
-    let packs = list
-        .tag_totals()
-        .into_iter()
-        .filter(|(tag, _, _)| tag_language(tag).is_some())
-        .map(|(tag, bytes, files)| {
-            let on = match selected.as_deref() {
-                None => true,
-                Some(list) => list.contains(&tag),
-            };
-            let language = tag_language(&tag).map(str::to_string);
-            ContentPack { tag, language, bytes: bytes as f64, files: files as f64, selected: on }
-        })
-        .collect();
-
-    Ok(ContentPacks { supported: true, packs })
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ContentPack {
-    pub tag: String,
-    pub language: Option<String>,
-    pub bytes: f64,
-    pub files: f64,
-    pub selected: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ContentPacks {
-    pub supported: bool,
-    pub packs: Vec<ContentPack>,
 }
 
 // ------------ Patch Updates ------------
@@ -1220,6 +1504,8 @@ mod tests {
 
 #[cfg(test)]
 mod nte_tests {
+    use crate::backend::system::fs_util::TempDir;
+
     use super::*;
 
     // ------------ Neverness to Everness Tests ------------
@@ -1494,37 +1780,169 @@ mod nte_tests {
 
     #[test]
     fn only_the_official_launchers_file_record_is_forgotten() {
-        let dir = crate::backend::system::fs_util::TempDir::new("nte-patcher-record");
+        let dir = TempDir::new("nte-patcher-record");
         dir.write("NTEGlobal/UserData/Patcher/PatcherSDK/config.xml", b"<config/>");
         dir.write("NTEGlobal/UserData/Patcher/PatcherSDK/tmp/client.xml", b"x");
+        dir.write("NTEGlobal/UserData/Patcher/fhd/PatcherSDK/config.xml", b"<config/>");
+        dir.write("NTEGlobal/UserData/Patcher/hd/PatcherSDK/config.xml", b"<config/>");
         dir.write("NTEGlobal/UserData/Config/Config.ini", b"x");
         dir.write("NTEGlobal/UserData/Log/Patcher/log/PC_150.log", b"x");
-        dir.write("Client/WindowsNoEditor/HT/Binaries/Win64/HTGame.exe", b"x");
-        assert_eq!(forget_patcher_record(dir.path()), 1);
+        dir.write(GAME_EXE, b"x");
+        assert_eq!(forget_patcher_record(dir.path(), Some(UHD)), 2);
         let root = dir.path();
         assert!(!root.join("NTEGlobal/UserData/Patcher/PatcherSDK").exists());
-        assert!(root.join("NTEGlobal/UserData/Patcher").is_dir());
+        assert!(root.join("NTEGlobal/UserData/Patcher/hd/PatcherSDK").is_dir(), "the other edition's record stays");
         assert!(root.join("NTEGlobal/UserData/Config/Config.ini").is_file());
         assert!(root.join("NTEGlobal/UserData/Log/Patcher/log/PC_150.log").is_file());
-        assert!(root.join("Client/WindowsNoEditor/HT/Binaries/Win64/HTGame.exe").is_file());
-        assert_eq!(forget_patcher_record(dir.path()), 0);
-        assert_eq!(forget_patcher_record(&root.join("missing")), 0);
+        assert!(root.join(GAME_EXE).is_file());
+        assert_eq!(forget_patcher_record(root, None), 0);
+        assert_eq!(forget_patcher_record(root, Some(HD)), 1);
+        assert_eq!(forget_patcher_record(&root.join("missing"), None), 0);
     }
 
     #[test]
     fn a_launch_forgets_only_a_record_of_another_version() {
-        let dir = crate::backend::system::fs_util::TempDir::new("nte-stale-record");
+        let dir = TempDir::new("nte-stale-record");
         let config = "NTEGlobal/UserData/Patcher/PatcherSDK/config.xml";
-        dir.write("launcherDownloadConfig.json", br#"{ "version": "1.5.8" }"#);
         dir.write(config, b"<config>\n    <ResVersion>1.5.8</ResVersion>\n</config>");
-        assert_eq!(patcher_record_version(dir.path()).as_deref(), Some("1.5.8"));
-        Nte.before_launch(&GameProfile::BLANK, dir.path());
+        assert_eq!(patcher_record_versions(dir.path(), None), ["1.5.8"]);
+        drop_stale_records(dir.path(), None, Some("1.5.8"));
+        drop_stale_records(dir.path(), None, None);
         assert!(dir.path().join(config).is_file());
 
-        dir.write(config, b"<config>\n    <ResVersion>1.5.5</ResVersion>\n</config>");
-        Nte.before_launch(&GameProfile::BLANK, dir.path());
+        drop_stale_records(dir.path(), None, Some("1.6.4"));
         assert!(!dir.path().join("NTEGlobal/UserData/Patcher/PatcherSDK").exists());
-        assert_eq!(patcher_record_version(dir.path()), None);
-        Nte.before_launch(&GameProfile::BLANK, dir.path());
+        assert!(patcher_record_versions(dir.path(), None).is_empty());
+        drop_stale_records(dir.path(), None, Some("1.6.4"));
+    }
+
+    // ------------ Editions Tests ------------
+
+    fn nte() -> &'static GameProfile {
+        game_profiles::profile("nte")
+    }
+
+    fn recorded(root: &Path, files: &[(&str, u64)]) -> Vec<RecordEntry> {
+        let entries: Vec<Entry> = files.iter().map(|(path, size)| Entry::new(*path, *size, Hash::None, "")).collect();
+        let mut record = Record::of(root, "1.6.4", &entries);
+        record.save(root).unwrap();
+        record.files().to_vec()
+    }
+
+    #[test]
+    fn an_edition_is_found_by_the_launchers_short_name() {
+        let json = br#"[
+            {"abbr": "fhd", "resConfig": {"branchName": "PC_160", "gameResUrl": ["https://a.example/clientRes/"]}},
+            {"abbr": "hd", "resConfig": {"branchName": "PC_160_SD", "gameResUrl": ["http://plain.example"]}}
+        ]"#;
+        let roots = vec!["https://a.example/clientRes".to_string()];
+        assert_eq!(parse_edition(json, UHD), Some(Redirect { branch: "PC_160".into(), roots }));
+        assert_eq!(parse_edition(json, HD), Some(Redirect { branch: "PC_160_SD".into(), roots: vec![] }));
+        assert_eq!(parse_edition(br#"[{"abbr": "hd", "resConfig": {"branchName": "../x"}}]"#, HD), None);
+        assert_eq!(parse_edition(b"{}", HD), None);
+    }
+
+    #[test]
+    fn a_new_install_uses_the_editions_folder_and_an_older_one_stays_in_the_main_folder() {
+        let dir = TempDir::new("nte-homes");
+        let root = dir.path();
+        assert_eq!((home(nte(), root, Some(UHD)), home(nte(), root, Some(HD))), ("fhd/", "hd/"));
+        assert!(editions_on_disk(nte(), root).is_empty());
+        let china = game_profiles::profile("nte-cn");
+        assert_eq!(home(china, root, None), "", "a region without editions keeps its one folder");
+        assert!(Nte::default().qualities_on_disk(china, root).is_empty());
+
+        dir.write("Client/WindowsNoEditor/HT/Content/Paks/a.pak.part", b"x");
+        assert_eq!(home(nte(), root, Some(UHD)), "", "an unfinished older download goes on where it was");
+        dir.write(&format!("fhd/{GAME_EXE}"), b"x");
+        assert_eq!(home(nte(), root, Some(UHD)), "fhd/", "what is left in the main folder does not count");
+        dir.write(GAME_EXE, b"x");
+        assert_eq!(home(nte(), root, Some(UHD)), "");
+        assert_eq!(editions_on_disk(nte(), root), [UHD]);
+    }
+
+    #[test]
+    fn a_half_finished_switch_leaves_the_recorded_edition_installed() {
+        let dir = TempDir::new("nte-half-switch");
+        dir.write(GAME_EXE, b"x");
+        dir.write(&format!("hd/{GAME_EXE}"), b"x");
+        assert_eq!(editions_on_disk(nte(), dir.path()), [UHD, HD], "with no record both are taken as installed");
+        recorded(dir.path(), &[(GAME_EXE, 1)]);
+        assert_eq!(editions_on_disk(nte(), dir.path()), [UHD]);
+        assert_eq!(launch_quality(nte(), dir.path(), HD), UHD);
+        recorded(dir.path(), &[(&format!("hd/{GAME_EXE}"), 1)]);
+        assert_eq!(editions_on_disk(nte(), dir.path()), [HD]);
+    }
+
+    #[test]
+    fn a_switch_names_the_whole_other_edition_and_nothing_else_does() {
+        let dir = TempDir::new("nte-other-edition");
+        dir.write(GAME_EXE, b"x");
+        dir.write("NTEGlobal/NTEGlobalGame.exe", b"x");
+        let files = recorded(dir.path(), &[(GAME_EXE, 1), ("NTEGlobal/NTEGlobalGame.exe", 1)]);
+        let left = other_edition(dir.path(), "hd/", true, &files);
+        assert_eq!(left.files, [Leftover::sized(GAME_EXE, 1)], "the shared launcher stays");
+        assert_eq!(left.dirs, [Box::<str>::from("Client"), "fhd".into()]);
+
+        dir.write(&format!("hd/{GAME_EXE}"), b"x");
+        let kept = other_edition(dir.path(), "", false, &files);
+        assert!(kept.files.is_empty() && kept.dirs.is_empty(), "a second edition the player installed stays");
+        mark_unfinished(dir.path(), "hd/").unwrap();
+        assert_eq!(other_edition(dir.path(), "", false, &files).dirs, [Box::<str>::from("hd")]);
+    }
+
+    #[test]
+    fn files_the_game_streams_are_not_installed_and_paths_move_into_the_editions_folder() {
+        let xml = format!(
+            r#"<ResList version="1.6.4">
+            <Res filename="Client/WindowsNoEditor/HT/Content/Paks/a.pak" filesize="1" md5="{MD5_A}"/>
+            <BaseVersion version="0.101.2" tag="ManageResTag">
+                <Res filename="Client/WindowsNoEditor/HT/Content/TagPatchPaks/m.pak" filesize="2" md5="{MD5_A}"/>
+                <Res filename="Client/WindowsNoEditor/HT/Content/PatchPaks/p.pak" filesize="3" md5="{MD5_A}"/>
+            </BaseVersion>
+            <BaseVersion version="0.102.2" tag="pakchunk102">
+                <Res filename="Client/WindowsNoEditor/HT/Content/TagPatchPaks/v.pak" filesize="4" md5="{MD5_A}"/>
+            </BaseVersion>
+        </ResList>"#
+        );
+        let mut list = parse_reslist(&xml, BASE).unwrap();
+        list.leave_streamed();
+        let placed = list.placed("hd/");
+        let paths: Vec<&str> = placed.items.iter().map(|(_, entry)| &*entry.path).collect();
+        let content = "hd/Client/WindowsNoEditor/HT/Content";
+        let kept = ["Paks/a.pak", "PatchPaks/p.pak", "TagPatchPaks/v.pak"].map(|path| format!("{content}/{path}"));
+        assert_eq!(paths, kept);
+        assert_eq!(placed.streamed, [format!("{content}/TagPatchPaks/m.pak").into()]);
+        assert_eq!(list.placed("").items[0].1, list.items[0].1, "the main folder adds nothing");
+    }
+
+    #[test]
+    fn an_ini_value_is_set_in_its_own_section_and_the_rest_is_untouched() {
+        let text =
+            "[GENERAL]\r\nad=1\r\npreviousGameExist=0\r\n[MulClient]\r\ngameList=a|b\r\n[Game]\r\nCategory=x\r\n";
+        let main = with_ini_value(text, "general", "previousGameExist", "1");
+        assert_eq!(main, text.replace("previousGameExist=0", "previousGameExist=1"));
+        let picked = with_ini_value(text, "MulClient", "Category", "hd");
+        assert_eq!(picked, text.replace("[MulClient]\r\n", "[MulClient]\r\nCategory=hd\r\n"));
+        assert_eq!(with_ini_value("", "MulClient", "Category", "hd"), "[MulClient]\nCategory=hd\n");
+    }
+
+    #[test]
+    fn the_official_launcher_is_pointed_at_the_edition_and_its_folder() {
+        let dir = TempDir::new("nte-launcher-edition");
+        let path = "NTEGlobal/UserData/Config/Config.ini";
+        point_launcher_at(dir.path(), HD).unwrap();
+        assert!(!dir.path().join("NTEGlobal").exists(), "a copy without the launcher gets no settings");
+
+        dir.write("NTEGlobal/NTEGlobalGame.exe", b"x");
+        let read = || std::fs::read(dir.path().join(path)).unwrap();
+        point_launcher_at(dir.path(), HD).unwrap();
+        assert_eq!(read(), b"[GENERAL]\npreviousGameExist=0\n[MulClient]\nCategory=hd\n");
+
+        dir.write(path, b"[GENERAL]\r\npreviousGameExist=0\r\nname=\xd3\xc3\r\n[MulClient]\r\nCategory=hd\r\n");
+        dir.write(GAME_EXE, b"x");
+        point_launcher_at(dir.path(), UHD).unwrap();
+        let expected = b"[GENERAL]\r\npreviousGameExist=1\r\nname=\xd3\xc3\r\n[MulClient]\r\nCategory=fhd\r\n";
+        assert_eq!(read(), expected, "text in another encoding is kept byte for byte");
     }
 }

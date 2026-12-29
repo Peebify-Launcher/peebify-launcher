@@ -21,6 +21,7 @@ mod ilog {
     const KEEP_PREVIOUS_RUNS: usize = 9;
     const MAX_KEPT_BYTES: usize = 256 * 1024;
     const LOGS_NAME: &str = "logs";
+    const OWN_LOGS: &str = "Logs";
 
     // Returns the byte offset of every line that marks the start of a setup run.
     fn run_starts(text: &str) -> Vec<usize> {
@@ -68,8 +69,15 @@ mod ilog {
         let moving = crate::install::per_user_install(None).is_some();
         match old {
             Some(old) if moving || !new.is_dir() => Some((old.join(LOGS_NAME), true)),
-            _ => locked_logs(&new).map(|dir| (dir, false)),
+            _ => own_logs().map(|dir| (dir, true)).or_else(|| locked_logs(&new).map(|dir| (dir, false))),
         }
+    }
+
+    // Makes the logs folder in the user's own Peebify folder, giving nothing when that can't be done as them.
+    fn own_logs() -> Option<PathBuf> {
+        let logs = crate::consts::own_dir()?.join(OWN_LOGS);
+        let made = crate::win::as_desktop_user(|| std::fs::create_dir_all(&logs))?;
+        made.is_ok().then_some(logs)
     }
 
     // Makes the locked data folder and its logs folder, readable by the desktop user as the launcher keeps it.
@@ -488,7 +496,7 @@ fn main() {
             if !silent {
                 win::message_box_error(
                     "Peebify Launcher Setup",
-                    "Setup is already running. Finish or close the other window first.",
+                    "Setup is already running, finish or close the other window first",
                 );
             }
             exit_with(exit::ALREADY_RUNNING);
@@ -642,7 +650,7 @@ fn gui_main() -> i32 {
                 _ => {
                     win::message_box_error(
                         "Peebify Launcher Setup",
-                        "This installer is damaged (no payload attached). Please download it again from peebify.net.",
+                        "This installer is incomplete, download a fresh copy from peebify.net",
                     );
                     exit::PAYLOAD_CORRUPT
                 }
@@ -684,15 +692,17 @@ fn silent_install_main(args: &[String]) -> i32 {
 }
 
 const SETUP_TITLE: &str = "Peebify Launcher Setup";
-const NEEDS_ADMIN_TEXT: &str = "Setup needs administrator rights to install Peebify Launcher. Nothing was changed.";
-const REMOVE_WITHOUT_WINDOW: &str = "Setup's window couldn't open on this PC. Remove Peebify Launcher anyway? Your settings and installed games are kept.";
+const NEEDS_ADMIN_TEXT: &str = "Setup needs administrator permission to install Peebify Launcher, so nothing has \
+                                changed";
+const REMOVE_WITHOUT_WINDOW: &str = "Setup couldn't open its window, would you like to uninstall Peebify Launcher \
+                                     anyway?\n\nYour settings and installed games will stay on this PC";
 
 // Asks by message box, installs where Peebify is or goes by default, then reports the result and warnings.
 fn install_without_window(payload: &Payload) -> i32 {
     if !win::message_box_yes_no(
         SETUP_TITLE,
-        "Setup's window couldn't open on this PC. Install Peebify Launcher anyway?\n\n\
-         Setup tells you when it's done. To install without a window later, run setup with /S.",
+        "Setup couldn't open its window, would you like to install Peebify Launcher anyway?\n\nYou'll see a message \
+         when it's finished. To install without a window next time, run setup with /S",
     ) {
         return exit::CANCELLED;
     }
@@ -720,7 +730,7 @@ fn install_without_window(payload: &Payload) -> i32 {
             let _ = install::launch_app(&opts.install_dir, &payload.manifest.main_binary, &[]);
         }
         Err(EngineError::Failed(e)) => {
-            win::message_box_error(SETUP_TITLE, &format!("Setup could not install {}.\n\n{e}", consts::PRODUCT_NAME));
+            win::message_box_error(SETUP_TITLE, &format!("Setup couldn't install {}\n\n{e}", consts::PRODUCT_NAME));
         }
         Err(EngineError::Cancelled) => {}
     }
@@ -857,7 +867,7 @@ fn resolve_uninstall_dir(
         None => match exe_dir {
             Some(dir) if has_manifest(&dir) || is_registered(&dir) => dir,
             other => {
-                registered.clone().or(other).ok_or_else(|| "Could not resolve the install directory.".to_string())?
+                registered.clone().or(other).ok_or_else(|| "Setup couldn't find the installation folder".to_string())?
             }
         },
     };

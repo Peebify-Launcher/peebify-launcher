@@ -9,6 +9,7 @@
     "cancel": "Cancel",
     "close": "Close",
     "confirm": "Confirm",
+    "continue": "Continue",
     "delete": "Delete",
     "dismiss": "Dismiss",
     "done": "Done",
@@ -35,6 +36,18 @@
     "notifications": "Notifications",
     "general": "General",
     "voicePacks": "Voice packs",
+    "extraPacks": "Extra packs",
+    "wwmPacks": {
+      "kaifeng": "Kaifeng",
+      "hexi": "Hexi",
+      "bjs": "Hidden Mountain",
+      "qingzhou": "Qingzhou",
+      "jiangnan": "Jiangnan",
+      "waiguan": "Appearance",
+      "cutscene": "Story",
+      "pvp": "Arena",
+      "pve": "Co-op Campaign"
+    },
     "today": "Today",
     "thisWeek": "This week",
     "openLogsFolder": "Open logs folder",
@@ -44,7 +57,6 @@
     "installing": "Installing…",
     "cancelling": "Cancelling…",
     "updating": "Updating…",
-    "checking": "Checking…",
     "previous": "Previous",
     "download": "Download",
     "openFolder": "Open folder",
@@ -53,7 +65,8 @@
     "resume": "Resume",
     "pause": "Pause",
     "tryAgain": "Try again",
-    "genericError": "Something went wrong. Check the logs for details.",
+    "genericError": "Try again, and if it keeps happening, check the logs for details",
+    "notNow": "Not now",
     "shaders": "Shaders"
   },
   "format": {
@@ -83,32 +96,32 @@
   },
   "language": {
     "title": "Language",
-    "description": "The language the launcher is shown in.",
+    "description": "Choose the language Peebify uses",
     "systemDefault": "System default"
   },
   "settings": {
     "sections": {
       "general": {
         "title": "Preferences",
-        "subtitle": "Startup, window, notifications, and downloads."
+        "subtitle": "Startup, window behavior, notifications and downloads"
       },
       "appearance": {
         "title": "Appearance",
-        "subtitle": "Wallpapers, icons, game colors, and what the home screen shows."
+        "subtitle": "Wallpapers, icons, game colors and what you see on Home"
       },
       "games": {
         "title": "Games",
-        "subtitle": "Pick your preferences for the side-bar, as well as additional customization."
+        "subtitle": "Choose what appears in your sidebar"
       },
       "mods": {
-        "subtitle": "Set up mod support and the XXMI tools."
+        "subtitle": "Set up mod support and manage the XXMI tools"
       },
       "overlay": {
-        "subtitle": "The in-game drawer, the on-screen readout, and captures."
+        "subtitle": "In-game shortcuts, performance stats, screenshots and clips"
       },
       "launcher": {
         "title": "About",
-        "subtitle": "Version, credits, and troubleshooting."
+        "subtitle": "Updates, privacy, troubleshooting and credits"
       }
     },
     "groups": {
@@ -116,7 +129,6 @@
       "display": "Display",
       "gameBanana": "GameBanana",
       "recording": "Recording",
-      "dangerZone": "Danger zone",
       "languageAndStartup": "Language and startup",
       "windowBehavior": "Window behavior",
       "sidebar": "Sidebar",
@@ -134,11 +146,11 @@
     "items": {
       "startOnBoot": {
         "title": "Start with Windows",
-        "description": "Open the launcher on system startup."
+        "description": "Open Peebify when Windows starts"
       },
       "startOnBootAction": {
-        "title": "On boot, open",
-        "description": "How the launcher appears when it starts with Windows.",
+        "title": "Startup window",
+        "description": "Choose how Peebify opens when you sign in to Windows",
         "options": {
           "open": "Normally",
           "minimized": "Minimized"
@@ -146,69 +158,69 @@
       },
       "launchAction": {
         "title": "When a game launches",
-        "description": "Close hides the launcher until the game exits, then quits."
+        "description": "If you choose Close, Peebify stays hidden until you exit the game, then quits"
       },
       "reopenAfterGameClose": {
-        "title": "Re-open after the game closes",
-        "description": "Restore the launcher when the game exits."
+        "title": "Reopen when the game closes",
+        "description": "Bring Peebify back when you exit the game"
       },
       "closeAction": {
-        "title": "When you press close",
-        "description": "The X button in the top-right corner. Close waits for a running game to exit."
+        "title": "When you click Close",
+        "description": "If you choose Close, Peebify waits for your game to finish before it quits"
       },
       "minimizeAction": {
-        "title": "When you press minimize",
-        "description": "The minimize button next to it."
+        "title": "When you click Minimize",
+        "description": "Choose where Peebify goes when you minimize the window"
       },
       "rememberWindowState": {
         "title": "Remember window size & position",
-        "description": "Restore the launcher's last window bounds on startup."
+        "description": "Open Peebify at the same size and position you left it"
       },
       "osNotifications": {
         "title": "System notifications",
-        "description": "Show Windows notifications for finished downloads and launch failures while the launcher is in the background."
+        "description": "Get Windows notifications when a download finishes or a game fails to start while Peebify is in the background"
       },
       "discordPresence": {
         "title": "Discord rich presence",
-        "description": "Show the game you're playing, and your total time in it, on your Discord profile."
+        "description": "Show which game you're playing and your total playtime on your Discord profile"
       },
       "discordAccount": {
         "title": "Discord account",
-        "description": "This only matters if you're running Discord, and an additional client such as Discord Canary.",
+        "description": "This only applies if you run more than one Discord client, like Discord and Discord Canary",
         "options": {
           "firstAvailable": "First available"
         }
       },
       "hideNewsPanel": {
         "title": "Show news panel",
-        "description": "Per-game news, notices, and the banner slideshow."
+        "description": "Show news, notices and rotating banners for each game"
       },
       "hideSocials": {
-        "title": "Show socials tray",
-        "description": "Social links on the home screen."
+        "title": "Show social links",
+        "description": "Show links to the game's social pages on Home"
       },
       "hidePlaytime": {
-        "title": "Show playtime pill",
-        "description": "The playtime tracker by the Start button."
+        "title": "Show playtime",
+        "description": "Show your playtime next to the Launch button"
       },
       "hideBottomRightButtons": {
         "title": "Show quick-action buttons",
-        "description": "The repair / settings / folder shortcuts in the bottom-right."
+        "description": "Show shortcuts for repair, settings and the game folder in the bottom-right corner"
       },
       "uiScale": {
         "title": "Interface size",
-        "description": "Makes text, buttons and panels bigger or smaller. Applied on top of the automatic sizing for your monitor.",
+        "description": "Adjust the size of text, buttons and panels on top of your monitor's default scaling",
         "options": {
           "default": "100% (default)"
         }
       },
       "animatedWallpaper": {
         "title": "Animated wallpaper",
-        "description": "Use the looping video wallpaper instead of a static image."
+        "description": "Play a looping video in the background instead of a still image"
       },
       "timeFormat": {
         "title": "Clock format",
-        "description": "How playtime and session times are written.",
+        "description": "Choose how Peebify displays playtime and session length",
         "options": {
           "system": "System",
           "h12": "12-hour",
@@ -217,42 +229,42 @@
       },
       "showNsfwMods": {
         "title": "Show NSFW mods",
-        "description": "Show mature-rated mods in the GameBanana browser."
+        "description": "Show mature content when browsing mods on GameBanana"
       },
       "overlayEnabled": {
         "title": "Overlay",
-        "description": "Peebify's built-in overlay allows you to manage Mods in-game or capture screenshots & clips."
+        "description": "Manage mods, take screenshots and record clips while you play"
       },
       "overlayShotToast": {
         "title": "Show a message on screen",
-        "description": "Confirms over the game that a capture was saved, and says why when one fails."
+        "description": "Show a message in the game when a capture is saved or explain what went wrong if it fails"
       },
       "overlayShotFormat": {
         "title": "Format",
-        "description": "PNG is lossless and large. JPEG is small and lossy."
+        "description": "PNG keeps every detail, while JPEG saves space at the cost of some image quality"
       },
       "overlayShotQuality": {
         "title": "JPEG quality",
-        "description": "Higher keeps more detail and makes a bigger file."
+        "description": "Higher quality keeps more detail but creates larger files"
       },
       "overlayRecRes": {
         "title": "Resolution",
-        "description": "Recording below your resolution costs less on performance, but loses quality.",
+        "description": "Recording at a lower resolution is easier on your PC but makes clips less sharp",
         "options": {
           "native": "Same as the game"
         }
       },
       "overlayRecFps": {
         "title": "Frame rate",
-        "description": "The rate at which to capture the game. Higher hits harder on performance and produces a larger file at the end."
+        "description": "Higher frame rates make motion smoother but use more processing power and create larger files"
       },
       "overlayRecCodec": {
         "title": "Codec",
-        "description": "H.264 is the most compatible codec, while AV1 produces the smallest file size."
+        "description": "H.264 works on more devices, while AV1 usually produces smaller files"
       },
       "overlayRecQuality": {
         "title": "Quality",
-        "description": "Automatically selects bitrate depending on selected quality.",
+        "description": "Let Peebify set the bitrate based on the quality you choose",
         "options": {
           "efficient": "Efficient",
           "balanced": "Balanced",
@@ -261,11 +273,11 @@
       },
       "peebifyContent": {
         "title": "Peebify online content",
-        "description": "Gets News & Wallpapers from Peebify.net. Off, they stop updating, and usage and crash reports and shader sharing stop too."
+        "description": "Get news, wallpapers and codes from peebify.net. Turning this off also stops usage reports and shader sharing"
       },
       "overlayKeepClips": {
         "title": "Keep clips",
-        "description": "Sends older clips to the Recycle Bin. Favourites are always kept.",
+        "description": "Move older clips to the Recycle Bin and always keep your favourites",
         "options": {
           "forever": "Forever",
           "month": "30 days",
@@ -273,16 +285,16 @@
         }
       },
       "usageCheckIn": {
-        "title": "Usage and crash reports",
-        "description": "Sends a random install ID, version, edition, OS, start and crash counts, and crash errors without user or PC names."
+        "title": "Usage reports",
+        "description": "Share a random installation ID, your launcher version, edition and operating system"
       },
       "checkForUpdates": {
         "title": "Check for updates",
-        "description": "Looks for a new Peebify release on GitHub every few hours and downloads it in the background."
+        "description": "Check GitHub every few hours and download new releases in the background"
       },
       "updateBehavior": {
         "title": "Update behavior",
-        "description": "Notify asks before restarting to update. Auto-install updates for you when nothing is running.",
+        "description": "Auto-install waits for games and other tasks to finish, while Notify asks you first",
         "options": {
           "notify": "Notify",
           "auto": "Auto-install"
@@ -290,51 +302,47 @@
       },
       "allowRollback": {
         "title": "Allow version rollback",
-        "description": "Let the launcher go back to an older version if the developers pull a release from GitHub."
+        "description": "Allow Peebify to return to an earlier version if a release is withdrawn from GitHub"
       },
       "openLogs": {
-        "title": "Launcher logs",
-        "description": "Open the folder with launcher logs for troubleshooting.",
-        "button": "Open folder"
-      },
-      "saveDiagnostics": {
-        "title": "Diagnostics",
-        "description": "Saves logs and shader notes to a zip in Downloads, with your user folder hidden.",
-        "button": "Save diagnostics"
+        "title": "Logs",
+        "description": "Save a ZIP file of diagnostic logs to Downloads with your user folder hidden",
+        "button": "Open folder",
+        "diagnostics": "Save diagnostics"
       },
       "clearData": {
         "title": "Clear launcher data",
-        "description": "Resets all launcher settings to defaults. Playtime and mod profiles are erased. Installed games stay installed.",
+        "description": "Reset your launcher settings and delete local playtime, mod profiles and saved game accounts while keeping installed games",
         "button": "Clear data"
       },
       "hideSidebarPlaytime": {
         "title": "Show Playtime",
-        "description": "Playtime charts and stats."
+        "description": "View your playtime charts and stats"
       },
       "hideSidebarGallery": {
         "title": "Show Gallery",
-        "description": "Your screenshots and clips."
+        "description": "Browse your screenshots and clips"
       },
       "hideSidebarDownloads": {
         "title": "Show Downloads",
-        "description": "The download queue and its progress."
+        "description": "See what's downloading and how much is left"
       },
       "hideSidebarMods": {
         "title": "Show Mods",
-        "description": "Browse and manage mods."
+        "description": "Browse and manage your mods"
       },
       "hideSidebarVersion": {
         "title": "Show version",
-        "description": "The release channel and version number at the bottom of the sidebar."
+        "description": "Show the update channel and launcher version at the bottom of the sidebar"
       },
       "downloadSpeedLimit": {
         "title": "Speed limit",
-        "description": "Caps how fast games download and repair. Unlimited uses all of your connection.",
+        "description": "Limit download speeds during installs and repairs, or choose Unlimited to use all available bandwidth",
         "unlimited": "Unlimited"
       },
       "downloadWhileGaming": {
         "title": "While you play",
-        "description": "What game downloads do while a game you started from Peebify is running. Mods always keep going.",
+        "description": "Choose what happens to game downloads while you play a game launched from Peebify. Mod downloads always continue",
         "options": {
           "off": "Keep going",
           "slow": "Slow down",
@@ -343,7 +351,7 @@
       },
       "downloadConnections": {
         "title": "Connections",
-        "description": "How many connections downloads use at once. Auto works best for most internet connections.",
+        "description": "Auto works well for most networks, or you can choose how many connections to use at once",
         "auto": "Auto"
       },
       "shaderBeforeLaunch": {
@@ -363,17 +371,17 @@
     },
     "diagnostics": {
       "savedTitle": "Diagnostics saved",
-      "savedText": "The zip is in your Downloads folder, shown in File Explorer."
+      "savedText": "Your ZIP file is in Downloads, which is now open in File Explorer"
     },
     "clearData": {
       "toastTitle": "Clearing launcher data",
-      "toastText": "Peebify will restart when it's done.",
+      "toastText": "Peebify will restart when it's finished",
       "confirmTitle": "Clear launcher data?",
-      "confirmMessage": "This resets all launcher settings to their defaults and erases playtime and mod profiles. Unfinished downloads are discarded. Installed games stay installed. This can't be undone.",
+      "confirmMessage": "This resets your settings and deletes your playtime, mod profiles, saved game accounts and unfinished downloads. Your installed games stay on this PC, but you can't undo the reset",
       "clearing": "Clearing…"
     },
     "appearance": {
-      "customWallpaperDescription": "Use a local image or video as the background.",
+      "customWallpaperDescription": "Use an image or video from this PC as your wallpaper",
       "customWallpaperFor": "Custom wallpaper for {game}",
       "defaultWallpaperFor": "Default wallpaper for {game}",
       "selectFile": "Select file",
@@ -381,7 +389,7 @@
       "defaultIcon": "Default icon",
       "selectIcon": "Select icon",
       "gameColors": "Game colors",
-      "gameColorsDescription": "The color each game is drawn in on the Playtime charts.",
+      "gameColorsDescription": "Choose a color for each game in your playtime charts",
       "changeColor": "Change the color for {game}",
       "colorFor": "Color for {game}",
       "resetColorTip": "Reset {game} to its default color",
@@ -391,12 +399,12 @@
       "chooseGame": "Choose a game",
       "wallpaper": "Wallpaper",
       "gameIcon": "Game icon",
-      "gameIconDescription": "Replaces the sidebar icon. Static or animated (WebP, GIF).",
+      "gameIconDescription": "Use a still or animated WebP or GIF as the game's sidebar icon",
       "defaultTag": "Default",
       "customTag": "Custom",
       "chartColors": "Playtime chart colors",
       "chartPreviewLabel": "Sample week of playtime drawn in these colors",
-      "sidebarHint": "Home and Settings always stay."
+      "sidebarHint": "Home and Settings always stay in the sidebar"
     },
     "library": {
       "inSidebar": "In your sidebar",
@@ -411,19 +419,23 @@
     },
     "voicePacks": {
       "loading": "Loading packs",
-      "loadFailed": "Could not load the pack list. Check your connection and try again.",
-      "noneSelected": "None selected, the game installs without spoken audio",
-      "selectedSummary": "{selected} of {total} selected, {size} on top of the base game",
-      "description": "Spoken audio installed alongside the game. A newly selected pack downloads on the next update, or right away with a repair. Turning a pack off stops future downloads but keeps files already on disk.",
+      "loadFailed": "Couldn't load the voice packs, check your connection and try again",
+      "noneSelected": "No voice packs selected, so the game will install without spoken audio",
+      "selectedSummary": "{selected} of {total} selected · Adds {size} to the base game",
+      "description": "New voice packs download with the next update, or you can run a repair to get them now. Turning a pack off stops future downloads and keeps the files you already have",
       "selectAll": "Select all",
       "packDetailsTagged_one": "{tag} · {size} · {count} file",
       "packDetailsTagged_other": "{tag} · {size} · {count} files",
       "packDetails_one": "{size} · {count} file",
       "packDetails_other": "{size} · {count} files"
     },
+    "extraPacks": {
+      "noneSelected": "No extras selected, so only the base game will be installed",
+      "description": "Choose which regions, stories and modes to install. The next update adds what you select and removes what you turn off, or you can check for updates to apply your changes now"
+    },
     "fpsUnlock": {
       "noCap": "No cap",
-      "nextLaunch": "Takes effect the next time you start {game}.",
+      "nextLaunch": "Takes effect the next time you start {game}",
       "capTitle": "Frame rate cap",
       "tabbedOut": "While tabbed out",
       "tabbedOutAria": "Frame rate while tabbed out"
@@ -431,28 +443,28 @@
     "overlay": {
       "notSet": "Not set",
       "pickDifferent": "Pick a different shortcut",
-      "savedWithCatch": "Shortcut saved with a catch",
+      "savedWithCatch": "Shortcut saved with a warning",
       "notSaved": "That shortcut was not saved",
-      "loaderRejected": "The mod loader would not take it.",
+      "loaderRejected": "The mod loader rejected this shortcut",
       "closesTitle": "The launcher closes when a game starts",
-      "closesDescription": "Peebify draws the overlay, so closing it on launch leaves nothing to draw with. Switch that to Minimize and the overlay will work.",
+      "closesDescription": "The overlay needs Peebify to stay open, so change the launch setting from Close to Minimize",
       "minimizeInstead": "Minimize instead",
-      "windowErrorTitle": "The overlay window could not be opened",
-      "windowErrorDescription": "Restart the game to try again. Details: {error}",
-      "borderlessDescription": "The overlay cannot draw over a game in exclusive fullscreen. Pick Borderless or Windowed in the game's display settings.",
-      "featuresHint": "Turn the overlay on to use the options below.",
-      "trackUnavailable": "Windows 10 has no way to record one app's audio on its own, so this can't be offered here.",
-      "perAppNeedsWindows11": "Per-app tracks need Windows 11.",
-      "shortcutsDescription": "Click a shortcut, then press the keys you want. Escape cancels.",
-      "loaderKeyDescription": "{description} Only for {game}. Applies the next time the game starts.",
-      "loaderKeyDescriptionActiveGame": "{description} Only for the active game. Applies the next time the game starts.",
+      "windowErrorTitle": "Couldn't open the overlay",
+      "windowErrorDescription": "Restart the game to try again ({error})",
+      "borderlessDescription": "To use the overlay, switch the game from exclusive fullscreen to Borderless or Windowed in its display settings",
+      "featuresHint": "Turn on the overlay to use these options",
+      "trackUnavailable": "Peebify needs Windows 11 to record audio from individual apps",
+      "perAppNeedsWindows11": "Separate audio tracks for each app require Windows 11",
+      "shortcutsDescription": "Click a shortcut and press the keys you want, or press Escape to cancel",
+      "loaderKeyDescription": "{description} · Applies to {game} the next time you start it",
+      "loaderKeyDescriptionActiveGame": "{description} · Applies to the active game the next time you start it",
       "capturesFolder": "Captures folder",
       "change": "Change…",
       "capturesFolderChanged": "Captures folder changed",
-      "readFailedTitle": "Shortcuts and the captures folder could not be read",
-      "readFailedDescription": "They come from the launcher backend, which did not answer. Reopening Settings will try again.",
+      "readFailedTitle": "Couldn't load shortcuts or the captures folder",
+      "readFailedDescription": "Peebify didn't respond, so reopen Settings to try again",
       "audio": "Audio sources",
-      "audioDescription": "What clips record. Desktop audio already holds the game and Discord."
+      "audioDescription": "Choose which audio to record, keeping in mind that desktop audio already includes the game and Discord"
     },
     "storage": {
       "title": "Storage",
@@ -471,8 +483,8 @@
       "modCount_other": "{count} mods",
       "noMods": "No mods installed",
       "noShaders": "Nothing saved or compiled yet",
-      "shadersParts": "Saved {saved} · compiled in the driver cache {compiled}",
-      "shadersPartsWindows": "Saved {saved} · compiled in the driver and Windows shader caches {compiled}",
+      "shadersParts": "{saved} saved · {compiled} compiled in the driver cache",
+      "shadersPartsWindows": "{saved} saved · {compiled} compiled in the driver and Windows shader caches",
       "modsUnsupported": "{game} has no mod support",
       "screenshots_one": "{count} screenshot",
       "screenshots_other": "{count} screenshots",
@@ -480,27 +492,21 @@
       "clips_other": "{count} clips",
       "noMedia": "No screenshots or clips yet",
       "nothingTitle": "Nothing on disk yet",
-      "nothingText": "Install {game} to see how much space it uses.",
+      "nothingText": "Install {game} to see how much space it uses",
       "unknown": "Unrecognised files",
-      "unknownText": "Files in the game folder that Peebify didn't install. Nothing is deleted automatically.",
+      "unknownText": "Peebify didn't install these files and won't delete them automatically",
       "unknownSize_one": "{count} file · {size}",
       "unknownSize_other": "{count} files · {size}",
-      "breakdown": "Game files {game}, mods {mods}, media {media}, free {free}"
+      "breakdown": "Game files {game}, mods {mods}, shaders {shaders}, media {media}, free {free}"
     },
     "about": {
       "version": "Version {version}",
       "discord": "Discord",
       "website": "Website",
-      "profile": "Profile",
-      "profileOf": "{name} on GitHub",
-      "developer": "Developer",
-      "contributors": "Contributors",
-      "xxmiMakers": "Makers of XXMI",
-      "xxmiDescription": "Peebify's mod support is built on the XXMI modding framework and its per-game model importers.",
-      "xxmiLink": "XXMI on GitHub",
-      "scsKillerMaker": "Maker of SCSKiller",
-      "scsKillerDescription": "Peebify's shader pre-compilation was built with SCSKiller as its reference.",
-      "scsKillerLink": "SCSKiller on GitHub"
+      "credits": "Credits",
+      "developer": "Makes Peebify",
+      "xxmi": "Mod loader by {first} and {second}",
+      "scsKiller": "Shader compilation reference by {first}"
     }
   },
   "maintenance": {
@@ -510,11 +516,11 @@
       "weekly": "Weekly"
     },
     "qualitySize": "{quality} {size}",
-    "customLauncherOverrides": "Not used while another program starts the game. Add these arguments in that program instead.",
-    "closeGameFirst": "Close {game} first.",
+    "customLauncherOverrides": "If another program starts your game, add these arguments to that program instead",
+    "closeGameFirst": "Close {game} first",
     "voicePack": {
       "applyingTitle": "Applying the {language} voice pack",
-      "applyingText": "Downloading it now and removing the old one. Track it on Downloads."
+      "applyingText": "Peebify is replacing the old voice pack with the new one, and you can follow progress in Downloads"
     },
     "autoUpdateSummary": {
       "installFirst": "Install the game first",
@@ -527,7 +533,7 @@
     },
     "selectedGame": {
       "managedByPeebify": "Managed by Peebify",
-      "managedByOwn": "Managed by its own launcher, which handles repair and updates"
+      "managedByOwn": "The game's own launcher handles updates and repairs"
     },
     "groups": {
       "maintenance": "Maintenance",
@@ -536,118 +542,118 @@
     },
     "autoUpdate": {
       "title": "Auto-update {game}",
-      "description": "Checks for updates, and downloads them when convenient.",
+      "description": "Automatically check for game updates and download them when possible",
       "ariaLabel": "Auto-update this game"
     },
     "checkOnStartup": {
       "title": "Check on startup",
-      "description": "Look for an update for this game when the launcher opens."
+      "description": "Check for updates to this game when Peebify opens"
     },
     "scheduledCheck": {
       "title": "Scheduled check",
-      "description": "How often to look for an update while the launcher is open."
+      "description": "Choose how often Peebify checks for updates while it's open"
     },
     "repair": {
       "title": "Repair and clean up",
-      "description": "Replace broken or missing game files, or remove files left behind by older versions.",
-      "quickTip": "Checks file sizes against the local manifest",
+      "description": "Replace damaged or missing files and clean up files left over from older versions",
+      "quickTip": "Checks whether each file is the expected size",
       "quick": "Quick",
-      "fullTip": "Hashes every file and re-downloads what is broken",
+      "fullTip": "Checks the contents of every file and downloads missing or damaged files again",
       "full": "Full",
-      "cleanUpTip": "Removes files left behind by older versions of the game.",
+      "cleanUpTip": "Removes files left over from older versions",
       "cleanUp": "Clean up"
     },
     "location": {
       "title": "Install location",
-      "steamCopy": "This is the Steam copy, so move it from Steam under Properties, Installed Files, then use Locate to point Peebify at the new folder.",
-      "steamLeaving": "Peebify moves this Steam copy to its own folder once Steam has no game or download running.",
-      "description": "Move the game to another folder, or point Peebify at a copy you installed or moved by hand.",
+      "steamCopy": "Move the game in Steam under Properties › Installed Files, then use Locate to select its new folder",
+      "steamLeaving": "Peebify will move this copy to its own folder once Steam finishes running games and downloading files",
+      "description": "Move the game to a new folder or locate a copy you already installed",
       "move": "Move…",
       "locate": "Locate…"
     },
     "voiceLanguage": {
       "title": "Voice-over language",
-      "pending": "Not applied yet. Apply now downloads the new voice pack and removes the old one.",
-      "description": "Applies on the next update.",
+      "pending": "Select Apply now to download the new voice pack and remove the old one",
+      "description": "Takes effect with the next update",
       "applyNow": "Apply now"
     },
     "directx": {
-      "modsForceDx11": "Mods are on for {game} and only work with DirectX 11, so it always launches with that. Turn mods off to pick again.",
-      "description": "Force a specific Graphics API (DX11/DX12) onto a game.",
+      "modsForceDx11": "Mods for {game} require DirectX 11, so turn off mods if you want to switch graphics APIs",
+      "description": "Choose DirectX 11 or DirectX 12 for this game",
       "ariaLabel": "DirectX version"
     },
     "region": {
       "title": "Region",
-      "description": "The version of the game the sidebar shows. Each keeps its own install."
+      "description": "Choose which version appears in your sidebar, each with its own installation"
     },
     "serverRegion": {
       "title": "Server",
-      "description": "The server Peebify downloads the game from. Pick it before installing.",
-      "locked": "The game is installed from this server. Uninstall it to switch.",
+      "description": "Choose a download server before installing the game",
+      "locked": "To switch download servers, uninstall the game first",
       "asia": "Asia",
       "jp": "Japan",
       "kr": "Korea"
     },
     "resourceQuality": {
       "title": "Resource quality",
-      "pending": "{installed} is installed. Apply now downloads the {quality} files and removes the {installed} ones.",
-      "description": "Higher quality looks sharper but takes more disk space.",
-      "descriptionNotInstalled": "Higher quality looks sharper but takes more disk space. This is the quality that gets installed.",
-      "steamLocked": "Steam always starts {game} at {quality} quality, so Peebify keeps {quality} installed. Turn off Launch through Steam to pick another quality.",
-      "steamMissing": "The {quality} files aren't installed yet: Apply now downloads them.",
+      "pending": "You're using {installed}. Select Apply now to download the {quality} files and remove the {installed} files",
+      "description": "Higher quality looks sharper but uses more disk space",
+      "descriptionNotInstalled": "Choose the quality to install, keeping in mind that sharper textures take up more space",
+      "steamLocked": "Steam launches {game} at {quality}, so Peebify keeps the {quality} files installed. Turn off Launch through Steam to choose another quality",
+      "steamMissing": "Select Apply now to download the missing {quality} files",
       "checkButton": "Check",
-      "checkTip": "Compares the selected quality with the files on disk and with the quality the game launches at.",
+      "checkTip": "Compare your selection with the files installed and the quality the game actually uses",
       "check": {
         "checkingTitle": "Checking {game}'s resource quality",
-        "checkingText": "Comparing the files on disk with the {quality} file list.",
+        "checkingText": "Checking which {quality} files are installed",
         "okTitle": "{game} is set up for {quality}",
-        "okText": "All {quality} files are in place, and the game launches at {quality}.",
+        "okText": "All {quality} files are installed and the game starts at {quality}",
         "behindTitle": "{game} launches at {launch}, not {quality}",
-        "behindText": "All {quality} files are in place, but {launch} is what is recorded as installed. Apply switches the game over to {quality}.",
+        "behindText": "The {quality} files are ready, but the game still uses {launch}. Select Apply to switch to {quality}",
         "incompleteTitle": "{game}'s {quality} files are incomplete",
-        "incompleteText": "{present} of {total} {quality} files are in place, so the game may fall back to a lower quality. Run a full repair to finish them.",
+        "incompleteText": "Only {present} of {total} {quality} files are installed, so the game may use a lower quality. Run a full repair to get the missing files",
         "missingTitle": "{game} isn't on {quality}",
-        "missingText": "{quality} is selected, but {installed} is what is on disk, so the game runs at {installed}. Apply downloads the {quality} files.",
-        "missingNoneText": "{quality} is selected, but none of its files are on disk. Apply downloads them.",
+        "missingText": "You chose {quality}, but only {installed} is installed. Select Apply to download the {quality} files",
+        "missingNoneText": "You haven't installed any {quality} files yet, select Apply to download them",
         "failedTitle": "Couldn't check {game}'s resource quality"
       }
     },
     "steam": {
       "title": "Launch through Steam",
-      "found": "This is the Steam copy of {game}. Starting it through Steam keeps the overlay, controller settings and Steam playtime working.",
-      "direct": "This is the Steam edition of {game}. Peebify starts it with Steam's overlay and skips the publisher's launcher.",
-      "notFound": "This is the Steam copy of {game}, but Steam itself couldn't be found on this PC, so the game is started directly."
+      "found": "Launch your Steam copy of {game} through Steam to keep its overlay, controller settings and playtime tracking",
+      "direct": "Peebify starts the Steam edition of {game} with the Steam overlay and skips the publisher's launcher",
+      "notFound": "Peebify couldn't find Steam on this PC, so it's launching your Steam copy of {game} directly"
     },
     "addToSteam": {
       "title": "Add to Steam",
-      "description": "Adds {game} to your Steam library as a non-Steam game. Close Steam first.",
+      "description": "Close Steam first, then add {game} to your library as a non-Steam game",
       "add": "Add",
       "added": "Added to Steam",
-      "addedText": "{game} shows in your Steam library next time Steam starts.",
+      "addedText": "You'll see {game} in your library the next time you open Steam",
       "already": "Already in Steam",
-      "alreadyText": "{game} is already in your Steam library."
+      "alreadyText": "{game} is already in your Steam library"
     },
     "launchArgs": {
       "title": "Custom launch arguments",
-      "description": "Extra command-line arguments added when the game starts. Wrap an argument in quotes if it contains spaces.",
+      "description": "Add command-line arguments to use at launch, putting quotes around any that contain spaces",
       "placeholder": "e.g. -popupwindow"
     },
     "customLauncher": {
       "title": "Start the game with another program",
-      "description": "Lets another program start the game instead.",
+      "description": "Choose a program to launch the game for you",
       "change": "Change…",
       "choose": "Choose…",
       "clear": "Clear",
       "argsTitle": "Arguments",
-      "argsDescription": "Sent to the program when you press Start.",
+      "argsDescription": "Peebify sends these arguments to the program when you select Start",
       "argsPlaceholder": "e.g. --direct-launch"
     },
     "uninstall": {
       "discardTitle": "Discard download",
       "uninstallTitle": "Uninstall game",
-      "partial": "Delete the files an unfinished install left behind. Playtime and settings are kept.",
-      "steamCopy": "Hands the uninstall to Steam and removes the game from Peebify. Playtime and settings are kept.",
-      "description": "Permanently delete the installed game files. Playtime and settings are kept.",
+      "partial": "Delete files from the unfinished installation and keep your playtime and settings",
+      "steamCopy": "Uninstall through Steam and remove the game from Peebify while keeping your playtime and settings",
+      "description": "Permanently delete the game files and keep your playtime and settings",
       "discard": "Discard"
     },
     "upscalers": {
@@ -664,8 +670,8 @@
         "xessFg": "XeSS Frame Generation"
       },
       "gamesOwnPlain": "Game's own",
-      "own": "Swap in another version from DLSS Swapper's list.",
-      "swapped": "Swapped. It comes back after updates and repairs.",
+      "own": "Choose another version from DLSS Swapper's list",
+      "swapped": "Peebify restores this version after updates and repairs unless the game includes a newer one",
       "swapping": "Swapping…",
       "listFailed": "Couldn't load the version list"
     }
@@ -677,29 +683,29 @@
       "updatedTitle": "Mod updated"
     },
     "page": {
-      "subtitle": "Your mods, profiles and downloads for each game.",
+      "subtitle": "Manage mods, profiles and downloads for each game",
       "off": {
         "badge": "Off",
         "title": "Mods, right inside the launcher",
-        "body": "Set up the loader, manage your mods and browse GameBanana without leaving Peebify.",
+        "body": "Set up your mod loader, manage mods and browse GameBanana right in Peebify",
         "library": "Library and profiles",
-        "libraryText": "Group mods into profiles and switch between them per game.",
+        "libraryText": "Create profiles to switch between different sets of mods for each game",
         "browse": "Browse GameBanana",
-        "browseText": "Find, install and update mods without opening a browser.",
+        "browseText": "Find, install and update mods right in Peebify",
         "worksWith": "Works with",
         "riskTitle": "Mods can get your account banned",
         "turnOn": "Turn on mod support",
         "enabledTitle": "Mod support is on",
-        "enabledText": "Pick a game to get started."
+        "enabledText": "Choose a game to get started"
       },
       "unsupported": {
-        "noLoader": "No one has made a mod loader for this game yet, so there's nothing for Peebify to use."
+        "noLoader": "Peebify doesn't have a compatible mod loader for this game yet"
       },
       "setup": {
         "useMods": "Use mods in {game}",
         "dx11Title": "DirectX is locked to DX11",
-        "dx11Description": "The mod tools only work with DX11, so {game} always launches with DX11 while mods are on.",
-        "loaderSettingDescription": "{description} Takes effect the next time the game starts.",
+        "dx11Description": "These mod tools require DX11, so {game} uses DX11 while mods are on",
+        "loaderSettingDescription": "{description} · Takes effect the next time you start the game",
         "msUnit": "ms",
         "folderDefault": "{path} (Peebify's own folder)",
         "change": "Change…",
@@ -714,30 +720,31 @@
       },
       "toasts": {
         "folderChangedTitle": "Mod tools folder changed",
-        "folderChangedPak": "Peebify now uses {path} for mod files.",
-        "folderChangedFound": "Peebify now uses {path}. The {variant} tools are already in it.",
-        "folderChangedMissing": "Peebify now uses {path}. The {variant} tools aren't in it yet, so Peebify will install them there on its own."
+        "folderChangedPak": "Peebify now uses {path} for your mods",
+        "folderChangedFound": "Peebify found the {variant} tools in {path} and will use them there",
+        "folderChangedMissing": "Peebify will install the {variant} tools in {path} automatically"
       },
       "confirm": {
         "changeFolderTitle": "Use a different mod tools folder?",
-        "changeFolderMessage": "Nothing gets moved. Your mods and tools stay in {folder}, and Peebify only shows what is in the folder you pick. Pick this folder again to see them.",
+        "changeFolderMessage": "Your mods and tools stay in {folder}, but Peebify will only show what's in the new folder. Select the original folder again to see your files",
+        "leaveDefaultMessage": "Your mods and tools stay where they are, but Peebify will only show what's in the new folder. Reset the folder to see your files again",
         "changeFolderConfirm": "Choose folder",
         "resetFolderTitle": "Go back to the default folder?",
-        "resetFolderMessage": "Nothing gets moved. Your mods and tools stay in {folder}, and Peebify goes back to its own folder. Pick this folder again to see them.",
+        "resetFolderMessage": "Peebify will use the default folder again, leaving your mods and tools in {folder}. Select that folder again to see them",
         "resetFolderConfirm": "Reset folder"
       }
     },
     "hub": {
       "dropToImport": "Drop the file to import it",
       "stillInstallingTitle": "A mod is still installing",
-      "stillInstallingText": "Wait for it to finish, then try again.",
+      "stillInstallingText": "Wait for the current task to finish, then try again",
       "nothingInstalled": "Nothing was installed",
       "notModFileTitle": "That isn't a mod file",
-      "notModFileText": "Try a .zip, .7z or .rar file, or a mod folder, instead.",
+      "notModFileText": "Choose a mod folder or a .zip, .7z or .rar file",
       "updatedAllTitle_one": "Updated {count} mod",
       "updatedAllTitle_other": "Updated {count} mods",
       "nothingUpdated": "Nothing was updated",
-      "updatedAllFailed": "Check the notifications above for what went wrong."
+      "updatedAllFailed": "Check the notifications above to see what went wrong"
     },
     "row": {
       "source": {
@@ -745,8 +752,8 @@
       }
     },
     "profiles": {
-      "missing_one": "{count} mod in this profile is no longer installed.",
-      "missing_other": "{count} mods in this profile are no longer installed."
+      "missing_one": "{count} mod in this profile is no longer installed",
+      "missing_other": "{count} mods in this profile are no longer installed"
     },
     "browse": {
       "sort": {
@@ -758,30 +765,35 @@
         "downloads": "Most downloaded"
       },
       "perPage": "{n} per page",
-      "loadFailed": "Couldn't load this mod from GameBanana.",
-      "noAnswer": "GameBanana did not answer.",
+      "loadFailed": "Couldn't load this mod from GameBanana",
+      "noAnswer": "GameBanana didn't respond",
       "alreadyInstalledTitle": "Already installed",
-      "alreadyInstalledText": "{name} is already in your {game} mods, so nothing was downloaded.",
-      "updatedText": "{name} now has {file}.",
+      "alreadyInstalledText": "{name} is already in your {game} mods, so nothing was downloaded",
+      "updatedText": "Updated {name} with {file}",
       "allCategories": "All categories",
+      "allCharacters": "All characters",
       "backToList": "Back to the mod list",
       "openOnGameBanana": "Open on GameBanana",
       "viewFullSize": "View this image full size",
       "showImage": "Show image {index} of {total}",
-      "filesError": "Couldn't load the files for this mod.",
-      "noFiles": "This mod has no downloadable files.",
-      "olderInstalled": "An older file of this mod is already installed. Use Update in your Library to replace it instead of installing a second copy.",
-      "virusFlagged": "GameBanana's virus scan flagged this file as \"{result}\", so Peebify won't install it.",
-      "olderVersion": "You have an older version of this file. Update replaces it.",
+      "filesError": "Couldn't load the files for this mod",
+      "noFiles": "This mod has no files to download",
+      "archived": "Archived",
+      "olderInstalled": "You already have an older version of this mod, so select Update in your Library to replace it without installing a second copy",
+      "virusFlagged": "GameBanana's virus scan flagged this file as \"{result}\", so Peebify won't install it",
+      "olderVersion": "Select Update to replace the older version you already have",
       "searchPlaceholder": "Search every {game} mod on GameBanana…",
       "searchLabel": "Search GameBanana",
       "category": "Category",
+      "character": "Character",
       "perPageLabel": "Mods per page",
-      "disclaimer": "Everything here is made by other people. Peebify does not check any of it, so install at your own risk.",
-      "truncated": "Showing {shown} of about {total} matches for “{query}”. Sorting, categories, and page size apply to the ones Peebify has loaded, so narrow the search to reach the rest.",
-      "allMatches": "Showing every match for “{query}”. It is all made by other people, so install at your own risk.",
-      "nothingFound": "Nothing found for “{query}”.",
-      "noMods": "No mods found.",
+      "disclaimer": "These mods come from the GameBanana community and Peebify doesn't review them, so install at your own risk",
+      "truncated": "Showing {shown} of about {total} results for “{query}”. Sorting and filters apply to loaded results, so narrow your search to find other matches",
+      "allMatches": "Results for “{query}” · These are community mods, so install at your own risk",
+      "hidden_one": "{count} match is hidden because Show NSFW mods is off",
+      "hidden_other": "{count} matches are hidden because Show NSFW mods is off",
+      "nothingFound": "No results for “{query}”",
+      "noMods": "No mods found",
       "unknownAuthor": "Unknown author",
       "page": "Page {page}",
       "pageOf": "Page {page} of {total}",
@@ -820,9 +832,9 @@
     "fps": {
       "value": "{fps} FPS",
       "title": "Frame rate unlock",
-      "description": "Lifts the game's 60 FPS cap.",
-      "setting": "Sets the game's own frame rate to {fps}.",
-      "settingNextStart": "Sets the game's own frame rate to {fps} from the next start."
+      "description": "Remove the game's 60 FPS cap",
+      "setting": "Set the game's frame rate to {fps}",
+      "settingNextStart": "Sets the game's frame rate to {fps} the next time you launch it"
     },
     "library": {
       "fromFile": "Added from a file",
@@ -838,9 +850,9 @@
       "getRabbitfx": "Get RabbitFX",
       "turnOnRabbitfx": "Turn on RabbitFX",
       "emptyTitle": "No mods in {profile}",
-      "emptyText": "Add mods you have installed, or find new ones on GameBanana.",
+      "emptyText": "Add mods you already have or find new ones on GameBanana",
       "noMatchTitle": "No mods match that",
-      "noMatchText": "Try another name, or clear the search.",
+      "noMatchText": "Try another name or clear your search",
       "browse": "Browse GameBanana"
     },
     "profile": {
@@ -848,7 +860,7 @@
       "menu": "Profiles",
       "onCount": "{count} on",
       "delete": "Delete {name}",
-      "deleteAsk": "Delete {name}?",
+      "deleteAsk": "Delete profile “{name}”?",
       "keep": "Keep",
       "new": "New profile"
     },
@@ -871,6 +883,23 @@
       "taken": "You already have a profile with that name",
       "create": "Create"
     },
+    "place": {
+      "title": "Add to a profile?",
+      "many_one": "{count} new mod",
+      "many_other": "{count} new mods",
+      "inUse_one": "{count} mod · in use",
+      "inUse_other": "{count} mods · in use",
+      "add": "Add",
+      "mods_one": "{count} mod",
+      "mods_other": "{count} mods"
+    },
+    "sort": {
+      "name": "Name",
+      "updated": "Recently updated",
+      "added": "Recently added",
+      "size": "Largest",
+      "on": "On first"
+    },
     "advanced": {
       "title": "Advanced",
       "subtitle": "{game} · {tail}",
@@ -881,20 +910,20 @@
       "gallery": "GameBanana",
       "files": "Files",
       "folder": "Mods folder",
-      "rollBackText": "{version} is kept from before the last update.",
+      "rollBackText": "Peebify saved {version} before the last update",
       "turnOffTitle": "Turn off mod support",
-      "turnOffText": "Stops mods in every game.",
+      "turnOffText": "Turns off mods for every game",
       "turnOff": "Turn off"
     },
     "notice": {
       "toolsReady": "{loader} is ready",
       "someFailed": "Some mods couldn't be switched",
       "deleted": "Deleted {name}",
-      "nowInUse": "{name} is now in use.",
+      "nowInUse": "{name} is now in use",
       "created": "Created {name}",
       "refreshed": "Mod list refreshed",
-      "found_one": "{count} mod found.",
-      "found_other": "{count} mods found.",
+      "found_one": "{count} mod found",
+      "found_other": "{count} mods found",
       "imported_one": "{name} is in your mods list",
       "imported_other": "{count} mods are in your mods list",
       "updated": "Updated {name}",
@@ -902,7 +931,7 @@
       "added_one": "Added {count} mod to {profile}",
       "added_other": "Added {count} mods to {profile}",
       "uninstalled": "Uninstalled {name}",
-      "recycled": "Moved to the Recycle Bin.",
+      "recycled": "Moved to the Recycle Bin",
       "rolledBack": "Rolled back to {version}",
       "installed": "Installed {name}"
     }
@@ -910,7 +939,7 @@
   "overlay": {
     "crash": {
       "title": "Something went wrong",
-      "body": "The overlay hit an error. It has been written to the log.",
+      "body": "The overlay ran into a problem and Peebify saved the details in the log",
       "reload": "Reload overlay"
     },
     "app": {
@@ -918,29 +947,29 @@
       "sections": "Overlay sections",
       "modsGallery": "Mods gallery",
       "noGame": "No game is running",
-      "noGameBody": "No game is running.",
+      "noGameBody": "No game is running",
       "closeOverlay": "Close overlay",
       "closeTitle": "Close (Esc)",
       "capture": "Capture",
       "thisSession": "{elapsed} this session"
     },
     "viewer": {
-      "revealFailed": "That file could not be shown.",
+      "revealFailed": "Couldn't display this file",
       "deleteConfirm": "Delete?"
     },
     "captures": {
-      "unsupported": "This version of Windows cannot capture a game window, so screenshots are not available. Windows 10 version 1903 or later is needed.",
+      "unsupported": "Game screenshots require Windows 10 version 1903 or later",
       "takingScreenshot": "Taking screenshot…",
       "takeScreenshot": "Take screenshot",
       "starting": "Starting…",
       "saving": "Saving…",
       "stopRecording": "Stop recording · <elapsed></elapsed>",
       "startRecording": "Start recording",
-      "needsMediaFoundation": "Recording needs Windows Media Foundation. Install the Media Feature Pack from Optional features.",
-      "empty": "Nothing captured yet.",
-      "recordingFailed": "Recording failed.",
-      "recordingStartFailed": "Recording could not start.",
-      "screenshotFailed": "The screenshot failed.",
+      "needsMediaFoundation": "To record clips, install the Media Feature Pack from Optional features in Windows to add Media Foundation",
+      "empty": "Nothing captured yet",
+      "recordingFailed": "Couldn't record the clip",
+      "recordingStartFailed": "Couldn't start recording",
+      "screenshotFailed": "Couldn't take a screenshot",
       "micInClips": "Microphone in clips",
       "clipQuality": "Clip quality",
       "instantReplay": "Instant replay",
@@ -950,46 +979,46 @@
       "all": "All"
     },
     "gallery": {
-      "modsOff": "Mods are turned off for this game. Turn them on in the launcher, then restart the game to browse mods here."
+      "modsOff": "To browse mods here, enable them for this game in Peebify and restart the game"
     },
     "mods": {
       "pending_one": "Press <key>{key}</key> in the game to load {count} change",
       "pending_other": "Press <key>{key}</key> in the game to load {count} changes",
       "nextStart_one": "{count} change applies the next time you start {game}",
       "nextStart_other": "{count} changes apply the next time you start {game}",
-      "off": "Mods are off for {game}. Turn them on in the launcher, then restart the game."
+      "off": "Enable mods for {game} in Peebify, then restart the game"
     },
     "settings": {
       "shortcutCapturing": "{label}: press the new shortcut, or Escape to keep the current one",
       "shortcutCurrent": "{label}: {shortcut}. Press to change",
       "shortcutUnset": "{label}: not set. Press to change",
       "pressShortcut": "Press a shortcut…",
-      "helperStarting": "The overlay helper is starting.",
-      "helperFailed": "The overlay helper stopped. Restart the game to try again.",
-      "helperMismatched": "The overlay helper does not match this version of Peebify. Reinstall Peebify to fix it.",
-      "helperIdle": "The overlay helper is not running.",
-      "blocked_one": "Windows would not give Peebify {keys}. Another program already holds it, so pick a different shortcut below.",
-      "blocked_other": "Windows would not give Peebify {keys}. Another program already holds them, so pick a different shortcut below.",
-      "invalid_one": "Peebify cannot use {keys} as a shortcut, so pick a different one below.",
-      "invalid_other": "Peebify cannot use {keys} as shortcuts, so pick a different one below.",
+      "helperStarting": "Starting the overlay…",
+      "helperFailed": "The overlay helper stopped, so restart the game to try again",
+      "helperMismatched": "Reinstall Peebify to get the matching version of the overlay helper",
+      "helperIdle": "The overlay helper isn't running",
+      "blocked_one": "Another app is using {keys}, so choose a different shortcut below",
+      "blocked_other": "Another app is using {keys}, so choose different shortcuts below",
+      "invalid_one": "Peebify can't use {keys} as a shortcut, so choose another one below",
+      "invalid_other": "Peebify can't use {keys} as shortcuts, so choose different ones below",
       "modSupport": "Mod support",
-      "modSupportDescription": "Applies the next time you start the game.",
+      "modSupportDescription": "Takes effect the next time you start the game",
       "enableMods": "I understand, turn mods on",
       "nsfw": "NSFW mods",
-      "nsfwDescription": "Show mature rated mods in the gallery.",
+      "nsfwDescription": "Show mature content when browsing mods",
       "overlayShortcuts": "Overlay shortcuts",
       "reset": "Reset",
       "resetShortcut": "Reset {label}",
       "loaderShortcuts": "Mod loader shortcuts",
-      "loaderShortcutDescription": "{description} It takes effect the next time the game starts.",
-      "capturingNote": "Every Peebify shortcut is released while you pick one, so the key reaches this field instead of the game. Press Escape to keep the current one.",
-      "shortcutRejected": "That shortcut cannot be used.",
-      "loaderRejected": "The mod loader would not take that shortcut.",
+      "loaderShortcutDescription": "{description} · Takes effect the next time you start the game",
+      "capturingNote": "Peebify pauses its shortcuts while you choose a new one, and you can press Escape to keep the current shortcut",
+      "shortcutRejected": "Choose a different shortcut, Peebify can't use this one",
+      "loaderRejected": "The mod loader rejected that shortcut, try a different key combination",
       "everythingElse": "Everything else",
-      "everythingElseDescription": "Open the full launcher settings in the window behind the game.",
+      "everythingElseDescription": "Open Settings in the Peebify window behind your game",
       "openLauncher": "Open launcher",
       "discordPresence": "Discord rich presence",
-      "discordPresenceDescription": "Shows the game you are playing, and your total time in it, via Peebify Launcher."
+      "discordPresenceDescription": "Show the game you're playing and your total playtime on Discord"
     },
     "hotkeys": {
       "open": "Open the overlay",
@@ -1007,21 +1036,29 @@
   "hud": {
     "savedFile": "Saved {name}",
     "screenshotSaved": "Screenshot saved",
-    "screenshotFailed": "The screenshot failed.",
+    "screenshotFailed": "Couldn't take a screenshot",
     "recordingStarted": "Recording started",
     "recordingStartedWarnings": "Recording started. {warnings}",
     "clipSaved": "Saved {name} · {length}",
     "recordingSaved": "Recording saved · {length}",
     "withReason": "{reason} {saved}",
-    "recordingFailed": "Recording failed.",
+    "recordingFailed": "Couldn't record the clip",
     "modsFailed": "Mods didn't load",
     "fpsFailed": "The FPS unlocker didn't start",
-    "overlayStarting": "The overlay is still starting. Try again in a moment.",
-    "screenshotBusy": "Still saving the last screenshot.",
-    "replayFailed": "The replay could not be saved.",
+    "overlayStarting": "The overlay is still starting, try again in a moment",
+    "screenshotBusy": "Still saving your last screenshot",
+    "replayFailed": "Couldn't save the replay",
     "rec": "REC {time}"
   },
   "home": {
+    "kuro": {
+      "about": "Stamina and daily progress",
+      "signedOut": "Sign in again in the game",
+      "waveplates": "Waveplates",
+      "serum": "Serum",
+      "disconnect": "Disconnect",
+      "connect": "Connect"
+    },
     "communityTools": {
       "title": "Community tools",
       "officialSite": "Official Site"
@@ -1037,13 +1074,16 @@
       "moveGame": "Move game",
       "discardDownload": "Discard download",
       "uninstallGame": "Uninstall game",
-      "killGame": "Kill game"
+      "killGame": "Force close game",
+      "wishes": "Wish history",
+      "pulls": "Pull history",
+      "gameAccounts": "Game accounts"
     },
     "news": {
       "title": "News & Notices",
       "loading": "Loading news…",
-      "failed": "Could not load news.",
-      "empty": "No news yet.",
+      "failed": "Couldn't load the news",
+      "empty": "No news yet",
       "banner": "Banner {n} of {total}",
       "openBanner": "Open banner {n} of {total}",
       "showBanner": "Show banner {n}"
@@ -1066,7 +1106,7 @@
       "predownload": "Pre-download",
       "predownloadTip": "Download {version} ahead of its release",
       "predownloadDone": "Pre-downloaded",
-      "predownloaded": "{version} is on disk and installs quickly on its release day",
+      "predownloaded": "{version} is ready to install on release day",
       "updateFromTo": "Update from {current} to {latest}",
       "startNow": "Start now",
       "startNowPauses": "Start now, pauses {game}",
@@ -1076,30 +1116,35 @@
       "shaders": {
         "checking": "Checking shaders",
         "compiling": "Preparing shaders",
-        "finishing": "Finishing the compile so the driver saves it",
-        "handing": "Putting the compile into the game's cache · {percent}%",
+        "finishing": "Finishing shader compilation",
+        "handing": "Saving shaders to the game's cache · {percent}%",
         "count": "{done} / {total}",
         "launchNow": "Play now",
-        "launchNowTip": "Starts the game now. The rest compiles after you close it.",
+        "launchNowTip": "Start playing now and Peebify will finish compiling after you close the game",
         "stepChecking": "Checking files",
         "stepCompiling": "Compiling"
       }
+    },
+    "stamina": {
+      "fullAt": "Full at {time}",
+      "full": "Full",
+      "notes": "{game} notes"
     }
   },
   "layout": {
     "notifications": {
       "clearAll": "Clear all notifications",
       "clear": "Clear all",
-      "empty": "No notifications yet.",
+      "empty": "No notifications yet",
       "new": "New",
       "earlier": "Earlier"
     },
     "offline": {
       "backOnline": "Back online",
-      "restored": "Your connection is restored.",
+      "restored": "You're connected again",
       "title": "You're offline",
       "checking": "Checking your connection…",
-      "retrying": "Check your internet connection. Trying again in {seconds}s.",
+      "retrying": "Check your connection while Peebify tries again in {seconds}s",
       "dismiss": "Dismiss offline notice"
     },
     "sidebar": {
@@ -1115,26 +1160,26 @@
       "restore": "Restore"
     },
     "autoRestart": {
-      "restartingDetail": "Peebify reopens when the update finishes.",
-      "pausedHovered": "Countdown paused while you're here.",
-      "paused": "Countdown paused.",
-      "countdown_one": "Restarting to install in {count} second.",
-      "countdown_other": "Restarting to install in {count} seconds.",
+      "restartingDetail": "Peebify will reopen when the update finishes",
+      "pausedHovered": "Countdown paused while your pointer is over this notice",
+      "paused": "Countdown paused",
+      "countdown_one": "Restarting to install in {count} second",
+      "countdown_other": "Restarting to install in {count} seconds",
       "restarting": "Restarting Peebify…",
       "updateReady": "Update ready: v{version}",
       "restartNow": "Restart now",
       "dismissUpdate": "Dismiss update notice",
-      "restartToInstall": "Restart Peebify to install it.",
+      "restartToInstall": "Restart Peebify to install the update",
       "rollbackAvailable": "Rollback available: v{version}",
-      "versionPulled": "v{version} was pulled. Restart Peebify to roll back.",
-      "thisVersionPulled": "This version was pulled. Restart Peebify to roll back.",
+      "versionPulled": "v{version} was pulled, so restart Peebify to return to the previous version",
+      "thisVersionPulled": "This version was pulled, so restart Peebify to return to the previous version",
       "rollBack": "Roll back",
       "dismissRollback": "Dismiss rollback notice"
     },
     "whatsNew": {
       "title": "Updated to v{version}",
-      "text": "See what changed in this version.",
-      "noNotes": "Thanks for updating Peebify.",
+      "text": "See what's new in this version",
+      "noNotes": "Thanks for updating Peebify",
       "open": "What's new",
       "eyebrow": "What's new",
       "dialogTitle": "Peebify {version}",
@@ -1143,7 +1188,7 @@
   },
   "gallery": {
     "kind": "Kind",
-    "truncated": "Showing the newest 5,000 captures. Older ones stay in the captures folder.",
+    "truncated": "Showing your 5,000 newest captures, with older ones still available in the captures folder",
     "kinds": {
       "all": "All",
       "clips": "Clips"
@@ -1153,13 +1198,13 @@
     "gameChip_other": "{game}, {count} captures",
     "shown_one": "{count} capture · {size}",
     "shown_other": "{count} captures · {size}",
-    "hintOverlayOn": "Press {key} in game to take a screenshot.",
-    "hintOverlayOff": "Turn on the game overlay, then press {key} in game to take a screenshot.",
+    "hintOverlayOn": "Press {key} while playing to take a screenshot",
+    "hintOverlayOff": "Turn on the overlay, then press {key} while playing to take a screenshot",
     "openOverlaySettings": "Open overlay settings",
     "openFolder": "Open folder",
     "loadingCaptures": "Loading captures",
-    "nothingCaptured": "Nothing captured yet.",
-    "noMatches": "Nothing matches these filters.",
+    "nothingCaptured": "Nothing captured yet",
+    "noMatches": "No captures match these filters",
     "yesterday": "Yesterday",
     "selectDay": "Select day",
     "showInFolder": "Show in folder",
@@ -1170,14 +1215,14 @@
     "removeFavourite": "Remove from favourites",
     "copied": {
       "title": "Copied",
-      "text_one": "{count} capture is on the clipboard.",
-      "text_other": "{count} captures are on the clipboard."
+      "text_one": "{count} capture is on the clipboard",
+      "text_other": "{count} captures are on the clipboard"
     },
     "delete": {
       "title_one": "Delete {count} capture?",
       "title_other": "Delete {count} captures?",
-      "messageOne": "The file moves to the Recycle Bin, where it can be recovered. If it can't go to the Recycle Bin, it is not deleted.",
-      "messageMany": "The files move to the Recycle Bin, where they can be recovered. Any that can't go to the Recycle Bin are not deleted."
+      "messageOne": "The file goes to the Recycle Bin if possible, otherwise it stays where it is",
+      "messageMany": "Files go to the Recycle Bin when possible, and any that can't be moved stay where they are"
     },
     "tile": {
       "select": "Select {name}",
@@ -1191,11 +1236,11 @@
       "volume": "Volume",
       "seek": "Seek",
       "position": "{index} of {total}",
-      "cannotPlay": "This clip can't play here. HEVC and AV1 clips need the HEVC or AV1 Video Extension from the Microsoft Store.",
+      "cannotPlay": "To play an HEVC or AV1 clip here, install the matching video extension from the Microsoft Store",
       "cutStart": "Start here",
       "cutEnd": "End here",
-      "cutSaved": "Saved the cut as a new clip.",
-      "cutFailed": "The clip could not be cut."
+      "cutSaved": "Saved the trimmed video as a new clip",
+      "cutFailed": "Couldn't trim the clip"
     },
     "selection": {
       "selected": "{count} selected",
@@ -1246,7 +1291,7 @@
       "streak_other": "{count}-day streak",
       "best": "· best {count}",
       "shareOfPlay": "Share of play",
-      "nothingInRange": "Nothing played in this range."
+      "nothingInRange": "No playtime in this date range"
     },
     "filter": {
       "showingOnly": "Showing only {game}. Show all games"
@@ -1263,16 +1308,16 @@
     },
     "empty": {
       "title": "No sessions to show",
-      "filtered": "This game has no sessions in the selected range.",
-      "all": "Play something and it shows up here.",
-      "range_one": "Nothing played in the last {count} day.",
-      "range_other": "Nothing played in the last {count} days."
+      "filtered": "You haven't played this game in the selected date range",
+      "all": "Launch a game to start tracking your playtime",
+      "range_one": "No playtime in the last {count} day",
+      "range_other": "No playtime in the last {count} days"
     }
   },
   "downloads": {
     "page": {
-      "subtitle": "Installs, updates, repairs and moves.",
-      "empty": "Nothing running. Install or update a game from its home screen."
+      "subtitle": "Track installations, updates, repairs and moves",
+      "empty": "Install or update a game from its home screen to see it here"
     },
     "queue": {
       "title": "Queued",
@@ -1285,7 +1330,7 @@
       "startNow": "Start now",
       "startNowPauses": "Start now, pauses {game}",
       "moveToFront": "Move to front",
-      "holderPaused": "{game} is paused. Resume it, or use Start now to go first.",
+      "holderPaused": "{game} is paused, choose Resume to continue or Start now to move it to the front",
       "waitingToStart": "Waiting to start",
       "startsAfter": "Starts when {game} finishes",
       "startsAfterAny": "Starts when a download finishes"
@@ -1365,34 +1410,34 @@
     "step": "Step {n} of {total}",
     "welcome": {
       "title": "Welcome to Peebify",
-      "text": "One launcher for all your gacha games. Pick what you play, make it yours, and you're in.",
+      "text": "Choose your games and set up Peebify the way you like it",
       "start": "Get started",
       "defaults": "Use the defaults"
     },
     "games": {
       "title": "Which games do you play?",
-      "text": "Select the games you'd like to play, you can always adjust this later.",
+      "text": "Choose which games to show in the sidebar, you can always change this later in Settings",
       "installed": "Installed",
-      "nothingPicked": "Nothing picked. Continue to show every game.",
+      "nothingPicked": "Leave the selection empty to show every game",
       "picked_one": "{count} game selected",
       "picked_other": "{count} games selected"
     },
     "play": {
       "title": "While you play",
-      "text": "Turn on the ones you'd like to use.",
+      "text": "Choose which features to use while you play",
       "overlay": "Overlay",
-      "overlayHint": "Capture screenshots and clips, or change mods, without leaving the game.",
+      "overlayHint": "Take screenshots, record clips and change mods without leaving the game",
       "opensOverlay": "Opens the overlay",
       "replay": "Last 30 seconds",
       "discord": "Discord status",
-      "discordHint": "Friends see the game you're in and your total time in it.",
+      "discordHint": "Show your friends what you're playing and how long you've played",
       "you": "You",
       "online": "Online",
       "playing": "Playing"
     },
     "done": {
       "title": "You're all set",
-      "text": "Change any of this in Settings.",
+      "text": "You can change these choices anytime in Settings",
       "finish": "Finish",
       "open": "Open Peebify"
     }
@@ -1413,10 +1458,10 @@
       "checking": "Checking drive space…"
     },
     "steam": {
-      "body": "{game} is installed and updated through Steam. Install it there, then point Peebify at it.",
+      "body": "Install {game} through Steam, then show Peebify where to find it. Steam handles updates",
       "stepInstall": "Install in Steam",
-      "stepInstallText": "Find {game} in your Steam library and let it finish installing.",
-      "stepLocateText": "Pick the installed folder so Peebify can launch and update it."
+      "stepInstallText": "Open your Steam library and wait for {game} to finish installing",
+      "stepLocateText": "Select the folder where Steam installed the game so Peebify can launch it"
     },
     "locateInstall": "Locate install",
     "region": "Region",
@@ -1432,37 +1477,39 @@
     "quality": {
       "title": "Resource quality",
       "default": "Default",
-      "sd": "Lower-resolution textures. Smallest install.",
-      "hd": "Balanced sharpness and size.",
-      "uhd": "Highest-resolution textures.",
+      "sd": "Lower-resolution textures for the smallest install",
+      "hd": "A balance of image quality and disk space",
+      "uhd": "The sharpest textures and largest install",
       "download": "{size} download",
-      "note": "Higher quality looks sharper and needs more disk space. You can switch later in settings."
+      "note": "Higher quality looks sharper but takes more space, and you can change it later in Settings"
     },
     "voice": {
       "title": "Voice pack",
       "hint": "The language used for audio",
-      "aria": "Voice-over language",
+      "aria": "Voice-over language"
+    },
+    "packs": {
       "changeLater": "Change them later",
-      "loadFailed": "Couldn't load the voice pack list."
+      "loadFailed": "Couldn't load the pack list"
     },
     "details": {
-      "unavailable": "Size details unavailable. {reason}",
-      "unreachable": "Could not reach the update server.",
+      "unavailable": "Size unavailable · {reason}",
+      "unreachable": "Couldn't reach the update server",
       "includes": "Includes {parts}"
     },
-    "shortOnSpace": "Needs about {required} free while installing. Only {free} is free on this drive. Pick another location or free up space first.",
-    "tooDeep_one": "This folder is {count} character too deep for {game}. Windows won't let the game reach its own files from here, so its updates would fail after installing. Pick a folder of at most {max} characters. One directly off {root} works.",
-    "tooDeep_other": "This folder is {count} characters too deep for {game}. Windows won't let the game reach its own files from here, so its updates would fail after installing. Pick a folder of at most {max} characters. One directly off {root} works.",
+    "shortOnSpace": "Installation needs about {required} but this drive has {free} available, so free up some space or choose another drive",
+    "tooDeep_one": "The folder path is {count} character too long for {game}. Choose a path with at most {max} characters, like a folder directly under {root}",
+    "tooDeep_other": "The folder path is {count} characters too long for {game}. Choose a path with at most {max} characters, like a folder directly under {root}",
     "toast": {
       "installingTitle": "Installing {game}",
-      "installingText": "Added to the download queue. Track it on the Downloads page.",
+      "installingText": "Added to the queue, you can follow progress in Downloads",
       "locatedTitle": "{game} located",
-      "locatedText": "Verifying your installation. Track it on the Downloads page.",
+      "locatedText": "Peebify is checking your installation, follow progress in Downloads",
       "locateFailed": "Couldn't locate {game}",
       "foundTitle": "{game} found",
-      "foundText": "Found it at Peebify's default install location. Verifying it now.",
+      "foundText": "Found the game in Peebify's default folder and started checking its files",
       "findFailed": "Couldn't find {game}",
-      "linked": "Linked your existing installation."
+      "linked": "Linked your existing installation"
     }
   },
   "ui": {
@@ -1501,14 +1548,14 @@
     }
   },
   "crash": {
-    "title": "Something went wrong",
-    "body": "The launcher UI hit an unexpected error. It has been written to the log. Reloading usually fixes it.",
+    "title": "Peebify ran into a problem",
+    "body": "Peebify saved the error details in the log, try reloading the launcher to continue",
     "page": {
       "title": "This page hit an error",
-      "body": "It has been written to the log. The rest of the launcher still works.",
+      "body": "The rest of Peebify still works and the error details are in the log",
       "backHome": "Back to home"
     },
-    "startFailed": "Peebify couldn't start. If this keeps happening, run the Peebify installer again.",
+    "startFailed": "Peebify couldn't start, try running the installer again if this keeps happening",
     "startDetails": "Details: {detail}"
   },
   "app": {
@@ -1518,18 +1565,18 @@
       "title": "Quit Peebify?",
       "keepInTray": "Keep running in tray",
       "quitAnyway": "Quit anyway",
-      "move": "{name} is still being moved. If you quit now, the move is undone and has to start over.",
-      "uninstall": "{name} is still being uninstalled. If you quit now, its folder is left partly removed.",
-      "unpack": "{name} is still being unpacked. If you quit now, the unpack has to start over.",
-      "patch": "{name} is still being updated. If you quit now, it can't be played until the update finishes.",
-      "repair": "{name} is still being repaired. If you quit now, it can't be played until the repair finishes.",
-      "other": "{name} is still busy. If you quit now, the work stops partway."
+      "move": "Peebify is moving {name}, so quitting now will undo the move and you'll need to start over",
+      "uninstall": "Peebify is uninstalling {name} and quitting now will leave some files behind",
+      "unpack": "If you quit while Peebify is unpacking {name}, it'll need to start unpacking from the beginning",
+      "patch": "{name} is still updating, and if you quit now you won't be able to play until the update finishes",
+      "repair": "Peebify is repairing {name}, and if you quit now you won't be able to play until the repair finishes",
+      "other": "Peebify is still working on {name} and quitting now will interrupt it"
     },
     "launchFailed": {
       "title": "{game} didn't start",
       "titleUnknown": "The game didn't start",
-      "text": "The game was never launched, so no playtime was recorded.",
-      "pressPlay": "Press Play to start it."
+      "text": "The game didn't start, so no playtime was recorded",
+      "pressPlay": "Select Play to start the game"
     },
     "modsLoadFailed": {
       "title": "Mods didn't load",
@@ -1540,42 +1587,43 @@
       "tidiedTitle": "Mods folder tidied up",
       "settingsTitle": "Game settings weren't changed",
       "customLauncherTitle": "Mods need DX11",
-      "customLauncherText": "{game} needs DX11 for mods, which its custom launcher isn't told. Pick DX11 in the game's own settings.",
+      "customLauncherText": "Mods for {game} require DX11, so select DX11 in the game's settings when using a custom launcher",
+      "customLauncherHide": "Don't show again",
       "unconfirmedTitle": "Mods may not have loaded",
-      "unconfirmedText": "Peebify couldn't confirm mods loaded in {game}. If they don't show, start it again from Peebify.",
+      "unconfirmedText": "Peebify couldn't confirm that mods loaded in {game}. If they're missing, launch the game again from Peebify",
       "gameUpdatedTitle": "{game} was updated",
-      "gameUpdatedText": "Some mods may need updates.",
+      "gameUpdatedText": "Some mods may need updates",
       "stagedTitle": "Mod files placed for {game}",
-      "stagedText": "Peebify has no loader for these mods. The game may ignore unsigned files even when selected.",
+      "stagedText": "Peebify doesn't have a loader for these mods, so the game may ignore unsigned files even if you select them",
       "pakSyncFailed": "Couldn't update the game's mod files",
       "stillInTitle": "Mods are still in {game}",
-      "stillInText": "Peebify couldn't take its mods out of the game folder, so they may still load. It tries again the next time the game starts from Peebify.",
+      "stillInText": "Some mods may still load because Peebify couldn't remove them from the game folder. Peebify will try again the next time you launch the game",
       "restartedTitle": "{game} restarted itself",
-      "restartedMods": "Start it from Peebify again to get mods back.",
-      "restartedFps": "Start it from Peebify again to get the FPS unlocker back.",
-      "restartedBoth": "Start it from Peebify again to get mods and the FPS unlocker back."
+      "restartedMods": "Launch the game from Peebify again to use your mods",
+      "restartedFps": "Launch the game from Peebify again to use the FPS unlocker",
+      "restartedBoth": "Launch the game from Peebify again to use your mods and the FPS unlocker"
     },
     "customLauncherMissing": {
       "title": "The custom launcher is missing",
-      "text": "{path} is no longer there, so {game} is starting on its own.",
-      "textNoPath": "The program is no longer there, so {game} is starting on its own."
+      "text": "Peebify couldn't find {path}, so it's launching {game} directly",
+      "textNoPath": "Peebify couldn't find your custom launcher, so it's launching {game} directly"
     },
     "launchWaiting": {
       "title": "{game} hasn't started yet",
       "titleUnknown": "The game hasn't started yet",
-      "text": "Steam hasn't started the game yet."
+      "text": "Steam hasn't started the game yet"
     },
-    "steamTakeover": "{game} is now in {folder} and updates through Peebify. Steam shows it as not installed.",
+    "steamTakeover": "Peebify now manages {game} in {folder}, so Steam will show the game as uninstalled",
     "modToolsUpdating": {
       "title": "Updating the mod tools",
-      "text": "{game} starts once the mod tools finish updating.",
-      "textUnknown": "The game starts once the mod tools finish updating."
+      "text": "{game} will start as soon as the mod tools finish updating",
+      "textUnknown": "Your game will start as soon as the mod tools finish updating"
     },
     "shaderAsk": {
       "title_one": "{count} game has shaders to compile",
       "title_other": "{count} games have shaders to compile",
-      "text": "Compile now, or leave it. Nothing starts on its own.",
-      "big": "{game} has a lot to compile (about {size}). Start it when it suits you.",
+      "text": "Select Compile now when you're ready, Peebify won't start automatically",
+      "big": "{game} has about {size} of shaders to compile, start whenever you're ready",
       "action": "Compile now"
     },
     "shaderCompileFailed": {
@@ -1585,11 +1633,11 @@
       "title": "Couldn't scan {game}'s files"
     },
     "shaderLaunchFailed": {
-      "title": "The shader compile before {game} started failed"
+      "title": "Couldn't prepare shaders before launching {game}"
     },
     "overlayBlocked": {
-      "title": "The overlay cannot draw over exclusive fullscreen",
-      "text": "Switch the game to Borderless or Windowed in its display settings, then press the overlay shortcut again."
+      "title": "The overlay doesn't work in exclusive fullscreen",
+      "text": "Switch to Borderless or Windowed in the game's display settings, then press the overlay shortcut again"
     },
     "jobDone": {
       "title": {
@@ -1603,16 +1651,16 @@
       },
       "titleOther": "{game} finished",
       "text": {
-        "install": "The install finished successfully.",
-        "update": "The update finished successfully.",
-        "predownload": "The next version is ready for its release day.",
-        "repair": "The repair finished successfully.",
-        "cleanup": "Nothing to clean up. {game}'s files are tidy.",
-        "move": "The game files are in their new folder.",
-        "uninstall": "The removal finished."
+        "install": "You're ready to play",
+        "update": "You're on the latest version",
+        "predownload": "The next version is downloaded and ready for release day",
+        "repair": "Your game files have been checked and repaired",
+        "cleanup": "No old files to remove for {game}",
+        "move": "Your game files are in their new folder",
+        "uninstall": "The game has been removed"
       },
-      "textOther": "The {kind} finished successfully.",
-      "freed": "{text} Freed {size} of old files."
+      "textOther": "Finished the {kind}",
+      "freed": "{text} Freed {size} by removing old files"
     },
     "jobFailed": {
       "title": {
@@ -1629,49 +1677,162 @@
     "gamesDetected": {
       "title_one": "Found an installed game",
       "title_other": "Found {count} installed games",
-      "text_one": "{names} was already in your Peebify games folder and has been added to your library.",
-      "text_other": "{names} were already in your Peebify games folder and have been added to your library."
+      "text_one": "Peebify found {names} in your games folder and added it to your library",
+      "text_other": "Peebify found {names} in your games folder and added them to your library"
     },
     "shaderUnsupported": {
       "title": "{game} can't be pre-compiled yet",
-      "notDirectX": "{game} doesn't run on DirectX, so Peebify can't pre-compile it.",
-      "needsRecording": "{game} compiles from recordings shared on peebify.net, and none are on this PC yet.",
-      "gpu": "Your graphics card isn't supported for pre-compiling.",
-      "notInstalled": "{game} isn't installed.",
-      "cacheOff": "The graphics driver's shader cache is turned off, so {game} can't be pre-compiled.",
-      "cacheMissing": "The graphics driver's cache folder can't be reached, so {game} can't be pre-compiled.",
-      "other": "There is nothing Peebify can compile for {game} right now."
+      "notDirectX": "{game} doesn't use DirectX, so Peebify can't prepare its shaders in advance",
+      "needsRecording": "{game} needs shared recordings from peebify.net and there aren't any on this PC yet",
+      "gpu": "Your graphics card doesn't support shader pre-compilation",
+      "notInstalled": "{game} isn't installed",
+      "cacheOff": "Turn on the graphics driver's shader cache to prepare shaders for {game}",
+      "cacheMissing": "Peebify can't access the graphics driver's cache folder to save shaders for {game}",
+      "other": "Peebify couldn't find any shaders to prepare for {game}"
     },
     "shaderFoldWaits": {
-      "title": "{game} started before its compile was in place",
-      "text": "Part of the compile is still waiting to go into the game's shader cache. It goes in when {game} closes."
+      "title": "{game} started before its shaders were ready",
+      "text": "Peebify will finish saving the shaders to the game's cache when {game} closes"
     },
     "shaderRecorded": {
       "title": "Recording finished for {game}",
       "failedTitle": "Recording failed for {game}",
-      "keptOut": "{game} keeps the recorder out, so recording was turned off for it.",
-      "added_one": "Recorded {n} new shader from {game}.",
-      "added_other": "Recorded {n} new shaders from {game}.",
-      "stoppedEarly": "Recording stopped early.",
-      "none": "No new shaders found while you played {game}.",
-      "noAttach": "The recorder could not attach to {game}.",
-      "failedInGame": "Recording {game} stopped early, so nothing new was saved.",
-      "notHooked": "{game} never used {api} while it ran.",
-      "modded": "{game} wasn't recorded this time because mods were on, so no mod shaders end up in its recording.",
-      "unchecked": "{game} wasn't recorded this time because Peebify couldn't check its folder for anti-cheat files.",
+      "keptOut": "{game} blocked the shader recorder, so Peebify turned recording off for this game",
+      "added_one": "Recorded {n} new shader from {game}",
+      "added_other": "Recorded {n} new shaders from {game}",
+      "stoppedEarly": "Recording stopped early",
+      "none": "No new shaders found during your {game} session",
+      "noAttach": "The recorder couldn't connect to {game}",
+      "failedInGame": "Recording stopped early in {game}, so no new shaders were saved",
+      "notHooked": "{game} didn't use {api} during this session",
+      "modded": "Peebify skipped shader recording for {game} because mods were on",
+      "unchecked": "Peebify skipped shader recording because it couldn't check the {game} folder for anti-cheat files",
       "turnedOffTitle": "Recording turned off for {game}",
-      "antiCheat": "New anti-cheat files appeared in {game}'s folder, so recording was turned off. Turn it on again if you still want to record it.",
-      "stopped": "Recording {game} was stopped before it began.",
-      "full": "The recording of {game} is at its size limit, so nothing new was saved.",
-      "missing": "The shader recorder's files are missing from Peebify's folder, so {game} wasn't recorded. Antivirus may have removed them: allow Peebify in it, then repair Peebify by running its setup again.",
-      "noPipelines": "{game} builds its pipelines in a way the recorder can't see yet, so this recording added nothing Peebify can compile.",
-      "missedEarly_one": "{n} pipeline was made before the recorder attached, so it isn't in the recording.",
-      "missedEarly_other": "{n} pipelines were made before the recorder attached, so they aren't in the recording."
+      "antiCheat": "Peebify found new anti-cheat files in the {game} folder and turned off shader recording",
+      "stopped": "Shader recording for {game} was canceled before it started",
+      "full": "The recording for {game} reached its size limit, so Peebify couldn't save any new shaders",
+      "missing": "Some shader recorder files are missing, so Peebify couldn't record shaders for {game}. Check your antivirus history and run Peebify setup again to repair the installation",
+      "noPipelines": "Peebify can't record the type of pipelines {game} creates yet, so this session added no shaders to compile",
+      "missedEarly_one": "The game created {n} pipeline before recording started, so it wasn't saved",
+      "missedEarly_other": "The game created {n} pipelines before recording started, so they weren't saved"
     },
     "toast": {
       "heldTitle_one": "{count} new notification",
       "heldTitle_other": "{count} new notifications",
-      "predownloadTitle": "{game} pre-download is available"
+      "predownloadTitle": "{game} pre-download is available",
+      "codesNew_one": "New {game} code",
+      "codesNew_other": "{count} new {game} codes",
+      "codesEnding_one": "{game} code ends soon",
+      "codesEnding_other": "{count} {game} codes end soon",
+      "staminaSoon": "{stamina} is almost full",
+      "staminaLeft": "{game}: full in {time}"
+    },
+    "ending": {
+      "title": "Peebify Lite is ending",
+      "message": "Lite 5.6.2 is the final release. Wallpapers, shaders and online services will stay up to date through January 2027, and you can switch to Peebify Launcher without creating an account",
+      "get": "Get Peebify Launcher"
+    }
+  },
+  "gameWindow": {
+    "tabs": {
+      "notes": "Notes",
+      "wishes": "Wishes",
+      "pulls": "Pulls",
+      "codes": "Codes"
+    },
+    "today": "Today",
+    "week": "This week",
+    "server": "Server",
+    "fullTomorrow": "Full tomorrow at {time}",
+    "fullOn": "Full {day} at {time}",
+    "alert": "Tell me before it's full",
+    "codes": {
+      "empty": "No codes available right now",
+      "copy": "Copy",
+      "copied": "Copied",
+      "off": "Turn on Peebify online content in Settings to see codes"
+    },
+    "facts": {
+      "crystals": "Waveplate Crystals",
+      "activity": "Daily activity",
+      "podcast": "Weekly Pioneer Podcast",
+      "cage": "Phantom Pain Cage",
+      "zone": "War Zone"
+    },
+    "wishes": {
+      "howTo": "Open your wish history in the game, then come back here and select Update",
+      "update": "Update",
+      "updating": "Updating…",
+      "import": "Import",
+      "export": "Export",
+      "player": "Player",
+      "added_one": "{count} new wish",
+      "added_other": "{count} new wishes",
+      "none": "No new wishes",
+      "updated": "Updated {time}",
+      "any": "Any {rank}",
+      "sure": "Next {rank} is guaranteed",
+      "odds": "Next {rank} is a {odds}",
+      "within": "Next {rank} within {n}",
+      "every": "Every {rank}",
+      "average": "Average",
+      "won": "{odds} won",
+      "wonOf": "{won} of {of}",
+      "lost": "Lost {odds}",
+      "worth": "Worth",
+      "sRank": "S-rank",
+      "aRank": "A-rank",
+      "failed": "Couldn't access wish history",
+      "pools": {
+        "character": "Character event",
+        "weapon": "Weapon event",
+        "chronicled": "Chronicled",
+        "standard": "Standard",
+        "beginner": "Beginner",
+        "lightCone": "Light cone event",
+        "collabCharacter": "Collaboration character",
+        "collabLightCone": "Collaboration light cone",
+        "agent": "Agent event",
+        "wEngine": "W-Engine event",
+        "agentRerun": "Agent rerun",
+        "wEngineRerun": "W-Engine rerun",
+        "bangboo": "Bangboo",
+        "resonator": "Featured resonator",
+        "resonatorWeapon": "Featured weapon",
+        "collabResonator": "Collaboration resonator",
+        "collabWeapon": "Collaboration weapon",
+        "reverbResonator": "Reverb resonator",
+        "reverbWeapon": "Reverb weapon",
+        "newVoyageResonator": "New Voyage resonator",
+        "newVoyageWeapon": "New Voyage weapon",
+        "standardResonator": "Standard resonator",
+        "standardWeapon": "Standard weapon",
+        "beginnerChoice": "Beginner's choice",
+        "operator": "Limited operator",
+        "jointOperator": "Joint operator",
+        "operatorRerun": "Operator rerun",
+        "arsenal": "Arsenal"
+      }
+    },
+    "pulls": {
+      "howTo": "Open your pull history in the game, then come back here and select Update",
+      "added_one": "{count} new pull",
+      "added_other": "{count} new pulls",
+      "none": "No new pulls",
+      "failed": "Couldn't access pull history"
+    },
+    "accounts": {
+      "about": "Save your game accounts here to switch between them without signing in again",
+      "howTo": "Sign in to the game first, then save the account here",
+      "save": "Save this account",
+      "another": "Sign in to another",
+      "anotherDone": "Launch the game and sign in, then return here to save the account",
+      "current": "In use",
+      "switch": "Switch",
+      "rename": "Rename",
+      "name": "Account name",
+      "ask": "Forget sign-in?",
+      "failed": "Couldn't update saved accounts"
     }
   },
   "tray": {
@@ -1705,77 +1866,78 @@
   },
   "actions": {
     "failed": {
+      "connectKuro": "Couldn't connect to Kuro Games",
       "launch": "Launch failed",
-      "saveSettings": "Save settings failed",
-      "saveSetting": "Save setting failed",
-      "changeCustomLauncher": "Change the custom launcher failed",
-      "saveFpsUnlock": "Save FPS unlocker setting failed",
-      "swapUpscaler": "Swap upscaler failed",
-      "saveLoaderSetting": "Save mod loader setting failed",
-      "importMod": "Import mod failed",
-      "enableMod": "Enable mod failed",
-      "disableMod": "Disable mod failed",
-      "createProfile": "Create profile failed",
-      "deleteProfile": "Delete profile failed",
-      "updateProfile": "Update profile failed",
-      "applyProfile": "Apply profile failed",
-      "deleteMod": "Delete mod failed",
-      "rollBackModTools": "Loader roll back failed",
-      "changeShortcut": "Change shortcut failed",
-      "changeCapturesFolder": "Change captures folder failed",
-      "resetCapturesFolder": "Reset captures folder failed",
-      "openCapturesFolder": "Open captures folder failed",
-      "openModsFolder": "Open mods folder failed",
-      "changeModsFolder": "Change mods folder failed",
-      "resetModsFolder": "Reset mods folder failed",
-      "saveWallpaper": "Save wallpaper failed",
-      "saveGameIcon": "Save game icon failed",
-      "removeSession": "Remove session failed",
+      "saveSettings": "Couldn't save your settings",
+      "saveSetting": "Couldn't save this setting",
+      "changeCustomLauncher": "Couldn't change the custom launcher",
+      "saveFpsUnlock": "Couldn't save the FPS unlocker setting",
+      "swapUpscaler": "Couldn't switch upscalers",
+      "saveLoaderSetting": "Couldn't save the mod loader setting",
+      "importMod": "Couldn't import the mod",
+      "enableMod": "Couldn't enable the mod",
+      "disableMod": "Couldn't disable the mod",
+      "createProfile": "Couldn't create the profile",
+      "deleteProfile": "Couldn't delete the profile",
+      "updateProfile": "Couldn't update the profile",
+      "applyProfile": "Couldn't apply the profile",
+      "deleteMod": "Couldn't delete the mod",
+      "rollBackModTools": "Couldn't roll back the mod loader",
+      "changeShortcut": "Couldn't change the shortcut",
+      "changeCapturesFolder": "Couldn't change the captures folder",
+      "resetCapturesFolder": "Couldn't reset the captures folder",
+      "openCapturesFolder": "Couldn't open the captures folder",
+      "openModsFolder": "Couldn't open the mods folder",
+      "changeModsFolder": "Couldn't change the mods folder",
+      "resetModsFolder": "Couldn't reset the mods folder",
+      "saveWallpaper": "Couldn't save the wallpaper",
+      "saveGameIcon": "Couldn't save the game icon",
+      "removeSession": "Couldn't remove the play session",
       "download": "Download failed",
       "predownload": "Pre-download failed",
-      "pause": "Pause failed",
-      "resume": "Resume failed",
-      "prioritizeDownload": "Prioritize download failed",
-      "cancel": "Cancel failed",
-      "switchGame": "Switch game failed",
-      "openLogsFolder": "Open logs folder failed",
-      "saveDiagnostics": "Save diagnostics failed",
-      "wipeLauncherData": "Wipe launcher data failed",
+      "pause": "Couldn't pause the download",
+      "resume": "Couldn't resume the download",
+      "prioritizeDownload": "Couldn't move the download to the front",
+      "cancel": "Couldn't cancel the download",
+      "switchGame": "Couldn't switch games",
+      "openLogsFolder": "Couldn't open the logs folder",
+      "saveDiagnostics": "Couldn't save diagnostics",
+      "wipeLauncherData": "Couldn't clear launcher data",
       "repair": "Repair failed",
-      "cleanGameFiles": "Clean up failed",
-      "moveGame": "Move game failed",
+      "cleanGameFiles": "Couldn't clean up game files",
+      "moveGame": "Couldn't move the game",
       "uninstall": "Uninstall failed",
-      "openFolder": "Open folder failed",
+      "openFolder": "Couldn't open the folder",
       "install": "Install failed",
-      "resumeInstall": "Resume install failed",
-      "openGameFolder": "Open game folder failed",
-      "addToSteam": "Add to Steam failed",
-      "killGame": "Kill game failed",
-      "openScreenshotsFolder": "Open screenshots folder failed",
-      "showInFolder": "Show in folder failed",
+      "resumeInstall": "Couldn't resume the installation",
+      "openGameFolder": "Couldn't open the game folder",
+      "addToSteam": "Couldn't add the game to Steam",
+      "killGame": "Couldn't force close the game",
+      "openScreenshotsFolder": "Couldn't open the screenshots folder",
+      "showInFolder": "Couldn't show the file in its folder",
       "copy": "Copy failed",
-      "favourite": "Change favourites failed",
-      "loadMod": "Load mod failed",
-      "updateMod": "Update mod failed",
-      "cancelModDownload": "Cancel mod download failed",
-      "openLink": "Open link failed",
-      "keepGoing": "Could not keep the download going",
-      "compileShaders": "Compile shaders failed",
-      "clearShaders": "Clear shaders failed",
-      "deleteShaderRecording": "Delete the recording failed",
-      "setShaderCacheLimit": "Change the shader cache size failed",
-      "queueShaders": "Change the compile queue failed",
+      "favourite": "Couldn't update favourites",
+      "loadMod": "Couldn't load the mod",
+      "updateMod": "Couldn't update the mod",
+      "cancelModDownload": "Couldn't cancel the mod download",
+      "openLink": "Couldn't open the link",
+      "keepGoing": "Couldn't continue the download",
+      "compileShaders": "Couldn't compile shaders",
+      "clearShaders": "Couldn't clear shaders",
+      "deleteShaderRecording": "Couldn't delete the recording",
+      "setShaderCacheLimit": "Couldn't change the shader cache size",
+      "queueShaders": "Couldn't update the shader queue",
       "updateCheck": "Update check failed"
     },
     "game": {
       "joinAnd": "{first} and {second}",
       "switchingQuality": {
         "title": "Switching {game} to {quality}",
-        "text": "Downloading the {quality} files and removing the {from} ones. Track it on Downloads."
+        "text": "Peebify is replacing the {from} files with {quality} files, follow progress in Downloads"
       },
       "switchUnfinished": {
         "title": "{game} didn't finish switching to {quality}",
-        "text": "Peebify closed partway through. Resume to finish downloading the {quality} files."
+        "text": "Peebify closed before the download finished, choose Resume to get the remaining {quality} files"
       },
       "checking": {
         "title": "Checking {game}",
@@ -1784,91 +1946,91 @@
       "checkFailed": "Couldn't check for updates",
       "upToDate": {
         "title": "Up to date",
-        "text": "{game} is up to date."
+        "text": "{game} is up to date"
       },
       "updateAvailable": {
         "title": "Update available",
-        "text": "{game} has a new version ready."
+        "text": "An update is available for {game}"
       },
       "quickRepair": {
         "title": "Quick repair for {game}",
-        "text": "Checking file sizes against the local manifest."
+        "text": "Checking each file against its expected size…"
       },
       "fullRepair": {
         "title": "Full repair for {game}",
-        "message": "This hashes every installed game file and re-downloads any that are missing or corrupted. It is far more thorough than a quick repair, and can take a while.",
+        "message": "Full repair checks every game file and downloads missing or damaged files again, so it takes longer than quick repair",
         "confirm": "Full repair"
       },
       "cleanUp": {
         "title": "Clean up {game}",
-        "checking": "Looking for files to remove.",
-        "message_one": "This file of {size} is left over from older versions and will be deleted.",
-        "message_other": "These {count} files, {size} in all, are left over from older versions and will be deleted.",
+        "checking": "Looking for files to remove…",
+        "message_one": "Peebify will delete one file left over from an older version, freeing {size}",
+        "message_other": "Peebify will delete {count} files left over from older versions, freeing {size}",
         "more": "and {count} more"
       },
       "tooOld": {
         "title": "Download {game} again",
-        "message": "This version is too old to patch, so the whole game is downloaded again ({size})."
+        "message": "This version is too old to patch, so Peebify needs to download the full game again ({size})"
       },
       "repairing": {
         "title": "Repairing {game}",
-        "text": "Verifying game files. Track it on Downloads."
+        "text": "Peebify is checking your game files, follow progress in Downloads"
       },
       "located": {
         "title": "{game} located",
-        "checking": "Verifying your installation. Track it on the Downloads page.",
-        "linkedUnchecked": "Linked your existing installation. Run a full repair from Settings if it has problems.",
-        "linked": "Linked your existing installation."
+        "checking": "Peebify is checking your installation, follow progress in Downloads",
+        "linkedUnchecked": "Peebify linked your existing installation, and if you run into problems you can run a full repair from Settings",
+        "linked": "Linked your existing installation"
       },
       "locateFailed": "Couldn't locate {game}",
       "kill": {
-        "title": "Kill {game}?",
-        "message": "The game closes at once, without saving.",
-        "confirm": "Kill game"
+        "title": "Force close {game}?",
+        "message": "The game will close immediately and you'll lose any unsaved progress",
+        "confirm": "Force close game"
       },
       "move": {
         "title": "Move {game}",
-        "message": "Pick a new folder next. The game files are moved there and the old folder is removed once it's done.",
+        "message": "Choose a destination folder and Peebify will move the game files there before removing the old folder",
         "confirm": "Choose folder"
       },
       "discard": {
         "title": "Discard the {game} download?",
-        "message": "This deletes the files downloaded so far by the unfinished install. You can start the install again later.",
+        "message": "This deletes the files downloaded so far, but you can start a new installation later",
         "confirm": "Discard"
       },
       "discarding": {
         "title": "Discarding {game}",
-        "text": "Removing the unfinished download."
+        "text": "Removing the unfinished download…"
       },
       "uninstall": {
         "title": "Uninstall {game}?",
-        "steam": "Steam will ask you to confirm the uninstall, and Peebify removes {game} from its library. Your launcher settings and playtime history are kept.",
-        "steamMods_one": "Steam will ask you to confirm the uninstall, and Peebify removes {game} from its library. The mod you installed for it is removed too. Your launcher settings and playtime history are kept.",
-        "steamMods_other": "Steam will ask you to confirm the uninstall, and Peebify removes {game} from its library. The {count} mods you installed for it are removed too. Your launcher settings and playtime history are kept.",
-        "files": "This permanently deletes the installed game files from your disk. Your launcher settings and playtime history are kept. Screenshots in the game folder move to your captures folder.",
-        "filesMods_one": "This permanently deletes the installed game files from your disk, along with the mod you installed for it. Your launcher settings and playtime history are kept. Screenshots in the game folder move to your captures folder.",
-        "filesMods_other": "This permanently deletes the installed game files from your disk, along with the {count} mods you installed for it. Your launcher settings and playtime history are kept. Screenshots in the game folder move to your captures folder."
+        "steam": "Steam will ask you to confirm before uninstalling {game}. Peebify removes it from your library and keeps your launcher settings and playtime history",
+        "steamMods_one": "Steam will ask you to confirm before uninstalling {game}. Peebify removes the game from your library and deletes its installed mod, but keeps your launcher settings and playtime history",
+        "steamMods_other": "Steam will ask you to confirm before uninstalling {game}. Peebify removes the game from your library and deletes its {count} installed mods, but keeps your launcher settings and playtime history",
+        "files": "This permanently deletes the installed game files. Peebify keeps your launcher settings and playtime history and moves screenshots from the game folder to your captures folder",
+        "filesMods_one": "This permanently deletes the game files and the mod you installed. Peebify keeps your launcher settings and playtime history and moves screenshots from the game folder to your captures folder",
+        "filesMods_other": "This permanently deletes the game files and the {count} mods you installed. Peebify keeps your launcher settings and playtime history and moves screenshots from the game folder to your captures folder"
       },
       "uninstalling": {
         "title": "Uninstalling {game}",
-        "textSteam": "Handing the uninstall to Steam.",
-        "text": "Removing game files."
+        "textSteam": "Waiting for Steam to handle the uninstall…",
+        "text": "Removing game files…"
       },
-      "closeFirst": "Close {game} first.",
-      "jobActiveBlocker": "Finish or cancel this game's current download, repair or move first."
+      "closeFirst": "Close {game} first",
+      "jobActiveBlocker": "Finish or cancel this game's current download, repair or move first"
     },
     "cancelInstall": {
-      "title": "Cancel {game} install?",
-      "message": "The files downloaded so far will be deleted and the next install starts from the beginning.",
+      "title": "Cancel the installation of {game}?",
+      "message": "Canceling deletes everything downloaded so far, so you'll have to start the download over",
       "confirm": "Cancel install",
       "keep": "Keep downloading"
     },
     "enableMods": {
-      "riskWarning": "Most gacha games don't allow mods in their terms of service, so using them puts your account at risk. By turning mods on, you accept that risk."
+      "riskWarning": "Using mods may break a game's rules and get your account banned, so turn them on only if you accept that risk"
     },
     "shortcut": {
-      "blockedKey": "That key cannot be used in a shortcut. Try a letter, digit, function or navigation key.",
-      "needsModifier": "Add Ctrl, Alt or Shift, or use a function key."
+      "blockedKey": "That key can't be used in a shortcut, try a letter, number, function key or navigation key",
+      "needsModifier": "Add Ctrl, Alt or Shift, or use a function key"
     }
   },
   "stages": {
@@ -1919,38 +2081,38 @@
       "ko": "KR",
       "zh": "CN"
     },
-    "updateServerNoAnswer": "The update server did not answer.",
+    "updateServerNoAnswer": "The update server didn't respond, check your connection and try again",
     "upNext": "Up next",
     "captures": {
-      "readFailed": "Could not read your captures.",
-      "deleteFailed": "Could not delete that capture."
+      "readFailed": "Couldn't open your captures",
+      "deleteFailed": "Couldn't delete this capture"
     },
     "gamebanana": {
       "unreachable": {
         "title": "Couldn't reach GameBanana",
-        "text": "Check your internet connection, then try again."
+        "text": "Check your internet connection, then try again"
       },
       "loadFailed": "Couldn't load mods from GameBanana",
-      "busy": "GameBanana is busy or down right now. Try again in a minute.",
-      "installUnfinished": "The install did not finish."
+      "busy": "GameBanana is busy or unavailable, try again in a minute",
+      "installUnfinished": "The installation didn't finish"
     },
-    "restartFailed": "Peebify could not restart to update.",
-    "updateCheckFailed": "The update check failed."
+    "restartFailed": "Peebify couldn't restart to install the update",
+    "updateCheckFailed": "Couldn't check for updates"
   },
   "stores": {
     "media": {
       "partialTitle": "Some captures were not deleted",
       "failedTitle": "Delete failed",
-      "partialText": "{deleted} deleted, {failed} failed. {error}",
-      "checkLogs": "Check the logs for details.",
-      "noneDeleted": "Those captures could not be deleted."
+      "partialText": "{deleted} deleted · {failed} failed · {error}",
+      "checkLogs": "Open the logs folder for details",
+      "noneDeleted": "Couldn't delete those captures"
     },
     "launcherUpdate": {
-      "manualInstall": "Peebify v{version} couldn't install on its own. Choose Try again to install it now.",
+      "manualInstall": "Peebify couldn't install v{version} automatically, select Try again to install it now",
       "startFailed": "Update failed to start",
       "restart": {
         "title": "Restart Peebify now?",
-        "message": "A game, download or mod install is still running. Peebify closes while the update installs.",
+        "message": "A game, download or mod installation is still running, and Peebify will close while it installs the update",
         "confirm": "Restart now"
       }
     }
@@ -1969,10 +2131,10 @@
     },
     "reorderHint": "Press Alt with the up or down arrow to move this game",
     "notes": {
-      "steamOnly": "{game} is only distributed on PC through Steam. Install it there first, then point Peebify at the folder. Peebify launches it through Steam, so the overlay and playtime tracking keep working.",
-      "re1999": "Bluepoch ships Reverse: 1999 as whole archives with no per-file checksums, so Peebify can install and update the game but cannot check individual files. Repair clears leftover update folders; a damaged install has to be reinstalled.",
-      "bd2": "Neowiz ships Brown Dust II as one client package, so Peebify installs and updates it in a single download. Peebify checksums every file it unpacks, but repairing even one of them means fetching that whole package again.",
-      "dna": "Pan Studio ships Duet Night Abyss as one archive, so Peebify installs and updates it in a single download and unpacks it with HDiffPatch. Peebify checks every file against Pan Studio's checksums, but repairing even one of them means fetching that whole archive again."
+      "steamOnly": "Install {game} through Steam, then select its folder in Peebify. Peebify launches the game through Steam so the overlay and playtime tracking keep working",
+      "re1999": "Bluepoch provides Reverse: 1999 as complete archives without individual file checksums, so Peebify can't verify each file. Repair clears leftover update folders, but you'll need to reinstall the game to replace damaged files",
+      "bd2": "Neowiz distributes Brown Dust II as a single download. Peebify checks every file as it unpacks the game, but repairing even one file requires downloading the whole package again",
+      "dna": "Pan Studio distributes Duet Night Abyss as one archive. Peebify unpacks it with HDiffPatch and checks each file against the publisher's checksums, but repairing even one file requires downloading the full archive again"
     },
     "playtime": {
       "range": {
@@ -1991,10 +2153,10 @@
       "gpu": "{gpu} · driver {version}",
       "driverUnknown": "unknown",
       "intel": "Experimental on Intel",
-      "noGpu": "Shader pre-compilation needs an NVIDIA, AMD or Intel graphics card.",
-      "loadFailed": "Couldn't load the shader status.",
+      "noGpu": "You'll need an NVIDIA, AMD or Intel graphics card to pre-compile shaders",
+      "loadFailed": "Couldn't load the shader status",
       "retry": "Try again",
-      "noGpuText": "Your games still prepare their own shaders as they play."
+      "noGpuText": "Your games will still prepare shaders while you play"
     },
     "details": {
       "shaders": "Shaders"
@@ -2006,8 +2168,8 @@
       "driverDefault": "driver default, {size}",
       "driverDefaultUnlimited": "driver default, no limit",
       "off": "cache turned off",
-      "cantChange": "Peebify can only change NVIDIA's cache size.",
-      "cantRead": "Peebify couldn't read the driver's cache size.",
+      "cantChange": "You can only change the cache size on NVIDIA graphics cards",
+      "cantRead": "Peebify couldn't read the driver's cache size",
       "perGame": "{size} per game",
       "mode": {
         "default": "Driver default",
@@ -2015,12 +2177,12 @@
         "off": "Off"
       },
       "saving": "Saving…",
-      "saved": "Saved. Games you start next use it.",
-      "notSaved": "Not confirmed yet. It shows here once Windows has applied it.",
-      "warnDefault": "The driver's default limit may push games out",
+      "saved": "Saved, the new limit applies the next time you start a game",
+      "notSaved": "The new limit will appear here once Windows applies it",
+      "warnDefault": "The default limit may clear older games' shaders",
       "warnFull": "The cache is nearly full",
-      "warnFixedFull": "The cache is nearly full, so the driver removes the files of the oldest games as new ones arrive",
-      "linkMissing": "The driver's cache folder {dir} is a link to a drive that isn't connected. Reconnect that drive, or remove the link so the driver makes the folder again."
+      "warnFixedFull": "The cache is nearly full, so the driver may remove older shader files to make room",
+      "linkMissing": "The cache folder at {dir} links to a disconnected drive. Reconnect the drive or remove the link so the driver can recreate the folder"
     },
     "status": {
       "compiling": "Compiling {percent}%",
@@ -2042,30 +2204,30 @@
       "queuePaused": "The queue is paused",
       "waitsForGame": "Waits for a game to close",
       "pressStart": "Starts when you press Compile queue",
-      "startsNext": "Starts as soon as nothing else is compiling",
-      "waitsTurn": "Starts after the compile before it",
-      "waitsDisabled": "Waits for pre-compilation to be turned on",
+      "startsNext": "Starts when the shader compiler is free",
+      "waitsTurn": "Starts when the previous game finishes compiling",
+      "waitsDisabled": "Waiting for you to turn on shader pre-compilation",
       "waitsBusy": "Waits for its download or repair to finish",
-      "waitsNoCard": "Waits for the graphics card to come back",
+      "waitsNoCard": "Waiting for the graphics card to become available",
       "notDirectX": "Not a DirectX game",
-      "notDirectXDetail": "Runs on {api}. Pre-compiling only helps DirectX games",
+      "notDirectXDetail": "This game uses {api}, which doesn't support pre-compilation here",
       "waitingShared": "Waiting for shared recordings",
-      "waitingSharedDetail": "None on peebify.net for this version yet",
+      "waitingSharedDetail": "No shared recordings for this version yet",
       "sharingOff": "Sharing is off",
-      "sharingOffDetail": "It compiles from recordings shared on peebify.net",
+      "sharingOffDetail": "This game uses shared recordings from peebify.net",
       "gpu": "Unsupported graphics card",
       "gpuVulkan": "Vulkan isn't supported on this card yet",
-      "gpuVulkanDetail": "Pre-compiling Vulkan games needs an NVIDIA graphics card for now",
+      "gpuVulkanDetail": "Pre-compiling shaders for Vulkan games currently requires an NVIDIA graphics card",
       "cacheOff": "The driver's shader cache is turned off",
       "cacheOffDetail": "Turn it back on under Options › Shader cache",
       "cacheMissing": "The driver's cache folder can't be reached",
       "off": "Turned off",
       "lastFailed": "Last compile failed",
-      "lastFailedDetail": "The graphics driver turned down every pipeline. A driver update may help.",
+      "lastFailedDetail": "The graphics driver rejected every pipeline, so updating the driver may help",
       "notCompiled": "Not compiled yet",
-      "notPlannedDetail": "Its plan is made when it compiles",
+      "notPlannedDetail": "Peebify creates a plan when compilation starts",
       "nothingFound": "Nothing to compile",
-      "nothingFoundDetail": "No shaders Peebify can compile were found",
+      "nothingFoundDetail": "Peebify found no compatible shaders",
       "unfinished": "Not fully compiled",
       "unfinishedDetail": "{done} of {total} compiled",
       "needsCompiling": "Needs compiling",
@@ -2077,74 +2239,74 @@
         "damaged": "Its Windows shader cache was damaged",
         "cacheGone": "Its shader cache was removed",
         "cachePartlyGone": "Part of its shader cache is gone",
-        "cacheMissed": "The compile missed the cache the game uses",
+        "cacheMissed": "The game uses a different shader cache",
         "new_one": "{n} new pipeline",
         "new_other": "{n} new pipelines",
-        "planChanged": "The plan changed, compile again"
+        "planChanged": "The shader plan changed, compile again"
       },
       "partial": "Partial: built-in shaders only",
-      "partialRecording": "Partial: built-in shaders now, the rest as you play",
-      "recordedOnly": "Recorded pipelines only: this game's shaders combine into more than a compile can hold",
-      "amdPartial": "Every DirectX 11 shader except the vertex shaders no recording covers",
-      "unreached": "The compile didn't reach this game's shader cache",
-      "unreachedDetail": "The game built its pipelines itself on its next start",
+      "partialRecording": "Prepares built-in shaders now and the rest while you play",
+      "recordedOnly": "Too many shader combinations to prepare them all, so only recorded pipelines are included",
+      "amdPartial": "Includes all DirectX 11 shaders except unrecorded vertex shaders",
+      "unreached": "Compiled shaders didn't reach the game's cache",
+      "unreachedDetail": "The game rebuilt its pipelines the next time it launched",
       "notReached": "Not reached yet",
-      "notReachedDetail": "Goes into the game's cache when it closes or Peebify starts",
-      "closeFirst": "Close the game first, then it goes into its cache",
-      "runOnce": "Launch the game once and close it, then it goes into its cache",
+      "notReachedDetail": "Shaders will be saved when the game closes or Peebify starts",
+      "closeFirst": "Close the game to save the compiled shaders to its cache",
+      "runOnce": "Start the game once, then close it to save the compiled shaders",
       "overLimit": "Too big for the shader cache",
-      "overLimitDetail": "Raise the driver's shader cache size so it keeps them",
+      "overLimitDetail": "Raise the driver's cache limit to keep all the shaders",
       "cacheFull": "Shader cache full",
-      "cacheFullDetail": "The driver removed the files of older games to make room",
+      "cacheFullDetail": "The driver cleared older games' cached shaders to make room",
       "gameCacheFull": "Shader cache full for this game",
-      "gameCacheFullDetail": "The driver drops some of its shaders to make room",
+      "gameCacheFullDetail": "The driver removes some of this game's shaders to make room",
       "compiled": "Up to date",
       "compiledDetail_one": "{n} pipeline",
       "compiledDetail_other": "{n} pipelines",
       "fewNew_one": "{n} new, compiled before it next starts",
       "fewNew_other": "{n} new, compiled before it next starts",
-      "fewNewLater_one": "{n} new, compiled once more arrive",
-      "fewNewLater_other": "{n} new, compiled once more arrive",
+      "fewNewLater_one": "{n} new pipeline, waiting for more before compiling",
+      "fewNewLater_other": "{n} new pipelines, waiting for more before compiling",
       "canCompileMore_one": "Peebify can now compile {n} more pipeline",
       "canCompileMore_other": "Peebify can now compile {n} more pipelines",
       "partly": "Partly compiled",
-      "partlyDetail_one": "The driver refused or crashed on {n} pipeline out of {total}",
-      "partlyDetail_other": "The driver refused or crashed on {n} pipelines out of {total}",
+      "partlyDetail_one": "The driver rejected a pipeline or crashed while compiling it ({n} of {total})",
+      "partlyDetail_other": "The driver rejected pipelines or crashed while compiling them ({n} of {total})",
       "empty": "Nothing to compile yet",
-      "noPipelinesDetail": "The recording has no pipelines yet. Play it again to record them.",
+      "noPipelinesDetail": "Play again to record pipelines for this game",
       "unchecked": "Not checked yet",
       "uncheckedDetail": "Peebify checks it before compiling",
       "estimate": "about {time}",
       "whyLong": {
-        "lastFailed": "Driver {driver} turned down every pipeline the last compile offered it. A driver or game update may change that.",
-        "notPlanned": "Peebify works out what this game needs the first time it compiles it.",
-        "nothingFound": "The last compile found no shaders Peebify can compile for this game. Recording a session, or a game update, may give it some.",
-        "nothingFoundUpdate": "The last compile found nothing Peebify can compile for this game. A game update may add some.",
-        "waitingShared": "It compiles from recordings players share on peebify.net, and none are there for this version yet. Recording your own play is optional and stays off unless you turn it on in its details.",
-        "sharingOff": "It compiles from recordings players share on peebify.net, which aren't used while sharing is off (Options › Sharing). Recording your own play is optional and stays off unless you turn it on in its details.",
-        "neverCompiled_one": "{n} pipeline is waiting for its first compile.",
-        "neverCompiled_other": "{n} pipelines are waiting for their first compile.",
-        "unfinished": "The last compile stopped before the end. Compiling again carries on with what is left.",
-        "driver": "The compiled shaders were made for driver {from}. Driver {driver} keeps a shader cache of its own, so they are compiled again for it.",
-        "newDriver": "The compiled shaders were made for an earlier driver. Driver {driver} keeps a shader cache of its own, so they are compiled again for it.",
-        "api": "The compiled shaders were made for {from}. The game now runs on {to}, which needs shaders of its own.",
-        "damaged": "The Windows shader cache the last compile wrote into was damaged, so Peebify removed it. Compile the game again to rebuild its shaders.",
-        "cacheGone": "The driver's shader cache no longer holds this game's files, so its shaders need compiling again.",
-        "cachePartlyGone": "The driver's shader cache dropped part of this game's files, so its shaders need compiling again.",
-        "cacheMissed": "The last compile filled a different shader cache than the one the game was seen to use, so the next compile runs under the name the game runs as.",
-        "cacheFull": "The AMD driver's shader cache is full, so it removed the files of older games, some of this game's among them. Peebify doesn't compile it again on its own, since that would only push out another game. Compile now still compiles everything again.",
-        "gameCacheFull": "The Intel driver keeps a fixed amount of compiled shaders for each game. This game's share is full, so the driver drops some of its shaders. Peebify doesn't compile it again on its own, since that would only push out more of them. Compile now still compiles everything again.",
-        "new_one": "{n} pipeline arrived since the last compile, enough to be worth compiling again.",
-        "new_other": "{n} pipelines arrived since the last compile, enough to be worth compiling again.",
-        "unreached": "On its first start after the last compile, the game still had to build the compiled pipelines itself, so they never landed where it looks for them. Peebify won't compile it on its own until the driver or the game changes. Compile now tries again.",
-        "notReached": "The compiled pipelines go into the game's own cache when the game exits or Peebify starts. Until then the game can't use them.",
-        "closeFirst": "The compile is done. Its pipelines go into the game's own cache once the game closes, and its next start uses them.",
-        "runOnce": "The compile is done, but the game's own cache was last written under an earlier driver, so its pipelines can't go in yet. Launch the game once and close it: that run moves its cache to this driver, and the pipelines go in as it closes.",
-        "tooBig": "Its compiled shaders are bigger than the driver's shader cache, so the driver keeps only part of them. Raise the cache size under Options.",
-        "partly_one": "Driver {driver} turned down or crashed on {n} of {total} pipelines. The game builds it itself the first time it needs it, and a newer driver may accept it.",
-        "partly_other": "Driver {driver} turned down or crashed on {n} of {total} pipelines. The game builds those itself the first time it needs them, and a newer driver may accept them.",
-        "newBelow_one": "{n} pipeline arrived since the last compile. The next compile includes it.",
-        "newBelow_other": "{n} pipelines arrived since the last compile. The next compile includes them."
+        "lastFailed": "Driver {driver} rejected every pipeline last time, so a game or driver update may help",
+        "notPlanned": "The first time Peebify compiles shaders for this game, it checks which ones the game needs",
+        "nothingFound": "Peebify found no compatible shaders, but a recording or game update may add some",
+        "nothingFoundUpdate": "Peebify found no compatible shaders yet, but a game update may add some",
+        "waitingShared": "No one has shared a recording for this version on peebify.net yet. Recording your own session is optional and off by default, but you can turn it on in the game's shader details",
+        "sharingOff": "This game uses shared recordings from peebify.net, so turn on sharing under Options › Sharing to use them. Recording your own sessions is optional and stays off by default",
+        "neverCompiled_one": "{n} pipeline is ready to compile for the first time",
+        "neverCompiled_other": "{n} pipelines are ready to compile for the first time",
+        "unfinished": "Compilation stopped early, select Compile again to pick up where you left off",
+        "driver": "These shaders were compiled for driver {from}, so Peebify needs to rebuild them for driver {driver}",
+        "newDriver": "These shaders were compiled for an older driver, so Peebify needs to rebuild them for driver {driver}",
+        "api": "The game switched from {from} to {to}, so it needs a new set of shaders",
+        "damaged": "Peebify removed a damaged Windows shader cache, so compile again to rebuild this game's shaders",
+        "cacheGone": "The driver no longer has this game's shaders in its cache, so they need to be compiled again",
+        "cachePartlyGone": "Some of this game's shaders are missing from the driver cache and need to be compiled again",
+        "cacheMissed": "Peebify saved shaders to a different cache than the game uses. Next time it'll use the game's process name to reach the right cache",
+        "cacheFull": "The AMD cache filled up and removed some of this game's shaders. Peebify won't retry automatically because that would remove another game's shaders, but you can rebuild them with Compile now",
+        "gameCacheFull": "This game reached Intel's per-game cache limit. Peebify won't retry automatically because rebuilding would replace other shaders again, but you can retry with Compile now",
+        "new_one": "{n} new pipeline is ready, so it's worth compiling again",
+        "new_other": "{n} new pipelines are ready, so it's worth compiling again",
+        "unreached": "The game rebuilt its pipelines at launch because it couldn't use Peebify's copy. Peebify will retry after a game or driver change, or you can select Compile now to try sooner",
+        "notReached": "The game can use these pipelines once Peebify saves them to its cache, either when the game closes or when Peebify starts",
+        "closeFirst": "Your shaders are ready, and Peebify will save them to the game's cache when you close it",
+        "runOnce": "Start the game once and close it to update its shader cache for the current driver, then Peebify can add the compiled pipelines",
+        "tooBig": "The driver can only keep some of this game's shaders unless you raise the cache size under Options",
+        "partly_one": "Driver {driver} rejected a pipeline or crashed while processing it ({n} of {total}). The game will build it when needed, and a newer driver may help",
+        "partly_other": "Driver {driver} rejected some pipelines or crashed while processing them ({n} of {total}). The game will build them when needed, and a newer driver may help",
+        "newBelow_one": "Peebify will include {n} new pipeline the next time it compiles shaders",
+        "newBelow_other": "Peebify will include {n} new pipelines the next time it compiles shaders"
       }
     },
     "row": {
@@ -2155,75 +2317,75 @@
       "stopFor": "Stop compiling {game}",
       "progress": "{game} compile progress",
       "clear": "Clear",
-      "clearFor": "Clear {game}'s compiled shaders",
-      "clearConfirmTitle": "Clear {game}'s compiled shaders?",
-      "clearConfirmMessage": "Peebify forgets which of {game}'s shaders it compiled, so they compile again next time. Your graphics driver keeps its cache, but on NVIDIA drivers from 621 {game}'s Windows shader cache is deleted too.",
+      "clearFor": "Reset shader compilation for {game}",
+      "clearConfirmTitle": "Reset shader compilation for {game}?",
+      "clearConfirmMessage": "Peebify will clear its record of {game}'s shaders and recompile them next time. Your graphics driver keeps its cache, but on NVIDIA drivers 621 and newer this also deletes the Windows shader cache for {game}",
       "details": "Details",
       "detailsFor": "Show details for {game}",
       "hideFor": "Hide details for {game}",
       "enableTitle": "Pre-compile {game}",
-      "enableDescription": "Includes it in compiles before a launch and in the background.",
-      "clearDescription": "Forgets what Peebify compiled, so it compiles again next time.",
+      "enableDescription": "Prepare shaders before launch and in the background",
+      "clearDescription": "Clear Peebify's record so it recompiles these shaders next time",
       "recordingTitle": "Recording",
       "clearTitle": "Clear compiled shaders"
     },
     "record": {
-      "full": "The recording reached its {size} limit, so nothing new is saved.",
-      "off": "Saves the shaders {game} makes while you play, so they can be compiled ahead of time.",
-      "again": "Recording was turned off because Peebify lost its anti-cheat check. Turn it on again to keep recording {game}.",
+      "full": "Recording reached the {size} limit, so no new shaders are being saved",
+      "off": "Save shaders while you play {game} so Peebify can prepare them before your next launch",
+      "again": "Peebify couldn't complete the anti-cheat check for {game}, so it turned off shader recording",
       "block": {
-        "notDirectX": "{game} isn't running on DirectX, so it can't be recorded.",
-        "gpu": "Recording needs an NVIDIA, AMD or Intel graphics card.",
-        "gpuVulkan": "Recording a Vulkan game needs an NVIDIA graphics card for now.",
-        "protected": "{game}'s anti-cheat keeps the recorder out."
+        "notDirectX": "{game} isn't using DirectX, so Peebify can't record its shaders",
+        "gpu": "You'll need an NVIDIA, AMD or Intel graphics card to record shaders",
+        "gpuVulkan": "Recording shaders for Vulkan games currently requires an NVIDIA graphics card",
+        "protected": "Anti-cheat software blocks shader recording in {game}"
       },
-      "onEmpty": "On. Nothing is saved until you start {game} from Peebify.",
-      "saved_one": "{n} shader saved so far.",
-      "saved_other": "{n} shaders saved so far.",
+      "onEmpty": "Recording is on and will start when you launch {game} from Peebify",
+      "saved_one": "{n} shader saved so far",
+      "saved_other": "{n} shaders saved so far",
       "delete": "Delete",
       "deleteFor": "Delete {game}'s saved shaders",
-      "deleteTip": "Deletes the saved shaders. They are recorded again the next time you play.",
+      "deleteTip": "Delete recorded shaders and start a new recording the next time you play",
       "deleteConfirmTitle": "Delete {game}'s saved shaders?",
-      "deleteConfirmMessage": "The shaders saved while you played {game} are deleted. They are only saved again the next time you play it from Peebify.",
+      "deleteConfirmMessage": "This deletes the shaders recorded while you played {game}. Recording starts again the next time you launch the game from Peebify",
       "tip": "Record {game}",
       "confirmTitle": "Record {game}'s shaders?",
-      "confirmMessage": "While you play, Peebify records the shaders and pipelines {game} creates so they can be compiled before your next launch, and shares them with other Peebify players. To do this, a small helper hooks into the game the way mods do. The anti-cheat in some games treats that as cheating and can ban your account. The risk is low but not zero, and it's yours to take.",
-      "confirmMessageLocal": "While you play, Peebify records the shaders and pipelines {game} creates so they can be compiled before your next launch. They stay on this PC, since sharing the shaders you record is turned off. To do this, a small helper hooks into the game the way mods do. The anti-cheat in some games treats that as cheating and can ban your account. The risk is low but not zero, and it's yours to take.",
-      "confirmMessageIntel": "While you play, Peebify records the shaders and pipelines {game} creates so they can be compiled before your next launch. They stay on this PC, since recordings made on Intel graphics aren't shared. To do this, a small helper hooks into the game the way mods do. The anti-cheat in some games treats that as cheating and can ban your account. The risk is low but not zero, and it's yours to take.",
+      "confirmMessage": "Peebify records shaders and pipelines while you play {game} so it can prepare them before your next launch. Peebify shares them with other players. The recorder hooks into the game like a mod, so anti-cheat software may flag it and your account could be banned",
+      "confirmMessageLocal": "Peebify records shaders and pipelines while you play {game} so it can prepare them before your next launch. Sharing is off, so recordings stay on this PC. The recorder hooks into the game like a mod, so anti-cheat software may flag it and your account could be banned",
+      "confirmMessageIntel": "Peebify records shaders and pipelines while you play {game} so it can prepare them before your next launch. Recordings made on Intel graphics stay on this PC. The recorder hooks into the game like a mod, so anti-cheat software may flag it and your account could be banned",
       "confirm": "Turn on recording",
-      "live_one": "Recording now: {n} new shader this session.",
-      "live_other": "Recording now: {n} new shaders this session.",
+      "live_one": "Recording · {n} new shader this session",
+      "live_other": "Recording · {n} new shaders this session",
       "phase": {
         "waiting": "Waiting for {game} to start…",
         "attaching": "Attaching the recorder to {game}…",
         "attached": "Waiting for {game} to start DirectX…"
       },
-      "paused": "Recording paused: limit reached.",
-      "failedAttach": "The recorder could not attach to {game}.",
-      "failedRecording": "Recording stopped early because of an error."
+      "paused": "Recording paused at the size limit",
+      "failedAttach": "The recorder couldn't connect to {game}",
+      "failedRecording": "An error stopped the recording early"
     },
     "traversal": {
       "title": "Traversal stutter fix",
       "tip": "Traversal stutter fix for {game}",
-      "off": "Cuts the hitches while moving through {game}'s world.",
-      "onEmpty": "On. It starts the next time you play {game} from Peebify.",
-      "placed_one": "Last session: {n} resource placed in pooled memory.",
-      "placed_other": "Last session: {n} resources placed in pooled memory.",
-      "inactive": "On, but it didn't take effect last session.",
-      "modded": "Off while mods are on.",
+      "off": "Reduce stutter as you move through the world in {game}",
+      "onEmpty": "The fix is on and will take effect the next time you launch {game} from Peebify",
+      "placed_one": "Last session · {n} resource used pooled memory",
+      "placed_other": "Last session · {n} resources used pooled memory",
+      "inactive": "Enabled, but didn't take effect last session",
+      "modded": "Off while mods are active",
       "block": {
-        "notDx12": "{game} isn't running on DirectX 12, so the fix can't run.",
-        "gpu": "The fix needs a graphics card with more than 8 GB of video memory.",
-        "protected": "{game}'s anti-cheat keeps the fix out."
+        "notDx12": "This fix needs DirectX 12, which {game} isn't using",
+        "gpu": "This fix requires a graphics card with more than 8 GB of video memory",
+        "protected": "Anti-cheat software blocks this fix in {game}"
       },
-      "confirmTitle": "Turn on the traversal fix for {game}?",
-      "confirmMessage": "While you play, Peebify places the small graphics resources {game} creates in memory it set aside, which cuts the hitches while moving through the world. To do this, a small helper hooks into the game the way mods do. The anti-cheat in some games treats that as cheating and can ban your account. The risk is low but not zero, and it's yours to take.",
+      "confirmTitle": "Turn on the stutter fix for {game}?",
+      "confirmMessage": "This fix sets aside memory for small graphics resources to reduce stutter as you move through {game}. It hooks into the game like a mod, so anti-cheat software may flag it and your account could be banned",
       "confirm": "Turn on the fix"
     },
     "scan": {
-      "partial": "Only these built-in shaders compile ahead of time. Recording finds the rest.",
-      "partialRecording": "Only these built-in shaders compile ahead of time. The rest are recorded as you play.",
-      "partialOnly": "Only these built-in shaders compile ahead of time."
+      "partial": "Peebify can prepare these built-in shaders now and find more by recording a session",
+      "partialRecording": "Peebify prepares these built-in shaders in advance and records the rest while you play",
+      "partialOnly": "Only these built-in shaders can be prepared in advance"
     },
     "queue": {
       "pause": "Pause",
@@ -2231,7 +2393,7 @@
       "scanning": "Scanning files",
       "checking": "Checking files",
       "compiling": "Compiling",
-      "handing": "Going into the game's cache",
+      "handing": "Saving shaders to the game's cache",
       "starting": "Starting",
       "paused": "Paused",
       "pausedGame": "Paused while a game runs",
@@ -2257,7 +2419,7 @@
       "drag": "Drag to reorder",
       "dragFor": "Drag to reorder {game}",
       "clear": "Clear queue",
-      "clearTip": "Removes every waiting game; background file scans stay",
+      "clearTip": "Remove all waiting games and let background file scans continue",
       "remove": "Remove",
       "moved": "{game} moved to position {position} of {total}",
       "games_one": "{count} game",
@@ -2267,49 +2429,49 @@
       "plusPlans": "plus plans to build",
       "top": "Move to top",
       "topFor": "Move {game} to the top",
-      "readyOne": "{game} is ready to compile.",
+      "readyOne": "Ready to compile shaders for {game}",
       "raiseLimit": "Raise the limit",
       "warning": {
-        "cacheOff": "The driver's shader cache is turned off, so it would keep nothing these compiles make. Turn it back on before you compile.",
-        "tooBig": "{game}'s shaders come to about {size} in the driver's cache, more than your {limit} limit, so the driver can't keep them all. Raise the limit before you compile.",
-        "over": "The queue adds about {size} and takes the cache past your {limit} limit, so older games may be pushed out.",
-        "big": "Compiling {game} adds about {size}. A cache that large can make the game start slower and use more memory.",
-        "bigRam": "Compiling {game} adds about {size}. In the game, the NVIDIA driver keeps about half of its shader cache in memory, more than this PC's RAM leaves free, so the game can start slower and run short of memory.",
-        "close": "After this queue the cache is close to its limit, and older games may be pushed out.",
-        "amdOver_one": "{games} adds about {size}, {over} more than the {free} left in the AMD driver's shader cache. The driver then removes the files of older games, and those games stutter until they're compiled again.",
-        "amdOver_other": "{games} add about {size}, {over} more than the {free} left in the AMD driver's shader cache. The driver then removes the files of older games, and those games stutter until they're compiled again.",
-        "amdBig": "Compiling {game} adds about {size}, more than the AMD driver's {limit} cache can hold.",
-        "gameTooBig": "{game}'s shaders come to about {size}, more than the {limit} the Intel driver keeps for each game, so it keeps only part of them."
+        "cacheOff": "Turn on the driver's shader cache before compiling so the driver can save your shaders",
+        "tooBig": "The shaders for {game} need about {size}, so raise the {limit} cache limit before compiling to keep them all",
+        "over": "This queue adds about {size}, exceeding the {limit} cache limit and potentially replacing cached shaders for older games",
+        "big": "Compiling shaders for {game} adds about {size} to the cache, which may increase startup time and memory use",
+        "bigRam": "Compiling shaders for {game} adds about {size}. The NVIDIA driver keeps about half the cache in memory while you play, which exceeds the available RAM and may slow startup or leave the game short of memory",
+        "close": "This queue brings the cache close to its limit, so the driver may remove cached shaders for older games",
+        "amdOver_one": "{games} needs about {size}, which is {over} more than the {free} available in the AMD shader cache. The driver will remove older games' shaders to make room, so those games may stutter until their shaders are rebuilt",
+        "amdOver_other": "{games} need about {size}, which is {over} more than the {free} available in the AMD shader cache. The driver will remove older games' shaders to make room, so those games may stutter until their shaders are rebuilt",
+        "amdBig": "Compiling {game} adds about {size}, more than the AMD driver's {limit} cache can hold",
+        "gameTooBig": "The shaders for {game} need about {size}, but the Intel driver keeps only {limit} per game, so some shaders won't fit"
       },
       "memoryLimit": "memory limit: {n} of {max} threads",
-      "memoryLimitTip_one": "The compile stays under its memory limit, so only {count} thread takes work right now. More start again as memory frees up.",
-      "memoryLimitTip_other": "The compile stays under its memory limit, so only {count} threads take work right now. More start again as memory frees up.",
+      "memoryLimitTip_one": "Using {count} thread to stay within the memory limit, with more starting as memory becomes available",
+      "memoryLimitTip_other": "Using {count} threads to stay within the memory limit, with more starting as memory becomes available",
       "title": "Compile queue",
       "start": "Start",
       "compileAll": "Compile all"
     },
     "failure": {
-      "dataFolderMissing": "The game's data folder wasn't found.",
-      "compilerMissing": "The shader compiler is missing from this install. Reinstalling Peebify brings it back.",
-      "compilerStart": "The shader compiler couldn't start.",
-      "compilerSilent": "The shader compiler started but never answered.",
-      "compilerCrashed": "The shader compiler closed partway. Compiling again carries on from there.",
-      "stoppedAtStart": "Windows closed the compile's copy of the game as it started. A Windows setting for the game's exe name or a security program can do that.",
-      "largePages": "Windows closed the compile's copy of the game as it started, because the large-page setting (UseLargePages) is on for the game's exe name. Turn it off to compile this game.",
-      "driverCrashed": "The graphics driver kept crashing, so the compile stopped. Compiling again carries on from there.",
-      "driverHung": "The graphics driver stopped responding, so the compile ended. Compiling again carries on from there.",
-      "prepare": "Peebify couldn't get the shader compiler ready. Something may be holding its files, so try again in a moment.",
-      "packWrite": "Peebify couldn't save its files for this game. Check that the drive has free space.",
-      "stateWrite": "Peebify couldn't save this game's shader progress. Check that the drive has free space and that nothing else has its files open, then compile again.",
-      "readFailed": "Peebify couldn't read the game's files.",
-      "device": "The shader compiler couldn't use the graphics card.",
-      "driverRejectedAll": "The graphics driver turned down the pipelines it was offered. A driver update may help.",
-      "cantBuildAll": "Peebify can't build these pipelines yet.",
-      "planTime": "Stopped: planning took over 30 minutes. The next compile tries again.",
-      "planMemory": "Stopped: this game's shaders combine into more than this PC's memory allows. The next compile tries again.",
-      "nothingToCompile": "Nothing to compile: Peebify found no shaders it can compile for this game yet. A recording or a game update may change that.",
-      "noCacheFile": "The game hasn't made its Vulkan pipeline cache yet. Start it once, close it, then compile again.",
-      "other": "Something went wrong. The log has the details."
+      "dataFolderMissing": "Couldn't find the game's data folder",
+      "compilerMissing": "Reinstall Peebify to restore the missing shader compiler",
+      "compilerStart": "The shader compiler couldn't start",
+      "compilerSilent": "The shader compiler started but didn't respond",
+      "compilerCrashed": "The shader compiler closed early, but you can compile again to pick up where you left off",
+      "stoppedAtStart": "Windows closed the game process used for compilation as it started. A Windows setting for the executable or a security app may have caused this",
+      "largePages": "Windows closed the game process used for compilation because UseLargePages is enabled for this game's executable. Turn off that setting to compile shaders for this game",
+      "driverCrashed": "The graphics driver kept crashing, but you can compile again to pick up where you left off",
+      "driverHung": "The graphics driver stopped responding, but you can compile again to pick up where you left off",
+      "prepare": "The shader compiler's files may be in use, so try again in a moment",
+      "packWrite": "Peebify couldn't save this game's files, check that the drive has enough free space",
+      "stateWrite": "Peebify couldn't save shader progress for this game. Check that the drive has free space and no other app is using the files, then compile again",
+      "readFailed": "Peebify couldn't read the game's files",
+      "device": "The shader compiler couldn't use the graphics card",
+      "driverRejectedAll": "The driver rejected these pipelines, so a graphics driver update may help",
+      "cantBuildAll": "Peebify can't build these pipelines yet",
+      "planTime": "Planning took over 30 minutes, so Peebify stopped and will try again the next time you compile",
+      "planMemory": "This game has more shader combinations than will fit in memory, so Peebify will try again the next time you compile",
+      "nothingToCompile": "Peebify found no compatible shaders for this game yet, but a recording or game update may add some",
+      "noCacheFile": "Start the game once and close it to create its Vulkan pipeline cache, then try compiling again",
+      "other": "Shader compilation stopped unexpectedly, check the log for details"
     },
     "time": {
       "min": "{n} min",
@@ -2319,21 +2481,21 @@
     "cloud": {
       "synced": "Synced with peebify.net",
       "checking": "Checking peebify.net for new shaders…",
-      "offline_one": "peebify.net is offline right now. Using the {n} shared shader you already have; checking again in about {time}.",
-      "offline_other": "peebify.net is offline right now. Using the {n} shared shaders you already have; checking again in about {time}.",
-      "offlineEmpty": "peebify.net is offline right now. Checking again in about {time}.",
-      "unavailable": "peebify.net isn't sharing shaders yet.",
-      "off": "Shader sharing is off.",
+      "offline_one": "peebify.net is offline, so we'll use the {n} shared shader on this PC and check again in about {time}",
+      "offline_other": "peebify.net is offline, so we'll use the {n} shared shaders on this PC and check again in about {time}",
+      "offlineEmpty": "peebify.net is offline, so we'll check again in about {time}",
+      "unavailable": "peebify.net isn't sharing shaders yet",
+      "off": "Shader sharing is off",
       "uploading": "Sending your recorded shaders to peebify.net…",
-      "waiting": "peebify.net asked Peebify to wait. Checking again in about {time}.",
-      "error": "Couldn't check peebify.net: {error}. Trying again soon.",
-      "errorUnknown": "Couldn't check peebify.net. Trying again soon.",
+      "waiting": "peebify.net asked us to wait, so we'll check again in about {time}",
+      "error": "Couldn't reach peebify.net ({error}), trying again soon",
+      "errorUnknown": "Couldn't reach peebify.net, trying again soon",
       "checkNow": "Check now"
     },
     "views": {
       "overview": "Overview",
       "options": "Options",
-      "label": "Shaders views",
+      "label": "Shader views",
       "games": "Games"
     },
     "buckets": {
@@ -2347,45 +2509,45 @@
       "idleTitle": "Nothing is compiling",
       "idleReady_one": "{count} game ready",
       "idleReady_other": "{count} games ready",
-      "idleDone": "Nothing needs compiling right now.",
+      "idleDone": "No shaders need compiling right now",
       "now": "Compiling now",
       "upNext": "Up next",
-      "byGameEmpty": "Nothing is in the cache yet.",
+      "byGameEmpty": "The cache is empty",
       "otherApps": "Other games and apps",
       "ofLimit": "of the {size} limit"
     },
     "games": {
-      "modsNote": "Mods are on: shaders a mod replaces aren't pre-compiled.",
+      "modsNote": "While mods are on, Peebify skips shaders that mods replace",
       "sourcesLine": "{files} from files · {recorded} recorded · {shared} shared",
       "onDisk": "{size} on disk"
     },
     "options": {
       "precompile": {
         "title": "Pre-compile shaders",
-        "description": "So games don't stutter while they compile mid-play."
+        "description": "Prepare shaders before you play to reduce stutter"
       },
       "beforeLaunch": {
         "title": "Before a game starts",
-        "description": "When shaders still need compiling."
+        "description": "Choose what to do if the game's shaders aren't ready"
       },
       "background": {
         "title": "After an update",
-        "description": "Of a game or your graphics driver."
+        "description": "Choose when to prepare shaders after a game or graphics driver update"
       },
       "cacheSize": {
         "title": "Shader cache size",
-        "description": "The NVIDIA driver's limit.",
-        "fixed": "The AMD driver fixes its size.",
-        "perGame": "The Intel driver fixes it for each game."
+        "description": "Set the NVIDIA driver's shader cache limit",
+        "fixed": "The AMD driver sets the cache size",
+        "perGame": "The Intel driver sets a separate limit for each game"
       },
       "shareDownload": {
         "title": "Use shaders other players found",
-        "description": "Lets a game compile before you've recorded it."
+        "description": "Prepare shaders using other players' recordings before you've made your own"
       },
       "shareUpload": {
         "title": "Share the shaders I record",
-        "description": "Sent without your name.",
-        "descriptionIntel": "Recordings made on Intel graphics aren't shared."
+        "description": "Shared without your name",
+        "descriptionIntel": "Recordings made on Intel graphics stay on this PC"
       },
       "groups": {
         "compiling": "When to compile",
@@ -2397,21 +2559,25 @@
       "inQueue": "In the compile queue"
     },
     "group": {
-      "offEverywhere": "Pre-compile shaders is off for every game",
+      "offEverywhere": "Shader pre-compilation is off for all games",
       "compile": "Compile"
     }
   },
   "launcherUpdate": {
-    "available": "v{version} is downloaded and ready. Restart to install it.",
-    "rollback": "GitHub's latest release is v{version}, older than yours. Restart to roll back.",
-    "failed": "The last update attempt failed.",
+    "available": "v{version} is ready, restart Peebify to install it",
+    "rollback": "Restart to roll back to v{version}, an older release from GitHub",
+    "failed": "The last update attempt failed",
     "upToDate": "You're up to date",
+    "checkedNow": "Checked just now",
+    "checkedMinutes_one": "Checked {count} minute ago",
+    "checkedMinutes_other": "Checked {count} minutes ago",
+    "checkedAt": "Checked {time}",
+    "check": "Check for updates",
+    "checking": "Checking…",
     "checksOff": "Update checks are off",
     "restartNow": "Update and restart",
     "rollBack": "Roll back",
-    "tryAgain": "Try again",
-    "checkNow": "Check now",
-    "whatsNew": "What's new"
+    "tryAgain": "Try again"
   },
   "discord": {
     "scan": "Look for running Discord clients",
@@ -2420,6 +2586,6 @@
     "signedIn": "Signed in",
     "chosenAccount": "Chosen account",
     "notRunning": "Not running",
-    "noneFound": "No signed-in Discord client answered. Start Discord, then check again."
+    "noneFound": "Peebify couldn't find a signed-in Discord app, open Discord and sign in before checking again"
   }
 }

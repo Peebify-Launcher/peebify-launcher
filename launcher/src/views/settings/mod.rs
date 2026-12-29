@@ -34,7 +34,7 @@ use crate::views::assets::{
 };
 use crate::views::data::{
     self, game, game_color, is_game_color, section, setting, Choices, GameId, Kind, Setting, SettingOption,
-    SettingsCategory, GAMES, SETTINGS_SECTIONS,
+    SettingText, SettingsCategory, GAMES, SETTINGS_SECTIONS,
 };
 use crate::views::events::{accelerator_of, capture_hint, Keys, KeysProps, ShortcutCapture};
 use crate::views::ipc::{
@@ -44,6 +44,7 @@ use crate::views::ipc::{
     wipe_launcher_data, DiscordClient, LoaderSetting, LoaderSettingKind, MediaSlice, MediaType, OverlayAudioTrack,
     OverlayConfig, SettingValue,
 };
+use crate::views::home::news_open;
 use crate::views::layout::rail_nav;
 use crate::views::menus::{
     ColorOut, ColorPopover, ColorProps, Fold, Hint, HintProps, Placement, Select, SelectProps, NARROW,
@@ -60,7 +61,7 @@ use crate::views::text::{self, fmt_date, fmt_hm, now_ms, t, tv, Arg, DateParts};
 use crate::views::widgets::{
     activated, flow, ink_to, label, lit, plain_box, plain_text, plant_icon, plate, pressable, ActionButton, BoxProps,
     ButtonProps, CardProps, CrossfadeMedia, CrossfadeProps, GroupBox, GroupLabel, GroupProps, Icon, Ink, LabelProps,
-    MediaOut, SegmentProps, SegmentedControl, SettingCard, SettingsGroup, Toggle, ToggleProps,
+    MediaOut, SegmentProps, SegmentedControl, SettingCard, SettingsGroup, Size, Toggle, ToggleProps, Variant,
 };
 use crate::views::{
     accent_grad, black, white, Recipe, ACCENT_B, LEADING_SNUG, RADIUS_KEY, RADIUS_SMALL, RADIUS_TILE, RADIUS_TINY,
@@ -587,7 +588,7 @@ impl Panel {
         let all = |_: Option<&str>| true;
         match cat {
             SettingsCategory::Overlay => panel.parts.push(hold(cx, column, Slot::Overlay)),
-            SettingsCategory::Launcher => panel.launcher = LauncherTab::plant(cx, column, section.settings, width),
+            SettingsCategory::Launcher => panel.launcher = LauncherTab::plant(cx, column, section.settings),
             SettingsCategory::Appearance => {
                 panel.parts.push(hold(cx, column, Slot::HomeScreen));
                 let sidebar = |name: Option<&str>| name == Some(SIDEBAR_GROUP);
@@ -630,14 +631,11 @@ impl Panel {
         }
     }
 
-    // Sizes the library column and the launcher credits to the window width.
+    // Sizes the library column to the window width.
     fn fit(&mut self, cx: &mut Cx, width: f32) {
         if let (Some(left), Some(scene)) = (self.library, cx.scene()) {
             let side = Dim::Px(library_width(width));
             scene.set_style(left, Style { size: (side, Dim::Auto), shrink: 0.0, ..stack(0.0) });
-        }
-        if let Some(launcher) = self.launcher.as_mut() {
-            launcher.fit(cx, width);
         }
     }
 
@@ -1022,7 +1020,7 @@ enum RowControl {
     Segmented(SegmentedControl),
     Select(Select),
     Number(NumberField),
-    Action(ActionButton),
+    Action(Vec<(ActionButton, &'static str)>),
 }
 
 struct Drawn {
@@ -1063,7 +1061,10 @@ impl SettingRow {
             }
             Kind::Select { .. } => RowControl::Select(Select::plant(cx, slot, select_props(setting, &drawn))),
             Kind::Number { .. } => RowControl::Number(NumberField::plant(cx, slot, number_props(setting, &drawn))),
-            Kind::Action { .. } => RowControl::Action(ActionButton::plant(cx, slot, button_props(setting, &drawn))),
+            Kind::Action { .. } => {
+                let mut plant = |(id, props)| (ActionButton::plant(cx, slot, props), id);
+                RowControl::Action(buttons(setting, &drawn).into_iter().map(&mut plant).collect())
+            }
         };
         let mut row = SettingRow { card, setting, control, fold, held: None };
         if let Some(fold) = row.fold.as_mut().filter(|_| !drawn.folded) {
@@ -1082,7 +1083,11 @@ impl SettingRow {
             RowControl::Segmented(segments) => segments.set(cx, segment_props(setting, &drawn)),
             RowControl::Select(select) => select.set(cx, select_props(setting, &drawn)),
             RowControl::Number(number) => number.set(cx, number_props(setting, &drawn)),
-            RowControl::Action(button) => button.set(cx, button_props(setting, &drawn)),
+            RowControl::Action(shown) => {
+                for ((button, _), (_, props)) in shown.iter_mut().zip(buttons(setting, &drawn)) {
+                    button.set(cx, props);
+                }
+            }
         }
         if let Some(fold) = self.fold.as_mut() {
             fold.go(cx, !drawn.folded);
@@ -1104,12 +1109,15 @@ impl SettingRow {
             RowControl::Segmented(segments) => segments.event(cx, event).map(SettingValue::Text),
             RowControl::Select(select) => select.event(cx, event).map(SettingValue::Text),
             RowControl::Number(number) => number.event(cx, event).map(SettingValue::Text),
-            RowControl::Action(button) => {
-                let pressed = button.event(cx, event).is_some();
-                if pressed {
-                    on_action(cx, id);
+            RowControl::Action(shown) => {
+                let mut pressed = None;
+                for (button, action) in shown {
+                    pressed = pressed.or(button.event(cx, event).map(|()| *action));
                 }
-                return pressed;
+                if let Some(action) = pressed {
+                    on_action(cx, action);
+                }
+                return pressed.is_some();
             }
         };
         let Some(value) = picked else {
@@ -1132,7 +1140,7 @@ impl SettingRow {
             RowControl::Segmented(segments) => segments.remove(cx),
             RowControl::Select(select) => select.remove(cx),
             RowControl::Number(number) => number.remove(cx),
-            RowControl::Action(button) => button.remove(cx),
+            RowControl::Action(shown) => shown.into_iter().for_each(|(button, _)| button.remove(cx)),
         }
         if let Some(held) = self.held {
             store::save(cx, held);
@@ -1175,6 +1183,7 @@ fn drawn(cx: &mut Cx<'_>, setting: &Setting) -> Drawn {
         danger: false,
         nested: setting.indent,
         compact: false,
+        bare: setting.icon.is_empty(),
     };
     Drawn { card, value: stores.settings.value(setting.id).to_string(), disabled, busy, folded }
 }
@@ -1214,15 +1223,18 @@ fn number_props(setting: &Setting, drawn: &Drawn) -> NumberProps {
     NumberProps { value, min, max, unit, zero_label: String::new(), disabled, aria }
 }
 
-// Returns the action button's settings, showing a spinner and Clearing while data is being cleared.
-fn button_props(setting: &Setting, drawn: &Drawn) -> ButtonProps {
-    let button = match setting.kind {
-        Kind::Action { button, .. } => button.text(),
-        _ => String::new(),
+// Returns the row's buttons with what each does, clearing data being red and showing a spinner while it runs.
+fn buttons(setting: &Setting, drawn: &Drawn) -> Vec<(&'static str, ButtonProps)> {
+    let Kind::Action { button, second } = setting.kind else {
+        return Vec::new();
     };
-    let label = if drawn.busy { t("settings.clearData.clearing") } else { button };
-    let icon = drawn.busy.then_some(Icon { shape: LOADER_2, size: 15.0, spin: !reduced() });
-    ButtonProps { label, icon, disabled: drawn.busy, ..ButtonProps::default() }
+    let props = |(id, label): (&'static str, SettingText)| {
+        let label = if drawn.busy { t("settings.clearData.clearing") } else { label.text() };
+        let icon = drawn.busy.then_some(Icon { shape: LOADER_2, size: 15.0, spin: !reduced() });
+        let variant = if id == CLEAR_DATA { Variant::Danger } else { Variant::Neutral };
+        (id, ButtonProps { label, variant, size: Size::Sm, icon, disabled: drawn.busy, ..ButtonProps::default() })
+    };
+    [Some((setting.id, button)), second].into_iter().flatten().map(props).collect()
 }
 
 // ------------ Number Field ------------
@@ -2544,7 +2556,7 @@ mod tests {
         let games = GameId::BASE.to_vec();
         assert_eq!(rail_window(&games, games[0]), games[..5].to_vec());
         assert_eq!(rail_window(&games, games[6]), games[4..9].to_vec());
-        assert_eq!(rail_window(&games, games[17]), games[13..18].to_vec());
+        assert_eq!(rail_window(&games, games[games.len() - 1]), games[games.len() - 5..].to_vec());
         assert_eq!(rail_window(&games[..3], games[1]), games[..3].to_vec());
     }
 

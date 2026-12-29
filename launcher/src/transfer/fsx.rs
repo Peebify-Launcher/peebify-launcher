@@ -240,7 +240,7 @@ pub fn drive_failure_message(kind: FailureKind, dir: &Path, file: &Path, file_si
             format!("{} is too large for the drive it is on. Pick an NTFS or exFAT drive.", file.display())
         })),
         FailureKind::ShareLost => Some(format!(
-            "The network drive holding {} stopped responding. Check the connection and try again.",
+            "The network drive containing {} stopped responding, check your connection and try again",
             dir.display()
         )),
         _ => None,
@@ -265,7 +265,8 @@ const ZONE_STREAM: &str = ":Zone.Identifier";
 pub fn replace_file(tmp_path: &Path, dest: &Path) -> Result<(), TransferError> {
     replace_retrying(tmp_path, dest).map_err(|e| {
         TransferError::replace(
-            &format!("Could not replace {}. Is the game running, or is a file locked by antivirus?", dest.display()),
+            &format!("Close the game and try replacing {} again. If the file is still locked, check \
+                      your security software's recent notifications", dest.display()),
             &e,
         )
     })
@@ -408,7 +409,7 @@ pub fn is_access_denied(e: &std::io::Error) -> bool {
 // Builds the message for an install folder Peebify cannot write to.
 pub fn not_writable_message(dir: &Path) -> String {
     format!(
-        "Peebify cannot write to {}. Pick a folder you own, or copy the game into one and use Locate.",
+        "Peebify can't write to {}, choose a folder you can save files to or copy the game to one and select Locate",
         dir.display()
     )
 }
@@ -602,19 +603,142 @@ static CRC64_XZ: crc::Crc<u64> = crc::Crc::<u64>::new(&crc::CRC_64_XZ);
 
 pub const CRC32_PREFIX: &str = "crc32:";
 
+pub const MURMUR_PREFIX: &str = "mm3:";
+
+// NetEase's checksum: MurmurHash3 with its two halves joined by XOR into one number. Over two pieces of 2 MiB, it is
+// the checksums of all pieces joined the same way.
+#[derive(Clone, Default)]
+pub struct Murmur {
+    whole: MurmurState,
+    piece: MurmurState,
+    joined: u64,
+    len: u64,
+}
+
+impl Murmur {
+    const PIECE: u64 = 2 << 20;
+
+    // Returns the checksum of the bytes.
+    pub fn of(bytes: &[u8]) -> u64 {
+        let mut hasher = Self::default();
+        hasher.update(bytes);
+        hasher.finish()
+    }
+
+    // Adds bytes to the running checksum, piece by piece.
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let room = (Self::PIECE - self.piece.len).min(bytes.len() as u64) as usize;
+            let (now, rest) = bytes.split_at(room);
+            if (Self::PIECE..2 * Self::PIECE).contains(&self.len) {
+                self.whole.update(now);
+            }
+            self.piece.update(now);
+            self.len += now.len() as u64;
+            if self.piece.len == Self::PIECE {
+                if self.len == Self::PIECE {
+                    self.whole = self.piece.clone();
+                }
+                self.joined ^= std::mem::take(&mut self.piece).finish();
+            }
+            bytes = rest;
+        }
+    }
+
+    // Returns the checksum of all bytes added.
+    pub fn finish(self) -> u64 {
+        match self.len {
+            len if len < Self::PIECE => self.piece.finish(),
+            len if len <= 2 * Self::PIECE => self.whole.finish(),
+            _ if self.piece.len == 0 => self.joined,
+            _ => self.joined ^ self.piece.finish(),
+        }
+    }
+}
+
+// MurmurHash3 in its 128-bit form for x64 with seed 0.
+#[derive(Clone, Default)]
+struct MurmurState {
+    halves: (u64, u64),
+    held: [u8; 16],
+    len: u64,
+}
+
+impl MurmurState {
+    const FIRST: u64 = 0x87c3_7b91_1142_53d5;
+    const SECOND: u64 = 0x4cf5_ad43_2745_937f;
+
+    // Adds bytes to the running checksum, holding back any that do not fill a block yet.
+    fn update(&mut self, mut bytes: &[u8]) {
+        let filled = (self.len % 16) as usize;
+        self.len += bytes.len() as u64;
+        if filled > 0 {
+            let (first, rest) = bytes.split_at(bytes.len().min(16 - filled));
+            self.held[filled..filled + first.len()].copy_from_slice(first);
+            if filled + first.len() < 16 {
+                return;
+            }
+            self.block(self.held);
+            bytes = rest;
+        }
+        let (blocks, rest) = bytes.as_chunks::<16>();
+        blocks.iter().for_each(|block| self.block(*block));
+        self.held[..rest.len()].copy_from_slice(rest);
+    }
+
+    // Splits a block into its two numbers and scrambles each.
+    fn scrambled(block: [u8; 16]) -> (u64, u64) {
+        let whole = u128::from_le_bytes(block);
+        let (first, second) = (whole as u64, (whole >> 64) as u64);
+        (
+            first.wrapping_mul(Self::FIRST).rotate_left(31).wrapping_mul(Self::SECOND),
+            second.wrapping_mul(Self::SECOND).rotate_left(33).wrapping_mul(Self::FIRST),
+        )
+    }
+
+    // Mixes one full block into the two halves.
+    fn block(&mut self, block: [u8; 16]) {
+        let (first, second) = Self::scrambled(block);
+        let (mut a, mut b) = self.halves;
+        a = (a ^ first).rotate_left(27).wrapping_add(b).wrapping_mul(5).wrapping_add(0x52dc_e729);
+        b = (b ^ second).rotate_left(31).wrapping_add(a).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+        self.halves = (a, b);
+    }
+
+    // Mixes in the held bytes and the length, and returns the checksum.
+    fn finish(mut self) -> u64 {
+        self.held[(self.len % 16) as usize..].fill(0);
+        let (first, second) = Self::scrambled(self.held);
+        let (mut a, mut b) = (self.halves.0 ^ first ^ self.len, self.halves.1 ^ second ^ self.len);
+        let last = |mut half: u64| {
+            half = (half ^ half >> 33).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            half = (half ^ half >> 33).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            half ^ half >> 33
+        };
+        a = a.wrapping_add(b);
+        b = b.wrapping_add(a);
+        (a, b) = (last(a), last(b));
+        a = a.wrapping_add(b);
+        a ^ b.wrapping_add(a)
+    }
+}
+
 pub enum ContentHasher {
     Md5(Md5),
     Crc64(crc::Digest<'static, u64>),
     Crc32(crc32fast::Hasher),
+    Murmur(Murmur),
 }
 
 impl ContentHasher {
-    // Picks MD5, CRC64 or CRC32 from the prefix of the expected checksum.
+    // Picks MD5, CRC64, CRC32 or MurmurHash3 from the prefix of the expected checksum.
     pub fn for_expected(expected: &str) -> Self {
         if expected.starts_with(CRC64_PREFIX) {
             Self::Crc64(CRC64_XZ.digest())
         } else if expected.starts_with(CRC32_PREFIX) {
             Self::Crc32(crc32fast::Hasher::new())
+        } else if expected.starts_with(MURMUR_PREFIX) {
+            Self::Murmur(Murmur::default())
         } else {
             Self::Md5(Md5::new())
         }
@@ -626,15 +750,17 @@ impl ContentHasher {
             Self::Md5(hasher) => hasher.update(bytes),
             Self::Crc64(digest) => digest.update(bytes),
             Self::Crc32(hasher) => hasher.update(bytes),
+            Self::Murmur(hasher) => hasher.update(bytes),
         }
     }
 
-    // Returns the checksum in the same form as the expected value, with its prefix for CRCs.
+    // Returns the checksum in the same form as the expected value, with its prefix unless it is an MD5.
     pub fn finish(self) -> String {
         match self {
             Self::Md5(hasher) => hex::encode(hasher.finalize()),
             Self::Crc64(digest) => format!("{CRC64_PREFIX}{}", digest.finalize()),
             Self::Crc32(hasher) => format!("{CRC32_PREFIX}{}", hasher.finalize()),
+            Self::Murmur(hasher) => format!("{MURMUR_PREFIX}{}", hasher.finish()),
         }
     }
 }
@@ -739,6 +865,43 @@ mod tests {
         assert_eq!(small_md5, md5_hex(b"abc"));
         assert_eq!(outer, large_md5);
         assert_eq!(nested.as_deref(), Some(small_md5.as_str()));
+    }
+
+    #[test]
+    fn murmur_matches_known_values_however_the_bytes_arrive() {
+        let long: Vec<u8> = (0..=255u8).cycle().take(1280).chain(*b"xyz").collect();
+        let whole = 10917165797575880203;
+        let known = [(&b""[..], 0), (b"hello", 10432086992150038043), (b"0123456789abcdef", 14709661043444799869)];
+        for (bytes, expected) in known {
+            assert_eq!(Murmur::of(bytes), expected, "{} byte(s)", bytes.len());
+        }
+        assert_eq!(Murmur::of(&long), whole);
+        for step in [1, 5, 16, 17, 100] {
+            let mut hasher = ContentHasher::for_expected("mm3:0");
+            long.chunks(step).for_each(|piece| hasher.update(piece));
+            assert_eq!(hasher.finish(), format!("mm3:{whole}"), "in pieces of {step}");
+        }
+    }
+
+    #[test]
+    fn a_large_murmur_joins_the_checksums_of_its_pieces() {
+        let piece = Murmur::PIECE as usize;
+        let bytes: Vec<u8> = (0..3 * piece as u32 + 9).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let joined = |bytes: &[u8]| bytes.chunks(piece).fold(0, |sum, piece| sum ^ Murmur::of(piece));
+        let straight = |bytes: &[u8]| {
+            let mut state = MurmurState::default();
+            state.update(bytes);
+            state.finish()
+        };
+        for len in [piece - 1, piece, piece + 1, 2 * piece] {
+            assert_eq!(Murmur::of(&bytes[..len]), straight(&bytes[..len]), "{len} bytes stay whole");
+        }
+        for len in [2 * piece + 1, 3 * piece, bytes.len()] {
+            assert_eq!(Murmur::of(&bytes[..len]), joined(&bytes[..len]), "{len} bytes come in pieces");
+            let mut hasher = Murmur::default();
+            bytes[..len].chunks(700_001).for_each(|part| hasher.update(part));
+            assert_eq!(hasher.finish(), joined(&bytes[..len]));
+        }
     }
 
     #[test]

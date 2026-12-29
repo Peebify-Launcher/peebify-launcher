@@ -15,9 +15,9 @@ use serde_json::{json, Value};
 use crate::backend::downloads::extract::{resolve_7z_binary, run_7z_extract};
 use crate::backend::library::game_profiles;
 use crate::backend::mods::xxmi::{
-    core_installed, forget_version, ini_text_is_safe, installed_versions, is_known_variant, loader_active, mods_dir,
-    package_dir, record_version, repo_for, root, sanitize_stored, variant_dir, COPY_RETRIES, CORE_FILES, CORE_KEY,
-    CORE_LIBS, D3DX_BACKUP, PRESERVE_ON_UPDATE, SHADERFIXES_EXTRAS, XCMD_FILE, XCMD_ROOTS,
+    core_installed, forget_version, ini_text_is_safe, installed_versions, is_known_variant, loader_active, package_dir,
+    record_version, repo_for, root, sanitize_stored, variant_dir, COPY_RETRIES, CORE_FILES, CORE_KEY, CORE_LIBS,
+    D3DX_BACKUP, PRESERVE_ON_UPDATE, SHADERFIXES_EXTRAS, XCMD_FILE, XCMD_ROOTS,
 };
 use crate::backend::system::host::{self, App};
 use crate::backend::system::{fs_util, http};
@@ -88,7 +88,8 @@ pub async fn finish_variant(root: &Path, variant: &str, force: bool) -> Result<(
     host::spawn_blocking(move || link_core_libs(&link_root, &link_variant, force))
         .await
         .map_err(|e| format!("Could not place the mod tools: {e}"))??;
-    std::fs::create_dir_all(mods_dir(root, variant)).map_err(|e| format!("Could not create the Mods folder: {e}"))
+    let (root, variant) = (root.to_path_buf(), variant.to_string());
+    host::spawn_blocking(move || super::ready_mods_dir(&root, &variant).map(drop)).await.map_err(|e| e.to_string())?
 }
 
 // Installs the core and the game's package when missing, then readies the package folder.
@@ -205,7 +206,8 @@ pub fn merge_dir(source: &Path, destination: &Path) -> Result<(), String> {
         let name_str = name.to_string_lossy().to_string();
         let target = destination.join(&name);
 
-        if PRESERVE_ON_UPDATE.iter().any(|p| p.eq_ignore_ascii_case(&name_str)) && target.exists() {
+        let there = target.exists() || fs_util::is_link(&target);
+        if there && PRESERVE_ON_UPDATE.iter().any(|p| p.eq_ignore_ascii_case(&name_str)) {
             log::debug!("xxmi: keeping existing {name_str}");
             continue;
         }
@@ -287,6 +289,7 @@ pub fn run_update_commands(xcmd: &Path, section: &str, package_dir: &Path) -> us
 
 // Downloads a package to a file with progress, refusing anything larger than a package should be.
 pub async fn download_to(url: &str, destination: &Path, mut on_percent: impl FnMut(f64)) -> Result<(), String> {
+    let _power = crate::backend::system::platform::TransferGuard::acquire();
     let job = http::ToolJob::new(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let refusal = |received: u64, announced: u64| {
         if announced > MAX_PACKAGE_BYTES {
@@ -830,8 +833,7 @@ fn verify_with_key(package: &str, key_text: &str, bytes: &[u8], signature: &str)
     let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P384_SHA256_ASN1, point);
     key.verify(bytes, &signature_der).map_err(|_| {
         format!(
-            "The {package} package does not match its publisher's signature. \
-             Peebify will not install it."
+            "Peebify won't install {package} because it does not match its publisher's signature"
         )
     })
 }
@@ -934,15 +936,14 @@ pub async fn install_package(
 ) -> Result<String, String> {
     let signature = release.signature.as_deref().ok_or_else(|| {
         format!(
-            "The latest {package} release carries no publisher signature, so Peebify will not \
-             install it."
+            "Peebify won't install the latest version of {package} because the release is missing its publisher's \
+             signature"
         )
     })?;
 
     if !release.download_url.starts_with("https://") {
         return Err(format!(
-            "The {package} release links to a download that is not HTTPS, so Peebify will not \
-             install it."
+            "Peebify won't install {package} because the download link doesn't use HTTPS"
         ));
     }
 
@@ -1101,8 +1102,8 @@ pub(crate) async fn roll_back_tools(app: &App, game_id: Option<String>) -> Resul
     let Some(variant) = variant else {
         return Err("This game has no mod tools to roll back.".to_string());
     };
-    if toolchain_in_use(app) {
-        return Err("Close the modded game before rolling back the mod tools.".to_string());
+    if let Some(reason) = in_use_reason(app) {
+        return Err(reason);
     }
     let root = current_root(app);
     let _update = UPDATE_LOCK.lock().await;
@@ -1274,17 +1275,27 @@ pub fn check_now() {
     wake();
 }
 
-// Tells whether any running game has mods turned on.
-fn modded_game_active(app: &App) -> bool {
+// Returns the modded game that is starting or running, and whether it is running yet.
+fn modded_game_active(app: &App) -> Option<(&'static str, bool)> {
     let state = app.backend();
-    game_profiles::GAME_IDS
-        .iter()
-        .any(|&id| state.game.is_game_active_id(id) && super::active_for(app, id, game_profiles::profile(id)))
+    game_profiles::GAME_IDS.iter().find_map(|&id| {
+        (state.game.is_game_active_id(id) && super::active_for(app, id, game_profiles::profile(id)))
+            .then(|| (id, state.game.is_game_running_id(id)))
+    })
 }
 
 // Tells whether a modded game or the loader is using the mod tools right now.
 fn toolchain_in_use(app: &App) -> bool {
-    modded_game_active(app) || loader_active()
+    modded_game_active(app).is_some() || loader_active()
+}
+
+// Returns why the mod tools cannot be changed right now, or nothing when they are free.
+pub fn in_use_reason(app: &App) -> Option<String> {
+    if let Some((game_id, true)) = modded_game_active(app) {
+        let name = game_profiles::display_name(game_profiles::profile(game_id));
+        return Some(format!("Close {name} before installing or updating the mod tools."));
+    }
+    toolchain_in_use(app).then(|| "A modded game is starting right now. Try again once it has closed.".to_string())
 }
 
 // Runs an update that was held back once the modded game closes.

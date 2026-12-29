@@ -922,7 +922,7 @@ const BODY_TOP: f32 = 22.0;
 const BODY_BOTTOM: f32 = 18.0;
 const FRAME_USED: f32 = 207.0;
 const COMPACT: f32 = 1100.0;
-const GAME_COLUMNS: usize = 3;
+const GAME_COLUMNS: usize = 4;
 const TILE_GAP: f32 = 8.0;
 
 type Items = Vec<(NodeId, u64)>;

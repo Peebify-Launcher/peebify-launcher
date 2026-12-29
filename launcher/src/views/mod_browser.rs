@@ -29,8 +29,8 @@ use crate::views::data::{game, GameId};
 use crate::views::ipc::{
     cancel_game_banana_install, feed_error_text, game_banana_categories, game_banana_feed, game_banana_mod_profile,
     install_game_banana_mod, install_label, open_external, update_game_banana_mod, FeedPage, FeedQuery,
-    GameBananaCategory, GameBananaFile, GameBananaImage, GameBananaMod, GameBananaProfile, GameBananaSort,
-    InstallRequest, ModEntry, ModInstall, ModSourceKind,
+    GameBananaCategories, GameBananaCategory, GameBananaFile, GameBananaImage, GameBananaMod, GameBananaProfile,
+    GameBananaSort, InstallRequest, ModEntry, ModInstall, ModSourceKind,
 };
 use crate::views::menus::{
     Hint, HintProps, IconButton, IconButtonProps, IconLook, Placement, Select, SelectProps, WRAPPED,
@@ -59,6 +59,8 @@ const PER_PAGE_SETTING: &str = "modsPerPage";
 const SEARCH_WAIT: Duration = Duration::from_millis(400);
 const SCROLL_MARGIN: f32 = 40.0;
 const CARD_LEAST: f32 = 240.0;
+const SEARCH_LEAST: f32 = 200.0;
+const CHARACTER_WIDTH: f32 = 170.0;
 pub const WRAPS: f32 = 100_000.0;
 const SORTS: [(GameBananaSort, &str); 6] = [
     (GameBananaSort::Relevance, "mods.browse.sort.relevance"),
@@ -71,7 +73,7 @@ const SORTS: [(GameBananaSort, &str); 6] = [
 
 // ------------ The Rules ------------
 // Relevance is a sort only while searching; the page size falls back to 16; category 0 is all of them; the line
-// under the toolbar warns, or says how much of a search Peebify loaded; the pager names the last page when known.
+// under the toolbar warns, or says how much of a search was loaded or hidden; the pager names the last page if known.
 
 // Returns the sorts the menu offers, with Relevance only while searching.
 pub fn sort_choices(searching: bool) -> Vec<(GameBananaSort, &'static str)> {
@@ -94,17 +96,22 @@ pub fn settled_query(input: &str, query: &str) -> Option<String> {
     (next != query).then(|| next.to_string())
 }
 
-// Returns the line under the toolbar, a warning when not searching or how much a search loaded.
-pub fn summary(query: &str, matches: (f64, f64, bool)) -> String {
+// Returns the line under the toolbar, a warning when not searching or how much a search loaded and hides.
+pub fn summary(query: &str, matches: (f64, f64, bool), hidden: f64) -> String {
     let (shown, total, truncated) = matches;
     let text = |value: &str| Arg::Text(value.to_string());
-    match (query.is_empty(), truncated) {
-        (true, _) => t("mods.browse.disclaimer"),
+    let line = match (query.is_empty(), truncated) {
+        (true, _) => return t("mods.browse.disclaimer"),
         (false, true) => tv(
             "mods.browse.truncated",
             &[("shown", Arg::Number(shown)), ("total", Arg::Number(total)), ("query", text(query))],
         ),
         (false, false) => tv("mods.browse.allMatches", &[("query", text(query))]),
+    };
+    if hidden > 0.0 {
+        format!("{} · {line}", tv("mods.browse.hidden", &[("count", Arg::Number(hidden))]))
+    } else {
+        line
     }
 }
 
@@ -169,7 +176,7 @@ impl Place {
 #[derive(Default)]
 struct Remembered {
     places: HashMap<(bool, GameId), Place>,
-    categories: HashMap<(bool, GameId), Vec<GameBananaCategory>>,
+    categories: HashMap<(bool, GameId), GameBananaCategories>,
     shelves: HashMap<(bool, GameId), (Place, String, FeedPage)>,
 }
 
@@ -214,7 +221,7 @@ pub fn seeded_profile(seed: Seed) -> GameBananaProfile {
 
 pub enum Arrival {
     Feed { token: u64, page: Result<FeedPage, String> },
-    Categories(Vec<GameBananaCategory>),
+    Categories(GameBananaCategories),
     Detail { token: u64, done: Done },
 }
 
@@ -317,6 +324,7 @@ pub struct Feed {
     pub total_pages: f64,
     pub has_more: bool,
     pub matches: (f64, f64, bool),
+    pub hidden: f64,
     pub loading: bool,
     pub error: Option<String>,
     behind: bool,
@@ -332,6 +340,7 @@ impl Feed {
         self.total_pages = page.total_pages;
         self.has_more = page.has_more;
         self.matches = (page.matches, page.total_matches, page.truncated);
+        self.hidden = page.hidden;
     }
 
     // Tells whether a fetched page matches what the feed already shows.
@@ -340,6 +349,7 @@ impl Feed {
             && self.total_pages == page.total_pages
             && self.has_more == page.has_more
             && self.matches == (page.matches, page.total_matches, page.truncated)
+            && self.hidden == page.hidden
     }
 
     // Tells whether a fresh page is loading over a list that is not just a remembered one.
@@ -353,7 +363,7 @@ pub struct State {
     pub compact: bool,
     pub place: Place,
     pub per_page: String,
-    pub categories: Vec<GameBananaCategory>,
+    pub categories: GameBananaCategories,
     pub feed: Feed,
 }
 
@@ -557,7 +567,7 @@ impl BrowseMods {
             Arrival::Feed { token, page } if token == self.state.feed.token => self.fed(cx, page),
             Arrival::Feed { .. } => {}
             Arrival::Categories(list) => {
-                if !list.is_empty() {
+                if !list.all.is_empty() {
                     let key = (self.state.compact, self.state.game);
                     cx.ui.slot::<Remembered>().categories.insert(key, list.clone());
                 }
@@ -792,6 +802,8 @@ struct ListView {
     node: NodeId,
     search: SearchField,
     category: Select,
+    character_slot: NodeId,
+    character: Select,
     sort: Select,
     per_page: Select,
     summary: NodeId,
@@ -810,16 +822,34 @@ fn search_props(state: &State) -> SearchProps {
         value: state.place.input.clone(),
         placeholder: tv("mods.browse.searchPlaceholder", &[("game", Arg::Text(game(state.game).name.to_string()))]),
         aria: t("mods.browse.searchLabel"),
-        min_width: 0.0,
+        min_width: SEARCH_LEAST,
     }
 }
 
-// Returns the category menu's props, with All categories first.
+// Returns a category menu's props with a choice for all of them first, picked while the choice isn't from this menu.
+fn filter_props(picked: &str, listed: &[GameBananaCategory], all: &str, aria: &str) -> SelectProps {
+    let all = (ALL_CATEGORIES.to_string(), t(all));
+    let listed = listed.iter().map(|c| (c.id.to_string(), c.name.clone()));
+    let options: Vec<_> = std::iter::once(all).chain(listed).collect();
+    let value = if options.iter().any(|(id, _)| id == picked) { picked } else { ALL_CATEGORIES };
+    SelectProps { value: value.to_string(), options, disabled: false, aria: Some(t(aria)) }
+}
+
+// Returns the category menu's props.
 fn category_props(state: &State) -> SelectProps {
-    let all = (ALL_CATEGORIES.to_string(), t("mods.browse.allCategories"));
-    let listed = state.categories.iter().map(|c| (c.id.to_string(), c.name.clone()));
-    let options = std::iter::once(all).chain(listed).collect();
-    SelectProps { value: state.place.category.clone(), options, disabled: false, aria: Some(t("mods.browse.category")) }
+    filter_props(&state.place.category, &state.categories.all, "mods.browse.allCategories", "mods.browse.category")
+}
+
+// Returns the character menu's props.
+fn character_props(state: &State) -> SelectProps {
+    let listed = &state.categories.characters;
+    filter_props(&state.place.category, listed, "mods.browse.allCharacters", "mods.browse.character")
+}
+
+// Returns the style of the character menu's place, taking no room for a game without characters.
+fn character_style(state: &State) -> Style {
+    let display = if state.categories.characters.is_empty() { Display::None } else { Display::Flex };
+    Style { display, shrink: 0.0, ..flow() }
 }
 
 // Returns the sort menu's props for whether a search is in use.
@@ -858,13 +888,20 @@ impl ListView {
                 scene.watch_size(node, true);
                 let toolbar = scene.add(node, Content::Group);
                 let margin = Edges { bottom: Dim::Px(16.0), ..Edges::all(Dim::Px(0.0)) };
-                scene.set_style(toolbar, Style { align: Align::Center, gap: (8.0, 0.0), margin, ..flow() });
+                scene.set_style(toolbar, Style { wrap: true, align: Align::Center, gap: (8.0, 8.0), margin, ..flow() });
                 (node, toolbar)
             }
             None => (parent, parent),
         };
         let search = SearchField::plant(cx, toolbar, search_props(state));
         let category = Select::plant(cx, toolbar, category_props(state));
+        let character_slot = cx.scene().map_or(toolbar, |scene| {
+            let slot = scene.add(toolbar, Content::Group);
+            scene.set_style(slot, character_style(state));
+            slot
+        });
+        let mut character = Select::plant(cx, character_slot, character_props(state));
+        character.fix_width(cx, Some(CHARACTER_WIDTH));
         let sort = Select::plant(cx, toolbar, sort_props(state));
         let per_page = Select::plant(cx, toolbar, per_page_props(state));
         let summary = cx.scene().map_or(node, |scene| {
@@ -885,6 +922,8 @@ impl ListView {
             node,
             search,
             category,
+            character_slot,
+            character,
             sort,
             per_page,
             summary,
@@ -904,11 +943,13 @@ impl ListView {
     fn draw(&mut self, cx: &mut Cx, state: &State, pictures: &mut Pictures) {
         self.search.set(cx, search_props(state));
         self.category.set(cx, category_props(state));
+        self.character.set(cx, character_props(state));
         self.sort.set(cx, sort_props(state));
         self.per_page.set(cx, per_page_props(state));
-        let line = summary(&state.place.query, state.feed.matches);
+        let line = summary(&state.place.query, state.feed.matches, state.feed.hidden);
         let summary = self.summary;
         if let Some(scene) = cx.scene() {
+            scene.set_style(self.character_slot, character_style(state));
             let mut look = label(&line, super::sans(12.0, 400), white(0.55));
             look.wrap = Some(WRAPS);
             scene.set_content(summary, Content::Text(look));
@@ -1026,6 +1067,9 @@ impl ListView {
         if let Some(value) = self.category.event(cx, event) {
             return Some(ListOut::Category(value));
         }
+        if let Some(value) = self.character.event(cx, event) {
+            return Some(ListOut::Category(value));
+        }
         if let Some(value) = self.sort.event(cx, event) {
             return Some(ListOut::Sort(value));
         }
@@ -1054,6 +1098,7 @@ impl ListView {
     fn remove(self, cx: &mut Cx) {
         self.search.remove(cx);
         self.category.remove(cx);
+        self.character.remove(cx);
         self.sort.remove(cx);
         self.per_page.remove(cx);
         self.progress.remove(cx);
@@ -1097,11 +1142,12 @@ pub fn stats_known(profile: &GameBananaProfile, loading: bool) -> bool {
     profile.likes > 0.0 || profile.views > 0.0 || (!loading && profile.files_error.is_none())
 }
 
-// Returns a file's size and version line, empty when neither is known.
+// Returns a file's line with its size, version and whether it is archived, empty when there is nothing to say.
 pub fn file_meta(file: &GameBananaFile) -> String {
     let size = (file.size_bytes > 0.0).then(|| fmt_bytes(file.size_bytes));
     let version = file.version.as_deref().filter(|v| !v.is_empty()).map(|v| format!("v{v}"));
-    [size, version].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    let archived = file.archived.then(|| t("mods.browse.archived"));
+    [size, version, archived].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1695,7 +1741,8 @@ impl ModDetail {
                 };
                 let error =
                     self.state.install_error.as_ref().filter(|(id, _)| *id == file.id).map(|(_, text)| text.clone());
-                RowLook { control: control_for(&situation), older: older && file.installable, error }
+                let older = older && file.installable && !file.archived;
+                RowLook { control: control_for(&situation), older, error }
             })
             .collect();
         let other = other_file_installed(&profile.files, &copies);
@@ -1743,7 +1790,8 @@ impl ModDetail {
                 });
             }
             None => {
-                let label = install_label(&name, profile.files.len(), &file.file_name);
+                let choices = profile.files.iter().filter(|other| !other.archived || other.id == file_id).count();
+                let label = install_label(&name, choices, &file.file_name);
                 let thumbnail_url = profile.images.first().map(|image| image.thumb_url.clone());
                 let request = InstallRequest { mod_id, file_id: file.id, mod_name: label.clone(), thumbnail_url };
                 install_game_banana_mod(cx, id, &request, move |cx, _, outcome| {
@@ -1785,7 +1833,7 @@ fn installed_notice(already: bool, label: &str, id: GameId) -> Notice {
 }
 
 // ------------ File Rows ------------
-// A row per file: its name (full name on hover), size and version, a two-line description (all of it on hover), a
+// A row per file: its name and two-line description (all of each on hover), size, version and archived mark, a
 // virus-scan warning, a note about an older copy, the last install error, and the button on the right.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3143,6 +3191,17 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_character_shows_only_in_its_own_menu() {
+        let listed = |id, name: &str| vec![GameBananaCategory { id, name: name.to_string() }];
+        let (all, characters) = (listed(5, "Skins"), listed(9, "Cantarella"));
+        let value = |picked: &str, listed: &[GameBananaCategory]| {
+            filter_props(picked, listed, "mods.browse.allCategories", "mods.browse.category").value
+        };
+        assert_eq!((value("9", &all), value("9", &characters)), ("0".to_string(), "9".to_string()));
+        assert_eq!((value("5", &all), value("5", &characters)), ("5".to_string(), "0".to_string()));
+    }
+
+    #[test]
     fn typing_searches_only_once_the_trimmed_text_differs() {
         assert_eq!(settled_query(" hat ", ""), Some("hat".to_string()));
         assert_eq!(settled_query("hat  ", "hat"), None);
@@ -3152,14 +3211,16 @@ mod tests {
 
     #[test]
     fn the_line_warns_until_a_search_then_tells_how_much_loaded() {
-        assert_eq!(summary("", (3.0, 9.0, true)), t("mods.browse.disclaimer"));
+        assert_eq!(summary("", (3.0, 9.0, true), 2.0), t("mods.browse.disclaimer"));
         let all = tv("mods.browse.allMatches", &[("query", Arg::Text("hat".to_string()))]);
-        assert_eq!(summary("hat", (3.0, 3.0, false)), all);
+        assert_eq!(summary("hat", (3.0, 3.0, false), 0.0), all);
+        let hidden = "2 matches are hidden because Show NSFW mods is off";
+        assert_eq!(summary("hat", (3.0, 3.0, false), 2.0), format!("{hidden} · {all}"));
         let some = tv(
             "mods.browse.truncated",
             &[("shown", Arg::Number(3.0)), ("total", Arg::Number(90.0)), ("query", Arg::Text("hat".to_string()))],
         );
-        assert_eq!(summary("hat", (3.0, 90.0, true)), some);
+        assert_eq!(summary("hat", (3.0, 90.0, true), 0.0), some);
         assert_eq!(
             page_line(2, 5.0),
             tv("mods.browse.pageOf", &[("page", Arg::Number(2.0)), ("total", Arg::Number(5.0))])
@@ -3309,11 +3370,13 @@ mod browse_detail_tests {
     }
 
     #[test]
-    fn a_files_line_shows_its_version_and_skips_an_unknown_size() {
+    fn a_files_line_shows_its_version_and_archived_mark_and_skips_an_unknown_size() {
         let mut shown = file(1, None, None);
         assert_eq!(file_meta(&shown), "");
         shown.version = Some("2".to_string());
         assert_eq!(file_meta(&shown), "v2");
+        shown.archived = true;
+        assert_eq!(file_meta(&shown), "v2 · Archived");
     }
 
     #[test]

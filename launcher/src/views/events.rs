@@ -25,7 +25,7 @@ use crate::views::actions::{load_steam, quality_label};
 use crate::views::app::{Cx, Screens};
 use crate::views::data::{game, game_meta, GameId};
 use crate::views::ipc::{
-    answer_quit, apply_queue_jobs, captures_changed, check_game_update, cloud_status, compile_shaders, download_enqueue,
+    apply_queue_jobs, captures_changed, check_game_update, cloud_status, compile_shaders, download_enqueue,
     download_state, fps_unlock_status, game_launch_failed, game_started, game_stopped, games_detected,
     get_running_game_ids, get_settings, id_of, installation_complete, list_games, mod_ini_changed, mods_load_failed,
     mods_notice, mods_status_changed, network_status_changed, open_leftover_folder, remote_media, renderer_power_save,
@@ -39,7 +39,7 @@ use crate::views::shader_data::{api_label, failure_key, finished_notice, fmt_cou
 use crate::views::store::{self, job_key, Changed, Confirm, Notice, NotifType, Run, Stores, Target, View};
 use crate::views::text::{fmt_bytes, has, now_ms, t, tv, Arg};
 use crate::views::widgets::{flow, label, pad, plain_box, plate};
-use crate::views::{white, RADIUS_SMALL, RADIUS_TINY};
+use crate::views::{ipc, white, RADIUS_SMALL, RADIUS_TINY};
 
 // ------------ App Events ------------
 // Where every backend event lands, each in the store that keeps it, and the notifications the window pops for
@@ -76,6 +76,7 @@ pub enum Route {
     PowerSave,
     Restored,
     OpenView,
+    GameAlert,
     ModsLoadFailed,
     ModsNotice,
     ModToolsUpdating,
@@ -108,6 +109,7 @@ pub fn route_of(name: &str) -> Option<Route> {
         "renderer-power-save" => Route::PowerSave,
         "window-restored" => Route::Restored,
         "open-view" => Route::OpenView,
+        "game-alert" => Route::GameAlert,
         "mods-load-failed" => Route::ModsLoadFailed,
         "mods-notice" => Route::ModsNotice,
         "mods-tools-updating" => Route::ModToolsUpdating,
@@ -164,6 +166,7 @@ pub fn route(cx: &mut Cx<'_>, screens: &mut Screens, name: &str, payload: &Value
         Route::PowerSave => power_save(cx, renderer_power_save(payload)),
         Route::Restored => restored(cx),
         Route::OpenView => open_view(cx, payload),
+        Route::GameAlert => tell_of_game(cx.stores, payload),
         Route::ModsLoadFailed | Route::ModsNotice | Route::ModToolsUpdating => mods_notes(cx.stores, route, payload),
         Route::ModsStatusChanged => {
             let changed = mods_status_changed(payload);
@@ -240,14 +243,22 @@ fn ask_quit(stores: &mut Stores, p: &Value) {
         confirm_label: Some(t("app.quit.quitAnyway")),
         cancel_label: None,
         danger: true,
-        on_confirm: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, QuitAnswer::Quit)),
+        on_confirm: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| ipc::answer_quit(cx, QuitAnswer::Quit)),
     };
     let extra = store::ConfirmExtra {
         label: t("app.quit.keepInTray"),
-        run: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, QuitAnswer::Tray)),
-        on_cancel: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, QuitAnswer::Cancel)),
+        run: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| ipc::answer_quit(cx, QuitAnswer::Tray)),
+        on_cancel: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| ipc::answer_quit(cx, QuitAnswer::Cancel)),
     };
     store::open_extra_confirm(stores, confirm, extra);
+}
+
+// Tells a game's alert about stamina or codes, which leads to its Home page.
+fn tell_of_game(stores: &mut Stores, payload: &Value) {
+    let word = |key: &str| payload[key].as_str().unwrap_or_default().to_string();
+    let game = id_of(payload).parse::<GameId>().ok();
+    let notice = Notice::new(NotifType::Info, word("title"), word("text")).key(Some(word("key")));
+    notify(stores, notice.target(View::Home, game));
 }
 
 // ------------ Heard So Far ------------
@@ -372,8 +383,8 @@ fn seed_running(cx: &mut Cx<'_>) {
 }
 
 // ------------ Games ------------
-// Starts, stops and failed or waiting launches move the running set (a stop with no game clears it), then the live
-// playtime gets another look. Updates found, installs finished and games found on disk refresh the installed list.
+// Starts, stops and failed or waiting launches move the running set, and a stop with no game clears it.
+// Updates found, installs finished and games found on disk refresh the installed list.
 
 // Returns which game a stop event names, None inside for all games, or nothing for an unknown id.
 pub fn stopped_target(id: &str) -> Option<Option<GameId>> {
@@ -615,6 +626,7 @@ fn tell_mods_load_failed(stores: &mut Stores, id: &str, error: &str, message: &s
 // Tells a mods notice with the type, title and text that its kind calls for.
 fn tell_mods_notice(stores: &mut Stores, kind: ModsNoticeKind, id: &str, message: String) {
     let game = || named(known_name(id).unwrap_or_else(|| t("app.theGame")));
+    let warns_dx11 = kind == ModsNoticeKind::CustomLauncher;
     let (kind, title, text) = match kind {
         ModsNoticeKind::Settings => (NotifType::Warning, t("app.modsNotice.settingsTitle"), message),
         ModsNoticeKind::Tidied => (NotifType::Info, t("app.modsNotice.tidiedTitle"), message),
@@ -645,7 +657,18 @@ fn tell_mods_notice(stores: &mut Stores, kind: ModsNoticeKind, id: &str, message
             (NotifType::Warning, tv("app.modsNotice.restartedTitle", &game()), t(text))
         }
     };
-    notify(stores, Notice::new(kind, title, text));
+    let notice = Notice::new(kind, title, text);
+    notify(stores, if warns_dx11 { hideable_dx11(notice, id) } else { notice });
+}
+
+// Gives the DX11 notice its game as target and a button that keeps it from showing for that game again.
+fn hideable_dx11(notice: Notice, id: &str) -> Notice {
+    let game_id = id.to_string();
+    let hide = move |cx: &mut Cx<'_>, _: &mut Screens| ipc::hide_dx11_notice(cx, &game_id);
+    notice
+        .key(Some(format!("mods-dx11:{id}")))
+        .target(View::Home, id.parse().ok())
+        .action(t("app.modsNotice.customLauncherHide"), Rc::new(hide))
 }
 
 // Shows a progress notice that a game's mod tools are being updated.
@@ -845,7 +868,7 @@ pub fn job_notice_of(job: &QueueJob, kind: &str) -> Option<JobNotice> {
             let text = match (job.freed_bytes > 0.0, kind) {
                 (false, _) => text,
                 (true, "cleanup") => freed(String::new()),
-                (true, _) => freed(text),
+                (true, _) => freed(format!("{text} ·")),
             };
             Some(JobNotice {
                 kind: if job.warning { NotifType::Warning } else { NotifType::Success },
@@ -961,7 +984,7 @@ fn recorded_text(rec: &ShaderRecorded, vars: &[(&str, Arg)]) -> (NotifType, Stri
             counted.extend(vars.iter().cloned());
             let added = tv("app.shaderRecorded.added", &counted);
             if rec.error.as_deref().is_some_and(|error| !error.is_empty()) {
-                (NotifType::Warning, format!("{added} {}", t("app.shaderRecorded.stoppedEarly")))
+                (NotifType::Warning, format!("{added} · {}", t("app.shaderRecorded.stoppedEarly")))
             } else {
                 (NotifType::Success, added)
             }
@@ -1004,7 +1027,7 @@ pub fn shader_recorded_notice(stores: &mut Stores, rec: &ShaderRecorded) {
     let early = rec.before_recorder;
     if early > 0.0 {
         let counted = [("count", Arg::Number(early)), ("n", Arg::Text(fmt_count(early)))];
-        text = format!("{text} {}", tv("app.shaderRecorded.missedEarly", &counted));
+        text = format!("{text} · {}", tv("app.shaderRecorded.missedEarly", &counted));
     }
     notify(stores, Notice::new(kind, title, text));
 }
@@ -1355,6 +1378,7 @@ mod tests {
             "window-covered",
             "renderer-power-save",
             "window-restored",
+            "game-alert",
             "mods-load-failed",
             "mods-notice",
             "mods-tools-updating",
@@ -1511,6 +1535,21 @@ mod tests {
     }
 
     #[test]
+    fn the_dx11_notice_shows_once_per_game_and_offers_to_stay_away() {
+        let mut stores = Stores::default();
+        for id in ["wuwa", "zzz", "wuwa"] {
+            tell_mods_notice(&mut stores, ModsNoticeKind::CustomLauncher, id, String::new());
+        }
+        let items = &stores.notifications.items;
+        assert_eq!(items.len(), 2, "a newer one takes the older one's place");
+        assert_eq!(items[0].target, Some(Target { view: View::Home, game: Some(GameId::Wuwa) }));
+        let label = items[0].action.as_ref().map(|action| action.label.clone());
+        assert_eq!(label, Some(t("app.modsNotice.customLauncherHide")));
+        tell_mods_notice(&mut stores, ModsNoticeKind::GameUpdated, "wuwa", String::new());
+        assert!(stores.notifications.items[0].action.is_none());
+    }
+
+    #[test]
     fn the_fullscreen_warning_waits_while_an_unread_one_stands() {
         let mut stores = Stores::default();
         tell_overlay_blocked(&mut stores);
@@ -1652,14 +1691,14 @@ mod tests {
     #[test]
     fn asks_for_a_modifier_when_a_bare_key_is_pressed() {
         let hint = capture_hint(&bare(u16::from(b'K'), 0x25));
-        assert_eq!(hint.as_deref(), Some("Add Ctrl, Alt or Shift, or use a function key."));
+        assert_eq!(hint.as_deref(), Some("Add Ctrl, Alt or Shift, or use a function key"));
     }
 
     #[test]
     fn says_the_key_itself_is_unusable_when_a_modifier_was_already_held() {
         let backquote = press(VK_OEM_3, 0x29, CTRL);
         assert_eq!(accelerator_of(&backquote), None);
-        assert!(capture_hint(&backquote).is_some_and(|hint| hint.starts_with("That key cannot be used")));
+        assert!(capture_hint(&backquote).is_some_and(|hint| hint.starts_with("That key can't be used")));
     }
 
     #[test]
@@ -1769,7 +1808,7 @@ mod app_notices_tests {
     fn says_how_much_space_a_finished_job_freed() {
         let freed = job_notice_of(&job("done", |j| j.freed_bytes = 4096.0), "update").unwrap();
         let text = tv("app.jobDone.text.update", &named(&game()));
-        assert_eq!(freed.text, format!("{text} Freed {} of old files.", fmt_bytes(4096.0)));
+        assert_eq!(freed.text, format!("{text} · Freed {} by removing old files", fmt_bytes(4096.0)));
         assert_eq!(job_notice_of(&job("done", |_| {}), "update").unwrap().text, text);
     }
 
@@ -1793,9 +1832,9 @@ mod app_notices_tests {
         let freed = job_notice_of(&job("done", |j| j.freed_bytes = 4096.0), "cleanup").unwrap();
         assert_eq!(freed.kind, NotifType::Success);
         assert_eq!(freed.title, tv("app.jobDone.title.cleanup", &named(&game())));
-        assert_eq!(freed.text, format!("Freed {} of old files.", fmt_bytes(4096.0)));
+        assert_eq!(freed.text, format!("Freed {} by removing old files", fmt_bytes(4096.0)));
         let tidy = job_notice_of(&job("done", |_| {}), "cleanup").unwrap();
-        assert_eq!(tidy.text, format!("Nothing to clean up. {}'s files are tidy.", game()));
+        assert_eq!(tidy.text, format!("No old files to remove for {}", game()));
         let failed = job_notice_of(&job("error", |j| j.error = Some("Offline.".to_string())), "cleanup").unwrap();
         assert_eq!((failed.kind, failed.text.as_str()), (NotifType::Error, "Offline."));
         assert_eq!(failed.title, tv("app.jobFailed.title.cleanup", &named(&game())));
@@ -1958,7 +1997,7 @@ mod app_notices_tests {
         assert_eq!(note.kind, NotifType::Success);
         assert_eq!(note.title, tv("app.shaderRecorded.title", &named(&game())));
         assert_eq!(note.text, tv("app.shaderRecorded.added", &counted(1.0)));
-        assert_eq!(note.text, format!("Recorded 1 new shader from {}.", game()));
+        assert_eq!(note.text, format!("Recorded 1 new shader from {}", game()));
     }
 
     #[test]
@@ -1974,7 +2013,7 @@ mod app_notices_tests {
         let note = only(&stores);
         assert_eq!(note.kind, NotifType::Warning);
         let added = tv("app.shaderRecorded.added", &counted(3.0));
-        assert_eq!(note.text, format!("{added} {}", t("app.shaderRecorded.stoppedEarly")));
+        assert_eq!(note.text, format!("{added} · {}", t("app.shaderRecorded.stoppedEarly")));
     }
 
     #[test]
@@ -1988,7 +2027,7 @@ mod app_notices_tests {
             }),
         );
         let missed = tv("app.shaderRecorded.missedEarly", &[("count", Arg::Number(2.0)), ("n", Arg::Text("2".into()))]);
-        assert_eq!(only(&stores).text, format!("{} {missed}", tv("app.shaderRecorded.none", &named(&game()))));
+        assert_eq!(only(&stores).text, format!("{} · {missed}", tv("app.shaderRecorded.none", &named(&game()))));
     }
 
     #[test]

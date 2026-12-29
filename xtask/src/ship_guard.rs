@@ -14,7 +14,7 @@ const FORBIDDEN_EXTENSIONS: &[&str] = &[
     ".key", ".pem", ".p12", ".pfx", ".crt", ".cer", ".sig", ".map", ".env", ".bak", ".log", ".md", ".sample",
 ];
 
-const PUBLIC_EXTENSIONS: &[&str] = &[".png", ".webp", ".jpg", ".jpeg", ".svg", ".ico"];
+const PUBLIC_EXTENSIONS: &[&str] = &[".png", ".webp", ".jpg", ".jpeg", ".svg", ".ico", ".json"];
 const MOVING_EXTENSIONS: &[&str] = &[".mp4", ".webm", ".mkv", ".mov", ".avi", ".gif"];
 
 // Returns a file name's last extension with its dot, or nothing for dotfiles and bare names.
@@ -131,7 +131,7 @@ pub fn payload_problems(payload_dir: &Path, expected: &[String]) -> Vec<String> 
     problems
 }
 
-// Returns why an embedded asset may not ship, such as a video, or nothing for a still image or icon.
+// Returns why an embedded asset may not ship, such as a video, or nothing for a still image, icon or index.
 pub fn public_problem(name: &str) -> Option<String> {
     let ext = extname(name).to_lowercase();
     if MOVING_EXTENSIONS.contains(&ext.as_str()) {
@@ -139,7 +139,7 @@ pub fn public_problem(name: &str) -> Option<String> {
     }
     if !PUBLIC_EXTENSIONS.contains(&ext.as_str()) {
         let kind = if ext.is_empty() { "extensionless".to_string() } else { ext };
-        return Some(format!("{name}: a {kind} file is not a still image or icon"));
+        return Some(format!("{name}: a {kind} file is not a still image, an icon or an index of them"));
     }
     None
 }
@@ -155,7 +155,7 @@ pub fn public_problems(public_dir: &Path) -> Vec<String> {
         if let Some(reason) = forbidden_reason(&file_name(&file), &names) {
             problems.push(format!("{name}: {reason}"));
         }
-        if extname(&name).to_lowercase() == ".svg" {
+        if [".svg", ".json"].contains(&extname(&name).to_lowercase().as_str()) {
             let found = markers_in(&std::fs::read(&file).unwrap_or_default(), &markers);
             if !found.is_empty() {
                 problems.push(format!("{name}: mentions {}", found.join(", ")));

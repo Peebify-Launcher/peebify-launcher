@@ -18,19 +18,20 @@ use serde_json::json;
 
 use crate::views::actions::{
     check_linked_install, install_disk_fresh, linked_unchecked_text, load_quality, peek_install, preload_install,
-    quality_state, refresh_install, region_select, GameActions, InstallSnapshot,
+    quality_state, refresh_install, region_select, set_steam, GameActions, InstallSnapshot,
 };
 use crate::views::app::{self, Cx, Screens};
 use crate::views::assets::{
     css, icon_fallback, ALERT_TRIANGLE, CHEVRON_RIGHT, EXTERNAL_LINK, FOLDER_OPEN, FOLDER_SEARCH, HARD_DRIVE, HOVER_MS,
     LOADER_2, SCAN_SEARCH, X,
 };
-use crate::views::data::{base_of, game, is_managed, regions_of, GameId, ResourceQuality};
+use crate::views::data::{base_of, game, is_managed, regions_of, GameId, PackKind, ResourceQuality};
 use crate::views::ipc::{
-    detect_default_game_install, get_content_packs, get_disk_space, get_install_preview, locate_game_install,
-    open_external, select_install_directory, set_config_value, set_content_packs, start_download, ContentPack,
-    ContentPackList, DiskSpace, InstallPreview, InstallPreviewResult, LocateResult, QualitySize, ResourceQualityInfo,
-    VoicePackLanguage, DEFAULT_RESOURCE_QUALITY, DEFAULT_VOICE_PACK, RESOURCE_QUALITY_OPTIONS, VOICE_PACK_OPTIONS,
+    default_quality, detect_default_game_install, get_content_packs, get_disk_space, get_install_preview,
+    get_steam_install, locate_game_install, open_external, quality_options, select_install_directory,
+    set_config_value, set_content_packs, start_download, ContentPack, ContentPackList, DiskSpace, InstallPreview,
+    InstallPreviewResult, LocateResult, QualitySize, ResourceQualityInfo, VoicePackLanguage, DEFAULT_VOICE_PACK,
+    RESOURCE_QUALITY_OPTIONS, VOICE_PACK_OPTIONS,
 };
 use crate::views::menus::{
     one_line, Hint, HintProps, IconButton, IconButtonProps, Placement, Select, SelectProps, WRAPPED,
@@ -63,10 +64,15 @@ pub fn preview_reason(error: Option<&str>) -> String {
     error.filter(plain).map_or_else(|| t("install.details.unreachable"), str::to_string)
 }
 
-// Returns the chosen pack tags, or nothing when every pack is chosen.
-pub fn chosen_tags(packs: &[ContentPack]) -> Option<Vec<String>> {
+// Returns the chosen pack tags, or nothing when every voice pack is chosen.
+pub fn chosen_tags(id: GameId, packs: &[ContentPack]) -> Option<Vec<String>> {
     let chosen: Vec<String> = packs.iter().filter(|pack| pack.selected).map(|pack| pack.tag.clone()).collect();
-    (chosen.len() != packs.len()).then_some(chosen)
+    (chosen.len() != packs.len() || game(id).packs == Some(PackKind::Extras)).then_some(chosen)
+}
+
+// Returns a pack's name: its own, else its language, else its tag.
+pub fn pack_name(pack: &ContentPack) -> String {
+    pack.name.as_ref().or(pack.language.as_ref()).unwrap_or(&pack.tag).clone()
 }
 
 // Returns a pack's size line, led by its tag when the pack has a language.
@@ -559,7 +565,7 @@ impl InstallModalBody {
         for pack in packs.iter_mut().filter(|pack| pack.tag == tag) {
             pack.selected = on;
         }
-        let chosen = chosen_tags(packs);
+        let chosen = chosen_tags(self.id, packs);
         self.state.changed = true;
         self.redraw(cx);
         if self.state.saving_packs {
@@ -599,7 +605,7 @@ impl InstallModalBody {
 
     // Asks the game's content pack list again, for games that offer a pack choice.
     fn load_packs(&mut self, cx: &mut Cx) {
-        if !game(self.id).content_pack_choice {
+        if game(self.id).packs.is_none() {
             return;
         }
         self.state.packs_request += 1;
@@ -673,14 +679,17 @@ fn link_game(cx: &mut Cx, id: GameId, title: String, text: String) {
             cx.stores.changed.insert(Changed::GAMES);
         }
     }
-    let managed = is_managed(id);
-    let checking = managed && check_linked_install(cx, id);
-    let text = match (checking, managed) {
-        (true, _) => text,
-        (false, true) => linked_unchecked_text(),
-        (false, false) => t("install.toast.linked"),
-    };
-    notify(cx.stores, NotifType::Success, title, text);
+    get_steam_install(cx, id, None, move |cx, _, info| {
+        set_steam(cx, id, info);
+        let managed = is_managed(id);
+        let checking = managed && check_linked_install(cx, id);
+        let text = match (checking, managed) {
+            (true, _) => text,
+            (false, true) => linked_unchecked_text(),
+            (false, false) => t("install.toast.linked"),
+        };
+        notify(cx.stores, NotifType::Success, title, text);
+    });
     close_if_shown(cx.stores, id);
 }
 
@@ -747,14 +756,16 @@ fn plant_managed(cx: &mut Cx, pane: NodeId, id: GameId) -> Option<Managed> {
         let title = t("install.quality.title");
         let block = section(scene, pane, &title);
         let grid = scene.add(block, Content::Group);
-        let style = Style { display: Display::Grid, columns: Columns::Count(3), gap: (8.0, 8.0), ..flow() };
+        let columns = Columns::Count(quality_options(id).count() as u16);
+        let style = Style { display: Display::Grid, columns, gap: (8.0, 8.0), ..flow() };
         scene.set_style(grid, style);
         scene.set_access(grid, Access::new(Role::RadioGroup, &title));
-        for option in &RESOURCE_QUALITY_OPTIONS {
+        for option in quality_options(id) {
             let node = scene.add(grid, Content::Box(card()));
             let padding = Edges { top: 12.0, right: 13.0, bottom: 13.0, left: 13.0 };
             scene.set_style(node, Style { direction: Direction::Column, padding, ..flow() });
-            cards.push(QualityCard { quality: option.value, node, inner: None, drawn: None });
+            let default = option.value == default_quality(id);
+            cards.push(QualityCard { quality: option.value, default, node, inner: None, drawn: None });
         }
         words(scene, block, wrapped(&t("install.quality.note"), 11.5, 400, white(0.5), 1.5));
     }
@@ -925,13 +936,13 @@ impl Managed {
                         let spread =
                             Style { align: Align::Center, justify: Align::Between, gap: (10.0, 0.0), ..flow() };
                         scene.set_style(row, Style { padding: pad(13.0, 9.0), ..spread });
-                        words(scene, row, label(&t("install.voice.loadFailed"), super::sans(12.5, 400), white(0.5)));
+                        words(scene, row, label(&t("install.packs.loadFailed"), super::sans(12.5, 400), white(0.5)));
                         self.packs_retry = Some(LinkButton::plant(scene, row, None, &t("common.retry"), 12.5, RETRY));
                     }
                     Vec::new()
                 }
                 PacksLook::Loading | PacksLook::List(_) => match self.packs.fill(scene, column(7.0)) {
-                    Some(inner) => packs_grid(scene, inner, &look),
+                    Some(inner) => packs_grid(scene, inner, game(id).packs.unwrap_or(PackKind::Voices), &look),
                     None => Vec::new(),
                 },
             };
@@ -946,7 +957,7 @@ impl Managed {
         let packs = state.packs.as_deref().unwrap_or_default();
         for (tag, toggle) in &mut self.toggles {
             let pack = packs.iter().find(|pack| pack.tag == *tag);
-            let aria = Some(pack.and_then(|pack| pack.language.clone()).unwrap_or_else(|| tag.clone()));
+            let aria = Some(pack.map_or_else(|| tag.clone(), pack_name));
             toggle.set(
                 cx,
                 ToggleProps { checked: pack.is_some_and(|pack| pack.selected), aria, ..ToggleProps::default() },
@@ -970,10 +981,9 @@ fn details_look(state: &State) -> DetailsLook {
 fn packs_look(id: GameId, state: &State) -> PacksLook {
     match (&state.packs, state.packs_failed) {
         (Some(packs), _) if !packs.is_empty() => {
-            let name = |pack: &ContentPack| pack.language.clone().unwrap_or_else(|| pack.tag.clone());
-            PacksLook::List(packs.iter().map(|pack| (pack.tag.clone(), name(pack), pack_meta(pack))).collect())
+            PacksLook::List(packs.iter().map(|pack| (pack.tag.clone(), pack_name(pack), pack_meta(pack))).collect())
         }
-        (None, false) if game(id).content_pack_choice => PacksLook::Loading,
+        (None, false) if game(id).packs.is_some() => PacksLook::Loading,
         (None, true) => PacksLook::Failed,
         _ => PacksLook::None,
     }
@@ -1033,6 +1043,7 @@ const REGION_TALL: f32 = 76.0;
 const QUALITY_TALL: f32 = 226.0;
 const VOICE_TALL: f32 = 72.0;
 const PACKS_TALL: f32 = 155.0;
+const EXTRAS_TALL: f32 = PACKS_TALL + 3.0 * (PACK_CARD + 8.0);
 const SIDE_LEAST: f32 = 290.0;
 const DETAILS_LINE: f32 = 11.5 * 1.5;
 
@@ -1160,6 +1171,13 @@ pub fn wrapped(text: &str, size: f32, weight: u16, color: Color, leading: f32) -
     let mut look = label(text, super::sans(size, weight), color);
     (look.wrap, look.line_height) = (Some(WRAPS), LineHeight::Times(leading));
     look
+}
+
+// Returns a dialog title's text look, wrapping when it does not fit.
+pub fn title_look(text: &str) -> Content {
+    let mut look = label(text, super::display(16.0, 600), white(1.0));
+    look.wrap = Some(WRAPS);
+    Content::Text(look)
 }
 
 // Returns the small capitals look of a section label.
@@ -1406,7 +1424,8 @@ pub fn art_height(id: GameId) -> f32 {
         (shown.beta_note().is_some(), BETA_TALL),
         (shown.resource_quality_choice, QUALITY_TALL),
         (shown.voice_pack_choice, VOICE_TALL),
-        (shown.content_pack_choice, PACKS_TALL),
+        (shown.packs == Some(PackKind::Voices), PACKS_TALL),
+        (shown.packs == Some(PackKind::Extras), EXTRAS_TALL),
     ];
     let tall = parts.iter().filter(|(shows, _)| *shows).map(|(_, tall)| tall).sum::<f32>() + MANAGED_TALL;
     tall.max(SIDE_LEAST)
@@ -1703,7 +1722,7 @@ fn details_words(text: &str) -> TextLook {
 }
 
 // ------------ Quality Cards And Content Packs ------------
-// The three quality cards with their sizes and drive share (placeholders until the sizes are known), and the content
+// The quality cards with their sizes and drive share (placeholders until the sizes are known), and the content
 // pack grid with a switch per pack, or four placeholders while the list loads.
 
 // Returns the description shown on a quality card.
@@ -1733,21 +1752,27 @@ pub struct CardLook {
 
 pub struct QualityCard {
     pub quality: ResourceQuality,
+    pub default: bool,
     pub node: NodeId,
     pub inner: Option<NodeId>,
     pub drawn: Option<CardLook>,
 }
 
-// Adds the voice pack header and grid, returning each pack's tag, name and row, or placeholders.
-pub fn packs_grid(scene: &mut Scene, inner: NodeId, look: &PacksLook) -> Vec<(String, String, NodeId)> {
+// Adds the pack header and grid, returning each pack's tag, name and row, or placeholders.
+pub fn packs_grid(
+    scene: &mut Scene,
+    inner: NodeId,
+    kind: PackKind,
+    look: &PacksLook,
+) -> Vec<(String, String, NodeId)> {
     let head = scene.add(inner, Content::Group);
     scene.set_style(head, Style { align: Align::Baseline, justify: Align::Between, ..flow() });
-    words(scene, head, section_label(&t("common.voicePacks")));
-    words(scene, head, label(&t("install.voice.changeLater"), super::sans(11.5, 400), white(0.5)));
+    words(scene, head, section_label(&kind.title()));
+    words(scene, head, label(&t("install.packs.changeLater"), super::sans(11.5, 400), white(0.5)));
     let grid = scene.add(inner, Content::Group);
     scene.set_style(grid, Style { display: Display::Grid, columns: Columns::Count(2), gap: (8.0, 8.0), ..flow() });
     let PacksLook::List(packs) = look else {
-        for _ in 0..4 {
+        for _ in 0..if kind == PackKind::Extras { 9 } else { 4 } {
             let placeholder = scene.add(grid, Content::Box(card()));
             scene.set_style(placeholder, Style { size: (Dim::Auto, Dim::Px(PACK_CARD)), ..flow() });
             pulse(scene, placeholder);
@@ -1797,7 +1822,7 @@ pub fn draw_card(scene: &mut Scene, card: &mut QualityCard, look: CardLook) {
     let head = scene.add(inner, Content::Group);
     scene.set_style(head, Style { align: Align::Center, justify: Align::Between, gap: (6.0, 0.0), ..flow() });
     words(scene, head, label(&name, super::sans(14.0, 600), white(1.0)));
-    if card.quality == DEFAULT_RESOURCE_QUALITY {
+    if card.default {
         let tag = scene.add(head, Content::Box(BoxLook { radius: pill(17.0), ..plate(white(0.12), None, 0.0) }));
         scene.set_style(tag, Style { padding: pad(7.0, 1.0), shrink: 0.0, ..flow() });
         words(scene, tag, label(&t("install.quality.default"), super::sans(10.5, 500), white(0.8)));
@@ -2195,6 +2220,7 @@ mod tests {
             assert!(art_height(id) >= SIDE_LEAST);
         }
         assert!(art_height(GameId::Nte) >= MANAGED_TALL + PACKS_TALL);
+        assert_eq!(art_height(GameId::WhereWindsMeet), MANAGED_TALL + EXTRAS_TALL);
         assert!(icon_look(GameId::Nte).is_some_and(|look| look.radius == Corners::all(RADIUS_UI)));
     }
 
@@ -2278,14 +2304,20 @@ mod install_modal_body_tests {
     }
 
     #[test]
-    fn every_pack_chosen_sends_no_list() {
+    fn every_voice_pack_chosen_sends_no_list_and_extra_packs_are_always_named() {
         let pack = |tag: &str, selected: bool| ContentPack { tag: tag.to_string(), selected, ..ContentPack::default() };
-        assert_eq!(chosen_tags(&[pack("en", true), pack("ja", true)]), None);
-        assert_eq!(chosen_tags(&[pack("en", true), pack("ja", false)]), Some(vec!["en".to_string()]));
-        assert_eq!(chosen_tags(&[pack("en", false)]), Some(Vec::new()));
+        assert_eq!(chosen_tags(GameId::Nte, &[pack("en", true), pack("ja", true)]), None);
+        assert_eq!(chosen_tags(GameId::Nte, &[pack("en", true), pack("ja", false)]), Some(vec!["en".to_string()]));
+        assert_eq!(chosen_tags(GameId::Nte, &[pack("en", false)]), Some(Vec::new()));
+        let extras = [pack("hexi", true), pack("pvp", true)];
+        let listed = Some(vec!["hexi".to_string(), "pvp".to_string()]);
+        assert_eq!(chosen_tags(GameId::WhereWindsMeet, &extras), listed, "an install may hold fewer than it offers");
         let named = ContentPack { language: Some("English".to_string()), bytes: 2e9, ..pack("en", true) };
         assert_eq!(pack_meta(&named), format!("en \u{b7} {}", fmt_bytes(2e9)));
         assert_eq!(pack_meta(&pack("en", true)), fmt_bytes(0.0));
+        assert_eq!((pack_name(&named), pack_name(&pack("en", true))), ("English".to_string(), "en".to_string()));
+        let titled = ContentPack { name: Some("Arena".to_string()), ..pack("pvp", true) };
+        assert_eq!(pack_name(&titled), "Arena");
     }
 
     #[test]

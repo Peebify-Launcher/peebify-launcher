@@ -4,8 +4,9 @@
 
 use super::*;
 
-use crate::backend::games::kuro;
-pub(crate) use crate::backend::games::kuro::{QualityCheck as QualityCheckReply, ResourceQualities};
+use crate::backend::games::quality;
+use crate::backend::library::game_profiles;
+pub(crate) use crate::backend::games::quality::{QualityCheck as QualityCheckReply, ResourceQualities};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MediaType {
@@ -44,13 +45,23 @@ pub fn default_graphics_api(id: GameId) -> GraphicsApi {
     game(id).graphics_api_default
 }
 
-pub const DEFAULT_RESOURCE_QUALITY: ResourceQuality = ResourceQuality::Hd;
-
 pub static RESOURCE_QUALITY_OPTIONS: [Choice<ResourceQuality>; 3] = [
     Choice { value: ResourceQuality::Sd, label_key: "ipc.quality.sd" },
     Choice { value: ResourceQuality::Hd, label_key: "ipc.quality.hd" },
     Choice { value: ResourceQuality::Uhd, label_key: "ipc.quality.uhd" },
 ];
+
+// Returns the resource qualities a game offers, lowest first.
+pub fn quality_options(id: GameId) -> impl Iterator<Item = &'static Choice<ResourceQuality>> {
+    let profile = game_profiles::profile(id.as_str());
+    RESOURCE_QUALITY_OPTIONS.iter().filter(move |option| game_profiles::offers_quality(profile, option.value.as_str()))
+}
+
+// Returns the quality a game downloads until another is chosen, HD for a game without a choice.
+pub fn default_quality(id: GameId) -> ResourceQuality {
+    let default = game_profiles::resource_quality_default(game_profiles::profile(id.as_str()));
+    default.and_then(|word| word.parse().ok()).unwrap_or(ResourceQuality::Hd)
+}
 
 // Reads a list of resource quality words, skipping unknown ones.
 fn qualities(words: &[String]) -> Vec<ResourceQuality> {
@@ -97,7 +108,7 @@ pub fn read_resource_quality(
     with_sizes: bool,
     then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<ResourceQualities>) + 'static,
 ) {
-    let task = move |app: App| async move { kuro::get_resource_quality(&app, id.as_str(), with_sizes).await };
+    let task = move |app: App| async move { quality::get_resource_quality(&app, id.as_str(), with_sizes).await };
     ask(cx, "get-resource-quality", task, move |cx, screens, info| {
         if let Err(error) = &info {
             log::warn!("[read] get-resource-quality failed: {error}");
@@ -152,7 +163,7 @@ pub fn check_resource_quality(
     id: GameId,
     then: impl FnOnce(&mut Cx<'_>, &mut Screens, Result<QualityCheck, String>) + 'static,
 ) {
-    let task = move |app: App| async move { kuro::check_resource_quality(&app, id.as_str()).await };
+    let task = move |app: App| async move { quality::check_resource_quality(&app, id.as_str()).await };
     ask(cx, "check-resource-quality", task, move |cx, screens, reply| then(cx, screens, quality_check(reply)));
 }
 
@@ -415,4 +426,145 @@ pub fn get_wallpaper_media(
     ask_blocking(cx, "get-wallpaper-media", work, move |cx, screens, media| {
         then(cx, screens, quietly(media).as_ref().map(remote_media).unwrap_or_default());
     });
+}
+
+// ------------ Kuro's Games ------------
+// Stamina and daily progress, read from Kuro itself. A read only logs its failure; what the player pressed tells it.
+
+pub use crate::backend::library::kuro_notes::{KuroNote, KuroView};
+
+// Tells whether the player is told before a game's stamina is full.
+pub fn stamina_alerts(id: GameId) -> bool {
+    crate::backend::library::stamina::alerts(id.as_str())
+}
+
+// Turns the alert before a game's stamina is full on or off.
+pub fn set_stamina_alerts(id: GameId, on: bool) {
+    crate::backend::library::stamina::set_alerts(id.as_str(), on);
+}
+
+// Returns the key of what a Kuro game calls its stamina, or nothing for any other game.
+pub fn kuro_stamina(id: GameId) -> Option<&'static str> {
+    crate::backend::library::stamina::of_kuro(id.as_str())
+}
+
+// Reads a game's note for a connected server, or only whether there is a sign-in to connect.
+pub fn kuro_look(
+    cx: &mut Cx<'_>,
+    id: GameId,
+    server: Option<String>,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<KuroView>) + 'static,
+) {
+    use crate::backend::library::kuro_notes;
+    let task = move |_: App| async move { kuro_notes::look(id.as_str(), server.as_deref()).await };
+    ask(cx, "kuro-look", task, move |cx, screens, view| then(cx, screens, quietly(view)));
+}
+
+// Reads a game's note for the server the player asked for, or nothing when it failed.
+pub fn kuro_connect(
+    cx: &mut Cx<'_>,
+    id: GameId,
+    server: String,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<KuroView>) + 'static,
+) {
+    use crate::backend::library::kuro_notes;
+    let task = move |_: App| async move { kuro_notes::look(id.as_str(), Some(&server)).await };
+    let label = Some("actions.failed.connectKuro");
+    act(cx, "kuro-connect", label, task, move |cx, screens, view| then(cx, screens, view.ok()));
+}
+
+// ------------ Wishes And Game Accounts ------------
+// A game's pull history and saved sign-ins, both kept on this PC. Failures go to the window that asked.
+
+pub(crate) use crate::backend::library::game_accounts::{Change as AccountChange, GameAccount, GameAccounts};
+pub use crate::backend::library::codes::GameCode;
+pub use crate::backend::library::wishes::{Next, TopWish, WishCount, WishPlayer};
+
+// Reads every game's codes, giving nothing when the server did not answer.
+pub fn game_codes(cx: &mut Cx<'_>, then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<Vec<GameCode>>) + 'static) {
+    use crate::backend::library::codes;
+    let task = |app: App| async move { codes::codes(&app).await };
+    ask(cx, "game-codes", task, move |cx, screens, codes| then(cx, screens, quietly(codes)));
+}
+
+// Tells whether a game has a wish history Peebify can read.
+pub fn has_wishes(id: GameId) -> bool {
+    game_profiles::known_profile(id.as_str()).is_some_and(|profile| profile.wishes.is_some())
+}
+
+// Tells whether a game's wishes can be moved in and out as a file, as only HoYoverse's can.
+pub fn moves_wishes(id: GameId) -> bool {
+    let feed = game_profiles::known_profile(id.as_str()).and_then(|profile| profile.wishes.as_ref());
+    feed.is_some_and(crate::backend::library::wishes::moves)
+}
+
+// Returns the highest rank a game's wishes give.
+pub fn top_rank(id: GameId) -> u8 {
+    let feed = game_profiles::known_profile(id.as_str()).and_then(|profile| profile.wishes.as_ref());
+    feed.map_or(5, |feed| feed.top_rank)
+}
+
+// Fetches the pictures a game got after this version and tells whether there are new ones.
+pub fn wish_pictures(cx: &mut Cx<'_>, id: GameId, then: impl FnOnce(&mut Cx<'_>, &mut Screens, bool) + 'static) {
+    use crate::backend::library::pictures;
+    let task = move |app: App| async move { pictures::refresh(&app, id.as_str()).await };
+    ask(cx, "wish-pictures", task, move |cx, screens, new| then(cx, screens, quietly(new).unwrap_or_default()));
+}
+
+// Tells whether Peebify can save and switch a game's sign-ins.
+pub fn has_game_accounts(id: GameId) -> bool {
+    game_profiles::known_profile(id.as_str()).is_some_and(|profile| profile.sign_in.is_some())
+}
+
+// Reads the players whose wishes are kept for a game.
+pub fn wish_players(
+    cx: &mut Cx<'_>,
+    id: GameId,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Result<Vec<WishPlayer>, String>) + 'static,
+) {
+    use crate::backend::library::wishes;
+    ask_blocking(cx, "wish-players", move |app: &App| wishes::players(app, id.as_str()), then);
+}
+
+// Reads new wishes with the game's own link and hands back how many were new.
+pub fn wish_read(
+    cx: &mut Cx<'_>,
+    id: GameId,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Result<usize, String>) + 'static,
+) {
+    use crate::backend::library::wishes;
+    ask(cx, "wish-read", move |app: App| async move { wishes::read(&app, id.as_str()).await }, then);
+}
+
+// Adds the wishes of a picked file and hands back how many were new, or nothing when none was picked.
+pub fn wish_import(
+    cx: &mut Cx<'_>,
+    id: GameId,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Result<Option<usize>, String>) + 'static,
+) {
+    use crate::backend::library::wishes;
+    ask(cx, "wish-import", move |app: App| async move { wishes::import(&app, id.as_str()).await }, then);
+}
+
+// Saves a player's wishes in the Downloads folder and shows the file there.
+pub fn wish_export(
+    cx: &mut Cx<'_>,
+    id: GameId,
+    uid: String,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Result<(), String>) + 'static,
+) {
+    use crate::backend::library::wishes;
+    ask_blocking(cx, "wish-export", move |app: &App| wishes::export(app, id.as_str(), &uid), then);
+}
+
+// Does one change to a game's saved sign-ins and hands back how they stand.
+pub(crate) fn change_game_accounts(
+    cx: &mut Cx<'_>,
+    id: GameId,
+    change: AccountChange,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Result<GameAccounts, String>) + 'static,
+) {
+    use crate::backend::library::game_accounts;
+    let task = move |app: App| async move { game_accounts::change(&app, id.as_str(), change).await };
+    ask(cx, "game-accounts", task, then);
 }

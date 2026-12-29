@@ -392,7 +392,7 @@ fn report_launch(app: &App, target: Option<&str>, result: &Value) {
     let state = app.backend();
     let game_id = target.map(str::to_string).unwrap_or_else(|| state.config.active_game_id());
     let profile = game_profiles::profile(&game_id);
-    let error = result["error"].as_str().unwrap_or("The game could not be launched.");
+    let error = result["error"].as_str().unwrap_or("Peebify couldn't start the game");
     if state.game.is_game_active_id(game_profiles::profile_id(profile)) {
         log::info!("Tray launch skipped: {error}");
         return;
@@ -406,21 +406,30 @@ fn report_launch(app: &App, target: Option<&str>, result: &Value) {
 }
 
 // ------------ Interface State ------------
-// What the interface keeps between runs that is not a setting: the last game, the download history and the
-// notifications, in ui-state.json in the data folder. Wiping launcher data deletes it.
+// What the interface keeps between runs that is not a setting, in ui-state.json in the data folder: the last game,
+// open Home cards, codes and stamina already told, download history and notifications. Wiping launcher data deletes it.
 
 pub(crate) const FILE_NAME: &str = "ui-state.json";
 const LIST_CAP: usize = 20;
 const NOTIFICATIONS_CAP: usize = 50;
+const CODES_CAP: usize = 400;
 
 #[derive(Clone, Copy)]
 enum Shape {
     Text,
+    Switch,
     KeepFirst(usize),
+    KeepLast(usize),
 }
 
-const KEYS: [(&str, Shape); 3] = [
+const KEYS: [(&str, Shape); 9] = [
     ("activeGame", Shape::Text),
+    ("staminaOpen", Shape::Switch),
+    ("newsOpen", Shape::Switch),
+    ("codesTold", Shape::KeepLast(CODES_CAP)),
+    ("kuroNotes", Shape::KeepLast(LIST_CAP)),
+    ("staminaAlerts", Shape::KeepLast(LIST_CAP)),
+    ("staminaTold", Shape::KeepLast(LIST_CAP)),
     ("downloadHistory", Shape::KeepFirst(LIST_CAP)),
     ("notifications", Shape::KeepFirst(NOTIFICATIONS_CAP)),
 ];
@@ -430,8 +439,14 @@ fn fit(key: &str, value: Value) -> Option<Value> {
     let (_, shape) = KEYS.iter().find(|(name, _)| *name == key)?;
     match (*shape, value) {
         (Shape::Text, Value::String(text)) => Some(Value::String(text)),
+        (Shape::Switch, Value::Bool(on)) => Some(Value::Bool(on)),
         (Shape::KeepFirst(cap), Value::Array(mut items)) => {
             items.truncate(cap);
+            Some(Value::Array(items))
+        }
+        (Shape::KeepLast(cap), Value::Array(mut items)) => {
+            let extra = items.len().saturating_sub(cap);
+            items.drain(..extra);
             Some(Value::Array(items))
         }
         _ => None,
@@ -663,7 +678,7 @@ mod tests {
     fn an_unknown_library_list_falls_back_to_every_main_game() {
         let main = game_profiles::GAME_IDS.iter().filter(|id| !game_profiles::REGIONAL_IDS.contains(id));
         let every: Vec<String> = main.map(|id| id.to_string()).collect();
-        assert_eq!(every.len(), 18);
+        assert_eq!(every.len(), 22);
         assert_eq!(listed(&[]), every);
         assert_eq!(listed(&["not-a-game".to_string()]), every);
         assert_eq!(listed(&["zzz".to_string(), "nope".to_string()]), vec!["zzz".to_string()]);

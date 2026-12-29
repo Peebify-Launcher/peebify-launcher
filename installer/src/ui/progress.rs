@@ -282,18 +282,14 @@ fn has_os_error(lower: &str, code: u32) -> bool {
 pub fn friendly_error(raw: &str) -> &'static str {
     let lower = raw.to_lowercase();
     if has_os_error(&lower, 5) || lower.contains("access is denied") {
-        "Windows or security software blocked a file setup needed. Close Peebify \
-         Launcher and any running game, allow setup in your antivirus, or choose a \
-         different folder, then try again."
+        "Setup couldn't access a file it needs, so close Peebify and any running games and try again. If it happens \
+         again, check for alerts from your security software or choose another folder"
     } else if has_os_error(&lower, 112) || lower.contains("not enough space") {
-        "The drive ran out of space partway through. \
-         Free some room, or install to another drive, and try again."
+        "This drive ran out of space, free up some room or choose another drive and try again"
     } else if has_os_error(&lower, 32) || lower.contains("being used by another process") {
-        "A file setup needed was in use. Close Peebify Launcher and any running \
-         game, then try again."
+        "A file Peebify needs is in use, so close Peebify and any running games and try again"
     } else if lower.contains("checksum") || lower.contains("corrupt") {
-        "The download is damaged. Download setup again from peebify.net. \
-         A partial download is the usual cause."
+        "The installer is damaged or incomplete, download it again from peebify.net"
     } else {
         ""
     }
@@ -382,9 +378,9 @@ pub fn failure_actions(k: &mut Kit, c: &Col, copied: &mut Copied, err: &str, ret
     let copy_pill = wide_secondary(116.0);
     let copy_w = pill_width(k, copy_label, copy_pill);
     let copy = pill_button(k, ("failure-copy", 0), (c.x, top), copy_label, copy_pill, Sense::Click).clicked;
-    let (_, link_h) = link_size(k, "Open log");
+    let (_, link_h) = link_size(k, "Open logs");
     let link_x = c.x + copy_w + ITEM_GAP + 14.0;
-    let open_log = link(k, ("failure-log", 0), (link_x, action_center(c, link_h)), "Open log").clicked;
+    let open_log = link(k, ("failure-log", 0), (link_x, action_center(c, link_h)), "Open logs").clicked;
     let mut right = c.x + c.w;
     let mut again = false;
     if retry {

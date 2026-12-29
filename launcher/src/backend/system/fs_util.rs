@@ -8,7 +8,7 @@ pub use peebify_transfer::fsx::{
     checksum_file, checksum_matches, classify_text, fat_limit_message, finalize_replace, fmt_io, is_access_denied,
     md5_file, md5_hex, not_writable_message, ready_for_write, replace_retrying, retry_while_locked, safe_join,
     tmp_sibling, write_all_at, write_atomic, write_unsynced, FailureKind, TransferError, CANCELLED_MSG, CRC32_PREFIX,
-    CRC64_PREFIX,
+    CRC64_PREFIX, MURMUR_PREFIX,
 };
 
 // Visits every file under a folder with its size and returns false if cancelled partway.
@@ -697,9 +697,19 @@ impl Lock {
         Lock::admins().with("0x1200a9", sid)
     }
 
+    // Returns the administrators' lock that also lets one user change, rename and delete, as each Mods folder has.
+    pub(crate) fn changeable_by(sid: &str) -> Lock {
+        Lock::admins().with("0x1301bf", sid)
+    }
+
     // Returns the lock setup gives the launcher's own folder on another drive, which all may read and run as usual.
     pub(crate) fn programs() -> Lock {
         Lock::admins().with("0x1200a9", "BU").with("0x1200a9", "AC")
+    }
+
+    // Returns the same lock without naming an owner, to match and set with a user's own rights.
+    pub(crate) fn unowned(self) -> Lock {
+        Lock { owner: false, ..self }
     }
 
     // Adds an allowed entry for a SID with the given rights.
@@ -719,6 +729,15 @@ impl Lock {
         let entry = |(rights, sid): &(&str, String)| format!("(A;{flags};{rights};;;{sid})");
         let entries: String = self.entries.iter().map(entry).collect();
         format!("{owner}D:{control}{entries}")
+    }
+}
+
+#[cfg(test)]
+impl Lock {
+    // Returns a lock the test's own user passes in the administrators' place, giving all other users some rights.
+    pub(crate) fn of_this_test(rights: &'static str) -> Lock {
+        let me = peebify_helpers::common::process::user_sid().unwrap();
+        Lock { owner: false, entries: vec![("FA", "SY".to_string()), ("FA", me)] }.with(rights, "BU")
     }
 }
 
@@ -790,28 +809,66 @@ pub(crate) fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_attributes() & REPARSE_POINT != 0)
 }
 
-// Reads a folder's own owner and DACL, without following a link at its place.
-fn read_lock(dir: &Path) -> Option<Descriptor> {
-    use windows_sys::Win32::Security::{
-        GetFileSecurityW, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+// Opens the thing itself at a path, never what a link there leads to, telling whether it is a link.
+fn open_itself(path: &Path, access: u32) -> std::io::Result<(std::fs::File, bool)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
-    if is_link(dir) {
-        return None;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let held = std::fs::OpenOptions::new().access_mode(access).custom_flags(flags).open(path)?;
+    let link = held.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    Ok((held, link))
+}
+
+// Holds a folder open so neither it nor one above it can be swapped, refusing a path that leads through a link.
+pub(crate) fn hold_folder(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let held = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    if !same_path(&plain_path(&dir.canonicalize()?), &plain_path(dir)) {
+        return Err(std::io::Error::other("its path leads through a link"));
     }
-    let path = peebify_helpers::common::wide(&dir.to_string_lossy());
+    Ok(held)
+}
+
+// Fails unless the rights in use now may delete the thing itself at a path.
+pub(crate) fn check_deletable(path: &Path) -> std::io::Result<()> {
+    open_itself(path, windows_sys::Win32::Storage::FileSystem::DELETE).map(drop)
+}
+
+// Reads the owner and DACL of an open file or folder.
+fn lock_of(held: &std::fs::File) -> Option<Descriptor> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::{
+        GetKernelObjectSecurity, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
     let wanted = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0u32;
-    unsafe { GetFileSecurityW(path.as_ptr(), wanted, std::ptr::null_mut(), 0, &mut needed) };
+    unsafe { GetKernelObjectSecurity(held.as_raw_handle(), wanted, std::ptr::null_mut(), 0, &mut needed) };
     if needed == 0 {
         return None;
     }
-    let held = unsafe { windows_sys::Win32::System::Memory::LocalAlloc(0, needed as usize) };
-    if held.is_null() {
+    let made = unsafe { windows_sys::Win32::System::Memory::LocalAlloc(0, needed as usize) };
+    if made.is_null() {
         return None;
     }
-    let descriptor = Descriptor(held as PSECURITY_DESCRIPTOR);
-    let read = unsafe { GetFileSecurityW(path.as_ptr(), wanted, descriptor.0, needed, &mut needed) };
+    let descriptor = Descriptor(made as PSECURITY_DESCRIPTOR);
+    let read = unsafe { GetKernelObjectSecurity(held.as_raw_handle(), wanted, descriptor.0, needed, &mut needed) };
     (read != 0).then_some(descriptor)
+}
+
+// Reads a folder's own owner and DACL, without following a link at its place.
+fn read_lock(dir: &Path) -> Option<Descriptor> {
+    let (held, link) = open_itself(dir, windows_sys::Win32::Storage::FileSystem::READ_CONTROL).ok()?;
+    lock_of(&held).filter(|_| !link)
 }
 
 // Tells whether a folder is owned by the administrators or SYSTEM, or nothing when its owner can't be read.
@@ -851,9 +908,9 @@ fn create_with_lock(dir: &Path, top: &Descriptor) -> std::io::Result<()> {
 }
 
 // Makes a new folder with its lock, refusing a path that already holds anything, so no one else's folder is used.
-pub(crate) fn create_locked(dir: &Path, lock: &Lock) -> Result<(), String> {
-    let top = Descriptor::parse(&lock.sddl(Place::Top))?;
-    create_with_lock(dir, &top).map_err(|e| format!("{} could not be made: {e}", dir.display()))
+pub(crate) fn create_locked(dir: &Path, lock: &Lock) -> std::io::Result<()> {
+    let top = Descriptor::parse(&lock.sddl(Place::Top)).map_err(std::io::Error::other)?;
+    create_with_lock(dir, &top)
 }
 
 // Makes a folder with its lock, or relocks one that differs with all in it, telling if it changed; refuses a link.
@@ -908,46 +965,110 @@ fn relock(dir: &Path, top: &Descriptor, folder: &Descriptor, file: &Descriptor) 
 
 // Sets an owner and DACL on the thing at a path through its own handle, telling whether it was a link left alone.
 fn set_lock(path: &Path, descriptor: &Descriptor) -> Result<bool, String> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC, WRITE_OWNER};
+    let (held, link) = open_itself(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER)
+        .map_err(|e| format!("{} could not be opened to lock: {e}", path.display()))?;
+    if !link {
+        set_lock_on(&held, descriptor).map_err(|e| format!("{} could not be locked: {e}", path.display()))?;
+    }
+    Ok(link)
+}
+
+// Sets an owner, when the descriptor names one, and a DACL on an open file or folder.
+fn set_lock_on(held: &std::fs::File, descriptor: &Descriptor) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Security::{
         SetKernelObjectSecurity, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
-    };
-
-    let wide = peebify_helpers::common::wide(&path.to_string_lossy());
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            READ_CONTROL | WRITE_DAC | WRITE_OWNER,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-        return Err(format!("{} could not be opened to lock: {}", path.display(), std::io::Error::last_os_error()));
-    }
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
-        return Err(format!("{} could not be read to lock: {}", path.display(), std::io::Error::last_os_error()));
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Ok(true);
-    }
     let owner = if descriptor.names_owner() { OWNER_SECURITY_INFORMATION } else { 0 };
-    let raw = handle.as_raw_handle();
     let what = DACL_SECURITY_INFORMATION | owner;
-    if unsafe { SetKernelObjectSecurity(raw, what, descriptor.0) } == 0 {
-        return Err(format!("{} could not be locked: {}", path.display(), std::io::Error::last_os_error()));
+    match unsafe { SetKernelObjectSecurity(held.as_raw_handle(), what, descriptor.0) } {
+        0 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
     }
-    Ok(false)
+}
+
+// ------------ Handing Over ------------
+// Gives a user what is inside a locked folder. Only things still under the old lock are entered, contents before their
+// folder, so nothing the user can already change, and could swap for a link, is ever walked with administrator rights.
+
+// Returns a DACL without its marks of which entries were inherited, as Windows leaves them out in a newly made folder.
+fn unmarked(mut dacl: Vec<u8>) -> Vec<u8> {
+    const INHERITED: u8 = 0x10;
+    let mut at = size_of::<windows_sys::Win32::Security::ACL>();
+    while let Some(&[_, _, low, high]) = dacl.get(at..at + 4) {
+        dacl[at + 1] &= !INHERITED;
+        match u16::from_le_bytes([low, high]) {
+            0 => break,
+            size => at += usize::from(size),
+        }
+    }
+    dacl
+}
+
+pub(crate) struct Handover {
+    locked: Vec<Vec<u8>>,
+    by_admins: bool,
+    top: Descriptor,
+    folder: Descriptor,
+    file: Descriptor,
+}
+
+impl Handover {
+    // Prepares the change from one lock to another.
+    pub(crate) fn new(from: &Lock, to: &Lock) -> Result<Handover, String> {
+        let mut locked = Vec::new();
+        for place in [Place::Folder, Place::File] {
+            locked.extend(Descriptor::parse(&from.sddl(place))?.parts().map(|(dacl, ..)| unmarked(dacl)));
+        }
+        let parse = |place| Descriptor::parse(&to.sddl(place));
+        let (top, folder, file) = (parse(Place::Top)?, parse(Place::Folder)?, parse(Place::File)?);
+        Ok(Handover { locked, by_admins: from.owner, top, folder, file })
+    }
+
+    // Gives a file or folder still under the old lock the new one with all in it, telling how many things changed.
+    pub(crate) fn give(&self, path: &Path) -> Result<usize, String> {
+        use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC, WRITE_OWNER};
+        let unread = |e: std::io::Error| format!("{} could not be read to hand over: {e}", path.display());
+        let (seen, link) = open_itself(path, READ_CONTROL).map_err(unread)?;
+        let under_old = |(dacl, _, admin): (Vec<u8>, bool, bool)| {
+            self.locked.contains(&unmarked(dacl)) && (admin || !self.by_admins)
+        };
+        if link || !lock_of(&seen).and_then(|lock| lock.parts()).is_some_and(under_old) {
+            return Ok(0);
+        }
+        let access = READ_CONTROL | WRITE_DAC | if self.by_admins { WRITE_OWNER } else { 0 };
+        let (held, _) = open_itself(path, access).map_err(unread)?;
+        let is_dir = held.metadata().map_err(unread)?.is_dir();
+        let given = if is_dir { self.give_inside(path)? } else { 0 };
+        let lock = if is_dir { &self.folder } else { &self.file };
+        set_lock_on(&held, lock).map_err(|e| format!("{} could not be handed over: {e}", path.display()))?;
+        Ok(given + 1)
+    }
+
+    // Hands over everything in a folder, going on past a failure and then returning the first one.
+    pub(crate) fn give_inside(&self, dir: &Path) -> Result<usize, String> {
+        let unread = |e: std::io::Error| format!("{} could not be read to hand over: {e}", dir.display());
+        let (mut given, mut first_error) = (0, None);
+        for entry in std::fs::read_dir(dir).map_err(unread)? {
+            match entry.map_err(unread).and_then(|entry| self.give(&entry.path())) {
+                Ok(count) => given += count,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        first_error.map_or(Ok(given), Err)
+    }
+
+    // Hands over everything in a folder and then the folder, cut off from its parent, telling how many things changed.
+    pub(crate) fn give_root(&self, dir: &Path) -> Result<usize, String> {
+        let inside = self.give_inside(dir);
+        if set_lock(dir, &self.top)? {
+            return Err(format!("{} turned into a link", dir.display()));
+        }
+        inside
+    }
 }
 
 // ------------ Native Dialogs ------------
@@ -1060,7 +1181,7 @@ const PRIVATE_FOLDERS: [&str; 3] = ["logs", "manifest-cache", "updates"];
 // Tells whether the interface may show a local file, refusing the launcher's own private files.
 pub fn ui_may_open(path: &Path) -> bool {
     let data = [super::host::user_data_dir(), super::host::old_data_dir()];
-    data.iter().all(|data| may_open_in(path, data.as_deref()))
+    data.iter().all(|data| may_open_in(path, data.as_deref())) && may_open_in(path, super::host::own_dir())
 }
 
 // Tells whether a path may be opened, refusing private files and folders under the given data folder.
@@ -1397,6 +1518,10 @@ mod tests {
             Lock::runnable_by(sid).sddl(Place::Top),
             format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;{sid})")
         );
+        assert_eq!(
+            Lock::changeable_by(sid).sddl(Place::Top),
+            format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;{sid})")
+        );
         assert_eq!(Lock::admins().sddl(Place::Folder), "O:BAD:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)");
         assert_eq!(Lock::admins().sddl(Place::File), "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)");
         for place in [Place::Top, Place::Folder, Place::File] {
@@ -1466,6 +1591,78 @@ mod tests {
         }
         assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn handing_over_changes_only_what_is_still_locked_and_never_enters_a_link() {
+        let dir = scratch("hand-over");
+        let (from, to) = (Lock::of_this_test("0x1200a9"), Lock::of_this_test("0x1301bf"));
+        let form = |lock: &Lock, place| Descriptor::parse(&lock.sddl(place)).unwrap().parts().unwrap().0;
+        let has = |path: &Path, lock: &Lock, place| unmarked(own_dacl(path)) == unmarked(form(lock, place));
+        let (mods, outside) = (dir.join("Mods"), dir.join("outside"));
+        for root in [&mods, &outside] {
+            assert_eq!(lock_dir(root, &from), Ok(true));
+            std::fs::create_dir_all(root.join("Verina").join("Textures")).unwrap();
+            std::fs::write(root.join("Verina").join("Textures").join("a.dds"), b"x").unwrap();
+            assert!(has(&root.join("Verina"), &from, Place::Folder), "Windows hands the lock down as written here");
+        }
+        let strict = Handover::new(&Lock { owner: true, ..from.clone() }, &to).unwrap();
+        assert_eq!(strict.give(&mods.join("Verina")), Ok(0), "administrators leave what a user owns to that user");
+        let texture = |root: &Path| root.join("Verina").join("Textures").join("a.dds");
+        let own = mods.join("Own");
+        assert!(create_locked(&own, &to).is_ok());
+        assert_eq!(lock_dir(&own.join("Inner"), &from), Ok(true));
+        let filled = mods.join("Filled");
+        assert!(create_locked(&filled, &from).is_ok());
+        assert_eq!(create_locked(&filled, &from).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        let link = mods.join("Verina").join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|out| out.status.success());
+
+        let change = Handover::new(&from, &to).unwrap();
+        assert_eq!(change.give_root(&mods), Ok(4), "Verina, Textures, a.dds and Filled");
+        assert!(carries(&mods, &to));
+        assert_eq!(own_dacl(&texture(&mods)), form(&to, Place::File));
+        for folder in ["Verina", "Verina/Textures", "Filled"] {
+            assert_eq!(own_dacl(&mods.join(folder)), form(&to, Place::Folder), "{folder}");
+        }
+        assert!(carries(&own.join("Inner"), &from), "a folder the user can already change is never entered");
+        assert_eq!(change.give_root(&mods), Ok(0), "nothing is left to hand over");
+        if made {
+            assert_eq!(change.give(&link), Ok(0));
+            assert!(has(&texture(&outside), &from, Place::File), "the link's target was left alone");
+            let _ = std::fs::remove_dir(&link);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_held_folder_stays_in_place_and_a_linked_one_is_refused() {
+        let dir = TempDir::new("hold");
+        let real = dir.path().canonicalize().map(|real| PathBuf::from(plain_path(&real))).unwrap();
+        let mods = real.join("game").join("Mods");
+        dir.write("game/Mods/Verina/mod.ini", b"x");
+        let held = hold_folder(&mods).unwrap();
+        assert!(std::fs::rename(&mods, real.join("away")).is_err());
+        assert!(std::fs::rename(real.join("game"), real.join("away")).is_err());
+        assert!(check_deletable(&mods.join("Verina")).is_ok());
+        std::fs::rename(mods.join("Verina"), real.join("Verina")).unwrap();
+        drop(held);
+        let link = real.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(real.join("game"))
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if made {
+            assert!(hold_folder(&link).is_err());
+            assert!(hold_folder(&link.join("Mods")).is_err());
+        }
     }
 
     #[test]

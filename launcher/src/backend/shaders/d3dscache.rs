@@ -304,7 +304,7 @@ static RAW: LazyLock<Mutex<RawCache>> = LazyLock::new(Default::default);
 static MISSED: LazyLock<Mutex<HashMap<String, BTreeSet<PathBuf>>>> = LazyLock::new(Default::default);
 
 // Builds the SQLite immutable URI for a db so it opens without taking a lock.
-fn immutable_uri(db: &Path) -> String {
+pub(in crate::backend) fn immutable_uri(db: &Path) -> String {
     let text = db.to_string_lossy().replace('\\', "/");
     format!("file:///{}?immutable=1", text.replace('%', "%25").replace('#', "%23").replace('?', "%3f"))
 }

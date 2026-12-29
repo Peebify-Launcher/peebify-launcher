@@ -201,6 +201,7 @@ pub(crate) const LOGS_NAME: &str = "logs";
 pub(crate) const MODS_NAME: &str = "mods";
 
 static CHOSEN: OnceLock<PathBuf> = OnceLock::new();
+static LOGS: OnceLock<PathBuf> = OnceLock::new();
 
 // Asks Windows for a known folder's path as the token's user, or the process's own with a null token, or None.
 fn known_folder_as(id: &windows_sys::core::GUID, token: windows_sys::Win32::Foundation::HANDLE) -> Option<PathBuf> {
@@ -296,9 +297,9 @@ pub(crate) fn user_data_dir() -> Option<PathBuf> {
     CHOSEN.get().cloned().or_else(planned_folder)
 }
 
-// Returns the data folder once the start has prepared it, and nothing before, so an early crash writes nowhere.
-pub(crate) fn prepared_data_dir() -> Option<&'static Path> {
-    CHOSEN.get().map(PathBuf::as_path)
+// Returns the logs folder once the start has picked it, and nothing before, so an early crash writes nowhere.
+pub(crate) fn prepared_logs_dir() -> Option<&'static Path> {
+    LOGS.get().map(PathBuf::as_path)
 }
 
 // Returns the folder holding the running exe, as Windows names it.
@@ -315,6 +316,101 @@ pub(crate) fn resource_dir() -> Option<&'static Path> {
             exe.parent().map(Path::to_path_buf)
         })
         .as_deref()
+}
+
+// ------------ The Player's Own Folder ------------
+// Elevated, the logs and each game's mods live in the player's local AppData, theirs to change without a prompt. They
+// can swap a folder there for a link at any time, so changes in it are made with their rights, never the launcher's.
+
+const OWN_LOGS: &str = "Logs";
+
+// Returns the player's own Peebify folder as it really is on disk, made on first use, or nothing when not elevated.
+pub(crate) fn own_dir() -> Option<&'static Path> {
+    static OWN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let find = || {
+        platform::session_user().filter(|_| platform::is_elevated())?.desktop_token()?;
+        let dir = local_app_data()?.join(DATA_FOLDER);
+        let made = platform::as_desktop_user(|| std::fs::create_dir_all(&dir).and_then(|()| dir.canonicalize()))?;
+        made.map(|real| PathBuf::from(super::fs_util::plain_path(&real)))
+            .inspect_err(|e| log::warn!("[data] {} could not be made: {e}", dir.display()))
+            .ok()
+    };
+    OWN.get_or_init(find).as_deref()
+}
+
+// Moves a folder handed over to the player to a place of theirs, with their rights.
+pub(crate) fn move_to_player(from: &Path, to: &Path) -> Result<(), String> {
+    platform::as_desktop_user(|| move_over(from, to)).unwrap_or_else(|| Err("Windows lent no desktop token".into()))
+}
+
+// Renames a folder to a new place, or moves in what it holds when that place already has something.
+fn move_over(from: &Path, to: &Path) -> Result<(), String> {
+    let failed = |path: &Path, e: std::io::Error| format!("{} could not be moved: {e}", path.display());
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| failed(from, e))?;
+    }
+    let _ = std::fs::remove_dir(to);
+    if !to.exists() {
+        return std::fs::rename(from, to).map_err(|e| failed(from, e));
+    }
+    for entry in std::fs::read_dir(from).map_err(|e| failed(from, e))?.flatten() {
+        let path = entry.path();
+        std::fs::rename(&path, free_name(to, &path)).map_err(|e| failed(&path, e))?;
+    }
+    std::fs::remove_dir(from).map_err(|e| failed(from, e))
+}
+
+// Returns a path in a folder for something moving in, numbered when its name is taken there.
+fn free_name(dir: &Path, path: &Path) -> PathBuf {
+    let text = |part: Option<&std::ffi::OsStr>| part.unwrap_or_default().to_string_lossy().into_owned();
+    let (stem, end) = match path.extension().filter(|_| !path.is_dir()) {
+        Some(end) => (text(path.file_stem()), format!(".{}", end.to_string_lossy())),
+        None => (text(path.file_name()), String::new()),
+    };
+    let numbered = (2..).map(|n: u32| dir.join(format!("{stem} ({n}){end}")));
+    let mut names = std::iter::once(dir.join(path.file_name().unwrap_or_default())).chain(numbered);
+    names.find(|name| std::fs::symlink_metadata(name).is_err()).unwrap_or_else(|| dir.join(&stem))
+}
+
+// Picks the folder this run logs to: the player's own with older logs moved in, else the locked one in the data folder.
+fn place_logs(data: &Path) -> PathBuf {
+    let locked = data.join(LOGS_NAME);
+    let (Some(own), Some(sid)) = (own_dir(), platform::session_sid()) else {
+        lock_logs(&locked);
+        return locked;
+    };
+    let logs = own.join(OWN_LOGS);
+    match own_logs(&locked, &logs, sid) {
+        Ok(()) => logs,
+        Err(e) => {
+            log::warn!("[data] The logs stay in the data folder for this run: {e}");
+            lock_logs(&locked);
+            locked
+        }
+    }
+}
+
+// Moves the locked logs into the player's logs folder, and proves the player can write there.
+fn own_logs(locked: &Path, logs: &Path, sid: &str) -> Result<(), String> {
+    use super::fs_util::{probe_writable, Handover, Lock};
+    if locked.is_dir() {
+        Handover::new(&Lock::readable_by(sid), &Lock::changeable_by(sid))?.give_root(locked)?;
+        move_to_player(locked, logs)?;
+        log::info!("[data] The logs moved to {}.", logs.display());
+    }
+    platform::as_desktop_user(|| probe_writable(logs))
+        .ok_or("Windows lent no desktop token")?
+        .map_err(|e| format!("{} can't be written: {e}", logs.display()))
+}
+
+// Locks the logs folder in the data folder, readable by the player, when the launcher runs as administrator.
+fn lock_logs(dir: &Path) {
+    use super::fs_util::{lock_dir, Lock};
+    if let Some(sid) = platform::session_sid().filter(|_| platform::is_elevated()) {
+        if let Err(e) = lock_dir(dir, &Lock::readable_by(sid)) {
+            log::error!("[data] {e}");
+        }
+    }
 }
 
 // ------------ Data Move ------------
@@ -343,6 +439,10 @@ pub(crate) fn prepare_folders() -> Result<(), String> {
         log::warn!("[data] The launcher runs without administrator rights, so it keeps its data in the old folder.");
         planned_folder().ok_or("Windows did not say where the user's AppData folder is")?
     };
+    let logs = place_logs(&chosen);
+    let _ = std::fs::create_dir_all(&logs);
+    let real = logs.canonicalize().map(|real| PathBuf::from(super::fs_util::plain_path(&real)));
+    let _ = LOGS.set(real.unwrap_or(logs));
     let _ = CHOSEN.set(chosen);
     Ok(())
 }
@@ -377,7 +477,6 @@ fn locked_folders() -> Result<PathBuf, String> {
     }
     let locks = [
         (data.clone(), Lock::admins()),
-        (data.join(LOGS_NAME), Lock::readable_by(sid)),
         (data.join(MODS_NAME), Lock::runnable_by(sid)),
     ];
     for (dir, lock) in locks {
@@ -1268,12 +1367,41 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_moves_whole_or_joins_what_its_new_place_holds() {
+        let dir = super::super::fs_util::TempDir::new("move-over");
+        let (from, to) = (dir.path().join("Mods"), dir.path().join("own").join("Mods"));
+        dir.write("Mods/Verina/mod.ini", b"first");
+        assert_eq!(move_over(&from, &to), Ok(()));
+        assert!(to.join("Verina").join("mod.ini").is_file() && !from.exists(), "a new place takes the folder whole");
+        dir.write("Mods/Verina v1.2/mod.ini", b"x");
+        dir.write("Mods/Verina/mod.ini", b"second");
+        dir.write("Mods/setup.log", b"old");
+        dir.write("own/Mods/setup.log", b"new");
+        assert_eq!(move_over(&from, &to), Ok(()));
+        let text = |rel: &str| std::fs::read_to_string(to.join(rel)).unwrap();
+        assert_eq!((text("Verina/mod.ini"), text("Verina (2)/mod.ini")), ("first".to_string(), "second".to_string()));
+        assert_eq!((text("setup.log"), text("setup (2).log")), ("new".to_string(), "old".to_string()));
+        assert!(to.join("Verina v1.2").is_dir() && !from.exists());
+    }
+
+    #[test]
+    fn a_folder_in_use_stays_whole_where_it_was() {
+        let dir = super::super::fs_util::TempDir::new("move-busy");
+        let (from, to) = (dir.path().join("Mods"), dir.path().join("own").join("Mods"));
+        let held = std::fs::File::open(dir.write("Mods/Verina/mod.ini", b"x")).unwrap();
+        assert!(move_over(&from, &to).is_err());
+        assert!(from.join("Verina").join("mod.ini").is_file() && !to.exists());
+        drop(held);
+    }
+
+    #[test]
     fn the_folders_follow_the_desktop_user_and_wait_for_the_start_to_prepare_them() {
         assert!(old_data_dir().is_some_and(|dir| dir.ends_with(r"AppData\Roaming\Peebify Launcher")));
         assert!(profile_dir().is_some_and(|home| old_data_dir().unwrap().starts_with(home)));
         assert!(local_app_data_low().is_some_and(|dir| dir.ends_with("LocalLow")));
-        assert_eq!(prepared_data_dir(), None, "nothing is prepared before a start");
+        assert_eq!(prepared_logs_dir(), None, "nothing is prepared before a start");
         if !platform::is_elevated() {
+            assert_eq!(own_dir(), None, "without administrator rights everything is the player's already");
             assert_eq!(user_data_dir(), old_data_dir(), "a run without administrator rights keeps the old folder");
         }
         assert_eq!(staged(Path::new(r"C:\x"), DATA_NAME, STAGED), Path::new(r"C:\x\data.migrating"));

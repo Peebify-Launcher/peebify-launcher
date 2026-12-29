@@ -71,7 +71,7 @@ static LAST_ERROR: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::n
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static BACKOFF_UNTIL: AtomicI64 = AtomicI64::new(0);
 static CHECKING: AtomicBool = AtomicBool::new(false);
-static SESSION_CHECKED: AtomicBool = AtomicBool::new(false);
+static CHECKED_AT: AtomicI64 = AtomicI64::new(0);
 static INSTALL_SPAWNED: AtomicBool = AtomicBool::new(false);
 static NOT_INSTALLED_LOGGED: AtomicBool = AtomicBool::new(false);
 static STARTUP_UPDATE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -453,7 +453,7 @@ async fn check(app: &App, at_start: bool) -> Result<(), CheckError> {
     let dir = updates_dir(app).ok_or_else(|| "there is no data folder".to_string())?;
     let generation = GENERATION.load(Ordering::SeqCst);
     let found = fetch_feed(&dir).await?;
-    SESSION_CHECKED.store(true, Ordering::SeqCst);
+    CHECKED_AT.store(crate::backend::now_ms(), Ordering::SeqCst);
     if GENERATION.load(Ordering::SeqCst) != generation {
         return Ok(());
     }
@@ -578,7 +578,7 @@ pub(crate) fn start(app: &App) {
 
 // Checks for updates after the connection returns, unless this session already checked.
 pub(crate) fn recheck_after_reconnect(app: &App) {
-    if !SESSION_CHECKED.load(Ordering::SeqCst) && checks_on(app) {
+    if CHECKED_AT.load(Ordering::SeqCst) == 0 && checks_on(app) {
         spawn_check(app, "connection restored");
     }
 }
@@ -627,6 +627,7 @@ pub(crate) struct UpdateSnapshot {
     pub is_downgrade: bool,
     pub error: Option<String>,
     pub auto_exhausted: bool,
+    pub checked_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -647,7 +648,9 @@ pub(crate) fn launcher_update_state(app: &App) -> UpdateSnapshot {
         (None, Some(_)) => UpdatePhase::Ready,
         (None, None) => UpdatePhase::Idle,
     };
-    let mut out = UpdateSnapshot { state, error: error.filter(|e| !e.is_empty()), ..UpdateSnapshot::default() };
+    let checked_at = Some(CHECKED_AT.load(Ordering::SeqCst)).filter(|at| *at != 0);
+    let mut out =
+        UpdateSnapshot { state, error: error.filter(|e| !e.is_empty()), checked_at, ..UpdateSnapshot::default() };
     if let Some(ready) = offered {
         out.version = Some(ready.release.version.clone()).filter(|v| !v.is_empty());
         out.url = Some(ready.release.page.clone()).filter(|u| !u.is_empty());

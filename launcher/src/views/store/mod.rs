@@ -15,25 +15,26 @@ use serde_json::{json, Map, Value};
 
 use crate::backend::system::tray;
 use crate::views::actions::{
-    install_ready, is_active_job, warm_install, when_install_ready, GameFilter, PlaytimeRange,
+    install_ready, is_active_job, is_idle_job, warm_install, when_install_ready, GameFilter, PlaytimeRange,
 };
 use crate::views::app::{Cx, Screens};
 use crate::views::data::{
-    base_of, default_value, game_color, GameId, GraphicsApi, ResourceQuality, SettingsCategory, SETTINGS_DEFAULTS,
+    base_of, default_value, game_color, GameId, GraphicsApi, ResourceQuality, SettingsCategory, PEEBIFY_SITE_URL,
+    SETTINGS_DEFAULTS,
 };
 use crate::views::ipc::{
     app_info, apply_active_game, apply_mod_profile, backfill_mod_thumbnails, check_launcher_update, check_mod_updates,
     copy_captures, create_mod_profile, delete_capture, get_config_value, get_customization, get_game_links,
     get_game_regions, get_launcher_update_state, get_library, get_loader_settings, get_mods_master_enabled,
     get_network_status, get_overlay_config, get_overlay_status, get_playtime, get_settings, get_wallpaper_media,
-    get_window_maximized, list_captures, list_mod_profiles, list_mods, read_mods_status, save_game_icon, save_library,
-    save_wallpaper, set_config_value, set_favourite, set_mod_profile_members, set_setting, take_whats_new,
-    updater_auto_install, updater_install_and_restart, AppInfo, ApplyProfileResult, AutoInstall, BuildType,
-    CaptureList, CloudStatus, Customization, FpsUnlockStatus, GameInfo, GameLinks, GameUpdateVersions, LibraryConfig,
-    LibraryRead, LoaderSetting, MediaItem, MediaSlice, ModEntry, ModProfile, ModProfileList, ModProgress, ModSourceKind,
-    ModUpdate, ModsStatus, OverlayConfig, OverlayStatus, PendingInstall, PlaytimeData, ProfileCounts, QueueJob,
-    RemoteMedia, ShaderGameStatus, ShaderJob, ShaderOverview, ShaderPhase, ShaderQueueState, UpdateInfo, UpdatePhase,
-    UpdateSnapshot, VoicePackLanguage, ENDED_PHASES,
+    get_window_maximized, list_captures, list_mod_profiles, list_mods, open_external, read_mods_status, save_game_icon,
+    save_library, save_wallpaper, set_config_value, set_favourite, set_mod_profile_members, set_setting,
+    settle_new_mods, take_whats_new, updater_auto_install, updater_install_and_restart, AppInfo, ApplyProfileResult,
+    AutoInstall, BuildType, CaptureList, CloudStatus, Customization, FpsUnlockStatus, GameInfo, GameLinks,
+    GameUpdateVersions, LibraryConfig, LibraryRead, LoaderSetting, MediaItem, MediaSlice, ModEntry, ModProfile,
+    ModProfileList, ModProgress, ModSourceKind, ModUpdate, ModsStatus, OverlayConfig, OverlayStatus, PendingInstall,
+    PlaytimeData, ProfileCounts, QueueJob, RemoteMedia, ShaderGameStatus, ShaderJob, ShaderOverview, ShaderPhase,
+    ShaderQueueState, UpdateInfo, UpdatePhase, UpdateSnapshot, VoicePackLanguage, ENDED_PHASES,
 };
 use crate::views::ipc::{CaptureEvent, SettingChange, SettingValue};
 use crate::views::shader_data::same_queue;
@@ -41,14 +42,18 @@ use crate::views::text::{now_ms, t, tv, Arg, TimeFormat};
 use crate::views::{assets, text};
 
 mod downloads;
+mod game_window;
 mod games;
+mod kuro;
 mod mods;
 mod playtime;
 mod shaders;
 mod updates;
 
 pub use downloads::*;
+pub use game_window::*;
 pub use games::*;
+pub use kuro::*;
 pub use mods::*;
 pub use playtime::*;
 pub use shaders::*;
@@ -77,6 +82,8 @@ pub struct Stores {
     pub shaders: ShaderStore,
     pub overlay: OverlayStore,
     pub launcher_update: LauncherUpdateStore,
+    pub game_window: GameWindowStore,
+    pub kuro: KuroStore,
     pub changed: Changed,
 }
 
@@ -98,6 +105,8 @@ impl Changed {
     pub const DOWNLOADS: Changed = Changed(1 << 6);
     pub const MODS: Changed = Changed(1 << 7);
     pub const PROFILES: Changed = Changed(1 << 8);
+    pub const STAMINA: Changed = Changed(1 << 9);
+    pub const GAME_WINDOW: Changed = Changed(1 << 10);
     pub const LAUNCHER_UPDATE: Changed = Changed(1 << 12);
     pub const MODAL: Changed = Changed(1 << 13);
     pub const NOTIFICATIONS: Changed = Changed(1 << 14);
@@ -1157,6 +1166,7 @@ pub struct UiStore {
     pub away: bool,
     pub power_save: bool,
     pub focused: bool,
+    pub shown: bool,
     online_heard: bool,
     maximized_heard: bool,
 }
@@ -1175,6 +1185,7 @@ impl Default for UiStore {
             away: false,
             power_save: false,
             focused: false,
+            shown: false,
             online_heard: false,
             maximized_heard: false,
         }
@@ -1301,6 +1312,11 @@ pub fn set_power_save(stores: &mut Stores, power_save: bool) {
     put(stores, |ui| &mut ui.power_save, power_save);
 }
 
+// Records that the launcher window has been shown since the start.
+pub fn set_window_shown(stores: &mut Stores) {
+    put(stores, |ui| &mut ui.shown, true);
+}
+
 // Records whether the launcher window has the focus.
 pub fn set_focused(stores: &mut Stores, focused: bool) {
     put(stores, |ui| &mut ui.focused, focused);
@@ -1382,7 +1398,8 @@ pub fn set_playtime_game(stores: &mut Stores, game: GameFilter) {
 }
 
 // ------------ Modal Store ------------
-// Which dialog is open: a confirm box or the install dialog for a game. Only one is open at a time.
+// Which dialog is open: a confirm box, the install dialog or window of a game, or what is new. Only one is open at a
+// time.
 
 #[derive(Clone)]
 pub struct Confirm {
@@ -1406,6 +1423,7 @@ pub enum Modal {
     Confirm(Confirm),
     Install(GameId),
     WhatsNew { version: String, notes: String },
+    Game(GameId),
 }
 
 #[derive(Default)]
@@ -1414,6 +1432,7 @@ pub struct ModalStore {
     pub listed: Vec<String>,
     pub extra: Option<ConfirmExtra>,
     install_token: u64,
+    ending_told: bool,
 }
 
 // Opens the dialog, replacing whichever one was open.
@@ -1447,6 +1466,34 @@ pub fn close(stores: &mut Stores) {
         return;
     }
     stores.changed.insert(Changed::MODAL);
+}
+
+// ------------ The Ending Note ------------
+// Every start says once that Peebify Lite is ending and what replaces it, as soon as the window is open, setup is done
+// and no other dialog is in the way.
+
+// Tells whether the ending note is still to be shown and nothing stands in its way.
+fn ending_due(stores: &Stores) -> bool {
+    let seen = stores.ui.shown && !stores.ui.power_save;
+    let ready = stores.settings.hydrated && stores.library.hydrated && stores.library.setup_complete;
+    seen && ready && !stores.modal.ending_told && stores.modal.modal.is_none()
+}
+
+// Opens the ending note once per start, when it is due.
+pub fn tell_ending(stores: &mut Stores) {
+    if !ending_due(stores) {
+        return;
+    }
+    stores.modal.ending_told = true;
+    let note = Confirm {
+        title: t("app.ending.title"),
+        message: t("app.ending.message"),
+        confirm_label: Some(t("app.ending.get")),
+        cancel_label: Some(Some(t("common.notNow"))),
+        danger: false,
+        on_confirm: Rc::new(|cx, _| open_external(cx, PEEBIFY_SITE_URL)),
+    };
+    open_confirm(stores, note);
 }
 
 // ------------ The Install Dialog ------------
@@ -2284,6 +2331,8 @@ mod tests {
         Changed::DOWNLOADS,
         Changed::MODS,
         Changed::PROFILES,
+        Changed::STAMINA,
+        Changed::GAME_WINDOW,
         Changed::LAUNCHER_UPDATE,
         Changed::MODAL,
         Changed::NOTIFICATIONS,
@@ -3102,6 +3151,55 @@ mod tests {
         assert!(!stores.changed.meets(Changed::MODAL));
     }
 
+    // ------------ The Ending Note Tests ------------
+    // Every start tells it once, after setup, when the window is open and no other dialog is.
+
+    // Returns the stores of a start that has read everything and shows its window.
+    fn started() -> Stores {
+        let mut stores = Stores::default();
+        (stores.settings.hydrated, stores.library.hydrated, stores.library.setup_complete) = (true, true, true);
+        set_window_shown(&mut stores);
+        stores
+    }
+
+    #[test]
+    fn every_start_tells_once_that_lite_is_ending() {
+        let mut stores = started();
+        tell_ending(&mut stores);
+        let Some(Modal::Confirm(note)) = &stores.modal.modal else {
+            panic!("no note");
+        };
+        assert_eq!(note.title, "Peebify Lite is ending");
+        assert!(note.message.contains("5.6.2") && note.message.contains("January 2027"));
+        assert_eq!(note.confirm_label.as_deref(), Some("Get Peebify Launcher"));
+        assert_eq!(note.cancel_label, Some(Some("Not now".to_string())));
+        close(&mut stores);
+        set_power_save(&mut stores, true);
+        set_power_save(&mut stores, false);
+        tell_ending(&mut stores);
+        assert!(stores.modal.modal.is_none(), "coming back from the tray doesn't tell it again");
+    }
+
+    #[test]
+    fn the_ending_note_waits_for_the_window_setup_and_other_dialogs() {
+        let waits: [fn(&mut Stores); 4] = [
+            |stores| stores.ui.shown = false,
+            |stores| stores.ui.power_save = true,
+            |stores| stores.library.setup_complete = false,
+            |stores| open(stores, Modal::Install(GameId::Wuwa)),
+        ];
+        for wait in waits {
+            let mut stores = started();
+            wait(&mut stores);
+            tell_ending(&mut stores);
+            assert!(!matches!(stores.modal.modal, Some(Modal::Confirm(_))));
+            (stores.ui.shown, stores.ui.power_save, stores.library.setup_complete) = (true, false, true);
+            close(&mut stores);
+            tell_ending(&mut stores);
+            assert!(matches!(stores.modal.modal, Some(Modal::Confirm(_))), "it comes once nothing is in the way");
+        }
+    }
+
     // ------------ Notifications Tests ------------
     // Repeated errors folded within five seconds, the list and toast caps, and opening the panel marking things read,
     // against a fixed clock.
@@ -3523,6 +3621,21 @@ mod tests {
         assert_eq!((zzz.applied, wuwa.applied, wuwa.again), (true, false, false));
         assert_eq!(store.loaded_game.as_deref(), Some("zzz"));
         assert_eq!(store.mods.iter().map(|m| m.mod_id.as_str()).collect::<Vec<_>>(), ["b"]);
+    }
+
+    #[test]
+    fn a_new_mod_is_asked_about_once_even_when_an_older_list_still_calls_it_new() {
+        let new = |id: &str, added_at: i64| ModEntry { is_new: true, added_at, ..entry(id) };
+        let mut store = ModsStore::default();
+        let list = vec![entry("old"), new("a", 5), new("b", 6)];
+        store.apply_fetched("wuwa", status(), Some(list.clone()));
+        let ids = |store: &ModsStore| store.new_mods().iter().map(|m| m.mod_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&store), ["a", "b"]);
+        store.note_asked(&["a".to_string()]);
+        store.apply_fetched("wuwa", status(), Some(list));
+        assert_eq!(ids(&store), ["b"]);
+        store.apply_fetched("wuwa", status(), Some(vec![new("a", 9)]));
+        assert_eq!(ids(&store), ["a"], "the same folder put back later is a new mod again");
     }
 
     #[test]

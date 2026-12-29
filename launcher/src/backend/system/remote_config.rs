@@ -1,18 +1,18 @@
 // ------------ Remote Config ------------
 // Everything the launcher asks of Peebify's server, only while Peebify online content is on: the remote config, the
-// signed game endpoint list, and the anonymous usage check-in with crash reports.
+// signed game endpoint list, and the anonymous usage check-in.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
 
 use crate::backend::system::config::LauncherConfig;
 use crate::backend::system::host::{self, App};
-use crate::backend::system::{fs_util, http, logger, updater};
+use crate::backend::system::{fs_util, http, updater};
 
 // ------------ API Config ------------
 // Fetches the launcher's remote config from peebify.net, which names the news and slogan endpoints per game.
@@ -659,27 +659,19 @@ pub(crate) fn drop_old_overrides(user_data: &Path) {
 
 // ------------ Usage Check-In ------------
 // An anonymous check-in to {api origin}/api/launcher/checkin at start and then every interval the server names: a
-// random install id, the version, and the starts and crashes since the last one it took.
+// random install id, the version, the edition and the OS.
 
 const EDITION: &str = "lite";
 const CHANNEL: &str = "stable";
 const INSTALL_ID_KEY: &str = "installId";
 const RECORD_KEY: &str = "checkIn";
-const STARTS: &str = "starts";
 const CHECK_IN_INTERVAL_MS: i64 = 12 * 60 * 60 * 1000;
 const ROUND_EVERY: Duration = Duration::from_secs(10 * 60);
-const MAX_USAGE_COUNT: u64 = 1000;
 const MAX_REPLY: u64 = 64 * 1024;
 
-static USAGE_ON: AtomicBool = AtomicBool::new(false);
 static ROUND_BUSY: AtomicBool = AtomicBool::new(false);
 static CHECK_IN_SUPPORTED: AtomicBool = AtomicBool::new(true);
 static CHECK_IN_FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
-
-struct Usage {
-    starts: u64,
-    crashes: u64,
-}
 
 struct RoundGuard;
 
@@ -695,8 +687,8 @@ fn usage_allowed(get: impl Fn(&str) -> Value) -> bool {
     get("behavior.usageCheckIn") != Value::Bool(false) && get("behavior.peebifyContent") != Value::Bool(false)
 }
 
-// Builds the check-in body with install id, version, channel, build type, platform, edition and counts.
-fn check_in_body(install_id: &str, version: &str, usage: &Usage) -> Value {
+// Builds the check-in body with install id, version, channel, build type, platform and edition.
+fn check_in_body(install_id: &str, version: &str) -> Value {
     json!({
         "installId": install_id,
         "appVersion": version,
@@ -704,8 +696,6 @@ fn check_in_body(install_id: &str, version: &str, usage: &Usage) -> Value {
         "buildType": crate::backend::BUILD_TYPE,
         "platform": std::env::consts::OS,
         "edition": EDITION,
-        "starts": usage.starts.min(MAX_USAGE_COUNT),
-        "crashes": usage.crashes.min(MAX_USAGE_COUNT),
     })
 }
 
@@ -723,18 +713,6 @@ fn check_in_due(record: &Value, version: &str, now: i64) -> bool {
 // Returns the interval the server's reply names for the next check-in, or the default.
 fn next_interval(reply: &Value) -> i64 {
     reply.get("nextCheckinMs").and_then(Value::as_i64).filter(|ms| *ms > 0).unwrap_or(CHECK_IN_INTERVAL_MS)
-}
-
-// Adds one launcher start to the saved check-in record.
-fn add_start(record: &mut Map<String, Value>) {
-    let starts = record.get(STARTS).and_then(Value::as_u64).unwrap_or(0);
-    record.insert(STARTS.to_string(), json!(starts.saturating_add(1)));
-}
-
-// Takes the starts a check-in carried off the saved record, keeping any counted while it was out.
-fn forget_starts(record: &mut Map<String, Value>, carried: u64) {
-    let starts = record.get(STARTS).and_then(Value::as_u64).unwrap_or(0);
-    record.insert(STARTS.to_string(), json!(starts.saturating_sub(carried)));
 }
 
 // Notes in the saved record when and from which version the server last answered, with its interval when it gave one.
@@ -770,7 +748,7 @@ fn ensure_install_id(config: &Arc<LauncherConfig>) -> String {
     id
 }
 
-// Returns the install id that names shader uploads, only while usage and crash reports and online content are on.
+// Returns the install id that names shader uploads, only while usage reports and online content are on.
 pub(crate) fn upload_install_id(app: &App) -> Option<String> {
     let state = app.try_backend()?;
     usage_allowed(|key| state.config.get(key)).then(|| ensure_install_id(&state.config))
@@ -800,7 +778,7 @@ fn note_check_in_failure(detail: &str) {
     }
 }
 
-// Sends the check-in when due, saving when to send the next and taking what it carried off the counts.
+// Sends the check-in when due, saving when to send the next.
 async fn check_in(config: &Arc<LauncherConfig>) {
     if !CHECK_IN_SUPPORTED.load(Ordering::SeqCst) {
         return;
@@ -810,19 +788,12 @@ async fn check_in(config: &Arc<LauncherConfig>) {
     if !check_in_due(&record, host::VERSION, now) {
         return;
     }
-    let starts = record.get(STARTS).and_then(Value::as_u64).unwrap_or(0);
-    let marks = crash_marks();
-    let usage = Usage { starts, crashes: marks.len() as u64 };
-    let body = check_in_body(&ensure_install_id(config), host::VERSION, &usage);
+    let body = check_in_body(&ensure_install_id(config), host::VERSION);
     match post_json(&format!("{}/api/launcher/checkin", api_origin()), &body).await {
         Ok((200, reply)) => {
             CHECK_IN_FAILURE_LOGGED.store(false, Ordering::SeqCst);
             let interval = next_interval(&reply);
-            change_record(config, |record| {
-                stamp(record, now, host::VERSION, Some(interval));
-                forget_starts(record, starts);
-            });
-            clear_crash_marks(&marks);
+            change_record(config, |record| stamp(record, now, host::VERSION, Some(interval)));
         }
         Ok((404 | 501, _)) => {
             CHECK_IN_SUPPORTED.store(false, Ordering::SeqCst);
@@ -834,7 +805,7 @@ async fn check_in(config: &Arc<LauncherConfig>) {
     }
 }
 
-// Checks in when due and sends the saved crash reports, or drops every count and report while the check-in is off.
+// Checks in when due, while the check-in is on and the PC is online.
 async fn usage_round(app: &App) {
     let Some(state) = app.try_backend() else {
         return;
@@ -843,43 +814,21 @@ async fn usage_round(app: &App) {
         return;
     }
     let _guard = RoundGuard;
-    let allowed = usage_allowed(|key| state.config.get(key));
-    USAGE_ON.store(allowed, Ordering::SeqCst);
-    if !allowed {
-        change_record(&state.config, |record| forget_starts(record, u64::MAX));
-        clear_crash_marks(&crash_marks());
-        drop_saved_reports();
-        return;
+    if usage_allowed(|key| state.config.get(key)) && http::is_online_cached() {
+        check_in(&state.config).await;
     }
-    if !http::is_online_cached() {
-        return;
-    }
-    check_in(&state.config).await;
-    send_crash_reports().await;
 }
 
-// Follows a change to the check-in or online content setting at once, then runs a usage round in the background.
+// Runs a usage round in the background after the check-in or online content setting changed.
 pub(crate) fn spawn_usage_round(app: &App) {
-    if let Some(state) = app.try_backend() {
-        USAGE_ON.store(usage_allowed(|key| state.config.get(key)), Ordering::SeqCst);
-    }
     let app = app.clone();
     host::spawn(async move {
         usage_round(&app).await;
     });
 }
 
-// Counts this launcher start while the check-in may run, then starts the rounds: now and every ten minutes.
+// Starts the usage rounds: now and every ten minutes.
 pub(crate) fn start_check_ins(app: &App) {
-    let Some(state) = app.try_backend() else {
-        return;
-    };
-    let _ = CRASH_DIR.set(state.user_data.join(CRASH_DIR_NAME));
-    let allowed = usage_allowed(|key| state.config.get(key));
-    USAGE_ON.store(allowed, Ordering::SeqCst);
-    if allowed {
-        change_record(&state.config, add_start);
-    }
     let app = app.clone();
     host::spawn(async move {
         loop {
@@ -887,302 +836,6 @@ pub(crate) fn start_check_ins(app: &App) {
             tokio::time::sleep(ROUND_EVERY).await;
         }
     });
-}
-
-// ------------ Crash Reports ------------
-// The panic hook saves a short report of each panic, without user folders, shares or names, and a mark the check-in
-// counts. Reports go to {api origin}/api/launcher/crash with the usage rounds; none is saved or sent while it is off.
-
-const CRASH_DIR_NAME: &str = "crash-reports";
-const MARK_EXTENSION: &str = "mark";
-const MAX_MARKS: usize = 1000;
-const MAX_KEPT: usize = 5;
-const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const MAX_THREAD: usize = 80;
-const MAX_MESSAGE: usize = 2000;
-const MAX_LOCATION: usize = 300;
-const MAX_BACKTRACE: usize = 48 * 1024;
-const USER_TOKEN: &str = "<user>";
-const PC_TOKEN: &str = "<pc>";
-const HOST_TOKEN: &str = "<host>";
-const SHARE_TOKEN: &str = "<share>";
-const PLACEHOLDERS: [&str; 5] = [logger::PROFILE_TOKEN, USER_TOKEN, PC_TOKEN, HOST_TOKEN, SHARE_TOKEN];
-
-static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
-static CRASHES_SUPPORTED: AtomicBool = AtomicBool::new(true);
-
-// Cuts a text to at most the given number of characters.
-fn clip(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((cut, _)) => text[..cut].to_string(),
-        None => text.to_string(),
-    }
-}
-
-// Returns where the path segment starting at a byte position ends: at a separator, quote, space, colon or bracket.
-fn segment_end(text: &str, from: usize) -> usize {
-    text[from..].find(['\\', '/', '"', '\'', ' ', '\n', '\r', '\t', ':', ')', ']']).map_or(text.len(), |len| from + len)
-}
-
-// Counts the path separators starting at a byte position.
-fn separators_at(bytes: &[u8], from: usize) -> usize {
-    bytes[from.min(bytes.len())..].iter().take_while(|b| matches!(**b, b'\\' | b'/')).count()
-}
-
-// Tells whether a path can begin at a byte position: at the start of the text or after a space, quote or bracket.
-fn path_starts_at(bytes: &[u8], at: usize) -> bool {
-    at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'(' | b'[' | b'=' | b',')
-}
-
-// Hides each user folder in a text: a drive's Users\<name> becomes the profile placeholder, elsewhere just the name.
-fn hide_user_folders(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let (mut copied, mut search) = (0, 0);
-    while let Some(found) = lower[search..].find("users").map(|at| at + search) {
-        let after = found + "users".len();
-        search = after;
-        let mut start = found;
-        while start > copied && matches!(bytes[start - 1], b'\\' | b'/') {
-            start -= 1;
-        }
-        let name = after + separators_at(bytes, after);
-        let name_end = segment_end(text, name);
-        if start == found || name == after || name_end == name {
-            continue;
-        }
-        let drive = start >= copied + 2
-            && bytes[start - 1] == b':'
-            && bytes[start - 2].is_ascii_alphabetic()
-            && (start == 2 || !bytes[start - 3].is_ascii_alphanumeric());
-        if drive {
-            out.push_str(&text[copied..start - 2]);
-            out.push_str(logger::PROFILE_TOKEN);
-        } else if &text[found..after] == "Users" || path_starts_at(bytes, start) {
-            out.push_str(&text[copied..name]);
-            out.push_str(USER_TOKEN);
-        } else {
-            continue;
-        }
-        copied = name_end;
-        search = name_end;
-    }
-    out.push_str(&text[copied..]);
-    out
-}
-
-// Replaces the host and share of each network path (\\host\share, also \\?\UNC\host\share) with placeholders.
-fn hide_shares(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let (mut copied, mut at) = (0, 0);
-    while at < bytes.len() {
-        let lead = if path_starts_at(bytes, at) { bytes[at..].iter().take_while(|b| **b == b'\\').count() } else { 0 };
-        if lead < 2 {
-            at += 1;
-            continue;
-        }
-        let mut host = at + lead;
-        let mut host_end = segment_end(text, host);
-        if matches!(&text[host..host_end], "?" | ".") {
-            let next = host_end + separators_at(bytes, host_end);
-            let next_end = segment_end(text, next);
-            if !text[next..next_end].eq_ignore_ascii_case("unc") {
-                at = next.max(at + lead);
-                continue;
-            }
-            host = next_end + separators_at(bytes, next_end);
-            host_end = segment_end(text, host);
-        }
-        if host_end == host {
-            at = host.max(at + lead);
-            continue;
-        }
-        let share = host_end + separators_at(bytes, host_end);
-        let share_end = segment_end(text, share);
-        out.push_str(&text[copied..host]);
-        out.push_str(HOST_TOKEN);
-        copied = host_end;
-        if share > host_end && share_end > share {
-            out.push_str(&text[host_end..share]);
-            out.push_str(SHARE_TOKEN);
-            copied = share_end;
-        }
-        at = copied;
-    }
-    out.push_str(&text[copied..]);
-    out
-}
-
-// Replaces each name of three characters or more anywhere in a text, ignoring ASCII case, never inside a placeholder.
-fn hide_names(text: &str, names: &[(&str, &str)]) -> String {
-    let mut names: Vec<(&str, &str)> =
-        names.iter().map(|(name, token)| (name.trim(), *token)).filter(|(name, _)| name.chars().count() >= 3).collect();
-    names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
-    let bytes = text.as_bytes();
-    let found_at = |at: usize, word: &str| {
-        bytes.get(at..at + word.len()).is_some_and(|part| part.eq_ignore_ascii_case(word.as_bytes()))
-            && text.is_char_boundary(at)
-            && text.is_char_boundary(at + word.len())
-    };
-    let mut out = String::with_capacity(text.len());
-    let (mut copied, mut at) = (0, 0);
-    while at < bytes.len() {
-        if let Some(token) = PLACEHOLDERS.iter().find(|token| bytes[at..].starts_with(token.as_bytes())) {
-            at += token.len();
-            continue;
-        }
-        match names.iter().find(|(name, _)| found_at(at, name)) {
-            Some((name, token)) => {
-                out.push_str(&text[copied..at]);
-                out.push_str(token);
-                at += name.len();
-                copied = at;
-            }
-            None => at += 1,
-        }
-    }
-    out.push_str(&text[copied..]);
-    out
-}
-
-// Hides the user's own folder, every other user folder, network shares and the given user and PC names in a text.
-fn scrub_with(text: &str, user: &str, pc: &str) -> String {
-    let paths = hide_shares(&hide_user_folders(&logger::mask_profile(text)));
-    hide_names(&paths, &[(user, USER_TOKEN), (pc, PC_TOKEN)])
-}
-
-// Hides user folders, network shares and this PC's Windows user and computer names in a text.
-fn scrub(text: &str) -> String {
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let pc = std::env::var("COMPUTERNAME").unwrap_or_default();
-    scrub_with(text, &user, &pc)
-}
-
-// Builds the report the server takes from a panic's thread, place, message and backtrace.
-fn crash_report(thread: &str, location: &str, message: &str, backtrace: &str, at_ms: i64) -> Value {
-    json!({
-        "appVersion": host::VERSION,
-        "buildType": crate::backend::BUILD_TYPE,
-        "channel": CHANNEL,
-        "edition": EDITION,
-        "os": format!("Windows build {}", logger::windows_build()),
-        "thread": clip(thread, MAX_THREAD),
-        "message": clip(&scrub(message), MAX_MESSAGE),
-        "location": clip(&scrub(location), MAX_LOCATION),
-        "backtrace": clip(&scrub(backtrace), MAX_BACKTRACE),
-        "occurredAt": at_ms,
-    })
-}
-
-// Returns the files in a folder with the given extension.
-fn files_in(dir: &Path, extension: &str) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == extension))
-        .collect()
-}
-
-// Deletes the reports past the newest few and those older than a month, and returns the ones kept, newest first.
-fn prune_reports(dir: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<(PathBuf, SystemTime)> = files_in(dir, "json")
-        .into_iter()
-        .filter_map(|path| {
-            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
-            Some((path, modified))
-        })
-        .collect();
-    found.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
-    let mut kept = Vec::new();
-    for (path, modified) in found {
-        let stale = modified.elapsed().is_ok_and(|age| age > MAX_AGE);
-        if stale || kept.len() >= MAX_KEPT {
-            let _ = std::fs::remove_file(&path);
-        } else {
-            kept.push(path);
-        }
-    }
-    kept
-}
-
-// Returns the marks of crashes since the last check-in that carried them, one per crash.
-fn crash_marks() -> Vec<PathBuf> {
-    CRASH_DIR.get().map(|dir| files_in(dir, MARK_EXTENSION)).unwrap_or_default()
-}
-
-// Deletes crash marks once a check-in carried them or the check-in is off.
-fn clear_crash_marks(marks: &[PathBuf]) {
-    for path in marks {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-// Deletes every saved crash report, so none made before the check-in was turned off is sent later.
-fn drop_saved_reports() {
-    for path in CRASH_DIR.get().map(|dir| files_in(dir, "json")).unwrap_or_default() {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-// Saves a panic's report and a mark for the check-in's crash count while the check-in is on, from the panic hook.
-pub(crate) fn record_crash(thread: &str, location: &str, message: &str, backtrace: &str) {
-    let Some(dir) = CRASH_DIR.get().filter(|_| USAGE_ON.load(Ordering::SeqCst)) else {
-        return;
-    };
-    let at_ms = crate::backend::now_ms();
-    let report = crash_report(thread, location, message, backtrace, at_ms);
-    if fs_util::write_atomic(&dir.join(format!("crash-{at_ms}.json")), report.to_string().as_bytes()).is_err() {
-        return;
-    }
-    if files_in(dir, MARK_EXTENSION).len() < MAX_MARKS {
-        let _ = std::fs::write(dir.join(format!("crash-{at_ms}.{MARK_EXTENSION}")), b"");
-    }
-    prune_reports(dir);
-}
-
-// Sends the saved reports oldest first, deleting each one the server took or refused, until one has to wait.
-async fn send_crash_reports() {
-    let Some(dir) = CRASH_DIR.get() else {
-        return;
-    };
-    if !CRASHES_SUPPORTED.load(Ordering::SeqCst) {
-        return;
-    }
-    let url = format!("{}/api/launcher/crash", api_origin());
-    for path in prune_reports(dir).into_iter().rev() {
-        let report = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        let Some(report) = report.filter(Value::is_object) else {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        };
-        match post_json(&url, &report).await {
-            Ok((200, _)) => {
-                log::info!("Sent a crash report from {}.", path.display());
-                let _ = std::fs::remove_file(&path);
-            }
-            Ok((400 | 413, _)) => {
-                log::warn!("The server refused a crash report, so it is deleted: {}.", path.display());
-                let _ = std::fs::remove_file(&path);
-            }
-            Ok((404 | 405 | 501, _)) => {
-                CRASHES_SUPPORTED.store(false, Ordering::SeqCst);
-                log::info!("This server does not take crash reports, so none are sent until the next start.");
-                return;
-            }
-            Ok((status, _)) => {
-                log::info!("A crash report waits for later: HTTP {status}");
-                return;
-            }
-            Err(e) => {
-                log::info!("A crash report waits for later: {e}");
-                return;
-            }
-        }
-    }
 }
 
 // ------------ Tests ------------
@@ -1373,18 +1026,12 @@ mod tests {
 
     #[test]
     fn a_check_in_names_lite_and_carries_nothing_about_an_account_or_pc() {
-        let usage = Usage { starts: 3, crashes: 5000 };
-        let body = check_in_body("0123456789abcdef0123456789abcdef", "5.1.1", &usage);
+        let body = check_in_body("0123456789abcdef0123456789abcdef", "5.1.1");
         let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(
-            keys,
-            ["appVersion", "buildType", "channel", "crashes", "edition", "installId", "platform", "starts"]
-        );
+        assert_eq!(keys, ["appVersion", "buildType", "channel", "edition", "installId", "platform"]);
         assert_eq!(body["edition"], json!("lite"));
         assert_eq!(body["channel"], json!("stable"));
-        assert_eq!(body["starts"], json!(3));
-        assert_eq!(body["crashes"], json!(MAX_USAGE_COUNT));
     }
 
     #[test]
@@ -1411,113 +1058,12 @@ mod tests {
     }
 
     #[test]
-    fn a_check_in_takes_off_only_the_starts_it_carried() {
+    fn a_refused_check_in_keeps_the_interval() {
         let mut record = Map::new();
-        add_start(&mut record);
-        add_start(&mut record);
-        let carried = record[STARTS].as_u64().unwrap();
-        add_start(&mut record);
-        forget_starts(&mut record, carried);
-        assert_eq!(record[STARTS], json!(1), "a start counted while the check-in was out stays");
         stamp(&mut record, 42, "5.1.1", Some(60_000));
-        let stamped = json!({ "starts": 1, "lastAt": 42, "lastVersion": "5.1.1", "intervalMs": 60_000 });
+        let stamped = json!({ "lastAt": 42, "lastVersion": "5.1.1", "intervalMs": 60_000 });
         assert_eq!(Value::Object(record.clone()), stamped);
         stamp(&mut record, 43, "5.1.1", None);
-        assert_eq!(record["intervalMs"], json!(60_000), "a refusal keeps the interval");
-        forget_starts(&mut record, u64::MAX);
-        assert_eq!(record[STARTS], json!(0));
-    }
-
-    // ------------ Crash Reports Tests ------------
-
-    #[test]
-    fn user_folders_are_hidden_in_every_form() {
-        assert_eq!(
-            hide_user_folders(r"at C:\Users\Alice\.cargo\registry\src\lib.rs:10:5"),
-            r"at %USERPROFILE%\.cargo\registry\src\lib.rs:10:5"
-        );
-        let escaped = "D:/users/bob/x and C:\\\\Users\\\\Carol\\\\y";
-        assert_eq!(hide_user_folders(escaped), "%USERPROFILE%/x and %USERPROFILE%\\\\y");
-        assert_eq!(hide_user_folders(r"src\backend\users\mod.rs"), r"src\backend\users\mod.rs");
-        assert_eq!(hide_user_folders(r"no users here, C:\Users\"), r"no users here, C:\Users\");
-        assert_eq!(hide_user_folders("Users"), "Users");
-        assert_eq!(hide_user_folders("é C:\\Users\\Zoë\\a"), "é %USERPROFILE%\\a");
-        assert_eq!(hide_user_folders("/Users/dana/lib.rs"), "/Users/<user>/lib.rs");
-        assert_eq!(hide_user_folders(r"\\nas\c$\Users\erin\a"), r"\\nas\c$\Users\<user>\a");
-        assert_eq!(hide_user_folders(r"\\?\C:\Users\Finn\a"), r"\\?\%USERPROFILE%\a");
-        assert_eq!(hide_user_folders(r"open /users/gail/x"), r"open /users/<user>/x");
-    }
-
-    #[test]
-    fn network_shares_are_hidden_but_local_and_device_paths_are_kept() {
-        assert_eq!(hide_shares(r"open \\fileserver\team$\x.dll"), r"open \\<host>\<share>\x.dll");
-        assert_eq!(hide_shares(r#"at "\\\\nas\\games\\a""#), r#"at "\\\\<host>\\<share>\\a""#);
-        assert_eq!(hide_shares(r"\\?\UNC\nas\games\a"), r"\\?\UNC\<host>\<share>\a");
-        assert_eq!(hide_shares(r"(\\nas)"), r"(\\<host>)");
-        let local = r"\\?\C:\Games\a and \\.\pipe\x and C:\\Games\\a";
-        assert_eq!(hide_shares(local), local);
-    }
-
-    #[test]
-    fn the_user_and_pc_names_are_hidden_anywhere_unless_too_short() {
-        let text = r"user Alice on ALICE-PC: D:\Games\alice-pc\x.log, \\alice-pc\share";
-        assert_eq!(
-            scrub_with(text, "Alice", "ALICE-PC"),
-            r"user <user> on <pc>: D:\Games\<pc>\x.log, \\<host>\<share>"
-        );
-        assert_eq!(scrub_with(r"Bo at D:\Games", "Bo", "PC"), r"Bo at D:\Games");
-        assert_eq!(scrub_with(r"C:\Users\User\a, the user", "User", ""), r"%USERPROFILE%\a, the <user>");
-        assert_eq!(hide_names("Zoë ZOË", &[("Zoë", USER_TOKEN)]), "<user> ZOË");
-    }
-
-    #[test]
-    fn a_crash_report_has_the_server_shape_and_names_no_user_folder() {
-        let backtrace = format!(r"C:\Users\Alice\src\a.rs {}", "frame\n".repeat(20_000));
-        let (location, message) = (r"C:\Users\Alice\src\lib.rs:1:1", r"failed at C:\Users\Alice\file");
-        let report = crash_report("main", location, message, &backtrace, 1);
-        let mut keys: Vec<&str> = report.as_object().unwrap().keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            [
-                "appVersion",
-                "backtrace",
-                "buildType",
-                "channel",
-                "edition",
-                "location",
-                "message",
-                "occurredAt",
-                "os",
-                "thread"
-            ]
-        );
-        let text = report.to_string();
-        assert!(text.len() < 64 * 1024, "{} bytes", text.len());
-        assert!(!text.contains("Alice"));
-        assert_eq!(report["edition"], json!("lite"));
-        assert_eq!(report["channel"], json!("stable"));
-        assert_eq!(report["appVersion"], json!(host::VERSION));
-        assert_eq!(report["occurredAt"], json!(1));
-    }
-
-    #[test]
-    fn only_the_newest_reports_are_kept_and_marks_outlive_them() {
-        let dir = std::env::temp_dir().join(format!("pb-lite-crash-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for at in 0..(MAX_KEPT + 3) {
-            std::fs::write(dir.join(format!("crash-{at}.json")), "{}").unwrap();
-            std::fs::write(dir.join(format!("crash-{at}.{MARK_EXTENSION}")), "").unwrap();
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        let kept = prune_reports(&dir);
-        assert_eq!(kept.len(), MAX_KEPT);
-        assert_eq!(kept[0], dir.join(format!("crash-{}.json", MAX_KEPT + 2)));
-        let marks = files_in(&dir, MARK_EXTENSION);
-        assert_eq!(marks.len(), MAX_KEPT + 3);
-        clear_crash_marks(&marks);
-        assert!(files_in(&dir, MARK_EXTENSION).is_empty());
-        assert_eq!(files_in(&dir, "json").len(), MAX_KEPT);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(record["intervalMs"], json!(60_000));
     }
 }

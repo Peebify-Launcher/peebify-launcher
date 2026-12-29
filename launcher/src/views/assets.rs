@@ -21,6 +21,7 @@ use peebify_ui::window::WindowId;
 use peebify_ui::{window, Curve, Rect};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
 
+use crate::backend::library::pictures::Picture;
 use crate::backend::system::fs_util::ui_may_open;
 use crate::views::app::{self, Cx, Screens};
 use crate::views::data::{game, GameId};
@@ -32,8 +33,8 @@ use crate::views::VEIL;
 // game wears, and pictures fetched from the web.
 
 // ------------ Built-in Files ------------
-// The files of the crate's assets folder built into the launcher, found by the path the views write.
-// The AVIF stills ship as WebP files of the same name, so an AVIF path still finds them.
+// The files of the crate's assets folder built into the launcher, found by the path the views write; the build script
+// lists the games' pictures. The AVIF stills ship as WebP files of the same name, so an AVIF path still finds them.
 
 macro_rules! embedded {
     ($($path:literal),* $(,)?) => {
@@ -43,21 +44,21 @@ macro_rules! embedded {
 
 const FILES: &[(&str, &[u8])] = embedded![
     "icons/about-banner.webp",
+    "icons/aethergazer.webp",
     "icons/app.png",
     "icons/arknights.webp",
     "icons/bd2.webp",
     "icons/bluearchive.webp",
     "icons/credits/acheuy.webp",
-    "icons/credits/blackwolf.webp",
     "icons/credits/blueheisenberg.webp",
     "icons/credits/leotorrez.webp",
-    "icons/credits/mrflashstudio.webp",
     "icons/credits/spectrumqt.webp",
     "icons/dna.webp",
     "icons/endfield.webp",
     "icons/genshin.webp",
     "icons/gf1.webp",
     "icons/gfl2.webp",
+    "icons/grandcross.webp",
     "icons/honkai3d.webp",
     "icons/honkaistarrail.webp",
     "icons/nte.webp",
@@ -68,7 +69,9 @@ const FILES: &[(&str, &[u8])] = embedded![
     "icons/silverpalace.webp",
     "icons/socials/accounts.webp",
     "icons/socials/lunite.webp",
+    "icons/stellasora.webp",
     "icons/taimanin.webp",
+    "icons/wallpaper_aethergazer_noneanimated.webp",
     "icons/wallpaper_arknights_noneanimated.webp",
     "icons/wallpaper_bd2_noneanimated.webp",
     "icons/wallpaper_bluearchive_noneanimated.webp",
@@ -77,6 +80,7 @@ const FILES: &[(&str, &[u8])] = embedded![
     "icons/wallpaper_genshin_noneanimated.webp",
     "icons/wallpaper_gf1_noneanimated.webp",
     "icons/wallpaper_gfl2_noneanimated.webp",
+    "icons/wallpaper_grandcross_noneanimated.webp",
     "icons/wallpaper_hi3_noneanimated.webp",
     "icons/wallpaper_honkaistarrail_noneanimated.webp",
     "icons/wallpaper_nte_noneanimated.webp",
@@ -84,16 +88,24 @@ const FILES: &[(&str, &[u8])] = embedded![
     "icons/wallpaper_pgr_noneanimated.webp",
     "icons/wallpaper_re1999_noneanimated.webp",
     "icons/wallpaper_silverpalace_noneanimated.webp",
+    "icons/wallpaper_stellasora_noneanimated.webp",
     "icons/wallpaper_taimanin_noneanimated.webp",
+    "icons/wallpaper_wherewindsmeet_noneanimated.webp",
     "icons/wallpaper_wuwa_noneanimated.webp",
     "icons/wallpaper_zzz_noneanimated.webp",
+    "icons/wherewindsmeet.webp",
     "icons/wuwa.webp",
     "icons/zzz.webp",
 ];
 
+include!(concat!(env!("OUT_DIR"), "/pictures.rs"));
+
 // Finds a built-in file by path, with or without a leading slash, trying the WebP twin of an AVIF name.
 fn entry(path: &str) -> Option<(&'static str, &'static [u8])> {
     let path = path.strip_prefix('/').unwrap_or(path);
+    if let Ok(at) = PICTURES.binary_search_by_key(&path, |(name, _)| name) {
+        return Some(PICTURES[at]);
+    }
     let found = |wanted: &str| FILES.iter().find(|(name, _)| *name == wanted).copied();
     found(path).or_else(|| path.strip_suffix(".avif").and_then(|stem| found(&format!("{stem}.webp"))))
 }
@@ -106,6 +118,14 @@ pub fn get(path: &str) -> Option<&'static [u8]> {
 // Returns a built-in file as an image source keyed by its name, or nothing when it is missing.
 pub fn source(path: &str) -> Option<Source> {
     entry(path).map(|(key, bytes)| Source::Embedded { key, bytes })
+}
+
+// Returns a game's picture as an image source, whether it is built in or was fetched later.
+pub fn picture(picture: &Picture) -> Option<Source> {
+    match picture {
+        Picture::Built(path) => source(path),
+        Picture::Kept(path) => Some(Source::File(path.clone())),
+    }
 }
 
 // ------------ Lucide Icons ------------
@@ -1780,10 +1800,11 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         let mut on_disk = BTreeSet::new();
         collect(&root, &root, &mut on_disk);
-        let listed: BTreeSet<String> = FILES.iter().map(|(name, _)| name.to_string()).collect();
-        assert_eq!(listed.len(), FILES.len(), "a file is listed twice");
+        let files = || FILES.iter().chain(&PICTURES);
+        let listed: BTreeSet<String> = files().map(|(name, _)| name.to_string()).collect();
+        assert_eq!(listed.len(), files().count(), "a file is listed twice");
         assert_eq!(on_disk, listed);
-        for (name, bytes) in FILES {
+        for (name, bytes) in files() {
             assert_eq!(std::fs::read(root.join(name)).unwrap(), *bytes, "{name}");
         }
     }

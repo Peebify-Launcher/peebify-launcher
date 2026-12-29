@@ -39,8 +39,8 @@ use crate::views::assets::{
 };
 use crate::views::text::{self, Arg};
 use crate::views::widgets::{
-    activated, flow, glyph, ink_to, label, lit, name_of, pad, plain_box, plain_text, plant_icon, plate, pressable,
-    Icon, Ink,
+    activated, button_box, flow, glyph, ink_to, label, lit, name_of, pad, plain_box, plain_text, plant_icon, plate,
+    pressable, Icon, Ink,
 };
 use crate::views::{
     black, hairline, white, Recipe, ON_ACCENT, RADIUS_KEY, RADIUS_SMALL, RADIUS_TILE, RADIUS_UI, RED_300, RED_500,
@@ -1464,6 +1464,8 @@ pub struct Select {
     sizer: NodeId,
     sizers: Vec<NodeId>,
     shown: NodeId,
+    chevron: NodeId,
+    boxed: bool,
     props: SelectProps,
     fixed: Option<f32>,
     hot: bool,
@@ -1496,10 +1498,28 @@ fn sizer_style(fixed: bool) -> Style {
 impl Select {
     // Plants the dropdown button, sized to its widest option, showing the picked label and a chevron.
     pub fn plant(cx: &mut Cx, parent: NodeId, props: SelectProps) -> Select {
+        Select::plant_on(cx, parent, props, Content::Glass(menu_surface()))
+    }
+
+    // Plants the dropdown button with the box and height of the small buttons beside it in place of its glass.
+    pub fn plant_among_buttons(cx: &mut Cx, parent: NodeId, props: SelectProps) -> Select {
+        let (rest, states) = button_box();
+        let select = Select { boxed: true, ..Select::plant_on(cx, parent, props, Content::Box(rest)) };
+        if let Some(scene) = cx.scene() {
+            let size = (Dim::Auto, Dim::Px(34.0));
+            scene.set_states(select.node, states);
+            scene.set_style(select.node, Style { size, padding: pad(15.0, 1.0), ..select_style(None) });
+            scene.set_content(select.highlight, plain_box());
+        }
+        select
+    }
+
+    // Plants the dropdown button on the given surface.
+    fn plant_on(cx: &mut Cx, parent: NodeId, props: SelectProps, surface: Content) -> Select {
         let Some(scene) = cx.scene() else {
             return Select::empty(parent, props);
         };
-        let node = scene.add(parent, Content::Glass(menu_surface()));
+        let node = scene.add(parent, surface);
         let sizer = scene.add(node, Content::Group);
         let shown = scene.add(sizer, plain_text());
         let chevron = plant_icon(scene, node, Icon { shape: CHEVRON_DOWN, size: 15.0, spin: false }, white(0.45));
@@ -1508,7 +1528,7 @@ impl Select {
         scene.set_style(sizer, sizer_style(false));
         scene.set_style(shown, Style { min: (Dim::Px(0.0), Dim::Auto), ..flow() });
         scene.set_input(chevron, Input { hit: Hit::None, ..Input::default() });
-        let mut select = Select { node, highlight, sizer, shown, ..Select::empty(parent, SelectProps::default()) };
+        let mut select = Select { node, highlight, sizer, shown, chevron, ..Select::empty(parent, SelectProps::default()) };
         select.dress(scene, props);
         select
     }
@@ -1533,6 +1553,8 @@ impl Select {
             sizer: node,
             sizers: Vec::new(),
             shown: node,
+            chevron: node,
+            boxed: false,
             props,
             fixed: None,
             hot: false,
@@ -1680,7 +1702,8 @@ impl Select {
         let access = Access { expanded: Some(self.open()), ..Access::new(Role::Combobox, &name) };
         scene.set_input(self.node, pressable(Focus::Stop, self.props.disabled));
         scene.set_access(self.node, access);
-        let opacity = match (self.list.is_some(), self.props.disabled) {
+        let covered = self.list.as_ref().is_some_and(|list| !(self.boxed && list.closing));
+        let opacity = match (covered, self.props.disabled) {
             (true, _) => 0.0,
             (false, true) => 0.5,
             (false, false) => 1.0,
@@ -1927,11 +1950,16 @@ impl Select {
             let name = name_of(&self.props.aria, "");
             scene.set_access(self.node, Access { expanded: Some(true), ..Access::new(Role::Combobox, &name) });
             scene.animate(list.chevron, &[(Property::Rotation, 180.0)], SPRING_THUMB);
+            if self.boxed {
+                let fade = COLLAPSE.opacity(true);
+                scene.animate(list.glass, &[(Property::Opacity, 1.0)], fade);
+                scene.animate(self.node, &[(Property::Opacity, 0.0)], fade);
+            }
             self.shade_rows(scene);
         }
     }
 
-    // Starts shutting the list, turning the chevron back, while the panel stays until it has poured in.
+    // Starts shutting the list, turning the chevron back, while the panel pours in, fading over a button's lighter box.
     fn close(&mut self, cx: &mut Cx) {
         let Some(list) = self.list.as_mut().filter(|list| !list.closing) else {
             return;
@@ -1941,6 +1969,12 @@ impl Select {
         if let Some(scene) = cx.scene() {
             scene.set_content(list.glass, Content::Glass(menu_surface()));
             scene.animate(list.chevron, &[(Property::Rotation, 0.0)], SPRING_THUMB);
+            if self.boxed {
+                scene.set(self.node, Property::Opacity, 1.0);
+                scene.set(self.chevron, Property::Rotation, 180.0);
+                scene.animate(self.chevron, &[(Property::Rotation, 0.0)], SPRING_THUMB);
+                scene.animate(list.glass, &[(Property::Opacity, 0.0)], COLLAPSE.opacity(false));
+            }
             let name = name_of(&self.props.aria, "");
             scene.set_access(self.node, Access { expanded: Some(false), ..Access::new(Role::Combobox, &name) });
         }

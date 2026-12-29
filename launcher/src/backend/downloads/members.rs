@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lzma_rust2::LzmaReader;
 use peebify_transfer::control::RunGate;
 use peebify_transfer::fsx::{ContentHasher, FailureKind, TransferError};
 use peebify_transfer::progress::ProgressTracker;
@@ -16,7 +17,7 @@ use peebify_transfer::{JobHooks, Ledger, Sealed};
 use tokio::runtime::Handle;
 
 use crate::backend::downloads::engine::BeforeWrite;
-use crate::backend::downloads::manifest::{Entry, Hash, MemberLoc, Pack, Source};
+use crate::backend::downloads::manifest::{Entry, Hash, MemberLoc, Pack, Solid, Source};
 use crate::backend::system::fs_util::{manifest_key, safe_join};
 
 const REMOTE_PROBE_CHUNK: u64 = 256 * 1024;
@@ -362,6 +363,7 @@ fn resolve_seek(pos: u64, total: u64, from: SeekFrom) -> io::Result<u64> {
 
 // ------------ Extracting Files ------------
 // Inflates one member of an archive into the install, checking its CRC32 as it goes, and the single file of a small zip.
+// Files packed end to end in one LZMA stream are written out in one pass over it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Extracted {
     written: u64,
@@ -419,79 +421,112 @@ fn extract_one<R: BoundedRead>(
     wrote: &dyn Fn(u64),
     ledger: Option<&Ledger>,
 ) -> Result<Extracted, TransferError> {
-    let final_path = safe_join(install_dir, &entry.path)?;
-    if let Some(parent) = final_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| TransferError::io(&format!("Could not create {}", parent.display()), &e))?;
-    }
-    let tmp_path = {
-        let mut name = final_path.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".{}.peebify-part", entry.header_start));
-        final_path.with_file_name(name)
-    };
     let (mut decoder, consumed) = entry_reader(reader, entry)?;
+    let mut reported = 0u64;
+    let mut read = || {
+        let now = consumed.get();
+        if now > reported {
+            progress(now - reported);
+            reported = now;
+        }
+    };
+    let file = Landing { path: &entry.path, size: entry.size, hash: Hash::Crc32(entry.crc32), at: entry.header_start };
+    file.write(decoder.as_mut(), install_dir, gate, &mut read, wrote, ledger)?;
+    Ok(Extracted { written: entry.size, downloaded: consumed.get() })
+}
 
-    let result = (|| -> Result<(u64, std::fs::File), TransferError> {
-        let mut out = std::fs::File::create(&tmp_path)
+struct Landing<'a> {
+    path: &'a str,
+    size: u64,
+    hash: Hash,
+    at: u64,
+}
+
+impl Landing<'_> {
+    // Writes the unpacked bytes to a file beside the final name, checks size and checksum, and puts it in place.
+    fn write(
+        &self,
+        source: &mut dyn Read,
+        install_dir: &Path,
+        gate: &RunGate,
+        read: &mut dyn FnMut(),
+        wrote: &dyn Fn(u64),
+        ledger: Option<&Ledger>,
+    ) -> Result<(), TransferError> {
+        let final_path = safe_join(install_dir, self.path)?;
+        if let Some(parent) = final_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| TransferError::io(&format!("Could not create {}", parent.display()), &e))?;
+        }
+        let tmp_path = {
+            let mut name = final_path.file_name().unwrap_or_default().to_os_string();
+            name.push(format!(".{}.peebify-part", self.at));
+            final_path.with_file_name(name)
+        };
+        let out = match self.fill(source, &tmp_path, gate, read, wrote) {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+        match ledger {
+            Some(ledger) => ledger.complete_part(Some(Arc::new(out)), tmp_path, final_path, true, || {}),
+            None => {
+                drop(out);
+                peebify_transfer::fsx::replace_file(&tmp_path, &final_path)
+                    .map_err(|e| e.reworded(|e| format!("failed to finalize {}: {e}", final_path.display())))?;
+            }
+        }
+        Ok(())
+    }
+
+    // Copies the unpacked bytes into the temporary file, failing when size or checksum is not as listed.
+    fn fill(
+        &self,
+        source: &mut dyn Read,
+        tmp_path: &Path,
+        gate: &RunGate,
+        read: &mut dyn FnMut(),
+        wrote: &dyn Fn(u64),
+    ) -> Result<std::fs::File, TransferError> {
+        let path = self.path;
+        let mut out = std::fs::File::create(tmp_path)
             .map_err(|e| TransferError::io_worded(format!("failed to create {}: {e}", tmp_path.display()), &e))?;
-        let expected = Hash::Crc32(entry.crc32).expected();
+        let expected = self.hash.expected();
         let mut hasher = ContentHasher::for_expected(&expected);
         let mut buf = vec![0u8; IO_BUF];
         let mut written = 0u64;
-        let mut reported = 0u64;
         loop {
             checkpoint(gate)?;
-            let n = decoder.read(&mut buf).map_err(|e| {
-                read_failure(&e, FailureKind::Validation, |e| format!("stream error for '{}': {e}", entry.path))
+            let n = source.read(&mut buf).map_err(|e| {
+                read_failure(&e, FailureKind::Validation, |e| format!("stream error for '{path}': {e}"))
             })?;
-            let now = consumed.get();
-            if now > reported {
-                progress(now - reported);
-                reported = now;
-            }
+            read();
             if n == 0 {
                 break;
             }
-            if written.saturating_add(n as u64) > entry.size {
-                let message =
-                    format!("'{}' decompressed to more than the {} bytes it declares", entry.path, entry.size);
+            if written.saturating_add(n as u64) > self.size {
+                let message = format!("'{path}' decompressed to more than the {} bytes it declares", self.size);
                 return Err(TransferError::new(FailureKind::Validation, message));
             }
             hasher.update(&buf[..n]);
             io::Write::write_all(&mut out, &buf[..n])
-                .map_err(|e| TransferError::io_worded(format!("write error for '{}': {e}", entry.path), &e))?;
+                .map_err(|e| TransferError::io_worded(format!("write error for '{path}': {e}"), &e))?;
             wrote(n as u64);
             written += n as u64;
         }
         io::Write::flush(&mut out).map_err(|e| TransferError::io_worded(e.to_string(), &e))?;
-        if written != entry.size {
-            let message = format!("'{}' decompressed to {written} bytes, expected {}", entry.path, entry.size);
+        if written != self.size {
+            let message = format!("'{path}' decompressed to {written} bytes, expected {}", self.size);
             return Err(TransferError::new(FailureKind::Validation, message));
         }
         if hasher.finish() != expected {
-            let message = format!("checksum mismatch after fetching '{}'", entry.path);
+            let message = format!("checksum mismatch after fetching '{path}'");
             return Err(TransferError::new(FailureKind::Validation, message));
         }
-        Ok((written, out))
-    })();
-
-    let (written, out) = match result {
-        Ok(done) => done,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    };
-
-    match ledger {
-        Some(ledger) => ledger.complete_part(Some(Arc::new(out)), tmp_path, final_path, true, || {}),
-        None => {
-            drop(out);
-            peebify_transfer::fsx::replace_file(&tmp_path, &final_path)
-                .map_err(|e| e.reworded(|e| format!("failed to finalize {}: {e}", final_path.display())))?;
-        }
+        Ok(out)
     }
-    Ok(Extracted { written, downloaded: consumed.get() })
 }
 
 // Waits while the job is paused and returns the cancelled error once it is cancelled.
@@ -558,6 +593,43 @@ pub(super) fn extract_member(
     extract_one(&mut file, &entry, install_dir, gate, &|_| {}, &|_| {}, Some(ledger)).map(|_| ())
 }
 
+// Unpacks the wanted files of a downloaded LZMA stream to their places in the install, in one pass over it.
+pub(super) fn extract_solid(
+    packed: &Path,
+    solid: &Solid,
+    files: &[Entry],
+    install_dir: &Path,
+    gate: &RunGate,
+    ledger: &Ledger,
+) -> Result<(), TransferError> {
+    let unreadable = |e: &io::Error| TransferError::io(&format!("Could not read {}", packed.display()), e);
+    let input = io::BufReader::with_capacity(IO_BUF, std::fs::File::open(packed).map_err(|e| unreadable(&e))?);
+    let mut stream = LzmaReader::new_with_props(input, solid.unpacked, solid.props, solid.dict, None)
+        .map_err(|e| unreadable(&e))?;
+    let start = |file: &Entry| match file.source {
+        Source::Solid { at, .. } => at,
+        _ => 0,
+    };
+    let mut wanted: Vec<&Entry> = files.iter().collect();
+    wanted.sort_by_key(|file| start(file));
+    let (mut position, mut skipped) = (0u64, vec![0u8; IO_BUF]);
+    for file in wanted {
+        let at = start(file);
+        while position < at {
+            checkpoint(gate)?;
+            let step = (at - position).min(IO_BUF as u64) as usize;
+            stream.read_exact(&mut skipped[..step]).map_err(|e| {
+                read_failure(&e, FailureKind::Validation, |e| format!("stream error before '{}': {e}", file.path))
+            })?;
+            position += step as u64;
+        }
+        let landing = Landing { path: &file.path, size: file.size, hash: file.hash, at };
+        landing.write(&mut stream.by_ref().take(file.size), install_dir, gate, &mut || {}, &|_| {}, Some(ledger))?;
+        position += file.size;
+    }
+    Ok(())
+}
+
 // ------------ Member Executor ------------
 // Fetches manifest entries that are members of an archive on a server: each is located in the archive's index, then
 // inflated by one of a few workers, with its checksum checked as it is written. A worker that fails an entry requeues it.
@@ -617,7 +689,7 @@ fn index_failure(error: TransferError) -> TransferError {
         error.reworded(|e| format!("The packages are no longer hosted ({e}). Update the game, then repair."))
     } else if remote_unreachable(&error) {
         error.reworded(|e| {
-            format!("The download server could not be reached ({e}). Check your connection and try again.")
+            format!("Couldn't reach the download server ({e}), check your connection and try again")
         })
     } else {
         error.reworded(|e| format!("The download server returned an unusable package index ({e}). Try again later."))
@@ -1163,7 +1235,7 @@ mod tests {
     use io::Cursor;
 
     use crate::backend::downloads::validator::{FileCheck, FileValidator};
-    use crate::backend::system::fs_util::TempDir;
+    use crate::backend::system::fs_util::{md5_hex, TempDir};
 
     use super::{CD_ENTRY_SIG, EOCD64_LOCATOR_SIG, EOCD64_SIG, EOCD_SIG, METHOD_DEFLATE, METHOD_STORED, *};
 
@@ -1420,6 +1492,41 @@ mod tests {
 
         std::fs::write(&path, build_zip(&sample(), false, b"")).unwrap();
         assert!(extract_member(&path, "x", &temp.0, &gate, &ledger).unwrap_err().message.contains("exactly one file"));
+    }
+
+    #[tokio::test]
+    async fn a_solid_stream_gives_up_its_wanted_files_in_one_pass() {
+        let temp = TempDir::new("solid");
+        let packed = temp.0.join("stream.bin");
+        let body = concat!(
+            "00399ac96362a4b921a4b787d8d2a07de1cc0baac2ce1ced4eb7acf6590ef977370ab72e82668e40a2bffd937400"
+        );
+        std::fs::write(&packed, hex::decode(body).unwrap()).unwrap();
+        let first = b"first file ".repeat(30);
+        let solid = Arc::new(Solid {
+            url: "".into(),
+            offset: 0,
+            size: 0,
+            hash: Hash::None,
+            props: 0x5d,
+            dict: 1 << 16,
+            unpacked: 661,
+        });
+        let file = |path: &str, bytes: &[u8], at| Entry {
+            source: Source::Solid { stream: Arc::clone(&solid), at, share: 0 },
+            ..Entry::new(path, bytes.len() as u64, Hash::parse(&md5_hex(bytes)), "")
+        };
+        let files = [file("sub/second.bin", b"second", 650), file("first.bin", &first, 320)];
+        let (gate, ledger) = (RunGate::new(), Ledger::new(None));
+        extract_solid(&packed, &solid, &files, &temp.0, &gate, &ledger).unwrap();
+        ledger.seal().await.unwrap();
+        assert_eq!(std::fs::read(temp.0.join("first.bin")).unwrap(), first);
+        assert_eq!(std::fs::read(temp.0.join("sub/second.bin")).unwrap(), b"second");
+
+        let wrong = [file("wrong.bin", b"sec0nd", 650)];
+        let refused = extract_solid(&packed, &solid, &wrong, &temp.0, &gate, &ledger).unwrap_err();
+        assert!(refused.message.contains("checksum mismatch"), "{}", refused.message);
+        assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 3, "a refused file leaves nothing behind");
     }
 
     #[test]
@@ -1691,7 +1798,7 @@ mod tests {
             TransferError::network("read tail: range request failed: dns error"),
             TransferError::http(503, "read tail: HTTP 503 for https://cdn/x"),
         ] {
-            assert!(index_failure(offline.clone()).message.contains("could not be reached"), "{offline}");
+            assert!(index_failure(offline.clone()).message.contains("Couldn't reach the download server"), "{offline}");
         }
         let unusable = index_failure("central directory parse failed: no end-of-central-directory signature".into());
         assert!(unusable.message.contains("unusable package index"), "{unusable}");

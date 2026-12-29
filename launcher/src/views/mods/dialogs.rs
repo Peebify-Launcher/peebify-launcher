@@ -1,6 +1,6 @@
 // ------------ Dialogs ------------
-// The page's own dialogs, one open at a time over the window: Advanced, Add mods and New profile.
-// Each has a head with the game under its title and a close cross; closing plays the exit before its parts go.
+// The page's own dialogs, one open at a time over the window: Advanced, Add mods, New profile and the question where
+// new mods go. Each has a head with a close cross; closing plays the exit before its parts go.
 
 use super::*;
 
@@ -9,6 +9,7 @@ pub(in crate::views) enum Which {
     Advanced,
     Add,
     Name,
+    Place,
 }
 
 pub(in crate::views) enum SheetOut {
@@ -16,6 +17,7 @@ pub(in crate::views) enum SheetOut {
     Close,
     Browse,
     Create(String),
+    Place(Vec<String>, Vec<String>),
     Folder(bool),
     Changed(bool),
 }
@@ -24,6 +26,7 @@ enum Body {
     Advanced(Box<Advanced>),
     Add(Box<AddMods>),
     Name(Box<NameProfile>),
+    Place(Box<PlaceMods>),
 }
 
 struct Sheet {
@@ -34,7 +37,7 @@ struct Sheet {
 impl Sheet {
     // Opens the dialog for the shown game and puts the focus on its first control.
     fn open(cx: &mut Cx, which: Which, facts: &Facts) -> Option<Sheet> {
-        let width = if which == Which::Name { NAME_WIDTH } else { DIALOG_WIDTH };
+        let width = if matches!(which, Which::Name | Which::Place) { NAME_WIDTH } else { DIALOG_WIDTH };
         let mut modal = Modal::open(cx, ModalProps { width, ..ModalProps::default() })?;
         let parent = column(
             cx,
@@ -57,6 +60,11 @@ impl Sheet {
                 let first = body.field;
                 (Body::Name(Box::new(body)), first)
             }
+            Which::Place => {
+                let body = PlaceMods::plant(cx, parent, facts);
+                let first = body.add.node;
+                (Body::Place(Box::new(body)), first)
+            }
         };
         modal.trap(cx, Some(first));
         Some(Sheet { modal, body })
@@ -68,19 +76,24 @@ impl Sheet {
             Body::Advanced(body) => body.set(cx, facts),
             Body::Add(body) => body.set(cx, facts),
             Body::Name(body) => body.set(cx, facts),
+            Body::Place(body) => return body.set(cx, facts),
         }
         None
     }
 
-    // Turns Escape and a press on the dim into Close, else passes the event to the dialog.
+    // Turns Escape and a press on the dim into Close, or a no to where new mods go, else passes the event on.
     fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<SheetOut> {
         if self.modal.event(cx, event) == Some(ModalOut::Close) {
-            return Some(SheetOut::Close);
+            return Some(match &self.body {
+                Body::Place(body) => body.answer(false),
+                _ => SheetOut::Close,
+            });
         }
         match &mut self.body {
             Body::Advanced(body) => body.event(cx, event),
             Body::Add(body) => body.event(cx, event),
             Body::Name(body) => body.event(cx, event),
+            Body::Place(body) => body.event(cx, event),
         }
     }
 
@@ -114,6 +127,7 @@ impl Body {
             Body::Advanced(body) => body.remove(cx),
             Body::Add(body) => body.remove(cx),
             Body::Name(body) => body.remove(cx),
+            Body::Place(body) => body.remove(cx),
         }
     }
 }
@@ -417,7 +431,7 @@ fn advanced_subtitle(facts: &Facts) -> String {
 
 // Returns the mods folder card, saying when the folder is the default one.
 fn folder_props(facts: &Facts) -> CardProps {
-    let path = facts.status.toolchain_path.clone();
+    let path = facts.status.mods_path.clone();
     let description = if facts.status.is_default {
         tv("mods.page.setup.folderDefault", &[("path", Arg::Text(path))]).trim().to_string()
     } else {
@@ -734,19 +748,20 @@ impl Advanced {
 // uninstalls on hover. Add from a file imports more and picks what it brought in.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PickState {
+pub(super) enum PickState {
     Free(bool),
     Added,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct PickView {
+pub(super) struct PickView {
     key: String,
-    name: String,
-    meta: String,
+    pub(super) name: String,
+    pub(super) meta: String,
     thumb: Option<String>,
-    state: PickState,
-    bin: String,
+    plain: bool,
+    pub(super) state: PickState,
+    bin: Option<String>,
 }
 
 enum PickPress {
@@ -758,8 +773,8 @@ struct PickRow {
     node: NodeId,
     view: PickView,
     main: NodeId,
-    thumb: Thumb,
-    bin: IconButton,
+    thumb: Option<Thumb>,
+    bin: Option<IconButton>,
 }
 
 // Returns a pick row's resting look: clear, or faintly filled while checked.
@@ -794,7 +809,7 @@ fn plant_box(scene: &mut Scene, parent: NodeId, state: PickState) {
 }
 
 impl PickRow {
-    // Plants a row as a check box row or an added row, with its hover bin.
+    // Plants a row as a check box row or an added row, with its hover bin if it has one.
     fn plant(cx: &mut Cx, parent: NodeId, view: PickView) -> PickRow {
         let node = put(cx, parent, Content::Group, Style { align: Align::Center, gap: (4.0, 0.0), ..flow() });
         if let Some(scene) = cx.scene() {
@@ -815,7 +830,7 @@ impl PickRow {
                 scene.set_access(main, Access { checked: Some(checked), ..Access::new(Role::Checkbox, &view.name) });
             }
         }
-        let thumb = Thumb::sized(cx, main, view.thumb.as_deref(), false, 40.0);
+        let thumb = (!view.plain).then(|| Thumb::sized(cx, main, view.thumb.as_deref(), false, 40.0));
         let words = column(cx, main, shrinking(1.0));
         let name = put(cx, words, plain_text(), shrinking(0.0));
         write(cx, name, line_look(&view.name, 13.5, 500, white(1.0)));
@@ -830,8 +845,8 @@ impl PickRow {
             let words = put(cx, tag, plain_text(), flow());
             write(cx, words, label(&t("mods.add.inProfile"), crate::views::sans(12.0, 500), white(0.7)));
         }
-        let bin = IconButton::plant(cx, node, bin_props(view.bin.clone(), TRASH_2));
-        if let Some(scene) = cx.scene() {
+        let bin = view.bin.clone().map(|words| IconButton::plant(cx, node, bin_props(words, TRASH_2)));
+        if let (Some(bin), Some(scene)) = (&bin, cx.scene()) {
             scene.set(bin.node, Property::Opacity, 0.0);
         }
         PickRow { node, view, main, thumb, bin }
@@ -839,14 +854,17 @@ impl PickRow {
 
     // Reveals the bin on hover and reports what the user pressed.
     fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<PickPress> {
-        self.thumb.event(cx, event);
-        let bin = self.bin.node;
-        match event {
-            Event::Hover { node, on } if *node == self.node => reveal(cx, bin, *on),
-            Event::Focus { node, .. } if *node == Some(bin) => reveal(cx, bin, true),
-            _ => {}
+        if let Some(thumb) = self.thumb.as_mut() {
+            thumb.event(cx, event);
         }
-        if self.bin.event(cx, event).is_some() {
+        if let Some(bin) = self.bin.as_ref().map(|bin| bin.node) {
+            match event {
+                Event::Hover { node, on } if *node == self.node => reveal(cx, bin, *on),
+                Event::Focus { node, .. } if *node == Some(bin) => reveal(cx, bin, true),
+                _ => {}
+            }
+        }
+        if self.bin.as_mut().is_some_and(|bin| bin.event(cx, event).is_some()) {
             return Some(PickPress::Bin);
         }
         let free = matches!(self.view.state, PickState::Free(_));
@@ -855,7 +873,9 @@ impl PickRow {
 
     // Removes the row from the scene.
     fn remove(self, cx: &mut Cx) {
-        self.bin.remove(cx);
+        if let Some(bin) = self.bin {
+            bin.remove(cx);
+        }
         cx.drop_node(self.node);
     }
 }
@@ -971,7 +991,7 @@ impl AddMods {
             (true, _) => PickState::Added,
             (false, checked) => PickState::Free(checked),
         };
-        cx.stores.mods.by_name()
+        listed_mods(cx.stores)
             .into_iter()
             .filter(|entry| shows(&entry.name))
             .map(|entry| PickView {
@@ -979,7 +999,8 @@ impl AddMods {
                 state: state(&entry.mod_id),
                 meta: row_meta(&entry),
                 thumb: entry.thumbnail_url.clone(),
-                bin: tv("mods.add.uninstall", &[("name", Arg::Text(entry.name.clone()))]),
+                plain: false,
+                bin: Some(tv("mods.add.uninstall", &[("name", Arg::Text(entry.name.clone()))])),
                 name: entry.name.clone(),
             })
             .collect()
@@ -1033,8 +1054,8 @@ impl AddMods {
             }
         } else {
             for row in &mut self.rows {
-                if row.thumb.waiting(cx) {
-                    row.thumb.set(cx, row.view.thumb.as_deref(), false);
+                if let Some(thumb) = row.thumb.as_mut().filter(|thumb| thumb.waiting(cx)) {
+                    thumb.set(cx, row.view.thumb.as_deref(), false);
                 }
             }
         }
@@ -1129,6 +1150,118 @@ impl AddMods {
     fn remove(self, cx: &mut Cx) {
         self.head.remove(cx);
         self.search.remove(cx);
+        for row in self.rows {
+            row.remove(cx);
+        }
+    }
+}
+
+// ------------ Where New Mods Go ------------
+// Asks which profiles the mods that just came in go in, with the one in use picked. Any answer but Add leaves them in
+// the mods list only, and they aren't asked about again.
+
+struct PlaceMods {
+    head: Head,
+    list: NodeId,
+    rows: Vec<PickRow>,
+    later: ActionButton,
+    add: ActionButton,
+    mods: Vec<String>,
+    picked: HashSet<String>,
+}
+
+// Returns the line under the question: the new mod's name, or how many there are.
+pub(super) fn place_subtitle(mods: &[&ModEntry]) -> String {
+    match mods {
+        [one] => one.name.clone(),
+        many => tv("mods.place.many", &count(many.len())),
+    }
+}
+
+// Returns a row per profile with how many mods it holds, ticked while picked.
+pub(super) fn place_views(stores: &Stores, picked: &HashSet<String>) -> Vec<PickView> {
+    let profiles = &stores.profiles;
+    let view = |profile: &ModProfile| PickView {
+        key: profile.id.clone(),
+        name: profile.name.clone(),
+        meta: match profile.id == profiles.active_id {
+            true => tv("mods.place.inUse", &count(profile.mod_ids.len())),
+            false => tv("mods.place.mods", &count(profile.mod_ids.len())),
+        },
+        thumb: None,
+        plain: true,
+        state: PickState::Free(picked.contains(&profile.id)),
+        bin: None,
+    };
+    profiles.profiles.iter().map(view).collect()
+}
+
+impl PlaceMods {
+    // Plants the question with the profile in use picked.
+    fn plant(cx: &mut Cx, parent: NodeId, facts: &Facts) -> PlaceMods {
+        let head = Head::plant(cx, parent);
+        let margin = Edges { left: Dim::Px(-8.0), right: Dim::Px(-8.0), ..Edges::all(Dim::Px(0.0)) };
+        let list = column(cx, parent, Style { gap: (0.0, 2.0), margin, ..flow() });
+        let (_, right) = plant_footer(cx, parent);
+        let later = ActionButton::plant(cx, right, sm(t("common.notNow")));
+        let add = ActionButton::plant(cx, right, sm(t("mods.place.add")));
+        let picked = facts.profile.iter().map(|profile| profile.id.clone()).collect();
+        let mut dialog = PlaceMods { head, list, rows: Vec::new(), later, add, mods: Vec::new(), picked };
+        dialog.set(cx, facts);
+        dialog
+    }
+
+    // Redraws the question for the mods still new, closing it when none are left.
+    fn set(&mut self, cx: &mut Cx, facts: &Facts) -> Option<SheetOut> {
+        if !facts.current {
+            return None;
+        }
+        let new = cx.stores.mods.new_mods();
+        if new.is_empty() {
+            return Some(SheetOut::Close);
+        }
+        let subtitle = place_subtitle(&new);
+        self.mods = new.iter().map(|entry| entry.mod_id.clone()).collect();
+        self.head.dress(cx, &t("mods.place.title"), &subtitle);
+        let views = place_views(cx.stores, &self.picked);
+        if !views.iter().eq(self.rows.iter().map(|row| &row.view)) {
+            for row in self.rows.drain(..) {
+                row.remove(cx);
+            }
+            for view in views {
+                let row = PickRow::plant(cx, self.list, view);
+                self.rows.push(row);
+            }
+        }
+        self.add.set(cx, ButtonProps { disabled: self.picked.is_empty(), ..sm(t("mods.place.add")) });
+        None
+    }
+
+    // Returns the answer for the mods asked about: the picked profiles, or none of them.
+    fn answer(&self, add: bool) -> SheetOut {
+        let profiles = if add { self.picked.iter().cloned().collect() } else { Vec::new() };
+        SheetOut::Place(self.mods.clone(), profiles)
+    }
+
+    // Ticks the pressed profile, or gives back the answer.
+    fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<SheetOut> {
+        if self.head.closed(cx, event) || self.later.event(cx, event).is_some() {
+            return Some(self.answer(false));
+        }
+        if self.add.event(cx, event).is_some() {
+            return Some(self.answer(true));
+        }
+        let key = self.rows.iter_mut().find_map(|row| row.event(cx, event).map(|_| row.view.key.clone()))?;
+        if !self.picked.remove(&key) {
+            self.picked.insert(key);
+        }
+        cx.stores.changed.insert(Changed::MODS);
+        Some(SheetOut::Took)
+    }
+
+    // Removes the parts that keep their own layers.
+    fn remove(self, cx: &mut Cx) {
+        self.head.remove(cx);
         for row in self.rows {
             row.remove(cx);
         }

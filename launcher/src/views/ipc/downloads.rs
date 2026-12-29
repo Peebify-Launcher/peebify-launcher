@@ -9,10 +9,9 @@ use std::sync::Arc;
 use crate::backend::downloads::commands::{self as jobs, JobOutcome};
 use crate::backend::library::launch;
 pub(crate) use crate::backend::downloads::commands::{DefaultInstallPath, DiskSpace, GameStorage, InstallPathHealth};
-pub(crate) use crate::backend::downloads::install::InstallPreview;
+pub(crate) use crate::backend::downloads::install::{ContentPack, ContentPacks, InstallPreview};
 pub use crate::backend::downloads::queue::QueueJob;
 pub(crate) use crate::backend::downloads::repair::CleanupPreview;
-pub(crate) use crate::backend::games::nte::{ContentPack, ContentPacks};
 use crate::backend::overlay::capture;
 use crate::backend::system::config;
 
@@ -388,7 +387,8 @@ pub fn read_content_packs(
     id: GameId,
     then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<ContentPacks>) + 'static,
 ) {
-    let task = move |app: App| async move { crate::backend::games::nte::get_content_packs(&app, id.as_str()).await };
+    use crate::backend::downloads::install;
+    let task = move |app: App| async move { install::get_content_packs(&app, id.as_str()).await };
     ask(cx, "get-content-packs", task, move |cx, screens, packs| {
         then(cx, screens, quietly("get-content-packs", packs));
     });

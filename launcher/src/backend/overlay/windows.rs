@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 
 use parking_lot::Mutex;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -128,6 +128,37 @@ pub(super) fn find_game_window(pid: u32) -> Option<HWND> {
         .rev()
         .max_by_key(|(area, _)| *area)
         .map(|(_, hwnd)| hwnd)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::backend) enum GameWindows {
+    Shown(u32),
+    Answering,
+    Gone,
+}
+
+// Tells which thread shows the game's window, or without one whether the thread that last did still answers Windows.
+pub(in crate::backend) fn game_windows(pid: u32, last_shown_by: Option<u32>) -> GameWindows {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsHungAppWindow};
+
+    // Notes in the flag behind the parameter that the thread of this window still answers.
+    unsafe extern "system" fn answers(window: HWND, answering: LPARAM) -> i32 {
+        *(answering as *mut bool) |= IsHungAppWindow(window) == 0;
+        1
+    }
+
+    if let Some(window) = find_game_window(pid) {
+        return GameWindows::Shown(unsafe { GetWindowThreadProcessId(window, std::ptr::null_mut()) });
+    }
+    let mut answering = !peebify_helpers::common::process::visible_windows_of(pid).is_empty();
+    if let Some(thread) = last_shown_by {
+        unsafe { EnumThreadWindows(thread, Some(answers), &mut answering as *mut bool as LPARAM) };
+    }
+    if answering {
+        GameWindows::Answering
+    } else {
+        GameWindows::Gone
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]

@@ -89,6 +89,7 @@ pub struct ModsStore {
     reload_keys_requested: HashSet<String>,
     backfilled: HashSet<String>,
     auto_checked: HashSet<String>,
+    asked: HashSet<(String, i64)>,
     name_order: Vec<usize>,
 }
 
@@ -146,6 +147,18 @@ impl ModsStore {
             &fresh
         };
         order.iter().map(|&at| &self.mods[at]).collect()
+    }
+
+    // Returns the mods that came in from outside Browse and weren't asked about yet.
+    pub fn new_mods(&self) -> Vec<&ModEntry> {
+        let asked = |entry: &ModEntry| self.asked.contains(&(entry.mod_id.clone(), entry.added_at));
+        self.mods.iter().filter(|entry| entry.is_new && !asked(entry)).collect()
+    }
+
+    // Notes that the player was asked about the mods, which holds even for a list read before the backend knew.
+    pub fn note_asked(&mut self, mod_ids: &[String]) {
+        let asked = self.mods.iter().filter(|entry| mod_ids.contains(&entry.mod_id));
+        self.asked.extend(asked.map(|entry| (entry.mod_id.clone(), entry.added_at)));
     }
 
     // Returns the game's last read status, or no mod support when none was read for it.
@@ -339,6 +352,13 @@ pub fn check_updates(
         }
         then(cx, screens, updates);
     });
+}
+
+// Notes here and in the backend that the player was asked which profiles the mods go in.
+pub fn settle_new(cx: &mut Cx<'_>, id: GameId, mod_ids: &[String]) {
+    cx.stores.mods.note_asked(mod_ids);
+    mark(cx);
+    settle_new_mods(cx, id, mod_ids.to_vec());
 }
 
 // Reads the master mods switch from the backend.

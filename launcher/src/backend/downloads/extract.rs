@@ -153,7 +153,7 @@ async fn resolve_7z(allow_system: bool) -> Result<PathBuf, String> {
     }
     if !allow_system || crate::backend::system::platform::is_elevated() {
         return Err(
-            "The extractor bundled with Peebify is missing. Repair the launcher by reinstalling it, then try again."
+            "Reinstall Peebify to restore the missing extraction tool, then try again"
                 .to_string(),
         );
     }
@@ -166,7 +166,7 @@ async fn resolve_7z(allow_system: bool) -> Result<PathBuf, String> {
             return Ok(PathBuf::from("7z"));
         }
     }
-    Err("No 7z extractor found. Reinstall Peebify to restore its bundled extractor, or install 7-Zip.".to_string())
+    Err("Peebify couldn't find a 7z extractor, so reinstall Peebify to restore it or install 7-Zip".to_string())
 }
 
 // Returns where each downloaded package part sits in the install folder.
@@ -556,7 +556,7 @@ impl Patcher for HpatchzFile {
     fn apply<'a>(&'a self, job: &'a PatchJob) -> BoxFuture<'a, Result<Patched, String>> {
         Box::pin(async move {
             let hpatchz = crate::backend::system::fs_util::resource(HPATCHZ)
-                .ok_or("The patch tool bundled with Peebify is missing. Repair the launcher by reinstalling it.")?;
+                .ok_or("Reinstall Peebify to restore the missing patch tool")?;
             patch_file(&hpatchz, job).await
         })
     }

@@ -104,10 +104,11 @@ fn animations_on() -> Option<bool> {
 
 // ------------ The Spring Clock ------------
 // A compositor spring run as a plain exponential, turned back into time, then Newton steps that invert the curve.
-// It may wait out a delay first, and everything that changes together shares one clock.
+// One clock serves all that changes together, after any delay. It spans REACH since a slow spring is ended early.
 
 const LEAD: Duration = Duration::from_millis(8);
 const SPAN: f32 = 4.0;
+const REACH: f32 = 10_000.0;
 const SPRING: &str = "s";
 const PROGRESS: &str = "u";
 const NEWTON: [&str; 4] = ["t1", "t2", "t3", "t4"];
@@ -139,7 +140,7 @@ fn program(timed: Timed, into: Duration, delay: Duration) -> Program {
     let Curve { x1, y1, x2, y2 } = timed.curve;
     let (a, b, c) = (number(3.0 * x1), number(3.0 * x2 - 6.0 * x1), number(1.0 - 3.0 * x2 + 3.0 * x1));
     let u = format!("c.{PROGRESS}");
-    let time = format!("(-Ln(Max(1 - c.{SPRING}, 0.0000001))) / {}", number(rate));
+    let time = format!("(-Ln(Max(1 - c.{SPRING} / {}, 0.0000001))) / {}", number(REACH), number(rate));
     let mut steps = vec![(PROGRESS, format!("Clamp(({time} - {}) / {}, 0, 1)", number(wait), number(whole)))];
     let mut p = u.clone();
     for name in NEWTON {
@@ -157,7 +158,7 @@ fn program(timed: Timed, into: Duration, delay: Duration) -> Program {
         EASED,
         format!("3 * (1 - {p}) * (1 - {p}) * {p} * {y1} + 3 * (1 - {p}) * {p} * {p} * {y2} + {p} * {p} * {p}"),
     ));
-    Program { period: 1.0 / rate, start: 1.0 - left, velocity: rate * left, steps }
+    Program { period: 1.0 / rate, start: REACH * (1.0 - left), velocity: REACH * rate * left, steps }
 }
 
 pub(crate) struct Clock {
@@ -175,7 +176,7 @@ impl Clock {
         spring.SetPeriod(span(program.period))?;
         spring.SetInitialValue(&single(program.start)?)?;
         spring.SetInitialVelocity(program.velocity)?;
-        spring.SetFinalValue(&single(1.0)?)?;
+        spring.SetFinalValue(&single(REACH)?)?;
         clock.values.InsertScalar(&HSTRING::from(SPRING), program.start)?;
         clock.values.StartAnimation(&HSTRING::from(SPRING), &spring)?;
         for (name, text) in &program.steps {
@@ -368,7 +369,7 @@ mod tests {
     }
 
     fn drawn(program: &Program, from: f32, to: f32, clock_ms: f32) -> f32 {
-        let spring = 1.0 - (1.0 - program.start) * (-(clock_ms / 1000.0) / program.period).exp();
+        let spring = REACH - (REACH - program.start) * (-(clock_ms / 1000.0) / program.period).exp();
         let mut known = HashMap::from([(format!("c.{SPRING}"), spring)]);
         for (name, text) in &program.steps {
             let value = worked_out(text, &known);
@@ -406,8 +407,8 @@ mod tests {
         assert!(rms < 0.02 && worst < 0.02, "rms {rms}, worst {worst}");
         let program = program(timed, Duration::ZERO, Duration::ZERO);
         assert!((program.period - 0.04).abs() < 1e-6);
-        assert!((program.start - (1.0 - (-0.2f32).exp())).abs() < 1e-6);
-        assert!((program.velocity - 25.0 * (-0.2f32).exp()).abs() < 1e-4);
+        assert!((program.start / REACH - (1.0 - (-0.2f32).exp())).abs() < 1e-6);
+        assert!((program.velocity / REACH - 25.0 * (-0.2f32).exp()).abs() < 1e-4);
         assert_eq!(drawn(&program, 0.0, 1.0, 160.0), 1.0);
     }
 
@@ -423,6 +424,18 @@ mod tests {
         let late = program(timed, Duration::from_millis(100), Duration::ZERO);
         let model = eased(timed, 1.0, 0.3, 100.0 + LEAD.as_secs_f32() * 1000.0);
         assert!((drawn(&late, 1.0, 0.3, 0.0) - model).abs() < 0.002);
+    }
+
+    #[test]
+    fn a_long_clock_is_not_at_rest_before_its_time_is_up() {
+        const RESTS_BELOW: f32 = 2.0;
+        for ms in [160, 9_000, 18_000, 30_000, 120_000] {
+            let program = program(Timed { curve: EASE_IN_OUT, ms }, Duration::ZERO, Duration::ZERO);
+            let speed = program.velocity * (-(ms as f32 / 1000.0) / program.period).exp();
+            assert!(speed > 2.0 * RESTS_BELOW, "{ms} ms ends at {speed}");
+        }
+        let (rms, worst) = apart(Timed { curve: EASE_IN_OUT, ms: 30_000 }, 0.0, 420.0);
+        assert!(rms < 0.001 && worst < 0.001, "rms {rms}, worst {worst}");
     }
 
     #[test]

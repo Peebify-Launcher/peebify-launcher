@@ -1,6 +1,6 @@
 // ------------ Home ------------
-// The Home screen for the selected game: the socials tray, the news panel, the two corner menus, and the start
-// bar with its playtime pill and the job card it morphs into.
+// The Home screen for the selected game: the socials tray, the stamina card, the news panel, the two corner menus,
+// and the start bar with its playtime pill and the job card it morphs into.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -19,42 +19,44 @@ use peebify_ui::runs::Trim;
 use peebify_ui::scene::{NodeId, Property, Scene};
 use peebify_ui::scroll::{Axis, Bar, ScrollLook};
 use peebify_ui::spring::{Driven, Motion};
-use peebify_ui::text::{LineHeight, TextLook};
+use peebify_ui::text::{Font, LineHeight, TextLook};
 use peebify_ui::{window, Color, Rect};
 
+use crate::backend::system::tray;
 use crate::views::actions::{
     build_mini_days, can_cancel_job, can_pause_job, confirm_kill_game, current_job, fmt_day_tip, is_active_job,
-    is_job_downloading, is_patching, job_active_blocker, load_steam, overall_percent, phase_label, quality_label,
-    range_total, request_cancel_job, stage_index_for, stage_label, stage_percent, stages_for, start_now_pauses, today,
-    warm_install, warm_remote, with_kind, GameActions, GameFilter,
+    is_idle_job, is_job_downloading, is_patching, job_active_blocker, load_steam, overall_percent, phase_label,
+    quality_label, range_total, request_cancel_job, stage_index_for, stage_label, stage_percent, stages_for,
+    start_now_pauses, today, warm_install, warm_remote, with_kind, GameActions, GameFilter,
 };
 use crate::views::app::Cx;
 use crate::views::assets::{
     brand, css, css_curve, fade, icon_fallback, icon_src_for, MediaSrc, ACTIVITY_BAR, BOOK_OPEN, CHECK_CIRCLE_2,
     CHEVRONS_UP, CLOCK_4, DOWNLOAD, EASE_BUD, EASE_OUT, EASE_STANDARD, EXTERNAL_LINK, FADE_MS, FOLDER_INPUT,
     FOLDER_OPEN, FOLDER_SEARCH, GLOBE, HAMMER, HOVER_MS, IMAGES, LINEAR, LINE_CHART, LOADER_2, MAP, NEWSPAPER, PAUSE,
-    PLAY, REFRESH_CW, SETTINGS, SHARE_2, SPRING_FLOW, SPRING_POUR, SPRING_START, TRASH_2, USERS, WRENCH, X, X_CIRCLE,
-    ZAP,
+    PLAY, REFRESH_CW, SETTINGS, SHARE_2, SPRING_FLOW, SPRING_POUR, SPRING_START, SPRING_THUMB, STAR, TAG, TRASH_2,
+    USERS, WRENCH, X, X_CIRCLE, ZAP,
 };
-use crate::views::data::{game, game_meta, supports_quick_repair, GameId, ResourceQuality};
+use crate::views::data::{base_of, game, game_meta, supports_quick_repair, GameId, ResourceQuality};
 use crate::views::ipc::{
-    download_enqueue, get_news_data, get_saved_news_data, launch_game, open_external, open_game_folder,
-    open_screenshot_folder, pause_job, predownload_enqueue, prioritize_download, resume_install, resume_job,
-    skip_shaders, GameUpdateVersions, NewsData, NewsEntry, NewsList, PendingInstall, PreDownload, QueueJob, ShaderJob,
-    ShaderPhase, Social,
+    download_enqueue, get_news_data, get_saved_news_data, has_game_accounts, has_wishes, kuro_stamina, launch_game,
+    moves_wishes, open_external, open_game_folder, open_screenshot_folder, pause_job, predownload_enqueue,
+    prioritize_download, resume_install, resume_job, skip_shaders, GameUpdateVersions, KuroView, NewsData,
+    NewsEntry, NewsList, PendingInstall, PreDownload, QueueJob, ShaderJob, ShaderPhase, Social,
 };
+use crate::views::game_window::{self, Item, Known};
 use crate::views::layout::game_switch_wave;
 use crate::views::menus::{
-    light, menu_icon, menu_panel, menu_row, menu_surface, plant_highlight, ExpandProps, ExpandUp, Hint, HintProps,
+    light, menu_icon, menu_panel, menu_row, menu_surface, plant_highlight, ExpandProps, ExpandUp, Fold, Hint, HintProps,
     IconButton, IconButtonProps, IconLook, Placement, TileLook, Trigger,
 };
-use crate::views::store::Changed;
+use crate::views::store::{Changed, GameTab, Stores};
 use crate::views::text::{
     fmt_bytes, fmt_date, fmt_date_time, fmt_eta, fmt_hm, fmt_number, fmt_speed, t, tv, Arg, DateParts,
 };
 use crate::views::widgets::{
     activated, filled, flow, glyph, ink_to, label, lit, pad, plain_box, plain_text, plant_icon, plate, pressable, pulse,
-    CrossfadeMedia, CrossfadeProps, Icon, Ink, Shimmer, Wave,
+    CrossfadeMedia, CrossfadeProps, DialogButton, DialogButtonProps, Icon, Ink, Shimmer, Tone, Wave,
 };
 use crate::views::{
     assets, black, pill, ripple, slosh, store, text, white, GLASS_BORDER, HOME_MENUS, JOB_CARD, JOB_ICON,
@@ -108,10 +110,11 @@ pub fn reads() -> Changed {
         | Changed::LIBRARY
         | Changed::MODS
         | Changed::NOW
+        | Changed::STAMINA
         | Changed::LANGUAGE
 }
 
-// Returns the store changes Home's parts read apart from the queue and the clock, which tick often.
+// Returns the store changes Home's parts read, apart from the often ticking queue, clock and stamina.
 fn calm() -> Changed {
     Changed::UI
         | Changed::SETTINGS
@@ -133,6 +136,7 @@ fn calm() -> Changed {
 enum Part {
     Socials(Box<SocialsTray>),
     Actions(Box<BottomRightActions>),
+    Stamina(Box<StaminaCard>),
     News(Box<NewsPanel>),
 }
 
@@ -143,6 +147,7 @@ impl Part {
         match self {
             Part::Socials(tray) if calm => tray.update(cx),
             Part::Actions(actions) => actions.changed(cx, changed),
+            Part::Stamina(card) if calm || changed.meets(Changed::STAMINA) => card.update(cx),
             Part::News(news) if calm => news.update(cx, changed),
             _ => {}
         }
@@ -153,6 +158,7 @@ impl Part {
         match self {
             Part::Socials(tray) => tray.event(cx, event),
             Part::Actions(actions) => actions.event(cx, event),
+            Part::Stamina(card) => card.event(cx, event),
             Part::News(news) => news.event(cx, event),
         }
     }
@@ -162,6 +168,7 @@ impl Part {
         match self {
             Part::Socials(tray) => tray.remove(cx),
             Part::Actions(actions) => actions.remove(cx),
+            Part::Stamina(card) => card.remove(cx),
             Part::News(news) => news.remove(cx),
         }
     }
@@ -171,6 +178,7 @@ impl Part {
 enum Which {
     Socials,
     Actions,
+    Stamina,
     News,
 }
 
@@ -189,10 +197,13 @@ struct Leaving {
 
 pub struct Home {
     node: NodeId,
-    slots: [NodeId; 3],
+    slots: [NodeId; 4],
+    stack: NodeId,
     blocks: Vec<Block>,
     leaving: Vec<Leaving>,
     start: StartBar,
+    stamina: Option<GameId>,
+    stamina_timer: Option<u32>,
 }
 
 impl Home {
@@ -220,13 +231,27 @@ impl Home {
             ..Style::default()
         };
         scene.set_style(column, style);
-        let news = scene.add(column, Content::Group);
-        scene.set_style(news, Style { direction: Direction::Column, ..flow() });
+        let stack = scene.add(column, Content::Group);
+        let stamina = scene.add(stack, Content::Group);
+        let news = scene.add(stack, Content::Group);
+        scene.set_style(stamina, Style { direction: Direction::Column, shrink: 0.0, ..flow() });
+        scene.set_style(news, shrinking());
         let mut start = StartBar::plant(cx, column, hidden(cx, "hidePlaytime"));
-        start.follow(cx, news);
+        start.follow(cx, stack);
         hooks_watch(cx, true);
-        let mut home = Home { node, slots: [socials, actions, news], blocks: Vec::new(), leaving: Vec::new(), start };
+        let mut home = Home {
+            node,
+            slots: [socials, actions, stamina, news],
+            stack,
+            blocks: Vec::new(),
+            leaving: Vec::new(),
+            start,
+            stamina: None,
+            stamina_timer: None,
+        };
         home.place_blocks(cx, false);
+        home.fit(cx);
+        home.read_stamina(cx);
         Ok(home)
     }
 
@@ -235,7 +260,8 @@ impl Home {
         if !changed.meets(reads()) {
             return;
         }
-        if changed.meets(Changed::SETTINGS) {
+        if changed.meets(Changed::SETTINGS | Changed::UI | Changed::STAMINA) {
+            self.read_stamina(cx);
             self.place_blocks(cx, true);
         }
         for block in &mut self.blocks {
@@ -243,6 +269,7 @@ impl Home {
         }
         let hide_playtime = hidden(cx, "hidePlaytime");
         self.start.update(cx, changed, hide_playtime);
+        self.fit(cx);
     }
 
     // Handles Home's events, dropping faded parts and passing new window sizes to the corner menus.
@@ -251,6 +278,11 @@ impl Home {
             if let Some(at) = self.leaving.iter().position(|leaving| leaving.timer == *id) {
                 let leaving = self.leaving.remove(at);
                 drop_block(cx, leaving.block);
+                return true;
+            }
+            if self.stamina_timer == Some(*id) {
+                self.stamina = None;
+                self.read_stamina(cx);
                 return true;
             }
         }
@@ -262,6 +294,7 @@ impl Home {
                         actions.resized(cx, (client.w, client.h));
                     }
                 }
+                self.fit(cx);
                 return true;
             }
         }
@@ -291,6 +324,7 @@ impl Home {
         let wanted = [
             (Which::Socials, !hidden(cx, "hideSocials")),
             (Which::Actions, !hidden(cx, "hideBottomRightButtons")),
+            (Which::Stamina, stamina_now(cx).is_some()),
             (Which::News, !hidden(cx, "hideNewsPanel")),
         ];
         for (at, (which, shown)) in wanted.into_iter().enumerate() {
@@ -314,8 +348,12 @@ impl Home {
         let wrapper = match cx.scene() {
             Some(scene) => {
                 let wrapper = scene.add(slot, Content::Group);
-                let style =
-                    if which == Which::News { Style { direction: Direction::Column, ..flow() } } else { filled() };
+                let gap = Edges { top: Dim::Px(12.0), right: Dim::Px(0.0), bottom: Dim::Px(0.0), left: Dim::Px(0.0) };
+                let style = match which {
+                    Which::News => Style { margin: gap, ..shrinking() },
+                    Which::Stamina => Style { direction: Direction::Column, ..flow() },
+                    Which::Socials | Which::Actions => filled(),
+                };
                 scene.set_style(wrapper, style);
                 scene.set_input(wrapper, Input { hit: Hit::Children, ..Input::default() });
                 if animated {
@@ -329,6 +367,7 @@ impl Home {
         let part = match which {
             Which::Socials => Part::Socials(Box::new(SocialsTray::plant(cx, wrapper))),
             Which::Actions => Part::Actions(Box::new(BottomRightActions::plant(cx, wrapper))),
+            Which::Stamina => Part::Stamina(Box::new(StaminaCard::plant(cx, wrapper))),
             Which::News => Part::News(Box::new(NewsPanel::plant(cx, wrapper))),
         };
         Block { which, wrapper, part }
@@ -346,6 +385,33 @@ impl Home {
         let timer = cx.timer(Duration::from_millis(u64::from(BLOCK_FADE)));
         self.leaving.push(Leaving { timer, block });
     }
+
+    // Keeps the stamina card and the news inside the window, the news giving way first.
+    fn fit(&mut self, cx: &mut Cx) {
+        let height = window::client(cx.ui, cx.window).h;
+        let room = stack_room(height, self.start.carded());
+        if let Some(scene) = cx.scene() {
+            scene.set_style(self.stack, Style { max: (Dim::Auto, Dim::Px(room)), ..shrinking() });
+        }
+    }
+
+    // Reads the stamina for a new game and again every few minutes.
+    fn read_stamina(&mut self, cx: &mut Cx) {
+        let wanted = stamina_reader(cx);
+        if wanted == self.stamina {
+            return;
+        }
+        self.stamina = wanted;
+        self.stamina_timer = wanted.map(|_| cx.timer(STAMINA_REFRESH));
+        if let Some(id) = wanted {
+            store::read_kuro(cx, id, false);
+        }
+    }
+}
+
+// Returns the style of a column that gives way when its place is too short.
+fn shrinking() -> Style {
+    Style { direction: Direction::Column, min: (Dim::Auto, Dim::Px(0.0)), ..flow() }
 }
 
 // Starts or stops watching the shared clock that keeps Home's times current.
@@ -661,9 +727,10 @@ impl SocialsTray {
 }
 
 // ------------ News Panel ------------
-// The news card at the bottom left of Home: the game's banner slideshow over its latest notices and news, fetched
-// from the game's own feed and refreshed every ten minutes, with last time's copy shown while the first fetch runs.
+// The news card at the bottom left of Home: the game's banners over a title that drops down its latest notices and
+// news. The game's own feed is read every ten minutes, last time's copy showing while the first read runs.
 
+const NEWS_OPEN_KEY: &str = "newsOpen";
 const WIDTH: f32 = 414.0;
 const BANNER: f32 = 162.0;
 const FEED: f32 = 132.0;
@@ -850,6 +917,11 @@ struct Row {
 
 pub struct NewsPanel {
     node: NodeId,
+    toggle: NodeId,
+    highlight: NodeId,
+    chevron: NodeId,
+    fold: Fold,
+    open: bool,
     banner: NodeId,
     art: NodeId,
     media: Option<CrossfadeMedia>,
@@ -894,14 +966,25 @@ fn glass() -> Content {
     Content::Glass(panel_glass(Corners::all(RADIUS), vec![SHADOW_2XL]))
 }
 
+// Tells whether the news list was last left dropped down, folded until it is opened once.
+pub fn news_open() -> bool {
+    tray::get(NEWS_OPEN_KEY).and_then(|kept| kept.as_bool()).unwrap_or(false)
+}
+
 impl NewsPanel {
-    // Builds the news panel for the selected game and starts its ten minute refresh unless power saving.
+    // Builds the news panel folded the way it was left and starts its ten minute refresh unless power saving.
     pub fn plant(cx: &mut Cx, parent: NodeId) -> NewsPanel {
-        let now = cx.now;
-        let nodes = cx.scene().map(|scene| plant_frame(scene, parent));
-        let [node, banner, art, jump, dots_row, heading, scroll] = nodes.unwrap_or([parent; 7]);
+        let (now, open) = (cx.now, news_open());
+        let frame = cx.scene().map(|scene| plant_frame(scene, parent, open));
+        let (fold, nodes) = frame.unwrap_or_else(|| (Fold::empty(parent), [parent; 10]));
+        let [node, toggle, highlight, heading, chevron, banner, art, jump, dots_row, scroll] = nodes;
         let mut panel = NewsPanel {
             node,
+            toggle,
+            highlight,
+            chevron,
+            fold,
+            open,
             banner,
             art,
             media: None,
@@ -940,6 +1023,8 @@ impl NewsPanel {
             wave: None,
             fetching: None,
         };
+        panel.fold.set_now(cx, open);
+        panel.give_way(cx);
         panel.update(cx, Changed::UI);
         if !panel.suspended {
             panel.refresh = Some(cx.timer(REFRESH));
@@ -973,9 +1058,12 @@ impl NewsPanel {
         self.draw(cx, id, changed.meets(Changed::LANGUAGE));
     }
 
-    // Handles refresh and slide timers, banner hover and focus, and opening banners, rows and retry.
+    // Handles the title's press, refresh and slide timers, banner hover and focus, and opening banners, rows and retry.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
         let id = cx.stores.ui.active_game;
+        if self.fold.event(cx, event).is_some() {
+            self.give_way(cx);
+        }
         if let Some(media) = self.media.as_mut() {
             if media.event(cx, event).is_some() {
                 return true;
@@ -996,6 +1084,12 @@ impl NewsPanel {
                 self.draw(cx, id, false);
                 return true;
             }
+            Event::Hover { node, on } if *node == self.toggle => {
+                if let Some(scene) = cx.scene() {
+                    light(scene, self.highlight, *on);
+                }
+                return false;
+            }
             Event::Hover { node, on } if *node == self.banner => {
                 self.hovered = *on;
                 self.draw(cx, id, false);
@@ -1011,6 +1105,10 @@ impl NewsPanel {
                 return false;
             }
             _ => {}
+        }
+        if activated(cx, self.toggle, event) {
+            self.turn(cx);
+            return true;
         }
         if activated(cx, self.jump, event) {
             if let Some(url) = self.banner_slide().map(|slide| slide.1).filter(|url| !url.is_empty()) {
@@ -1035,8 +1133,38 @@ impl NewsPanel {
         false
     }
 
-    // Removes the banner media and the panel.
-    pub fn remove(self, cx: &mut Cx) {
+    // Drops the list down or folds it into its title, and keeps that for the next time.
+    fn turn(&mut self, cx: &mut Cx) {
+        self.open = !self.open;
+        tray::put(NEWS_OPEN_KEY, self.open.into());
+        if let Some(scene) = cx.scene() {
+            scene.set_style(self.fold.body, Style { direction: Direction::Column, shrink: 0.0, ..flow() });
+            scene.animate(self.chevron, &[(Property::Rotation, chevron_turn(self.open))], SPRING_THUMB);
+        }
+        self.fold.go(cx, self.open);
+        self.voice(cx);
+    }
+
+    // Lets the opened list give way in a short window, once its fold has come to rest.
+    fn give_way(&self, cx: &mut Cx) {
+        if let Some(scene) = cx.scene().filter(|_| self.open) {
+            for node in [self.fold.clip, self.fold.body] {
+                scene.set_style(node, shrinking());
+            }
+        }
+    }
+
+    // Names the title for screen readers with whether the list is dropped down.
+    fn voice(&self, cx: &mut Cx) {
+        if let Some(scene) = cx.scene() {
+            let access = Access::new(Role::Button, &self.title);
+            scene.set_access(self.toggle, Access { expanded: Some(self.open), ..access });
+        }
+    }
+
+    // Stops the fold and removes the banner media and the panel.
+    pub fn remove(mut self, cx: &mut Cx) {
+        self.fold.stop(cx);
         if let Some(media) = self.media {
             media.remove(cx);
         }
@@ -1142,8 +1270,8 @@ impl NewsPanel {
             if let Some(scene) = cx.scene() {
                 let look = label(&self.title, super::sans(12.5, 600), white(0.85));
                 scene.set_content(self.heading, Content::Text(look));
-                scene.set_access(self.heading, Access::new(Role::Heading(3), &self.title));
             }
+            self.voice(cx);
         }
         let shown = if self.loading {
             Shown::Loading
@@ -1368,14 +1496,21 @@ impl NewsPanel {
 
 // ------------ Planting ------------
 
-// Builds the panel's frame and returns its banner, art, link, dots, heading and scroll nodes.
-fn plant_frame(scene: &mut Scene, parent: NodeId) -> [NodeId; 7] {
+// Returns how far the title's chevron is turned, pointing down while the list is folded.
+fn chevron_turn(open: bool) -> f32 {
+    if open {
+        180.0
+    } else {
+        0.0
+    }
+}
+
+// Builds the panel's banner and title over the fold with the feed, and returns the fold and the frame's nodes.
+fn plant_frame(scene: &mut Scene, parent: NodeId, open: bool) -> (Fold, [NodeId; 10]) {
     let node = scene.add(parent, glass());
-    let style =
-        Style { size: (Dim::Px(WIDTH), Dim::Auto), direction: Direction::Column, padding: Edges::all(1.0), ..flow() };
-    scene.set_style(node, style);
+    scene.set_style(node, Style { size: (Dim::Px(WIDTH), Dim::Auto), padding: Edges::all(1.0), ..shrinking() });
     let inner = scene.add(node, Content::Group);
-    scene.set_style(inner, Style { direction: Direction::Column, ..flow() });
+    scene.set_style(inner, shrinking());
     scene.set_clip(inner, Clip::Rounded(Corners::all(RADIUS - 1.0)));
     let banner = scene.add(inner, Content::Box(plate(black(0.3), None, 0.0)));
     scene.set_style(banner, Style { size: (Dim::Auto, Dim::Px(BANNER)), shrink: 0.0, ..flow() });
@@ -1393,20 +1528,26 @@ fn plant_frame(scene: &mut Scene, parent: NodeId) -> [NodeId; 7] {
         dots_row,
         Style { position: Position::Absolute, inset, direction: Direction::Row, ..Style::default() },
     );
-    let head = scene.add(inner, Content::Group);
+    let toggle = scene.add(inner, plain_box());
     let padding = Edges { top: 10.0, right: 15.0, bottom: 10.0, left: 15.0 };
-    scene
-        .set_style(head, Style { direction: Direction::Row, align: Align::Center, gap: (8.0, 0.0), padding, ..flow() });
-    let icon = scene.add(head, Content::Path(glyph(NEWSPAPER, white(0.45))));
+    let style = Style { align: Align::Center, gap: (8.0, 0.0), padding, shrink: 0.0, ..flow() };
+    scene.set_style(toggle, Style { direction: Direction::Row, ..style });
+    scene.set_input(toggle, pressable(Focus::Stop, false));
+    let highlight = plant_highlight(scene, toggle, Edges::all(4.0));
+    let icon = scene.add(toggle, Content::Path(glyph(NEWSPAPER, white(0.45))));
     scene.set_style(icon, Style { size: (Dim::Px(14.0), Dim::Px(14.0)), shrink: 0.0, ..flow() });
-    let heading = scene.add(head, plain_text());
-    scene.set_style(heading, flow());
-    let area = scene.add(inner, Content::Group);
+    let heading = scene.add(toggle, plain_text());
+    scene.set_style(heading, Style { grow: 1.0, ..flow() });
+    let shape = Icon { shape: assets::CHEVRON_DOWN, size: 14.0, spin: false };
+    let chevron = plant_icon(scene, toggle, shape, white(0.7));
+    scene.set(chevron, Property::Rotation, chevron_turn(open));
+    let fold = Fold::plant(scene, inner);
+    let area = scene.add(fold.body, Content::Group);
     let padding = Edges { top: 4.0, right: 9.0, bottom: 10.0, left: 9.0 };
-    scene.set_style(area, Style { direction: Direction::Column, padding, ..flow() });
+    scene.set_style(area, Style { padding, ..shrinking() });
     let scroll = scene.add(area, Content::Scroll(SCROLL));
-    scene.set_style(scroll, Style { size: (Dim::Auto, Dim::Px(FEED)), direction: Direction::Column, ..flow() });
-    [node, banner, art, jump, dots_row, heading, scroll]
+    scene.set_style(scroll, Style { size: (Dim::Auto, Dim::Px(FEED)), ..shrinking() });
+    (fold, [node, toggle, highlight, heading, chevron, banner, art, jump, dots_row, scroll])
 }
 
 // Returns a slide dot's opacity, full for the current slide.
@@ -1514,6 +1655,386 @@ fn plant_row(scene: &mut Scene, parent: NodeId, item: &NewsEntry, date: &str) ->
     scene.set_states(node, lit(&rest, plate(white(0.05), None, 7.0), None));
     scene.set_access(node, Access::new(Role::Button, &item.content));
     Some(Row { node, url: item.jump_url.clone() })
+}
+
+// ------------ Stamina Card ------------
+// Stamina on Home in Kuro's games, with the game's notes folding open above it. Before a game is connected it offers to
+// read them.
+
+const STAMINA_OPEN_KEY: &str = "staminaOpen";
+const STAMINA_REFRESH: Duration = Duration::from_secs(5 * 60);
+const BADGE: Color = Color { r: 21, g: 22, b: 27, a: 1.0 };
+const MOST_NOTES: usize = 6;
+const ABOVE_STACK: f32 = 44.0;
+const BELOW_STACK: f32 = 80.0;
+const JOB_LIFT: f32 = DEFAULT_CARD_H - SLOT;
+
+// Returns how tall the stamina card and the news may be together, over the start bar or the job card.
+fn stack_room(window: f32, job: bool) -> f32 {
+    (window - ABOVE_STACK - BELOW_STACK - if job { JOB_LIFT } else { 0.0 }).max(0.0)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum StaminaFace {
+    Offer { id: GameId, signed_out: bool },
+    Known(GameId, Known),
+}
+
+// Returns the card for a game, or nothing when it has none.
+fn face_of(stores: &Stores, id: GameId, now: f64) -> Option<StaminaFace> {
+    kuro_stamina(id)?;
+    match stores.kuro.views.get(&id)? {
+        KuroView::Offer => Some(StaminaFace::Offer { id, signed_out: false }),
+        KuroView::SignedOut => Some(StaminaFace::Offer { id, signed_out: true }),
+        KuroView::Shown(_) => Some(StaminaFace::Known(id, game_window::known(stores, id, now)?.briefly())),
+        KuroView::Nothing => None,
+    }
+}
+
+// Returns the card for the selected game, or nothing when it has none.
+fn stamina_now(cx: &Cx) -> Option<StaminaFace> {
+    face_of(cx.stores, cx.stores.ui.active_game, text::now_ms())
+}
+
+// Returns the game the card is read for, or nothing for one without stamina and while power saving is on.
+fn stamina_reader(cx: &Cx) -> Option<GameId> {
+    let id = cx.stores.ui.active_game;
+    (!cx.stores.ui.power_save && kuro_stamina(id).is_some()).then_some(id)
+}
+
+struct StaminaParts {
+    fold: Fold,
+    top: NodeId,
+    strip: Option<NodeId>,
+    tips: Vec<Hint>,
+    drawn: Vec<NodeId>,
+    toggle: NodeId,
+    highlight: NodeId,
+    mark: NodeId,
+    title: NodeId,
+    line: NodeId,
+    value: NodeId,
+    chevron: NodeId,
+}
+
+enum StaminaBody {
+    Empty,
+    Offer(DialogButton),
+    Known(Box<StaminaParts>),
+}
+
+pub struct StaminaCard {
+    node: NodeId,
+    inner: Option<NodeId>,
+    face: Option<StaminaFace>,
+    body: StaminaBody,
+    open: bool,
+}
+
+impl StaminaCard {
+    // Builds the card for the selected game, folded the way it was left.
+    fn plant(cx: &mut Cx, parent: NodeId) -> StaminaCard {
+        let node = cx.scene().map_or(parent, |scene| {
+            let node = scene.add(parent, glass());
+            let (direction, size) = (Direction::Column, (Dim::Px(WIDTH), Dim::Auto));
+            scene.set_style(node, Style { size, direction, padding: Edges::all(1.0), shrink: 0.0, ..flow() });
+            node
+        });
+        let open = tray::get(STAMINA_OPEN_KEY).and_then(|kept| kept.as_bool()).unwrap_or(true);
+        let mut card = StaminaCard { node, inner: None, face: None, body: StaminaBody::Empty, open };
+        card.update(cx);
+        card
+    }
+
+    // Redraws the card for what was last read, keeping the last look while it fades out.
+    fn update(&mut self, cx: &mut Cx) {
+        let Some(face) = stamina_now(cx).filter(|face| self.face.as_ref() != Some(face)) else {
+            return;
+        };
+        match (&face, &self.face) {
+            (StaminaFace::Known(..), Some(StaminaFace::Known(..))) => {}
+            (StaminaFace::Known(..), _) => {
+                let inner = self.clear(cx);
+                self.body = plant_known(cx, inner, self.open);
+            }
+            (StaminaFace::Offer { id, signed_out }, _) => {
+                let inner = self.clear(cx);
+                self.body = plant_offer(cx, inner, *id, *signed_out);
+            }
+        }
+        if let (StaminaFace::Known(id, known), StaminaBody::Known(parts)) = (&face, &mut self.body) {
+            parts.draw(cx, *id, known, self.open);
+        }
+        self.face = Some(face);
+    }
+
+    // Does what the pressed part of the card is for, or folds the card, telling whether the event was the card's.
+    fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        let parts = match &mut self.body {
+            StaminaBody::Empty => return false,
+            StaminaBody::Offer(button) => {
+                let pressed = button.event(cx, event).is_some();
+                if let (true, Some(StaminaFace::Offer { id, .. })) = (pressed, &self.face) {
+                    store::connect_kuro(cx, *id);
+                }
+                return pressed;
+            }
+            StaminaBody::Known(parts) => parts,
+        };
+        parts.fold.event(cx, event);
+        if let Event::Hover { node, on } = event {
+            if let (true, Some(scene)) = (*node == parts.toggle, cx.scene()) {
+                light(scene, parts.highlight, *on);
+            }
+        }
+        if parts.opens(cx, event) {
+            store::open_game_window(cx, cx.stores.ui.active_game, GameTab::Notes);
+            return true;
+        }
+        if !activated(cx, parts.toggle, event) {
+            return false;
+        }
+        self.open = !self.open;
+        tray::put(STAMINA_OPEN_KEY, self.open.into());
+        parts.fold.go(cx, self.open);
+        if let Some(StaminaFace::Known(_, known)) = &self.face {
+            parts.turn(cx, known, self.open);
+        }
+        true
+    }
+
+    // Takes away what the card holds and returns the empty inside for what comes next.
+    fn clear(&mut self, cx: &mut Cx) -> NodeId {
+        self.undress(cx);
+        let Some(scene) = cx.scene() else {
+            return self.node;
+        };
+        if let Some(old) = self.inner.take() {
+            scene.remove(old);
+        }
+        let inner = scene.add(self.node, Content::Group);
+        scene.set_style(inner, Style { direction: Direction::Column, ..flow() });
+        scene.set_clip(inner, Clip::Rounded(Corners::all(RADIUS - 1.0)));
+        self.inner = Some(inner);
+        inner
+    }
+
+    // Ends what the card's parts are doing and forgets them.
+    fn undress(&mut self, cx: &mut Cx) {
+        if let StaminaBody::Known(mut parts) = std::mem::replace(&mut self.body, StaminaBody::Empty) {
+            parts.fold.stop(cx);
+            for tip in parts.tips {
+                tip.remove(cx);
+            }
+        }
+    }
+
+    // Removes the card.
+    fn remove(mut self, cx: &mut Cx) {
+        self.undress(cx);
+        cx.drop_node(self.node);
+    }
+}
+
+// Plants the game's icon on its small tile.
+fn plant_game_mark(scene: &mut Scene, parent: NodeId, icon: &str) -> NodeId {
+    let tile = scene.add(parent, Content::Box(plate(white(0.07), None, RADIUS_TILE)));
+    let (middle, side) = (Align::Center, (Dim::Px(28.0), Dim::Px(28.0)));
+    scene.set_style(tile, Style { size: side, align: middle, justify: middle, shrink: 0.0, ..flow() });
+    if let Some(source) = assets::source(icon) {
+        let look = ImageLook { fit: Fit::Contain, ..ImageLook::of(source) };
+        let mark = scene.add(tile, Content::Image(look));
+        scene.set_style(mark, Style { size: (Dim::Px(22.0), Dim::Px(22.0)), shrink: 0.0, ..flow() });
+    }
+    tile
+}
+
+// Plants a column of text that takes the row's free width.
+fn plant_words(scene: &mut Scene, parent: NodeId) -> NodeId {
+    let words = scene.add(parent, Content::Group);
+    let min = (Dim::Px(0.0), Dim::Auto);
+    scene.set_style(words, Style { direction: Direction::Column, grow: 1.0, min, ..flow() });
+    words
+}
+
+// Returns a line of the card's text that ends in dots when it is too long.
+fn short(words: &str, font: Font, alpha: f32) -> Content {
+    let mut look = label(words, font, white(alpha));
+    (look.trim, look.line_height) = (Trim::Ellipsis, LineHeight::Times(1.4));
+    Content::Text(look)
+}
+
+// Plants the offer to read a Kuro game's stamina, saying so when its sign-in ran out.
+fn plant_offer(cx: &mut Cx, parent: NodeId, id: GameId, signed_out: bool) -> StaminaBody {
+    let Some(scene) = cx.scene() else {
+        return StaminaBody::Empty;
+    };
+    let row = scene.add(parent, Content::Group);
+    let padding = Edges { top: 11.0, right: 12.0, bottom: 11.0, left: 11.0 };
+    let style = Style { direction: Direction::Row, align: Align::Center, gap: (12.0, 0.0), padding, ..flow() };
+    scene.set_style(row, style);
+    plant_game_mark(scene, row, game(id).icon);
+    let words = plant_words(scene, row);
+    let title = kuro_stamina(id).map(t).unwrap_or_default();
+    let line = t(if signed_out { "home.kuro.signedOut" } else { "home.kuro.about" });
+    for look in [short(&title, super::sans(13.0, 600), 1.0), short(&line, super::sans(12.5, 400), 0.8)] {
+        let text = scene.add(words, look);
+        scene.set_style(text, flow());
+    }
+    let props = DialogButtonProps { label: t("home.kuro.connect"), tone: Tone::Primary, ..Default::default() };
+    StaminaBody::Offer(DialogButton::plant(cx, row, props))
+}
+
+// Plants the card that folds: the notes over the stamina that opens them.
+fn plant_known(cx: &mut Cx, parent: NodeId, open: bool) -> StaminaBody {
+    let Some(scene) = cx.scene() else {
+        return StaminaBody::Empty;
+    };
+    let mut fold = Fold::plant(scene, parent);
+    fold.set_upwards(true);
+    let top = scene.add(fold.body, Content::Group);
+    scene.set_style(top, Style { direction: Direction::Column, shrink: 0.0, ..flow() });
+    game_window::plant_line(scene, fold.body);
+
+    let toggle = scene.add(parent, plain_box());
+    let padding = Edges { top: 11.0, right: 14.0, bottom: 14.0, left: 11.0 };
+    scene.set_style(toggle, Style { direction: Direction::Column, padding, shrink: 0.0, ..flow() });
+    scene.set_input(toggle, pressable(Focus::Stop, false));
+    let highlight = plant_highlight(scene, toggle, Edges::all(4.0));
+    let head = scene.add(toggle, Content::Group);
+    let style = Style { direction: Direction::Row, align: Align::Center, gap: (12.0, 0.0), shrink: 0.0, ..flow() };
+    scene.set_style(head, style);
+    let mark = scene.add(head, Content::Group);
+    scene.set_style(mark, Style { shrink: 0.0, ..flow() });
+    let words = plant_words(scene, head);
+    let [title, line] = [(); 2].map(|()| scene.add(words, plain_text()));
+    scene.set_style(title, flow());
+    let value = scene.add(head, Content::Group);
+    scene.set_style(value, Style { shrink: 0.0, ..flow() });
+    let chevron = plant_icon(scene, head, Icon { shape: assets::CHEVRON_UP, size: 14.0, spin: false }, white(0.7));
+    scene.set(chevron, Property::Rotation, chevron_turn(open));
+    fold.set_now(cx, open);
+    StaminaBody::Known(Box::new(StaminaParts {
+        fold,
+        top,
+        strip: None,
+        tips: Vec::new(),
+        drawn: Vec::new(),
+        toggle,
+        highlight,
+        mark,
+        title,
+        line,
+        value,
+        chevron,
+    }))
+}
+
+// Plants the notes as one button of icons with their counts, returning it with the cells the tips go over.
+fn plant_strip(scene: &mut Scene, parent: NodeId, id: GameId, items: &[Item]) -> (NodeId, Vec<(NodeId, String)>) {
+    let strip = scene.add(parent, plain_box());
+    let padding = Edges { top: 13.0, right: 8.0, bottom: 11.0, left: 6.0 };
+    scene.set_style(strip, Style { align: Align::Center, padding, shrink: 0.0, ..flow() });
+    scene.set_input(strip, pressable(Focus::Stop, false));
+    let rest = plate(white(0.0), None, 0.0);
+    scene.set_content(strip, Content::Box(rest.clone()));
+    scene.set_states(strip, lit(&rest, plate(white(0.05), None, 0.0), None));
+    let name = tv("home.stamina.notes", &[("game", Arg::Text(game(id).name.to_string()))]);
+    scene.set_access(strip, Access::new(Role::Button, &name));
+    let mut cells = Vec::new();
+    let cell_style = |justify| {
+        let (basis, min) = (Dim::Pct(0.0), (Dim::Px(0.0), Dim::Auto));
+        Style { direction: Direction::Column, align: Align::Center, justify, grow: 1.0, basis, min, ..flow() }
+    };
+    for item in items.iter().take(MOST_NOTES) {
+        let cell = scene.add(strip, Content::Group);
+        scene.set_style(cell, Style { gap: (0.0, 5.0), ..cell_style(Align::Start) });
+        let icon = game_window::plant_picture(scene, cell, assets::source(&item.icon), 32.0, RADIUS_TILE);
+        if item.done {
+            let badge = scene.add(icon, Content::Box(plate(BADGE, None, 8.5)));
+            let inset = Edges { right: Dim::Px(-8.0), bottom: Dim::Px(-4.0), ..Edges::all(Dim::Auto) };
+            let (size, middle) = ((Dim::Px(17.0), Dim::Px(17.0)), Align::Center);
+            let style = Style { inset, size, align: middle, justify: middle, ..flow() };
+            scene.set_style(badge, Style { position: Position::Absolute, ..style });
+            plant_icon(scene, badge, Icon { shape: assets::CHECK, size: 12.0, spin: false }, game_window::DONE);
+        }
+        let mut brief = label(&item.brief, super::sans(12.5, 500), white(1.0));
+        (brief.tabular, brief.line_height) = (true, LineHeight::Times(1.28));
+        scene.add(cell, Content::Text(brief));
+        cells.push((cell, item.name.clone()));
+    }
+    if items.is_empty() {
+        let cell = scene.add(strip, Content::Group);
+        scene.set_style(cell, Style { padding: pad(9.0, 0.0), align: Align::Start, ..cell_style(Align::Center) });
+        scene.add(cell, short(&t("gameWindow.tabs.notes"), super::sans(13.0, 500), 1.0));
+    }
+    plant_icon(scene, strip, Icon { shape: assets::CHEVRON_RIGHT, size: 14.0, spin: false }, white(0.6));
+    (strip, cells)
+}
+
+impl StaminaParts {
+    // Draws the notes and the stamina.
+    fn draw(&mut self, cx: &mut Cx, id: GameId, known: &Known, open: bool) {
+        for tip in self.tips.drain(..) {
+            tip.remove(cx);
+        }
+        let Some(scene) = cx.scene() else {
+            return;
+        };
+        for old in self.drawn.drain(..) {
+            scene.remove(old);
+        }
+        let (strip, cells) = plant_strip(scene, self.top, id, &known.items);
+        self.strip = Some(strip);
+        self.drawn.push(strip);
+        self.draw_stamina(scene, id, known);
+        for (cell, name) in cells {
+            let hint = Hint::plant(cx, cell, HintProps { tip: Some(name), ..HintProps::default() });
+            if let Some(scene) = cx.scene() {
+                scene.set_style(hint.node, filled());
+            }
+            self.tips.push(hint);
+        }
+        self.turn(cx, known, open);
+    }
+
+    // Draws the row that folds the card: the stamina with its icon and bar.
+    fn draw_stamina(&mut self, scene: &mut Scene, id: GameId, known: &Known) {
+        let icon = game_window::plant_picture(scene, self.mark, game_window::stamina_icon(id), 44.0, 0.0);
+        let slim = Edges { top: Dim::Px(-2.0), bottom: Dim::Px(-2.0), ..Edges::all(Dim::Px(0.0)) };
+        let size = (Dim::Px(44.0), Dim::Px(44.0));
+        scene.set_style(icon, Style { size, margin: slim, shrink: 0.0, ..flow() });
+        let amount = game_window::plant_amount(scene, self.value, known.stamina, (22.0, 14.0));
+        let margin = Edges { top: Dim::Px(11.0), left: Dim::Px(3.0), ..Edges::all(Dim::Px(0.0)) };
+        let bar = game_window::plant_bar(scene, self.toggle, known.level(), 6.0, Style { margin, ..flow() });
+        self.drawn.extend([icon, amount, bar]);
+        let full = known.full.as_deref();
+        scene.set_content(self.title, short(&t(known.unit), super::sans(13.5, 600), 1.0));
+        scene.set_content(self.line, short(full.unwrap_or_default(), super::sans(12.5, 400), 0.75));
+        let display = if full.is_some() { Display::Flex } else { Display::None };
+        scene.set_style(self.line, Style { display, ..flow() });
+    }
+
+    // Turns the chevron and names the row for screen readers with whether the card is open.
+    fn turn(&self, cx: &mut Cx, known: &Known, open: bool) {
+        let Some(scene) = cx.scene() else {
+            return;
+        };
+        scene.animate(self.chevron, &[(Property::Rotation, chevron_turn(open))], SPRING_THUMB);
+        let amount = format!("{} / {}", known.stamina.0, known.stamina.1);
+        let spoken: Vec<String> = [t(known.unit), amount].into_iter().chain(known.full.clone()).collect();
+        let access = Access::new(Role::Button, &spoken.join(", "));
+        scene.set_access(self.toggle, Access { expanded: Some(open), ..access });
+    }
+
+    // Tells whether an event opens the notes: a press on their button or on one of the cells with a tip.
+    fn opens(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        for tip in &mut self.tips {
+            tip.event(cx, event);
+        }
+        let on_cell = matches!(event, Event::Click { node, .. } if self.tips.iter().any(|tip| tip.node == *node));
+        on_cell || self.strip.is_some_and(|strip| activated(cx, strip, event))
+    }
 }
 
 // ------------ Bottom Right Actions ------------
@@ -1752,6 +2273,9 @@ pub enum QuickKind {
     Locate,
     Move,
     Uninstall,
+    Wishes,
+    Codes,
+    GameAccounts,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1772,7 +2296,7 @@ pub fn quick_items(actions: &GameActions) -> Vec<QuickItem> {
         (true, true, true) => Some(job_active_blocker()),
         _ => None,
     };
-    vec![
+    let mut items = vec![
         item(QuickKind::CheckUpdates, t("home.quickSettings.checkUpdates"), !installed || !managed),
         QuickItem {
             hint: quick_hint,
@@ -1802,8 +2326,34 @@ pub fn quick_items(actions: &GameActions) -> Vec<QuickItem> {
                 (!installed && !partial) || blocker.is_some(),
             )
         },
-    ]
+    ];
+    if has_wishes(id) {
+        let name = if moves_wishes(id) { "home.quickSettings.wishes" } else { "home.quickSettings.pulls" };
+        items.push(item(QuickKind::Wishes, t(name), false));
+    }
+    if base_of(id) == id {
+        items.push(item(QuickKind::Codes, t("gameWindow.tabs.codes"), false));
+    }
+    if has_game_accounts(id) {
+        items.push(item(QuickKind::GameAccounts, t("home.quickSettings.gameAccounts"), !installed));
+    }
+    items
 }
+
+const QUICK_ROWS: [QuickKind; 12] = [
+    QuickKind::CheckUpdates,
+    QuickKind::QuickRepair,
+    QuickKind::FullRepair,
+    QuickKind::GameFolder,
+    QuickKind::Screenshots,
+    QuickKind::KillGame,
+    QuickKind::Locate,
+    QuickKind::Move,
+    QuickKind::Uninstall,
+    QuickKind::Wishes,
+    QuickKind::Codes,
+    QuickKind::GameAccounts,
+];
 
 // Returns the icon for a quick action.
 fn quick_icon(kind: QuickKind) -> &'static [&'static str] {
@@ -1817,6 +2367,9 @@ fn quick_icon(kind: QuickKind) -> &'static [&'static str] {
         QuickKind::Locate => FOLDER_SEARCH,
         QuickKind::Move => FOLDER_INPUT,
         QuickKind::Uninstall => TRASH_2,
+        QuickKind::Wishes => STAR,
+        QuickKind::Codes => TAG,
+        QuickKind::GameAccounts => USERS,
     }
 }
 
@@ -1833,6 +2386,9 @@ fn run_quick(cx: &mut Cx, kind: QuickKind, id: GameId) {
         QuickKind::Locate => actions.locate(cx),
         QuickKind::Move => actions.confirm_move(cx),
         QuickKind::Uninstall => actions.confirm_uninstall(cx),
+        QuickKind::Wishes => store::open_game_window(cx, id, GameTab::Wishes),
+        QuickKind::Codes => store::open_game_window(cx, id, GameTab::Codes),
+        QuickKind::GameAccounts => store::open_game_window(cx, id, GameTab::Accounts),
     }
 }
 
@@ -1877,18 +2433,7 @@ impl Quick {
             scene.set_style(quick.scroll, scroll_style(window.1));
             let list = scene.add(quick.scroll, Content::Group);
             scene.set_style(list, Style { direction: Direction::Column, shrink: 0.0, ..flow() });
-            let kinds = [
-                QuickKind::CheckUpdates,
-                QuickKind::QuickRepair,
-                QuickKind::FullRepair,
-                QuickKind::GameFolder,
-                QuickKind::Screenshots,
-                QuickKind::KillGame,
-                QuickKind::Locate,
-                QuickKind::Move,
-                QuickKind::Uninstall,
-            ];
-            for kind in kinds {
+            for kind in QUICK_ROWS {
                 quick.rows.push((kind, ActionRow::plant(scene, list, false)));
             }
         }
@@ -3202,6 +3747,11 @@ impl StartBar {
         self.morph.follow(cx, node);
     }
 
+    // Tells whether the job card shows in place of the idle row.
+    fn carded(&self) -> bool {
+        self.idle.is_none()
+    }
+
     // Swaps between the idle row and the job card, keeping the button raised while its dialog is open.
     pub fn update(&mut self, cx: &mut Cx, changed: Changed, hide_playtime: bool) {
         let id = cx.stores.ui.active_game;
@@ -4317,9 +4867,8 @@ fn percent_label(stage: &str, percent: f64) -> String {
 pub fn staged_progress(job: &QueueJob, kind: &str) -> StageProps {
     let stages = stages_for(kind);
     let percent = stage_percent(job);
-    let idle = job.paused || job.waiting_network || job.held_for_game;
     let steps = stages.iter().map(|stage| (stage.id, stage_label(job, stage), stage.weight)).collect();
-    staged(steps, stage_index_for(job, stages), percent, idle, |stage| {
+    staged(steps, stage_index_for(job, stages), percent, is_idle_job(job), |stage| {
         let named = |key: &str| tv(key, &[("stage", Arg::Text(stage.to_string()))]);
         if job.paused {
             named("downloads.stage.paused")
@@ -4603,7 +5152,9 @@ impl KindBadge {
 
 #[cfg(test)]
 mod tests {
+    use crate::backend::library::kuro_notes::KuroFact;
     use crate::backend::library::news::{NewsGuidance, NewsList};
+    use crate::views::ipc::{GameCode, KuroNote};
 
     use super::*;
 
@@ -4622,6 +5173,51 @@ mod tests {
         assert!(brand("discord").is_some() && social_icon("discord").is_none());
         assert!(brand("lunite").is_none() && assets::source("/icons/socials/lunite.webp").is_some());
         assert!(assets::source("/icons/socials/accounts.webp").is_some());
+    }
+
+    // ------------ Stamina Card Tests ------------
+    // Which games get the card, what it says of the stamina, and the room it and the news share.
+
+    #[test]
+    fn the_stamina_card_offers_to_connect_then_shows_the_character() {
+        let mut stores = Stores::default();
+        let mut face = |id, view| {
+            stores.kuro.views.insert(id, view);
+            face_of(&stores, id, 1000.0)
+        };
+        assert_eq!(face(GameId::Genshin, KuroView::Offer), None, "only Kuro's games have it");
+        assert_eq!(face(GameId::Pgr, KuroView::Nothing), None);
+        let offer = |signed_out| Some(StaminaFace::Offer { id: GameId::Pgr, signed_out });
+        assert_eq!(face(GameId::Pgr, KuroView::Offer), offer(false));
+        assert_eq!(face(GameId::Pgr, KuroView::SignedOut), offer(true));
+        let note = KuroNote {
+            stamina: (37, 240),
+            full_at: Some(5000.0),
+            facts: vec![KuroFact { what: "podcast", have: 0, most: 12000 }],
+            ..KuroNote::default()
+        };
+        let mut shown = |id, note: &KuroNote| match face(id, KuroView::Shown(note.clone())) {
+            Some(StaminaFace::Known(_, known)) => known,
+            other => panic!("no character: {other:?}"),
+        };
+        let waves = shown(GameId::Wuwa, &note);
+        assert_eq!((t(waves.unit).as_str(), waves.stamina), ("Waveplates", (37, 240)));
+        assert!(waves.full.is_some_and(|line| line.starts_with("Full at ")));
+        assert_eq!(waves.items[0].name, "Weekly Pioneer Podcast");
+        let raven = shown(GameId::Pgr, &KuroNote { stamina: (240, 240), full_at: None, ..note });
+        assert_eq!((t(raven.unit).as_str(), raven.full.as_deref()), ("Serum", Some("Full")));
+    }
+
+    #[test]
+    fn codes_never_bring_the_card() {
+        let mut stores = Stores::default();
+        stores.game_window.codes = vec![GameCode { id: 1, game: "wuwa".into(), ..Default::default() }];
+        assert_eq!(face_of(&stores, GameId::Wuwa, 0.0), None);
+    }
+
+    #[test]
+    fn the_stamina_card_and_the_news_share_the_windows_height() {
+        assert_eq!((stack_room(720.0, false), stack_room(560.0, true)), (596.0, 371.0));
     }
 
     #[test]
@@ -4646,9 +5242,10 @@ mod tests {
     }
 
     #[test]
-    fn queue_and_clock_ticks_leave_the_parts_that_do_not_read_them_alone() {
-        assert!(!calm().meets(Changed::QUEUE | Changed::NOW));
-        assert_eq!(calm() | Changed::QUEUE | Changed::NOW, reads());
+    fn queue_clock_and_stamina_changes_leave_the_parts_that_do_not_read_them_alone() {
+        let some = Changed::QUEUE | Changed::NOW | Changed::STAMINA;
+        assert!(!calm().meets(some));
+        assert_eq!(calm() | some, reads());
     }
 
     // ------------ News Panel Tests ------------
@@ -4866,14 +5463,23 @@ mod bottom_right_actions_tests {
 
     #[test]
     fn a_missing_game_can_only_be_located_or_have_its_screenshots_opened() {
-        let items = quick_items(&actions(|_| {}));
-        let open: Vec<QuickKind> = items.iter().filter(|item| !item.disabled).map(|item| item.kind).collect();
-        assert_eq!(open, [QuickKind::Screenshots, QuickKind::Locate]);
-        assert!(items.last().is_some_and(|item| item.label == t("home.quickSettings.uninstallGame")));
-        let partial = quick_items(&actions(|actions| actions.partial = true));
-        assert!(partial
-            .last()
-            .is_some_and(|item| !item.disabled && item.label == t("home.quickSettings.discardDownload")));
+        let plain = |actions: &mut GameActions| (actions.id, actions.game) = (GameId::Nte, game(GameId::Nte));
+        let open = |items: &[QuickItem]| -> Vec<QuickKind> {
+            items.iter().filter(|item| !item.disabled).map(|item| item.kind).collect()
+        };
+        let items = quick_items(&actions(plain));
+        assert_eq!(open(&items), [QuickKind::Screenshots, QuickKind::Locate, QuickKind::Codes]);
+        let kept = quick_items(&actions(|_| {}));
+        let outlive = [QuickKind::Screenshots, QuickKind::Locate, QuickKind::Wishes, QuickKind::Codes];
+        assert_eq!(open(&kept), outlive, "pulls outlive a game");
+        let removes = |items: &[QuickItem]| items.iter().find(|item| item.kind == QuickKind::Uninstall).cloned();
+        assert!(removes(&items).is_some_and(|item| item.label == t("home.quickSettings.uninstallGame")));
+        let partial = quick_items(&actions(|actions| {
+            plain(actions);
+            actions.partial = true;
+        }));
+        let discard = t("home.quickSettings.discardDownload");
+        assert!(removes(&partial).is_some_and(|item| !item.disabled && item.label == discard));
     }
 
     #[test]
@@ -4898,8 +5504,21 @@ mod bottom_right_actions_tests {
             let shown = actions(|actions| (actions.id, actions.game) = (id, game(id)));
             quick_items(&shown).into_iter().map(|item| item.kind).collect()
         };
-        assert_eq!(kinds(GameId::Hi3Jp), kinds(GameId::Hi3));
-        assert_eq!(kinds(GameId::Hi3).len(), 9);
+        let mut honkai = kinds(GameId::Hi3);
+        assert_eq!((honkai.len(), honkai.contains(&QuickKind::Codes)), (11, true));
+        assert!(GameId::ALL.into_iter().all(|id| kinds(id).iter().all(|kind| QUICK_ROWS.contains(kind))));
+        honkai.retain(|kind| *kind != QuickKind::Codes);
+        assert_eq!(kinds(GameId::Hi3Jp), honkai, "codes are for the worldwide game");
+        let extra = |id: GameId| -> Vec<QuickKind> {
+            kinds(id).into_iter().filter(|kind| matches!(kind, QuickKind::Wishes | QuickKind::GameAccounts)).collect()
+        };
+        assert_eq!(extra(GameId::GenshinCn), [QuickKind::Wishes, QuickKind::GameAccounts]);
+        assert_eq!(extra(GameId::PetitPlanet), [QuickKind::GameAccounts]);
+        assert_eq!(extra(GameId::Wuwa), [QuickKind::Wishes, QuickKind::GameAccounts]);
+        assert_eq!(extra(GameId::Endfield), [QuickKind::Wishes, QuickKind::GameAccounts]);
+        assert_eq!(extra(GameId::Pgr), [QuickKind::GameAccounts]);
+        assert_eq!(extra(GameId::WuwaCn), [QuickKind::Wishes]);
+        assert!(extra(GameId::Nte).is_empty(), "a game that keeps neither shows none of it");
     }
 }
 
@@ -4974,7 +5593,7 @@ mod start_bar_tests {
         let (shape, key, value) = chip_face(&done);
         assert_eq!((shape, key, value.as_str()), (CHECK_CIRCLE_2, "home.startBar.predownloadDone", "2.5.0"));
         let tip = chip_tip(&done).tip.unwrap_or_default();
-        assert_eq!(tip, "2.5.0 is on disk and installs quickly on its release day");
+        assert_eq!(tip, "2.5.0 is ready to install on release day");
     }
 
     #[test]

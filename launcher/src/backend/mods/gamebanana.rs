@@ -1,15 +1,15 @@
 // ------------ GameBanana Mods ------------
 // Talks to the GameBanana API so the Mods page can browse, search, preview, download and update mods for a game.
-// Search and feed results are cached for a few minutes, and anything marked NSFW is hidden unless the setting allows it.
+// Search and feed results are cached for a few minutes, and anything marked NSFW is hidden unless a setting allows it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::backend::library::game_profiles::{self, GameProfile};
+use crate::backend::library::game_profiles::{self, GameProfile, ModKind};
 use crate::backend::system::host::{self, App};
 use crate::backend::system::{fs_util, http};
 
@@ -146,6 +146,8 @@ const SEARCH_PER_PAGE: u64 = 15;
 
 const SEARCH_MAX_FETCHES: u64 = 10;
 
+const NAME_MAX_FETCHES: u64 = 6;
+
 const SEARCH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 const SEARCH_CACHE_ENTRIES: usize = 8;
@@ -259,12 +261,19 @@ pub struct FeedPage {
     pub matches: f64,
     pub total_matches: f64,
     pub truncated: bool,
+    pub hidden: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GameBananaCategory {
     pub id: i64,
     pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameBananaCategories {
+    pub all: Vec<GameBananaCategory>,
+    pub characters: Vec<GameBananaCategory>,
 }
 
 struct Query {
@@ -302,6 +311,38 @@ impl Query {
         }
         u
     }
+
+    // Returns the mod index address for one page of the mods whose name has a text in it, most liked first.
+    fn name_url(&self, text: &str, page: u64) -> String {
+        let (sort, query) = ("likes".to_string(), String::new());
+        let liked = Query { gb_id: self.gb_id, sort, query, category: self.category };
+        let filter = format!("&_aFilters%5BGeneric_Name%5D=contains%2C{}", urlencode(text));
+        liked.url(page, RAW_PER_PAGE) + &filter
+    }
+
+    // Returns the texts to look for in mod names: the whole search, and its longest word when it has several.
+    fn name_texts(&self) -> Vec<&str> {
+        // GameBanana ends a name filter at its first comma.
+        let size = |part: &&str| part.chars().count();
+        let whole = self.query.split(',').map(str::trim).max_by_key(size);
+        let word = self.query.split([',', ' ']).max_by_key(size);
+        let mut texts: Vec<&str> = whole.into_iter().chain(word).filter(|text| !text.is_empty()).collect();
+        texts.dedup();
+        texts
+    }
+
+    // Tells how closely a mod's name fits the search: 3 the same, 2 has it whole, 1 has every word, 0 less.
+    fn name_fit(&self, record: &Value) -> u8 {
+        let name = text(record, "_sName").unwrap_or_default().to_lowercase();
+        let query = self.query.to_lowercase();
+        if name.trim() == query {
+            3
+        } else if name.contains(&query) {
+            2
+        } else {
+            u8::from(query.split_whitespace().all(|word| name.contains(word)))
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -328,11 +369,12 @@ struct FeedWorkingSet {
 
 static FEED_CACHE: http::TtlCache<FeedWorkingSet> = http::TtlCache::new(FEED_CACHE_TTL, FEED_CACHE_ENTRIES);
 
-static CATEGORY_CACHE: http::TtlCache<Vec<GameBananaCategory>> = http::TtlCache::new(CATEGORY_CACHE_TTL, 16);
+static CATEGORY_CACHE: http::TtlCache<GameBananaCategories> = http::TtlCache::new(CATEGORY_CACHE_TTL, 16);
 
-// Returns the root category id of a mod record, read from its category link.
-fn root_category_id(record: &Value) -> Option<u64> {
-    record.get("_aRootCategory")?.get("_sProfileUrl")?.as_str()?.rsplit('/').next()?.parse().ok()
+// Tells whether a mod record is filed under a category, read from the links of its outermost and innermost ones.
+fn filed_under(record: &Value, id: u64) -> bool {
+    let link = |key: &str| record.get(key)?.get("_sProfileUrl")?.as_str()?.rsplit('/').next()?.parse::<u64>().ok();
+    ["_aRootCategory", "_aSubCategory"].into_iter().any(|key| link(key) == Some(id))
 }
 
 // Returns a whole number field of a record, zero when missing.
@@ -365,36 +407,83 @@ async fn download_counts(ids: &[u64]) -> HashMap<u64, u64> {
     records.into_iter().filter_map(|(id, record)| Some((id, record.get("_nDownloadCount")?.as_u64()?))).collect()
 }
 
-// Fetches up to ten pages of search results without duplicates, telling whether more were left.
-async fn search_working_set(q: &Query) -> Result<(Vec<Value>, u64, bool), String> {
-    let first = get_json(&q.search_url(1)).await?;
-    let total_matches = record_count(&first).unwrap_or(0);
-    let available = total_matches.div_ceil(SEARCH_PER_PAGE).max(1);
-    let pages = available.min(SEARCH_MAX_FETCHES);
-
-    let mut records_out: Vec<Value> = records(&first).to_vec();
-    if pages > 1 {
-        let requests = (2..=pages).map(|p| {
-            let url = q.search_url(p);
-            async move { get_json(&url).await }
-        });
-        for result in futures_util::future::join_all(requests).await {
-            match result {
-                Ok(json) => records_out.extend(records(&json).iter().cloned()),
-                Err(e) => log::warn!("gamebanana: a search page failed: {e}"),
+// Fetches a listing's pages up to a limit, giving its records, how many there are in all and whether some are missing.
+async fn listing(url: impl Fn(u64) -> String, per_page: u64, most: u64) -> Result<(Vec<Value>, u64, bool), String> {
+    let first = match get_json(&url(1)).await {
+        // GameBanana refuses a search that is too short for it.
+        Err(e) if is_bad_request(&e) => return Ok((Vec::new(), 0, false)),
+        first => first?,
+    };
+    let total = record_count(&first).unwrap_or(0);
+    let available = total.div_ceil(per_page).max(1);
+    let requests = (2..=available.min(most)).map(|page| {
+        let url = url(page);
+        async move { get_json(&url).await }
+    });
+    let mut found = records(&first).to_vec();
+    let mut missing = available > most;
+    for result in futures_util::future::join_all(requests).await {
+        match result {
+            Ok(json) => found.extend(records(&json).iter().cloned()),
+            Err(e) => {
+                log::warn!("gamebanana: a search page failed: {e}");
+                missing = true;
             }
         }
     }
+    Ok((found, total, missing))
+}
+
+// Fetches a search's results and the mods whose names fit it, without duplicates, telling whether more were left.
+async fn search_working_set(q: &Query) -> Result<(Vec<Value>, u64, bool), String> {
+    // GameBanana's search finds whole words only and leaves some mods out; its name filter finds those.
+    let names = q.name_texts().into_iter().map(|text| {
+        let url = move |page| q.name_url(text, page);
+        listing(url, RAW_PER_PAGE, NAME_MAX_FETCHES)
+    });
+    let search = listing(|page| q.search_url(page), SEARCH_PER_PAGE, SEARCH_MAX_FETCHES);
+    let (search, names) = tokio::join!(search, futures_util::future::join_all(names));
+
+    let (mut found, mut total, mut truncated) = (Vec::new(), 0, false);
+    let mut failure = None;
+    let mut answered = false;
+    for part in std::iter::once(search).chain(names) {
+        match part {
+            Ok((records, matches, missing)) => {
+                answered = true;
+                found.extend(records);
+                total = total.max(matches);
+                truncated |= missing;
+            }
+            Err(e) => {
+                log::warn!("gamebanana: part of a search failed: {e}");
+                truncated = true;
+                failure = Some(e);
+            }
+        }
+    }
+    if let Some(e) = failure.filter(|_| !answered) {
+        return Err(e);
+    }
 
     let mut seen = HashSet::new();
-    records_out.retain(|r| r.get("_idRow").and_then(Value::as_u64).is_some_and(|id| seen.insert(id)));
+    found.retain(|r| r.get("_idRow").and_then(Value::as_u64).is_some_and(|id| seen.insert(id)));
+    let total = total.max(found.len() as u64);
+    Ok((found, total, truncated))
+}
 
-    Ok((records_out, total_matches, available > pages))
+// Orders search results for a sort, the names that fit the search before the rest.
+fn sort_matches(q: &Query, matches: &mut [&Value], downloads: &HashMap<u64, u64>) {
+    if q.sort == "relevance" {
+        matches.sort_by_cached_key(|r| std::cmp::Reverse(q.name_fit(r)));
+    } else {
+        matches.sort_by_cached_key(|r| std::cmp::Reverse((q.name_fit(r) > 0, search_rank(r, &q.sort, downloads))));
+    }
 }
 
 // Answers a search from cached results, filtering, sorting and paging them for the page.
 async fn search_feed(app: &App, q: &Query, page: u64, per_page: u64) -> Result<FeedPage, String> {
-    let key = format!("{}:{}", q.gb_id, q.query.to_lowercase());
+    let key = format!("{}:{}:{}", q.gb_id, q.category.unwrap_or(0), q.query.to_lowercase());
     let mut working = match SEARCH_CACHE.get(&key) {
         Some(hit) => hit,
         None => match search_working_set(q).await {
@@ -423,18 +512,10 @@ async fn search_feed(app: &App, q: &Query, page: u64, per_page: u64) -> Result<F
     let SearchWorkingSet { records: records_out, total_matches, truncated, downloads } = working;
 
     let allow_nsfw = nsfw_allowed(app);
-    let mut matches: Vec<&Value> = records_out
-        .iter()
-        .filter(|r| allow_nsfw || !is_nsfw(r))
-        .filter(|r| match q.category {
-            Some(id) => root_category_id(r) == Some(id),
-            None => true,
-        })
-        .collect();
-
-    if q.sort != "relevance" {
-        matches.sort_by_key(|r| std::cmp::Reverse(search_rank(r, &q.sort, &downloads)));
-    }
+    let filed = records_out.iter().filter(|r| q.category.is_none_or(|id| filed_under(r, id)));
+    let (mut matches, hidden): (Vec<&Value>, Vec<&Value>) = filed.partition(|r| allow_nsfw || !is_nsfw(r));
+    let hidden = hidden.into_iter().filter(|r| q.name_fit(r) > 0).count();
+    sort_matches(q, &mut matches, &downloads);
 
     let mods = matches.iter().skip(((page - 1) * per_page) as usize).take(per_page as usize).map(|r| flatten_record(r));
 
@@ -445,6 +526,7 @@ async fn search_feed(app: &App, q: &Query, page: u64, per_page: u64) -> Result<F
         matches: matches.len() as f64,
         total_matches: total_matches as f64,
         truncated,
+        hidden: hidden as f64,
     })
 }
 
@@ -612,11 +694,11 @@ async fn extend_feed(q: &Query, working: &mut FeedWorkingSet, wanted: u64) -> Op
     failure
 }
 
-// Returns a game's GameBanana mod categories, cached for an hour.
-pub(crate) async fn categories(app: &App, game_id: String) -> Result<Vec<GameBananaCategory>, String> {
+// Returns a game's GameBanana mod categories and its characters that have mods, cached for an hour.
+pub(crate) async fn categories(app: &App, game_id: String) -> Result<GameBananaCategories, String> {
     let profile = super::game_profile(app, Some(&game_id))?;
     let Some(gb_id) = game_profiles::mod_gamebanana_id(profile) else {
-        return Ok(Vec::new());
+        return Ok(GameBananaCategories::default());
     };
 
     let cache_key = gb_id.to_string();
@@ -624,23 +706,26 @@ pub(crate) async fn categories(app: &App, game_id: String) -> Result<Vec<GameBan
         return Ok(categories);
     }
 
-    let json = get_json(&format!("{API}/Game/{gb_id}/ProfilePage")).await?;
-
-    let categories: Vec<GameBananaCategory> = json
-        .get("_aModRootCategories")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|c| {
-                    let id = c.get("_idRow")?.as_u64()?;
-                    Some(GameBananaCategory { id: id as i64, name: c.get("_sName")?.as_str()?.to_string() })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let characters = async {
+        match game_profiles::mod_gamebanana_characters(profile) {
+            Some(id) => get_json(&format!("{API}/Mod/Categories?_idCategoryRow={id}&_sSort=a_to_z")).await,
+            None => Ok(Value::Null),
+        }
+    };
+    let page = format!("{API}/Game/{gb_id}/ProfilePage");
+    let (json, characters) = tokio::try_join!(get_json(&page), characters)?;
+    let categories = GameBananaCategories {
+        all: category_list(json.get("_aModRootCategories").unwrap_or(&Value::Null)),
+        characters: category_list(&characters),
+    };
     CATEGORY_CACHE.set(&cache_key, categories.clone());
     Ok(categories)
+}
+
+// Reads a list of categories, leaving out the ones without a name or id.
+fn category_list(json: &Value) -> Vec<GameBananaCategory> {
+    let one = |c: &Value| Some(GameBananaCategory { id: c.get("_idRow")?.as_i64()?, name: text(c, "_sName")? });
+    json.as_array().into_iter().flatten().filter_map(one).collect()
 }
 
 // ------------ Mod Details ------------
@@ -662,6 +747,7 @@ pub struct GameBananaFile {
     pub description: Option<String>,
     pub av_result: String,
     pub installable: bool,
+    pub archived: bool,
     pub date_added: Option<f64>,
     pub family: Option<String>,
 }
@@ -882,11 +968,23 @@ fn preview_images(record: &Value) -> Vec<GameBananaImage> {
         .collect()
 }
 
-// Turns a mod's download page into the file list the page shows, marking which are installable.
+// Lists a mod's current files in GameBanana's order, then the ones its author archived, newest first.
+fn listed_files(download_page: &Value) -> Vec<&Value> {
+    let list = |key| download_page.get(key).and_then(Value::as_array).into_iter().flatten();
+    let mut archived: Vec<&Value> = list("_aArchivedFiles").collect();
+    archived.sort_by_key(|f| std::cmp::Reverse(number(f, "_tsDateAdded")));
+    list("_aFiles").chain(archived).collect()
+}
+
+// Tells whether the author moved a file to the mod's archived ones.
+fn is_archived(file: &Value) -> bool {
+    file.get("_bIsArchived").and_then(Value::as_bool).unwrap_or(false)
+}
+
+// Turns a mod's download page into the file list the page shows, marking which are installable or archived.
 fn flatten_files(download_page: &Value) -> Vec<GameBananaFile> {
-    let files = download_page.get("_aFiles").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    files
-        .iter()
+    listed_files(download_page)
+        .into_iter()
         .map(|f| {
             let file_name = text(f, "_sFile").unwrap_or_default();
             GameBananaFile {
@@ -898,6 +996,7 @@ fn flatten_files(download_page: &Value) -> Vec<GameBananaFile> {
                 description: text(f, "_sDescription"),
                 av_result: text(f, "_sAvResult").unwrap_or_else(|| "unknown".to_string()),
                 installable: is_clean_file(f),
+                archived: is_archived(f),
                 date_added: stamp(f, "_tsDateAdded"),
             }
         })
@@ -1076,7 +1175,7 @@ fn cancel_fetches(game_id: &str) -> usize {
     stopped
 }
 
-// Downloads and installs a mod file switched off and in no profile, skipping one already installed.
+// Downloads and installs a mod file, switched off, skipping one already installed.
 async fn install_inner(app: &App, args: InstallArgs, cancel: Option<Arc<AtomicBool>>) -> Result<ModInstall, String> {
     if !super::master_enabled(app) {
         return Err("Turn on mod support first.".to_string());
@@ -1122,7 +1221,7 @@ async fn install_inner(app: &App, args: InstallArgs, cancel: Option<Arc<AtomicBo
     let installing = format!("Installing {label}…");
     publish(&installing, INSTALL_PERCENT);
     let thumbnail = args.thumbnail.or_else(|| preview_url(&fetched.listing));
-    let source = gb_source(&fetched, mod_id, file_id, thumbnail);
+    let source = gb_source(&fetched, mod_id, fetched.file_id, thumbnail);
 
     let result = super::files::install_archive(
         app,
@@ -1224,6 +1323,7 @@ struct Fetched {
     archive: PathBuf,
     listing: Value,
     file: Value,
+    file_id: u64,
     _claim: InFlight,
 }
 
@@ -1315,7 +1415,33 @@ fn file_removed(listing: &Value, installed_file_id: u64) -> bool {
     !listed && files.iter().filter(|f| is_clean_file(f)).count() > 1
 }
 
-// Downloads one GameBanana file into staging, refusing it unless its virus scan is clean and it is HTTPS.
+// Finds the file asked for on the mod's page, among its archived files as well.
+fn wanted_file(listing: &Value, file_id: u64) -> Option<&Value> {
+    let is_asked = |f: &&Value| f.get("_idRow").and_then(Value::as_u64) == Some(file_id);
+    listed_files(listing).into_iter().find(is_asked)
+}
+
+const MOST_LOOKED_INTO: usize = 6;
+
+// Says why a file has nothing to install, from GameBanana's list of what is in it, naming one on its page that has.
+async fn refused_by_contents(listing: &Value, file: &Value, kind: ModKind) -> Option<String> {
+    let paths = archive_paths(file).await.ok().filter(|paths| !paths.is_empty())?;
+    if super::files::may_hold_mod(kind, &paths) {
+        return None;
+    }
+    let reason = super::files::why_not_a_mod(kind, &paths);
+    let current = listing.get("_aFiles").and_then(Value::as_array).into_iter().flatten();
+    let others = current.filter(|other| is_clean_file(other) && id_of(other) != id_of(file));
+    for other in others.take(MOST_LOOKED_INTO) {
+        if archive_paths(other).await.is_ok_and(|paths| super::files::may_hold_mod(kind, &paths)) {
+            let name = text(other, "_sFile").unwrap_or_default();
+            return Some(format!("{reason} Pick \"{name}\" on the same page instead."));
+        }
+    }
+    Some(reason)
+}
+
+// Downloads a mod file to a staging folder after checking its scan, contents, link and checksum.
 async fn fetch_gb_file(
     app: &App,
     profile_id: &str,
@@ -1330,12 +1456,7 @@ async fn fetch_gb_file(
     let publish = |message: &str, percent: f64| super::publish_progress(app, profile_id, message, percent);
 
     let listing = get_json(&format!("{API}/Mod/{mod_id}/DownloadPage")).await?;
-    let file = listing
-        .get("_aFiles")
-        .and_then(Value::as_array)
-        .and_then(|files| files.iter().find(|f| f.get("_idRow").and_then(Value::as_u64) == Some(file_id)))
-        .cloned()
-        .ok_or("That file is no longer available.")?;
+    let file = wanted_file(&listing, file_id).cloned().ok_or("That file is no longer available.")?;
 
     let av = file.get("_sAvResult").and_then(Value::as_str).unwrap_or("unknown");
     if !av.eq_ignore_ascii_case(CLEAN_AV_RESULT) {
@@ -1348,6 +1469,11 @@ async fn fetch_gb_file(
     if !download_url.starts_with("https://") {
         log::warn!("gamebanana: refusing file {file_id} — download link is not HTTPS ({download_url})");
         return Err("GameBanana gave a download link that is not secure, so Peebify won't install it.".to_string());
+    }
+    let kind = game_profiles::mod_kind(game_profiles::profile(profile_id)).unwrap_or(ModKind::Xxmi);
+    if let Some(refusal) = refused_by_contents(&listing, &file, kind).await {
+        log::info!("gamebanana: file {file_id} of mod {mod_id} is not downloaded: {refusal}");
+        return Err(refusal);
     }
     let file_name = archive_file_name(file.get("_sFile").and_then(Value::as_str).unwrap_or("mod.zip"));
     let expected_md5 = file.get("_sMd5Checksum").and_then(Value::as_str).map(str::to_string);
@@ -1425,7 +1551,7 @@ async fn fetch_gb_file(
     }
 
     progress.disarm();
-    Ok(Fetched { staging, archive, listing, file, _claim: claim })
+    Ok(Fetched { staging, archive, listing, file, file_id, _claim: claim })
 }
 
 // Fetches chosen fields for many mods in batches, failing only when every batch failed.
@@ -1458,6 +1584,370 @@ async fn mod_multi(ids: &[u64], properties: &str) -> Result<HashMap<u64, Value>,
         Some(e) if succeeded == 0 => Err(e),
         _ => Ok(out),
     }
+}
+
+// ------------ Finding A Mod's Page ------------
+// Finds the GameBanana file a mod on this PC came from: the same archive by its checksum, or one that holds the same
+// files. A name only says where to look; a mod is never linked on its name alone.
+
+const LOOK_SEARCH_PAGES: u64 = 2;
+
+const MOST_COMPARED: usize = 8;
+
+const COMPARED_AT_ONCE: usize = 4;
+
+const COMPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+const PLAIN_WORDS: [&str; 22] = [
+    "and", "complete", "disabled", "final", "fix", "fixed", "for", "full", "mod", "mods", "new", "nsfw", "outfit",
+    "release", "series", "sfw", "skin", "the", "update", "updated", "version", "with",
+];
+
+const UNCOMPARED_TYPES: [&str; 10] = ["gif", "html", "jpeg", "jpg", "md", "mp4", "png", "txt", "url", "webp"];
+
+pub(super) struct Page {
+    pub title: String,
+    pub root: Option<String>,
+    pub source: Value,
+}
+
+struct Candidate<'a> {
+    record: &'a Value,
+    file: &'a Value,
+    same_name: bool,
+    fit: usize,
+}
+
+struct Local {
+    path: PathBuf,
+    size: u64,
+}
+
+struct Remote {
+    path: String,
+    plain: String,
+    content: Option<(u64, u32)>,
+}
+
+// Drops the five characters GameBanana ends an upload's file name with.
+fn without_upload_mark(name: &str) -> &str {
+    match name.rsplit_once('_') {
+        Some((stem, mark)) if mark.len() == 5 && mark.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => stem,
+        _ => name,
+    }
+}
+
+// Splits a name into its lowercase words, at every sign and where a capital follows a small letter.
+fn words_of(name: &str) -> Vec<String> {
+    let mut spaced = String::with_capacity(name.len());
+    let mut small = false;
+    for c in name.chars() {
+        if small && c.is_uppercase() {
+            spaced.push(' ');
+        }
+        small = c.is_lowercase();
+        spaced.push(if c.is_alphanumeric() { c } else { ' ' });
+    }
+    spaced.to_lowercase().split_whitespace().map(str::to_string).collect()
+}
+
+// Tells whether a folder and an upload have the same name, as GameBanana writes spaces and capitals its own way.
+fn is_same_name(a: &str, b: &str) -> bool {
+    let plain = |name: &str| {
+        let words = name.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
+        words.map(str::to_lowercase).collect::<Vec<_>>()
+    };
+    plain(a) == plain(b)
+}
+
+// Tells whether a word can be searched for: not a number, a version or too short to mean anything.
+fn is_telling(word: &str) -> bool {
+    let version = word.len() < 5 && word.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit());
+    !version && !word.bytes().all(|b| b.is_ascii_digit()) && (word.len() > 2 || !word.is_ascii())
+}
+
+// Cuts the game's own words, longest first, out of a word they were written together with.
+fn cut_out(word: &str, known: &[String], about: &mut Vec<String>, own: &mut Vec<String>) {
+    let inside = known.iter().filter(|k| k.len() > 3 || k.as_str() == word);
+    let found = inside.filter_map(|k| Some((k, word.find(k.as_str())?))).max_by_key(|(k, _)| k.len());
+    if let Some((k, at)) = found {
+        cut_out(&word[..at], known, about, own);
+        about.push(k.clone());
+        return cut_out(&word[at + k.len()..], known, about, own);
+    }
+    let word = word.strip_suffix("mods").or_else(|| word.strip_suffix("mod")).unwrap_or(word);
+    if is_telling(word) && !PLAIN_WORDS.contains(&word) {
+        own.push(word.to_string());
+    }
+}
+
+// Sorts a mod's name into the game's own words in it, like its character, and the words that are the mod's.
+fn name_words(name: &str, known: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut about, mut own) = (Vec::new(), Vec::new());
+    for word in words_of(without_upload_mark(name)) {
+        cut_out(&word, known, &mut about, &mut own);
+    }
+    (about, own)
+}
+
+// Finds the mods a search for the words gives, with the most liked ones named after its longest word or character.
+async fn look_for(gb_id: u64, about: &[String], own: &[String]) -> Result<Vec<Value>, String> {
+    let q = Query { gb_id, sort: "likes".to_string(), query: [about, own].concat().join(" "), category: None };
+    let longest = |words: &[String]| words.iter().max_by_key(|word| word.chars().count()).cloned();
+    let named = [(longest(own), 1), (longest(about), 2)].into_iter().filter_map(|(word, most)| Some((word?, most)));
+    let named = named.map(|(word, most)| {
+        let q = &q;
+        async move { listing(|page| q.name_url(&word, page), RAW_PER_PAGE, most).await }
+    });
+    let search = listing(|page| q.search_url(page), SEARCH_PER_PAGE, LOOK_SEARCH_PAGES);
+    let (search, named) = tokio::try_join!(search, futures_util::future::try_join_all(named))?;
+    let mut found = search.0;
+    found.extend(named.into_iter().flat_map(|(records, ..)| records));
+    let mut seen = HashSet::new();
+    found.retain(|r| r.get("_idRow").and_then(Value::as_u64).is_some_and(|id| seen.insert(id)));
+    Ok(found)
+}
+
+// Lists the clean files of the found mods, one named like the mod first and then by how many of its words fit.
+fn candidates<'a>(
+    name: &str,
+    (about, own): (&[String], &[String]),
+    records: &'a [Value],
+    files: &'a HashMap<u64, Value>,
+) -> Vec<Candidate<'a>> {
+    let mut out = Vec::new();
+    for record in records {
+        let title = text(record, "_sName").unwrap_or_default();
+        let listed = files.get(&number(record, "_idRow")).and_then(|found| found.get("_aFiles")?.as_array());
+        for file in listed.into_iter().flatten().filter(|file| is_clean_file(file)) {
+            let file_name = text(file, "_sFile").unwrap_or_default();
+            let stem = file_name.rsplit_once('.').map_or(file_name.as_str(), |(stem, _)| stem);
+            let letters = words_of(&format!("{title} {stem}")).concat();
+            let count = |words: &[String]| words.iter().filter(|word| letters.contains(word.as_str())).count();
+            let (same_name, fit) = (is_same_name(stem, name), 2 * count(own) + count(about));
+            if same_name || fit > 0 {
+                out.push(Candidate { record, file, same_name, fit });
+            }
+        }
+    }
+    out.sort_by_key(|c| (!c.same_name, std::cmp::Reverse((c.fit, number(c.file, "_tsDateAdded")))));
+    out
+}
+
+// Returns a path as two copies of a mod are compared by, or nothing for a file that isn't part of how it works.
+fn plain_path(path: &str) -> Option<String> {
+    let steps = path.split(['/', '\\']).filter(|step| !step.is_empty());
+    let steps: Vec<String> = steps.map(|step| super::display_name_of(step).to_lowercase()).collect();
+    let name = steps.last()?;
+    let (_, kind) = name.rsplit_once('.')?;
+    let skipped = UNCOMPARED_TYPES.contains(&kind)
+        || matches!(name.as_str(), ".ds_store" | "desktop.ini" | "thumbs.db")
+        || steps.iter().any(|step| super::files::is_mac_metadata(step));
+    (!skipped).then(|| steps.join("/"))
+}
+
+// Lists the files that make up a mod's folder, by the path they are compared by.
+fn local_files(dir: &std::path::Path) -> BTreeMap<String, Local> {
+    let listed = super::arrivals::files_in(dir).into_iter();
+    listed.filter_map(|(path, size)| Some((plain_path(&path)?, Local { path: dir.join(path), size }))).collect()
+}
+
+// Lists the files in GameBanana's own listing of an archive, whose folders are maps, or lists when only files are in.
+fn tree_paths(node: &Value, folder: &str, out: &mut Vec<String>) {
+    let items: Vec<(Option<&String>, &Value)> = match node {
+        Value::Array(items) => items.iter().map(|item| (None, item)).collect(),
+        Value::Object(items) => items.iter().map(|(name, item)| (Some(name), item)).collect(),
+        _ => Vec::new(),
+    };
+    for (name, item) in items {
+        match (item.as_str(), name) {
+            (Some(file), _) => out.push(format!("{folder}{file}")),
+            (None, Some(name)) => tree_paths(item, &format!("{folder}{name}/"), out),
+            (None, None) => tree_paths(item, folder, out),
+        }
+    }
+}
+
+// Asks GameBanana which files an archive of its holds, giving none when it never listed them.
+async fn archive_paths(file: &Value) -> Result<Vec<String>, String> {
+    let listed = get_json(&format!("{API}/File/{}", id_of(file))).await?;
+    let mut paths = Vec::new();
+    tree_paths(listed.get("_aArchiveFileTree").unwrap_or(&Value::Null), "", &mut paths);
+    Ok(paths)
+}
+
+// Lists what a GameBanana file holds, with sizes and checksums for a zip, reading only its index and never the mod.
+async fn remote_files(file: &Value) -> Result<Vec<Remote>, String> {
+    use crate::backend::downloads::{manifest, members};
+
+    let remote = |path: &str, content| Some(Remote { path: path.to_string(), plain: plain_path(path)?, content });
+    let is_zip = text(file, "_sFile").is_some_and(|name| name.to_lowercase().ends_with(".zip"));
+    let url = text(file, "_sDownloadUrl").filter(|url| is_zip && url.starts_with("https://"));
+    let Some(url) = url else {
+        return Ok(archive_paths(file).await?.iter().filter_map(|path| remote(path, None)).collect());
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job: Arc<dyn peebify_transfer::JobHooks> = Arc::new(http::ToolJob::new(Arc::clone(&cancel)));
+    let packs = Arc::from([manifest::Pack { url: url.into(), size: number(file, "_nFilesize") }]);
+    let listed = tokio::time::timeout(COMPARE_TIMEOUT, members::listing(&packs, &job)).await;
+    cancel.store(true, Ordering::SeqCst);
+    let entries = listed.map_err(|_| "its file list took too long to read".to_string())??;
+    let checksum = |entry: &manifest::Entry| match entry.hash {
+        manifest::Hash::Crc32(crc) => Some((entry.size, crc)),
+        _ => None,
+    };
+    Ok(entries.iter().filter_map(|entry| remote(&entry.path, checksum(entry))).collect())
+}
+
+// Returns the zip checksum of a file on this PC, or nothing when it cannot be read.
+fn crc_of(path: &std::path::Path) -> Option<u32> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut buffer).ok()? {
+            0 => return Some(hasher.finalize()),
+            read => hasher.update(&buffer[..read]),
+        }
+    }
+}
+
+// Returns where in an archive a mod's folder starts and how many files differ, or nothing when it isn't the same mod.
+fn same_files(local: &BTreeMap<String, Local>, remote: &[Remote]) -> Option<(String, usize)> {
+    let starts: BTreeSet<&str> = local
+        .keys()
+        .take(5)
+        .flat_map(|path| remote.iter().filter_map(move |r| r.plain.strip_suffix(path.as_str())))
+        .filter(|start| start.is_empty() || start.ends_with('/'))
+        .collect();
+    let is_ini = |path: &str| path.ends_with(".ini");
+    let only_inis = local.keys().all(|path| is_ini(path));
+    starts.into_iter().find_map(|start| {
+        let inside: BTreeMap<&str, &Remote> =
+            remote.iter().filter_map(|r| Some((r.plain.strip_prefix(start)?, r))).collect();
+        let first = inside.values().next()?;
+        let known = first.content.is_some();
+        // Players and Peebify change a mod's ini files, so the other files are the ones whose contents are compared.
+        let counts = |path: &str| !known || only_inis || !is_ini(path);
+        let ours = local.keys().filter(|path| counts(path)).count();
+        let most = ours.max(inside.keys().filter(|path| counts(path)).count());
+        let enough = |same: usize| match known {
+            true => same > 0 && same * 10 >= most * 9,
+            false => same > 3 && same * 20 >= most * 19,
+        };
+        let mut same: Vec<(&str, &Local, &Remote)> = local
+            .iter()
+            .filter_map(|(path, file)| Some((path.as_str(), file, *inside.get(path.as_str())?)))
+            .filter(|(_, file, r)| r.content.is_none_or(|(size, _)| size == file.size))
+            .collect();
+        let counted = |same: &[(&str, &Local, &Remote)]| same.iter().filter(|(path, ..)| counts(path)).count();
+        if !enough(counted(&same)) {
+            return None;
+        }
+        same.retain(|(_, file, r)| r.content.is_none_or(|(_, crc)| crc_of(&file.path) == Some(crc)));
+        if !enough(counted(&same)) {
+            return None;
+        }
+        let steps = first.path.split(['/', '\\']).filter(|step| !step.is_empty());
+        let root = steps.take(start.matches('/').count()).collect::<Vec<_>>().join("/");
+        Some((root, local.len().max(inside.len()) - same.len()))
+    })
+}
+
+// Picks the proven file with the mod's name, else the one that differs least, then the newest, if all are of one mod.
+fn pick_proven<'a>(proven: Vec<(&'a Candidate<'a>, String, usize)>) -> Option<(&'a Candidate<'a>, String)> {
+    let pages: HashSet<i64> = proven.iter().map(|(c, ..)| id_of(c.record)).collect();
+    let fit = |(c, _, differ): &(&Candidate, String, usize)| {
+        (!c.same_name, *differ, std::cmp::Reverse(number(c.file, "_tsDateAdded")))
+    };
+    let best = proven.into_iter().min_by_key(fit)?;
+    (best.0.same_name || pages.len() == 1).then_some((best.0, best.1))
+}
+
+// Builds what the library keeps for a mod found on GameBanana, its picture included.
+fn page_of(found: &Candidate, root: Option<String>) -> Page {
+    let title = text(found.record, "_sName").unwrap_or_default();
+    let source = json!({
+        "kind": "gamebanana",
+        "gbModId": id_of(found.record),
+        "gbFileId": id_of(found.file),
+        "version": text(found.file, "_sVersion"),
+        "thumbnailUrl": preview_url(found.record),
+        "label": title,
+        super::arrivals::UPLOADED: number(found.file, "_tsDateAdded"),
+    });
+    Page { title, root, source }
+}
+
+// Finds the GameBanana file a mod's folder came from by its names and its archive's checksum, or nothing without proof.
+pub(super) async fn find_page(
+    app: &App,
+    game_id: &str,
+    names: &[String],
+    md5: Option<&str>,
+    dir: PathBuf,
+) -> Result<Option<Page>, String> {
+    use futures_util::StreamExt;
+
+    let Some(gb_id) = game_profiles::mod_gamebanana_id(game_profiles::profile(game_id)) else {
+        return Ok(None);
+    };
+    let listed = categories(app, game_id.to_string()).await?;
+    let known: BTreeSet<String> = listed.all.iter().chain(&listed.characters).flat_map(|c| words_of(&c.name)).collect();
+    let known: Vec<String> = known.into_iter().filter(|word| is_telling(word)).collect();
+    let local = Arc::new(host::spawn_blocking(move || local_files(&dir)).await.map_err(|e| e.to_string())?);
+    for name in names {
+        let (about, own) = name_words(name, &known);
+        if about.is_empty() && own.is_empty() {
+            continue;
+        }
+        let records = look_for(gb_id, &about, &own).await?;
+        let ids: Vec<u64> = records.iter().map(|record| number(record, "_idRow")).collect();
+        let files = match mod_multi(&ids, "_idRow,_aFiles").await {
+            Err(e) if is_bad_request(&e) => HashMap::new(),
+            files => files?,
+        };
+        let listed = candidates(name, (&about, &own), &records, &files);
+        let is_archive = |c: &&Candidate| {
+            text(c.file, "_sMd5Checksum").zip(md5).is_some_and(|(listed, md5)| listed.eq_ignore_ascii_case(md5))
+        };
+        if let Some(found) = listed.iter().find(is_archive) {
+            return Ok(Some(page_of(found, None)));
+        }
+        let mut proven = Vec::new();
+        let at_once = if listed.first().is_some_and(|c| c.same_name) { 1 } else { COMPARED_AT_ONCE };
+        let reads = listed.iter().take(MOST_COMPARED).map(|c| async move { (c, remote_files(c.file).await) });
+        let mut reads = futures_util::stream::iter(reads.collect::<Vec<_>>()).buffered(at_once);
+        while let Some((candidate, remote)) = reads.next().await {
+            let remote = match remote {
+                Ok(remote) => remote,
+                Err(e) => {
+                    log::info!("gamebanana: file {} could not be compared: {e}", id_of(candidate.file));
+                    continue;
+                }
+            };
+            if !candidate.same_name && remote.iter().any(|r| r.content.is_none()) {
+                continue;
+            }
+            let local = Arc::clone(&local);
+            let start = host::spawn_blocking(move || same_files(&local, &remote)).await.map_err(|e| e.to_string())?;
+            proven.extend(start.map(|(start, differ)| (candidate, start, differ)));
+            if candidate.same_name && !proven.is_empty() {
+                break;
+            }
+        }
+        if let Some((found, start)) = pick_proven(proven) {
+            return Ok(Some(page_of(found, Some(start))));
+        }
+    }
+    Ok(None)
+}
+
+// Forgets a game's last update check, so the next one covers the mods linked since.
+pub(super) fn forget_updates(game_id: &str) {
+    UPDATE_CACHE.remove(game_id);
 }
 
 // ------------ Mod Updates ------------
@@ -1694,6 +2184,7 @@ async fn download(
     if cancel.load(Ordering::SeqCst) {
         return Err(fs_util::CANCELLED_MSG.to_string());
     }
+    let _power = crate::backend::system::platform::TransferGuard::acquire();
     let job = http::ToolJob::new(Arc::clone(cancel));
     let refusal = |received: u64, announced: u64| {
         let announced = if announced > 0 { announced } else { listed_size };
@@ -1907,6 +2398,33 @@ mod tests {
         assert!(!super::file_removed(&single, 1));
     }
 
+    fn archived(id: u64, name: &str, added: u64) -> serde_json::Value {
+        let mut old = file(id, name, added);
+        old["_bIsArchived"] = true.into();
+        old
+    }
+
+    #[test]
+    fn a_mods_page_lists_its_archived_files_after_the_current_ones_newest_first() {
+        let page = serde_json::json!({
+            "_aFiles": [file(3, "map_v1_2.zip", 300)],
+            "_aArchivedFiles": [archived(1, "map_v1.zip", 100), archived(2, "map_v1_1.zip", 200)],
+        });
+        let shown: Vec<(i64, bool)> = super::flatten_files(&page).iter().map(|f| (f.id, f.archived)).collect();
+        assert_eq!(shown, [(3, false), (2, true), (1, true)]);
+    }
+
+    #[test]
+    fn an_archived_file_installs_when_picked() {
+        let page = serde_json::json!({
+            "_aFiles": [file(3, "map_v1_2.zip", 300)],
+            "_aArchivedFiles": [archived(1, "map_v1.zip", 100)],
+        });
+        let wanted = |id| super::wanted_file(&page, id).and_then(|f| f.get("_idRow")?.as_u64());
+        assert_eq!((wanted(1), wanted(3), wanted(9)), (Some(1), Some(3), None));
+        assert_eq!(target_id(&page, 3), None);
+    }
+
     fn working(clean: usize, total: Option<u64>, raw_seen: u64, exhausted: bool) -> super::FeedWorkingSet {
         super::FeedWorkingSet {
             clean: std::sync::Arc::new(vec![super::GameBananaMod::default(); clean]),
@@ -1916,6 +2434,47 @@ mod tests {
             exhausted,
             started: std::time::Instant::now(),
         }
+    }
+
+    fn search(query: &str, sort: &str) -> super::Query {
+        super::Query { gb_id: 20357, sort: sort.to_string(), query: query.to_string(), category: Some(36003) }
+    }
+
+    #[test]
+    fn names_are_looked_up_whole_and_by_their_longest_word() {
+        assert_eq!(search("cantar", "new").name_texts(), ["cantar"]);
+        assert_eq!(search("qipao phoenix", "new").name_texts(), ["qipao phoenix", "phoenix"]);
+        assert_eq!(search("Carlotta, with a hat", "new").name_texts(), ["with a hat", "Carlotta"]);
+        assert!(search(",", "new").name_texts().is_empty());
+        let url = search("a & b", "new").name_url("a & b", 2);
+        assert!(url.contains("_nPage=2&") && url.contains("Generic_Category%5D=36003"), "{url}");
+        assert!(url.ends_with("Generic_Name%5D=contains%2Ca%20%26%20b"), "{url}");
+    }
+
+    #[test]
+    fn the_exact_name_comes_first_and_other_sorts_keep_fitting_names_on_top() {
+        let named = |name: &str, likes: u64| serde_json::json!({ "_sName": name, "_nLikeCount": likes });
+        let records = [
+            named("Changli dress", 900),
+            named("Phoenix of the Qipao", 5),
+            named("New Phoenix Qipao", 7),
+            named("PHOENIX QIPAO", 1),
+        ];
+        let order = |sort: &str| {
+            let mut matches: Vec<&serde_json::Value> = records.iter().collect();
+            super::sort_matches(&search("Phoenix Qipao", sort), &mut matches, &Default::default());
+            matches.iter().map(|r| r["_nLikeCount"].as_u64().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(order("relevance"), [1, 7, 5, 900]);
+        assert_eq!(order("likes"), [7, 5, 1, 900]);
+    }
+
+    #[test]
+    fn a_mod_is_filed_under_its_outermost_and_innermost_category() {
+        let link = |id: u64| serde_json::json!({ "_sProfileUrl": format!("https://gamebanana.com/mods/cats/{id}") });
+        let record = serde_json::json!({ "_aRootCategory": link(29524), "_aSubCategory": link(36003) });
+        assert!(super::filed_under(&record, 29524) && super::filed_under(&record, 36003));
+        assert!(!super::filed_under(&record, 1) && !super::filed_under(&serde_json::json!({}), 1));
     }
 
     #[test]
@@ -1984,5 +2543,127 @@ mod tests {
         assert_eq!(super::wrong_game(&serde_json::json!({}), &profile), None, "an unknown game never blocks");
         let other = GameProfile { display_name: "Other", ..GameProfile::BLANK };
         assert_eq!(super::wrong_game(&theirs, &other), None);
+    }
+
+    // ------------ Finding A Mod's Page Tests ------------
+    // Which words of a name are searched for, which files a mod is compared by, and what counts as proof.
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|text| text.to_string()).collect()
+    }
+
+    #[test]
+    fn a_name_is_split_into_the_games_words_and_the_mods_own() {
+        let known = strings(&["ellen", "joe", "jane", "raiden", "shogun"]);
+        let words = |name: &str| super::name_words(name, &known);
+        assert_eq!(words("EllenJoe_BikiniMod_a1b2c"), (strings(&["ellen", "joe"]), strings(&["bikini"])));
+        assert_eq!(words("raidenshogunmaid v2.1"), (strings(&["raiden", "shogun"]), strings(&["maid"])));
+        assert_eq!(words("DISABLED Mod Fix 1.0"), (Vec::new(), Vec::new()), "nothing in it says what it is");
+        assert_eq!(super::without_upload_mark("maid_a1b2c"), "maid");
+        assert_eq!(super::without_upload_mark("maid_dress"), "maid_dress");
+        assert_eq!(super::without_upload_mark("maid_a1b2"), "maid_a1b2");
+    }
+
+    #[test]
+    fn files_are_compared_without_the_off_mark_case_pictures_or_leftovers() {
+        let plain = |path: &str| super::plain_path(path);
+        assert_eq!(plain("Maid\\DISABLED Body.ini").as_deref(), Some("maid/body.ini"));
+        assert_eq!(plain("DISABLED Maid/Body.buf").as_deref(), Some("maid/body.buf"));
+        for skipped in ["preview.png", "readme.txt", "Maid/", "Maid/desktop.ini", "__MACOSX/Maid/Body.buf"] {
+            assert_eq!(plain(skipped), None, "{skipped}");
+        }
+    }
+
+    #[test]
+    fn gamebananas_own_file_list_is_read_whether_a_folder_is_a_list_or_a_map() {
+        let listed = serde_json::json!({ "Maid": ["a.ini", "b.buf"], "Alt": { "0": "c.buf", "Red": ["d.buf"] } });
+        let mut paths = Vec::new();
+        super::tree_paths(&listed, "", &mut paths);
+        paths.sort();
+        assert_eq!(paths, ["Alt/Red/d.buf", "Alt/c.buf", "Maid/a.ini", "Maid/b.buf"]);
+        let mut none = Vec::new();
+        super::tree_paths(&serde_json::Value::Null, "", &mut none);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_mod_is_proven_by_its_files_contents_and_not_by_its_ini_or_names() {
+        use crate::backend::system::fs_util::TempDir;
+
+        let dir = TempDir::new("gb-same-files");
+        dir.write("Body.buf", b"body");
+        dir.write("in/Hair.buf", b"hair");
+        dir.write("mod.ini", b"changed by the player");
+        dir.write("preview.png", b"picture");
+        let local = super::local_files(dir.path());
+        assert_eq!(local.len(), 3);
+        let remote = |path: &str, bytes: &[u8]| super::Remote {
+            path: path.to_string(),
+            plain: super::plain_path(path).unwrap(),
+            content: Some((bytes.len() as u64, crc32fast::hash(bytes))),
+        };
+        let own = [
+            remote("Keqing Maid/Red/Body.buf", b"body"),
+            remote("Keqing Maid/Red/in/Hair.buf", b"hair"),
+            remote("Keqing Maid/Red/mod.ini", b"as it was"),
+            remote("Keqing Maid/Blue/Body.buf", b"blue"),
+        ];
+        let changed_ini = Some(("Keqing Maid/Red".to_string(), 1));
+        assert_eq!(super::same_files(&local, &own), changed_ini, "a changed ini differs but doesn't count against it");
+        let other = [remote("Red/Body.buf", b"BODY"), remote("Red/in/Hair.buf", b"hair"), remote("Red/mod.ini", b"x")];
+        assert_eq!(super::same_files(&local, &other), None, "same names and sizes, but another body");
+        let bigger: Vec<_> =
+            (0..5).map(|n| remote(&format!("x{n}.buf"), b"x")).chain([remote("Body.buf", b"body")]).collect();
+        assert_eq!(super::same_files(&local, &bigger), None, "most of that mod is not here");
+    }
+
+    #[test]
+    fn names_alone_prove_a_mod_only_when_nearly_all_of_several_files_match() {
+        use crate::backend::system::fs_util::TempDir;
+
+        let dir = TempDir::new("gb-same-names");
+        for name in ["a.buf", "b.buf", "c.buf"] {
+            dir.write(name, b"1");
+        }
+        let named = |paths: &[&str]| -> Vec<super::Remote> {
+            let remote = |path: &&str| super::Remote {
+                path: path.to_string(),
+                plain: super::plain_path(path).unwrap(),
+                content: None,
+            };
+            paths.iter().map(remote).collect()
+        };
+        let three = named(&["M/a.buf", "M/b.buf", "M/c.buf"]);
+        assert_eq!(super::same_files(&super::local_files(dir.path()), &three), None, "three names prove nothing");
+        dir.write("d.buf", b"1");
+        let four = named(&["M/a.buf", "M/b.buf", "M/c.buf", "M/d.buf"]);
+        assert_eq!(super::same_files(&super::local_files(dir.path()), &four), Some(("M".to_string(), 0)));
+    }
+
+    #[test]
+    fn mods_named_alike_are_told_apart_or_left_alone() {
+        use serde_json::json;
+
+        let records = [json!({ "_idRow": 1, "_sName": "Maid" }), json!({ "_idRow": 2, "_sName": "Maid Recolor" })];
+        let files = std::collections::HashMap::from([
+            (1, json!({ "_aFiles": [file(10, "maid_a1b2c.zip", 5), file(11, "maid2.zip", 9)] })),
+            (2, json!({ "_aFiles": [file(20, "recolor.zip", 7)] })),
+        ]);
+        let own = strings(&["maid"]);
+        let listed = super::candidates("maid_a1b2c", (&[], &own), &records, &files);
+        assert_eq!(super::id_of(listed[0].file), 10, "the file with the mod's own name comes first");
+        assert_eq!(listed.len(), 3);
+        let picked = |listed: &[super::Candidate], proven: &[(i64, usize)]| {
+            let of = |id: i64| listed.iter().find(|c| super::id_of(c.file) == id).unwrap();
+            let proven = proven.iter().map(|&(id, differ)| (of(id), String::new(), differ)).collect();
+            super::pick_proven(proven).map(|(c, _)| super::id_of(c.file))
+        };
+        assert_eq!(picked(&listed, &[(20, 0), (10, 1)]), Some(10));
+        assert_eq!(picked(&listed, &[(11, 0), (20, 0)]), None, "two mods hold the same files, so neither is sure");
+        assert_eq!(picked(&listed, &[(11, 0)]), Some(11));
+        assert_eq!(picked(&listed, &[]), None);
+        let renamed = super::candidates("maid", (&[], &own), &records, &files);
+        assert_eq!(picked(&renamed, &[(10, 0), (11, 1)]), Some(10), "the version that is here, not the newest");
+        assert_eq!(picked(&renamed, &[(10, 1), (11, 1)]), Some(11));
     }
 }

@@ -924,8 +924,7 @@ impl OverlayManager {
         };
         let cwd = helper.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
         let mut args = vec![std::process::id().to_string()];
-        let logs = host::user_data_dir().map(|dir| dir.join(host::LOGS_NAME));
-        args.extend(logs.map(|dir| dir.to_string_lossy().into_owned()));
+        args.extend(host::prepared_logs_dir().map(|dir| dir.to_string_lossy().into_owned()));
 
         {
             let mut slot = self.helper.lock().await;

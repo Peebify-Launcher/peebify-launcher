@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::backend::system::host::{self, App};
 
-pub const GAME_IDS: [&str; 38] = [
+pub const GAME_IDS: [&str; 44] = [
     "wuwa",
     "zzz",
     "hsr",
@@ -28,6 +28,10 @@ pub const GAME_IDS: [&str; 38] = [
     "dna",
     "taimanin",
     "silverpalace",
+    "stellasora",
+    "aethergazer",
+    "grandcross",
+    "wwm",
     "genshin-cn",
     "hsr-cn",
     "zzz-cn",
@@ -48,6 +52,8 @@ pub const GAME_IDS: [&str; 38] = [
     "re1999-kr",
     "gf2-cn",
     "gf2-haoplay",
+    "stellasora-jp",
+    "stellasora-kr",
 ];
 pub const DEFAULT_GAME_ID: &str = "wuwa";
 pub const VOICE_LANGUAGES: [&str; 4] = ["en-us", "ja-jp", "ko-kr", "zh-cn"];
@@ -286,7 +292,7 @@ pub struct GameProfile {
     pub executable_name: &'static str,
     pub client_process_name: &'static str,
     pub launch_parent: Option<&'static str>,
-    pub install_root_marker: &'static [&'static str],
+    pub install_root_marker: &'static [&'static [&'static str]],
     pub launch_candidates: &'static [LaunchCandidate],
     pub exit_companions: &'static [&'static str],
     pub front_end: Option<FrontEnd>,
@@ -299,12 +305,15 @@ pub struct GameProfile {
     pub steam_app_id_files: &'static [&'static [&'static str]],
     pub steam_launch_args: &'static [&'static str],
     pub steam_takeover: bool,
+    pub steam_start: bool,
     pub graphics_api: Option<Choices>,
     pub resource_quality: Option<Choices>,
     pub resource_quality_dir: &'static [&'static str],
     pub mods: Option<ModDefinition>,
     pub news_source: Option<NewsSource>,
     pub news_from_base: bool,
+    pub wishes: Option<WishFeed>,
+    pub sign_in: Option<SignInPlace>,
     pub official_tools: &'static [Link],
     pub community_tools: &'static [Link],
     pub social_urls: &'static [(&'static str, &'static str)],
@@ -338,12 +347,15 @@ impl GameProfile {
         steam_app_id_files: &[],
         steam_launch_args: &[],
         steam_takeover: false,
+        steam_start: false,
         graphics_api: None,
         resource_quality: None,
         resource_quality_dir: &[],
         mods: None,
         news_source: None,
         news_from_base: false,
+        wishes: None,
+        sign_in: None,
         official_tools: &[],
         community_tools: &[],
         social_urls: &[],
@@ -363,6 +375,8 @@ pub enum Install {
     Dna(DnaFeed),
     Yostar(YostarApi),
     SilverPalace(SilverPalaceApi),
+    Zipped(ZipFeed),
+    Wwm(WwmFeed),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,6 +473,25 @@ pub struct SilverPalaceApi {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipFeed {
+    pub feed_url: &'static str,
+    pub maker: ZipMaker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WwmFeed {
+    pub feed_url: &'static str,
+    pub files_url: &'static str,
+    pub setup_url: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZipMaker {
+    Yongshi { news_api: &'static str, article_url: &'static str },
+    Netmarble { channel: &'static str },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewsSource {
     Pgr,
     Steam,
@@ -472,6 +505,95 @@ pub struct NexonForum {
     pub country_code: &'static str,
     pub notice_boards: &'static [&'static str],
     pub news_boards: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WishFeed {
+    pub source: WishSource,
+    pub top_rank: u8,
+    pub price: Price,
+    pub pools: &'static [WishPool],
+}
+
+// What one pull costs in the game's paid currency, whose icon goes by this name, or 0 when it can't be bought with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Price {
+    pub coin: &'static str,
+    pub each: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WishSource {
+    Hoyo(HoyoWishes),
+    Kuro,
+    Gryphline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoyoWishes {
+    pub host: &'static str,
+    pub path: &'static str,
+    pub pool_key: &'static str,
+    pub uigf: &'static str,
+    pub uigf_pool: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WishPool {
+    pub name: &'static str,
+    pub codes: &'static [&'static str],
+    pub limit: u32,
+    pub path: Option<&'static str>,
+    pub optional: bool,
+    pub apart: bool,
+    pub coin: &'static str,
+    pub price: Option<Price>,
+    pub odds: Odds,
+}
+
+// How a banner gives its featured item. After a lost chance the next one is sure, unless the chance stays the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Odds {
+    Untold,
+    Any,
+    Sure,
+    Same(&'static str),
+    Chance { odds: &'static str, usual: &'static [&'static str], either: &'static [Either] },
+}
+
+// Items that may come as the featured one or in its place between two days, so that nobody can tell which it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Either {
+    pub names: &'static [&'static str],
+    pub from: &'static str,
+    pub to: &'static str,
+}
+
+impl WishPool {
+    // Returns a banner by the key of its words, its types with the asked one first, its limit and its currency's icon.
+    const fn new(name: &'static str, codes: &'static [&'static str], limit: u32, coin: &'static str) -> WishPool {
+        let (path, optional, apart, price, odds) = (None, false, false, None, Odds::Untold);
+        WishPool { name, codes, limit, path, optional, apart, coin, price, odds }
+    }
+
+    // Returns a banner whose featured item comes by these odds.
+    const fn odds(self, odds: Odds) -> WishPool {
+        WishPool { odds, ..self }
+    }
+
+    // Returns a banner that not every region has.
+    const fn optional(self) -> WishPool {
+        WishPool { optional: true, ..self }
+    }
+}
+
+// Where a game keeps the sign-in it holds: HoYoverse's in the game's data folder, Kuro's in a folder of its kit, or in
+// one folder under LocalLow, with the registry key that says who played last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInPlace {
+    HoyoPass,
+    Kuro,
+    LocalLow { data: &'static str, folder: &'static str, registry: &'static str },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,6 +642,7 @@ pub struct ModDefinition {
     pub loader_mode: Option<&'static str>,
     pub force_dx11_args: &'static [&'static str],
     pub game_banana_id: Option<u64>,
+    pub game_banana_characters: Option<u64>,
     pub rabbitfx_page: Option<u64>,
     pub game_settings: Option<&'static str>,
     pub unwanted_triggers: &'static [&'static str],
@@ -540,6 +663,7 @@ impl ModDefinition {
         loader_mode: None,
         force_dx11_args: &[],
         game_banana_id: None,
+        game_banana_characters: None,
         rabbitfx_page: None,
         game_settings: None,
         unwanted_triggers: &[],
@@ -574,6 +698,10 @@ pub enum Endpoint {
     BpGameId,
     NteBranch,
     NteAppId,
+    ZipFeedUrl,
+    WwmFeedUrl,
+    WwmFilesUrl,
+    WwmSetupUrl,
 }
 
 impl Endpoint {
@@ -599,6 +727,10 @@ impl Endpoint {
             Endpoint::BpGameId => "bpGameId",
             Endpoint::NteBranch => "nteBranch",
             Endpoint::NteAppId => "nteAppId",
+            Endpoint::ZipFeedUrl => "zipFeedUrl",
+            Endpoint::WwmFeedUrl => "wwmFeedUrl",
+            Endpoint::WwmFilesUrl => "wwmFilesUrl",
+            Endpoint::WwmSetupUrl => "wwmSetupUrl",
         }
     }
 
@@ -624,6 +756,10 @@ impl Endpoint {
             (Endpoint::BpGameId, Install::Bluepoch(bp)) => Some(bp.game_id),
             (Endpoint::NteBranch, Install::Netease(nte)) => Some(nte.branch),
             (Endpoint::NteAppId, Install::Netease(nte)) => Some(nte.app_id),
+            (Endpoint::ZipFeedUrl, Install::Zipped(zip)) => Some(zip.feed_url),
+            (Endpoint::WwmFeedUrl, Install::Wwm(wwm)) => Some(wwm.feed_url),
+            (Endpoint::WwmFilesUrl, Install::Wwm(wwm)) => Some(wwm.files_url),
+            (Endpoint::WwmSetupUrl, Install::Wwm(wwm)) => Some(wwm.setup_url),
             _ => None,
         }
     }
@@ -679,11 +815,37 @@ const HOOK_INI: &[(&str, &str, &str)] = &[
     ("Logging", "show_warnings", "0"),
 ];
 
+const WUWA_RESONATORS: Odds = Odds::Chance {
+    odds: "50/50",
+    usual: &["Verina", "维里奈", "Calcharo", "卡卡罗", "Encore", "安可", "Jianxin", "鉴心", "Lingyang", "凌阳"],
+    either: &[],
+};
+
 const WUWA: GameProfile = GameProfile {
     id: "wuwa",
     wallpaper_slug: "wuthering-waves",
     display_name: "Wuthering Waves",
     managed: true,
+    wishes: Some(WishFeed {
+        source: WishSource::Kuro,
+        top_rank: 5,
+        price: Price { coin: "wuwa-coin", each: 160 },
+        pools: &[
+            WishPool::new("resonator", &["1"], 80, "wuwa-radiant").odds(WUWA_RESONATORS),
+            WishPool::new("resonatorWeapon", &["2"], 80, "wuwa-forging").odds(Odds::Sure),
+            WishPool::new("collabResonator", &["10"], 80, "wuwa-dream"),
+            WishPool::new("collabWeapon", &["11"], 80, "wuwa-imprint").odds(Odds::Sure),
+            WishPool::new("reverbResonator", &["12"], 80, "wuwa-radiant"),
+            WishPool::new("reverbWeapon", &["13"], 80, "wuwa-forging").odds(Odds::Sure),
+            WishPool::new("newVoyageResonator", &["8"], 80, "wuwa-radiant"),
+            WishPool::new("newVoyageWeapon", &["9"], 80, "wuwa-forging"),
+            WishPool::new("standardResonator", &["3"], 80, "wuwa-lustrous").odds(Odds::Any),
+            WishPool::new("standardWeapon", &["4"], 80, "wuwa-lustrous").odds(Odds::Any),
+            WishPool::new("beginner", &["5"], 50, "wuwa-lustrous").odds(Odds::Any),
+            WishPool::new("beginnerChoice", &["6"], 80, "wuwa-lustrous"),
+        ],
+    }),
+    sign_in: Some(SignInPlace::Kuro),
     install: Install::Kuro(KuroFeed {
         game_config_url: "https://prod-alicdn-gamestarter.kurogame.com/launcher/game/50004_P7xcUZnEr1AXIGON25E6KjpOgTlVrg6e/G153/official/index.json",
         steam_game_config_url: Some("https://prod-alicdn-gamestarter.kurogame.com/launcher/game/50019_OvWd4dYrxkUbVcxfVb3QztlYCOc2xNuc/G153/steam/index.json"),
@@ -707,6 +869,7 @@ const WUWA: GameProfile = GameProfile {
         loader_mode: Some("inject"),
         force_dx11_args: &["-dx11"],
         game_banana_id: Some(20357),
+        game_banana_characters: Some(29524),
         rabbitfx_page: Some(527815),
         game_settings: Some("wuwa"),
         unwanted_triggers: &["ib", "vb0"],
@@ -739,11 +902,86 @@ const WUWA: GameProfile = GameProfile {
     ..GameProfile::BLANK
 };
 
+// Custom Search lets players put agents that were only featured before among the ones a lost chance gives.
+const ZZZ_AGENTS: Odds = Odds::Chance {
+    odds: "50/50",
+    usual: &[
+        "Grace Howard",
+        "Alexandrina Sebastiane",
+        "Koleda Belobog",
+        "Nekomiya Mana",
+        "Soldier 11",
+        "Von Lycaon",
+    ],
+    either: &[Either {
+        names: &[
+            "Ellen Joe",
+            "Zhu Yuan",
+            "Qingyi",
+            "Jane Doe",
+            "Caesar King",
+            "Burnice White",
+            "Tsukishiro Yanagi",
+            "Lighter",
+        ],
+        from: "2025-06-06",
+        to: "9999",
+    }],
+};
+const ZZZ_ENGINES: Odds = Odds::Chance {
+    odds: "75/25",
+    usual: &[
+        "Fusion Compiler",
+        "Weeping Cradle",
+        "Steel Cushion",
+        "The Restrained",
+        "The Brimstone",
+        "Hellfire Gears",
+    ],
+    either: &[Either {
+        names: &[
+            "Deep Sea Visitor",
+            "Riot Suppressor Mark VI",
+            "Ice-Jade Teapot",
+            "Sharpened Stinger",
+            "Tusks of Fury",
+            "Flamemaker Shaker",
+            "Timeweaver",
+            "Blazing Laurel",
+        ],
+        from: "2025-06-06",
+        to: "9999",
+    }],
+};
+
 const ZZZ: GameProfile = GameProfile {
     id: "zzz",
     wallpaper_slug: "zenless-zone-zero",
     display_name: "Zenless Zone Zero",
     managed: true,
+    wishes: Some(WishFeed {
+        source: WishSource::Hoyo(HoyoWishes {
+            host: "public-operation-nap",
+            path: "/common/gacha_record/api/getGachaLog",
+            pool_key: "real_gacha_type",
+            uigf: "nap",
+            uigf_pool: "gacha_type",
+        }),
+        top_rank: 4,
+        price: Price { coin: "zzz-coin", each: 160 },
+        pools: &[
+            WishPool::new("agent", &["2", "2001"], 90, "zzz-encrypted").odds(ZZZ_AGENTS),
+            WishPool::new("wEngine", &["3", "3001"], 80, "zzz-encrypted").odds(ZZZ_ENGINES),
+            WishPool::new("agentRerun", &["102"], 90, "zzz-encrypted").odds(ZZZ_AGENTS).optional(),
+            WishPool::new("wEngineRerun", &["103"], 80, "zzz-encrypted").odds(ZZZ_ENGINES).optional(),
+            WishPool::new("standard", &["1", "1001"], 90, "zzz-tape").odds(Odds::Any),
+            WishPool {
+                price: Some(Price { coin: "", each: 0 }),
+                ..WishPool::new("bangboo", &["5", "5001"], 80, "zzz-boopon").odds(Odds::Any)
+            },
+        ],
+    }),
+    sign_in: Some(SignInPlace::HoyoPass),
     install: Install::Sophon(HoyoPlay { biz: "nap_global", game_id: "U5hbdsT9W7", ..HoyoPlay::GLOBAL }),
     executable_name: "ZenlessZoneZero.exe",
     client_process_name: "ZenlessZoneZero.exe",
@@ -752,12 +990,14 @@ const ZZZ: GameProfile = GameProfile {
     steam_app_id: Some("4162040"),
     steam_app_id_files: &[&["steam_appid.txt"]],
     steam_takeover: true,
+    steam_start: true,
     graphics_api: Some(Choices { args: &[("dx11", &[]), ("dx12", &["-use-d3d12"])], default: "dx11" }),
     mods: Some(ModDefinition {
         variant: "zzmi",
         loader_mode: Some("hook"),
         force_dx11_args: &["-use-d3d11"],
         game_banana_id: Some(19567),
+        game_banana_characters: Some(30305),
         rabbitfx_page: Some(531649),
         game_settings: Some("zzz"),
         bundled_libraries: &["Core", "ZZMI", "Libraries"],
@@ -784,11 +1024,73 @@ const ZZZ: GameProfile = GameProfile {
     ..GameProfile::BLANK
 };
 
+const COLLABORATION_WARPS: &str = "/common/gacha_record/api/getLdGachaLog";
+
+// Celestial Invitation lets players put these characters among the ones a lost chance gives, from the day it named them.
+const HSR_CHARACTERS: Odds = Odds::Chance {
+    odds: "50/50",
+    usual: &["Himeko", "Welt", "Bronya", "Gepard", "Clara", "Yanqing", "Bailu"],
+    either: &[
+        Either { names: &["Seele", "Blade", "Fu Xuan"], from: "2025-04-09", to: "9999" },
+        Either { names: &["Yunli", "Argenti", "Silver Wolf"], from: "2026-04-22", to: "9999" },
+    ],
+};
+const HSR_LIGHT_CONES: Odds = Odds::Chance {
+    odds: "75/25",
+    usual: &[
+        "Night on the Milky Way",
+        "Something Irreplaceable",
+        "But the Battle Isn't Over",
+        "In the Name of the World",
+        "Moment of Victory",
+        "Sleep Like the Dead",
+        "Time Waits for No One",
+    ],
+    either: &[
+        Either {
+            names: &["In the Night", "The Unreachable Side", "She Already Shut Her Eyes"],
+            from: "2025-04-09",
+            to: "9999",
+        },
+        Either {
+            names: &["Dance at Sunset", "An Instant Before A Gaze", "Incessant Rain"],
+            from: "2026-04-22",
+            to: "9999",
+        },
+    ],
+};
+
 const HSR: GameProfile = GameProfile {
     id: "hsr",
     wallpaper_slug: "honkai-star-rail",
     display_name: "Honkai: Star Rail",
     managed: true,
+    wishes: Some(WishFeed {
+        source: WishSource::Hoyo(HoyoWishes {
+            host: "public-operation-hkrpg",
+            path: "/common/gacha_record/api/getGachaLog",
+            pool_key: "gacha_type",
+            uigf: "hkrpg",
+            uigf_pool: "gacha_type",
+        }),
+        top_rank: 5,
+        price: Price { coin: "hsr-coin", each: 160 },
+        pools: &[
+            WishPool::new("character", &["11"], 90, "hsr-special").odds(HSR_CHARACTERS),
+            WishPool::new("lightCone", &["12"], 80, "hsr-special").odds(HSR_LIGHT_CONES),
+            WishPool {
+                path: Some(COLLABORATION_WARPS),
+                ..WishPool::new("collabCharacter", &["21"], 90, "hsr-special").odds(HSR_CHARACTERS).optional()
+            },
+            WishPool {
+                path: Some(COLLABORATION_WARPS),
+                ..WishPool::new("collabLightCone", &["22"], 80, "hsr-special").odds(HSR_LIGHT_CONES).optional()
+            },
+            WishPool::new("standard", &["1"], 90, "hsr-pass").odds(Odds::Any),
+            WishPool::new("beginner", &["2"], 50, "hsr-pass").odds(Odds::Any),
+        ],
+    }),
+    sign_in: Some(SignInPlace::HoyoPass),
     install: Install::Sophon(HoyoPlay { biz: "hkrpg_global", game_id: "4ziysqXOQ8", ..HoyoPlay::GLOBAL }),
     executable_name: "StarRail.exe",
     client_process_name: "StarRail.exe",
@@ -799,6 +1101,7 @@ const HSR: GameProfile = GameProfile {
         variant: "srmi",
         loader_mode: Some("hook"),
         game_banana_id: Some(18366),
+        game_banana_characters: Some(22832),
         rabbitfx_page: Some(608041),
         ini_defaults: &[
             ("Rendering", "texture_hash", "0"),
@@ -829,6 +1132,8 @@ const HSR: GameProfile = GameProfile {
 };
 
 const NTE_GAME_EXE: &[&str] = &["Client", "WindowsNoEditor", "HT", "Binaries", "Win64", "HTGame.exe"];
+const NTE_UHD_EXE: &[&str] = &["fhd", "Client", "WindowsNoEditor", "HT", "Binaries", "Win64", "HTGame.exe"];
+const NTE_HD_EXE: &[&str] = &["hd", "Client", "WindowsNoEditor", "HT", "Binaries", "Win64", "HTGame.exe"];
 
 const NTE: GameProfile = GameProfile {
     id: "nte",
@@ -844,20 +1149,24 @@ const NTE: GameProfile = GameProfile {
         branch: "publish_PC",
         app_id: "3000001",
     }),
-    install_root_marker: NTE_GAME_EXE,
+    install_root_marker: &[NTE_UHD_EXE, NTE_HD_EXE, NTE_GAME_EXE],
     launch_candidates: &[
         LaunchCandidate { parts: &["NTEGlobal", "NTEGlobalGame.exe"], args: &["/launcher"] },
         LaunchCandidate { parts: NTE_GAME_EXE, args: &[] },
+        LaunchCandidate { parts: NTE_UHD_EXE, args: &[] },
+        LaunchCandidate { parts: NTE_HD_EXE, args: &[] },
     ],
     executable_name: "NTEGlobalGame.exe",
     client_process_name: "HTGame.exe",
     exit_companions: &["NTEGlobalGame.exe", "NTEGlobalBrowser.exe", "NTEGlobalWebBooster.exe"],
+    resource_quality: Some(Choices { args: &[("hd", &[]), ("uhd", &[])], default: "uhd" }),
     mods: Some(ModDefinition {
         kind: ModKind::Pak,
         variant: "ntepak",
         disabled: true,
         pak_dir: &["Client", "WindowsNoEditor", "HT", "Content", "Paks", "~mods"],
         game_banana_id: Some(23012),
+        game_banana_characters: Some(37906),
         experimental: true,
         ..ModDefinition::BLANK
     }),
@@ -877,11 +1186,41 @@ const NTE: GameProfile = GameProfile {
     ..GameProfile::BLANK
 };
 
+const ARSENAL_ISSUES: &str = "/api/record/weapon";
+
 const ENDFIELD: GameProfile = GameProfile {
     id: "endfield",
     wallpaper_slug: "arknights-endfield",
     display_name: "Arknights: Endfield",
     managed: true,
+    wishes: Some(WishFeed {
+        source: WishSource::Gryphline,
+        top_rank: 6,
+        price: Price { coin: "endfield-coin", each: 500 },
+        pools: &[
+            WishPool::new("operator", &["E_CharacterGachaPoolType_Special"], 80, "endfield-chartered")
+                .odds(Odds::Same("50/50")),
+            WishPool::new("jointOperator", &["E_CharacterGachaPoolType_Joint"], 80, "endfield-chartered").optional(),
+            WishPool::new("operatorRerun", &["E_CharacterGachaPoolType_Rerun"], 80, "endfield-chartered").optional(),
+            WishPool {
+                path: Some(ARSENAL_ISSUES),
+                apart: true,
+                price: Some(Price { coin: "endfield-arsenal", each: 198 }),
+                ..WishPool::new("arsenal", &["weapon"], 40, "endfield-arsenal")
+            },
+            WishPool::new("standard", &["E_CharacterGachaPoolType_Standard"], 80, "endfield-basic").odds(Odds::Any),
+            WishPool {
+                price: Some(Price { coin: "", each: 0 }),
+                ..WishPool::new("beginner", &["E_CharacterGachaPoolType_Beginner"], 40, "endfield-newHorizons")
+                    .odds(Odds::Any)
+            },
+        ],
+    }),
+    sign_in: Some(SignInPlace::LocalLow {
+        data: "Gryphline\\Endfield",
+        folder: "sdk_data_e64e200fc9f5ea3996533c6a5d5c026e",
+        registry: "Software\\Gryphline\\Endfield",
+    }),
     install: Install::Hypergryph(Gryphline {
         api_url: "https://launcher.gryphline.com/api/proxy/batch_proxy",
         web_api_url: "https://launcher.gryphline.com/api/proxy/web/batch_proxy",
@@ -902,6 +1241,7 @@ const ENDFIELD: GameProfile = GameProfile {
         loader_mode: Some("inject"),
         force_dx11_args: &["-force-d3d11"],
         game_banana_id: Some(21842),
+        game_banana_characters: Some(42770),
         rabbitfx_page: Some(651557),
         unwanted_triggers: &["ib"],
         unwanted_mod_files: &["VSCheck.ini"],
@@ -928,11 +1268,59 @@ const ENDFIELD: GameProfile = GameProfile {
     ..GameProfile::BLANK
 };
 
+// Some of these had a banner of their own first, and the weapons were often featured in the early years.
+const GENSHIN_CHARACTERS: Odds = Odds::Chance {
+    odds: "50/50",
+    usual: &["Jean", "Qiqi", "Diluc", "Mona", "Keqing", "Tighnari", "Dehya", "Yumemizuki Mizuki"],
+    either: &[
+        Either { names: &["Keqing"], from: "2021-02-17", to: "2021-03-03" },
+        Either { names: &["Tighnari"], from: "2022-08-24", to: "2022-09-10" },
+        Either { names: &["Dehya"], from: "2023-03-01", to: "2023-03-22" },
+        Either { names: &["Yumemizuki Mizuki"], from: "2025-02-12", to: "2025-03-05" },
+    ],
+};
+const GENSHIN_USUAL_WEAPONS: &[&str] = &[
+    "Amos' Bow",
+    "Aquila Favonia",
+    "Lost Prayer to the Sacred Winds",
+    "Primordial Jade Winged-Spear",
+    "Skyward Atlas",
+    "Skyward Blade",
+    "Skyward Harp",
+    "Skyward Pride",
+    "Skyward Spine",
+    "Wolf's Gravestone",
+];
+const GENSHIN_WEAPONS: Odds = Odds::Chance {
+    odds: "75/25",
+    usual: GENSHIN_USUAL_WEAPONS,
+    either: &[Either { names: GENSHIN_USUAL_WEAPONS, from: "2020", to: "2024" }],
+};
+
 const GENSHIN: GameProfile = GameProfile {
     id: "genshin",
     wallpaper_slug: "genshin-impact",
     display_name: "Genshin Impact",
     managed: true,
+    wishes: Some(WishFeed {
+        source: WishSource::Hoyo(HoyoWishes {
+            host: "public-operation-hk4e",
+            path: "/gacha_info/api/getGachaLog",
+            pool_key: "gacha_type",
+            uigf: "hk4e",
+            uigf_pool: "uigf_gacha_type",
+        }),
+        top_rank: 5,
+        price: Price { coin: "genshin-coin", each: 160 },
+        pools: &[
+            WishPool::new("character", &["301", "400"], 90, "genshin-intertwined").odds(GENSHIN_CHARACTERS),
+            WishPool::new("weapon", &["302"], 80, "genshin-intertwined").odds(GENSHIN_WEAPONS),
+            WishPool::new("chronicled", &["500"], 90, "genshin-intertwined"),
+            WishPool::new("standard", &["200"], 90, "genshin-acquaint").odds(Odds::Any),
+            WishPool::new("beginner", &["100"], 20, "genshin-acquaint").odds(Odds::Any),
+        ],
+    }),
+    sign_in: Some(SignInPlace::HoyoPass),
     install: Install::Sophon(HoyoPlay { biz: "hk4e_global", game_id: "gopR6Cufr3", ..HoyoPlay::GLOBAL }),
     executable_name: "GenshinImpact.exe",
     client_process_name: "GenshinImpact.exe",
@@ -948,6 +1336,7 @@ const GENSHIN: GameProfile = GameProfile {
         variant: "gimi",
         loader_mode: Some("hook"),
         game_banana_id: Some(8552),
+        game_banana_characters: Some(18140),
         game_settings: Some("genshin"),
         bundled_libraries: &["Core", "GIMI", "Libraries"],
         ini_defaults: HOOK_INI,
@@ -977,6 +1366,7 @@ const HI3: GameProfile = GameProfile {
     wallpaper_slug: "honkai-impact-3rd",
     display_name: "Honkai Impact 3rd",
     managed: true,
+    sign_in: Some(SignInPlace::HoyoPass),
     install: Install::Sophon(HI3_HOYOPLAY),
     executable_name: "BH3.exe",
     client_process_name: "BH3.exe",
@@ -986,6 +1376,7 @@ const HI3: GameProfile = GameProfile {
         variant: "himi",
         loader_mode: Some("hook"),
         game_banana_id: Some(10349),
+        game_banana_characters: Some(23620),
         experimental: true,
         ini_defaults: HOOK_INI,
         ..ModDefinition::BLANK
@@ -1010,6 +1401,7 @@ const PETITPLANET: GameProfile = GameProfile {
     wallpaper_slug: "petit-planet",
     display_name: "Petit Planet",
     managed: true,
+    sign_in: Some(SignInPlace::HoyoPass),
     install: Install::Sophon(HoyoPlay { biz: "hyg_global", game_id: "viiywh5G2H", ..HoyoPlay::GLOBAL }),
     executable_name: "PetitPlanet.exe",
     client_process_name: "PetitPlanet.exe",
@@ -1030,6 +1422,7 @@ const PGR: GameProfile = GameProfile {
     wallpaper_slug: "punishing-gray-raven",
     display_name: "Punishing: Gray Raven",
     managed: true,
+    sign_in: Some(SignInPlace::Kuro),
     install: Install::Kuro(KuroFeed {
         game_config_url: "https://prod-alicdn-gamestarter.kurogame.com/launcher/game/G143/50015_LWdk9D2Ep9mpJmqBZZkcPBU2YNraEWBQ/index.json",
         steam_game_config_url: None,
@@ -1302,7 +1695,7 @@ const SILVERPALACE: GameProfile = GameProfile {
         app_id: "silver",
         platform: "official",
     }),
-    install_root_marker: &["SilverPalace", "Binaries", "Win64", "SilverPalaceClient-Win64-Shipping.exe"],
+    install_root_marker: &[&["SilverPalace", "Binaries", "Win64", "SilverPalaceClient-Win64-Shipping.exe"]],
     launch_candidates: &[LaunchCandidate { parts: &["SilverPalaceClient.exe"], args: &[] }],
     executable_name: "SilverPalaceClient-Win64-Shipping.exe",
     client_process_name: "SilverPalaceClient-Win64-Shipping.exe",
@@ -1313,6 +1706,7 @@ const SILVERPALACE: GameProfile = GameProfile {
         staging_only: true,
         pak_dir: &["SilverPalace", "Content", "Paks", "~mods"],
         game_banana_id: Some(24145),
+        game_banana_characters: Some(52707),
         experimental: true,
         ..ModDefinition::BLANK
     }),
@@ -1321,6 +1715,117 @@ const SILVERPALACE: GameProfile = GameProfile {
         ("discord", "https://discord.gg/silverpalace"),
         ("youtube", "https://www.youtube.com/@SilverPalace-Official"),
         ("x", "https://x.com/SilverPalace_EN"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const STELLASORA: GameProfile = GameProfile {
+    id: "stellasora",
+    wallpaper_slug: "stella-sora",
+    display_name: "Stella Sora",
+    managed: true,
+    install: Install::Yostar(YostarApi {
+        game_tag: "StellaSora_EN",
+        news_url: "https://stellasora.global/news",
+        news_api: "",
+        ..ARKNIGHTS_API
+    }),
+    executable_name: "StellaSora.exe",
+    client_process_name: "StellaSora.exe",
+    exit_companions: &["UnityCrashHandler64.exe"],
+    steam_app_id: Some("4813850"),
+    official_tools: &[
+        Link { name: "Stella Sora Official", url: "https://stellasora.global/" },
+        Link { name: "Stella Sora News", url: "https://stellasora.global/news" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.gg/stellasoraofficial"),
+        ("youtube", "https://www.youtube.com/@StellaSoraEN"),
+        ("x", "https://x.com/StellaSoraEN"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const AETHERGAZER: GameProfile = GameProfile {
+    id: "aethergazer",
+    wallpaper_slug: "aether-gazer",
+    display_name: "Aether Gazer",
+    managed: true,
+    install: Install::Zipped(ZipFeed {
+        feed_url: "https://us-api.yongshigame.com/game-website-server/pass/sdk/get_update_version?gameId=1",
+        maker: ZipMaker::Yongshi {
+            news_api: "https://us-api.yongshigame.com/game-website-server/pass/game/news/list?websiteId=1",
+            article_url: "https://www.aethergazer.com/main/article/?id=",
+        },
+    }),
+    executable_name: "AetherGazer.exe",
+    client_process_name: "AetherGazer.exe",
+    exit_companions: &["UnityCrashHandler64.exe"],
+    official_tools: &[
+        Link { name: "Aether Gazer Official", url: "https://www.aethergazer.com/main/" },
+        Link { name: "Aether Gazer News", url: "https://www.aethergazer.com/main/news/" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.gg/aethergazerglobal"),
+        ("youtube", "https://www.youtube.com/channel/UCOQQOafLaOY8TENJApgMKgw"),
+        ("x", "https://x.com/AetherGazerEN"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const GRANDCROSS: GameProfile = GameProfile {
+    id: "grandcross",
+    wallpaper_slug: "grand-cross",
+    display_name: "The Seven Deadly Sins: Grand Cross",
+    managed: true,
+    install: Install::Zipped(ZipFeed {
+        feed_url: "https://apis.netmarble.com/cpplauncher/api/game/nanagb/builds?buildCode=A",
+        maker: ZipMaker::Netmarble { channel: "ypWjRL2aNi" },
+    }),
+    executable_name: "7dsgc.exe",
+    client_process_name: "7dsgc.exe",
+    exit_companions: &["UnityCrashHandler64.exe"],
+    official_tools: &[
+        Link { name: "Grand Cross Official", url: "https://7dsgc.netmarble.com/en" },
+        Link { name: "Grand Cross News", url: "https://forum.netmarble.com/7ds_en" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.gg/7dsgc"),
+        ("youtube", "https://www.youtube.com/@TheSevenDeadlySinsGrandCross"),
+        ("x", "https://x.com/7DS_en"),
+    ],
+    ..GameProfile::BLANK
+};
+
+const WWM_EXE: &[&str] = &["Engine", "Binaries", "Win64r", "wwm.exe"];
+const WWM_PATCH_EXE: &[&str] = &["LocalData", "Patch", "BinPatch", "Engine", "Binaries", "Win64r", "wwm.exe"];
+
+const WWM: GameProfile = GameProfile {
+    id: "wwm",
+    wallpaper_slug: "where-winds-meet",
+    display_name: "Where Winds Meet",
+    managed: true,
+    install: Install::Wwm(WwmFeed {
+        feed_url: "https://h72naxx2gb.update.easebar.com/pl/patchmd5_global_publish_win64_formal_o_usual.txt",
+        files_url: "https://h72naxx2gb.gph.easebar.com",
+        setup_url: "https://h72naxx2gb.gdl.easebar.com/wwm_1.0.0_neteaseglobal_setup.exe",
+    }),
+    install_root_marker: &[WWM_EXE, WWM_PATCH_EXE],
+    launch_candidates: &[
+        LaunchCandidate { parts: WWM_EXE, args: &[] },
+        LaunchCandidate { parts: WWM_PATCH_EXE, args: &[] },
+    ],
+    executable_name: "wwm.exe",
+    client_process_name: "wwm.exe",
+    steam_app_id: Some("3564740"),
+    official_tools: &[
+        Link { name: "Where Winds Meet Official", url: "https://www.wherewindsmeetgame.com/" },
+        Link { name: "Where Winds Meet News", url: "https://www.wherewindsmeetgame.com/news/" },
+    ],
+    social_urls: &[
+        ("discord", "https://discord.gg/wherewindsmeet"),
+        ("youtube", "https://www.youtube.com/@WhereWindsMeet"),
+        ("x", "https://x.com/WhereWindsMeet_"),
     ],
     ..GameProfile::BLANK
 };
@@ -1347,6 +1852,8 @@ const HYP_CN_LAUNCHER_ID: &str = "jGHBHlcOq1";
 const CN_BUILD_URL: &str = "https://downloader-api.mihoyo.com/downloader/sophon_chunk/api/getBuild";
 const CN_PATCH_BUILD_URL: &str = "https://downloader-api.mihoyo.com/downloader/sophon_chunk/api/getPatchBuild";
 const HG_CN_LAUNCHER_APP_CODE: &str = "abYeZZ16BPluCFyT";
+const YOSTAR_JP_API_URL: &str = "https://api-launcher-jp.yo-star.com";
+const YOSTAR_KR_API_URL: &str = "https://api-launcher-kr.yo-star.com";
 
 // Returns a regional entry made from its base game: its own id, name and region, no Steam copy, and what it needs.
 const fn regional(
@@ -1365,6 +1872,7 @@ const fn regional(
         steam_app_id: None,
         steam_app_id_files: &[],
         steam_takeover: false,
+        steam_start: false,
         ..base
     }
 }
@@ -1422,6 +1930,7 @@ const fn kuro_cn(
     GameProfile {
         install: Install::Kuro(KuroFeed { game_config_url, steam_game_config_url: None }),
         extra_mirrors: &[],
+        sign_in: None,
         ..regional(base, id, name, "cn", &[Endpoint::GameConfigUrl])
     }
 }
@@ -1440,22 +1949,26 @@ const fn hypergryph_cn(base: GameProfile, id: &'static str, name: &'static str, 
             launcher_app_code: HG_CN_LAUNCHER_APP_CODE,
         }),
         news_from_base: true,
+        wishes: None,
+        sign_in: None,
         ..regional(base, id, name, "cn", &[Endpoint::HgApiUrl, Endpoint::HgAppCode])
     }
 }
 
-// Returns an Arknights entry on Yostar's launcher API: its own API host and tag, and news from the global game.
+// Returns a regional entry on Yostar's launcher API: its own API host and tag, and news from the global game.
 const fn yostar_region(
+    base: GameProfile,
     id: &'static str,
     name: &'static str,
     region: &'static str,
     api_url: &'static str,
     tag: &'static str,
 ) -> GameProfile {
+    let Install::Yostar(global) = base.install else { panic!("the base game uses Yostar's launcher API") };
     GameProfile {
-        install: Install::Yostar(YostarApi { api_url, game_tag: tag, ..ARKNIGHTS_API }),
+        install: Install::Yostar(YostarApi { api_url, game_tag: tag, ..global }),
         news_from_base: true,
-        ..regional(ARKNIGHTS, id, name, region, &[Endpoint::YsApiUrl, Endpoint::YsGameTag])
+        ..regional(base, id, name, region, &[Endpoint::YsApiUrl, Endpoint::YsGameTag])
     }
 }
 
@@ -1473,7 +1986,7 @@ const fn bluepoch_region(
     }
 }
 
-pub static PROFILES: [GameProfile; 38] = [
+pub static PROFILES: [GameProfile; 44] = [
     WUWA,
     ZZZ,
     HSR,
@@ -1492,6 +2005,10 @@ pub static PROFILES: [GameProfile; 38] = [
     DNA,
     TAIMANIN,
     SILVERPALACE,
+    STELLASORA,
+    AETHERGAZER,
+    GRANDCROSS,
+    WWM,
     hoyo_cn(
         GENSHIN,
         "genshin-cn",
@@ -1560,16 +2077,18 @@ pub static PROFILES: [GameProfile; 38] = [
             app_id: "1289",
             branch: "publish_PC",
         }),
+        install_root_marker: &[NTE_GAME_EXE],
         launch_candidates: &[LaunchCandidate { parts: NTE_GAME_EXE, args: &[] }],
         executable_name: "HTGame.exe",
         exit_companions: &[],
         front_end: None,
+        resource_quality: None,
         ..regional(NTE, "nte-cn", "Neverness to Everness CN", "cn", &[Endpoint::NteAppId])
     },
     hypergryph_cn(ENDFIELD, "endfield-cn", "Arknights: Endfield CN", "6LL0KJuqHBVz33WK"),
     hypergryph_cn(ARKNIGHTS, "arknights-cn", "Arknights CN", "GzD1CpaWgmSq1wew"),
-    yostar_region("arknights-jp", "Arknights JP", "jp", "https://api-launcher-jp.yo-star.com", "Arknights_JP"),
-    yostar_region("arknights-kr", "Arknights KR", "kr", "https://api-launcher-kr.yo-star.com", "Arknights_KR"),
+    yostar_region(ARKNIGHTS, "arknights-jp", "Arknights JP", "jp", YOSTAR_JP_API_URL, "Arknights_JP"),
+    yostar_region(ARKNIGHTS, "arknights-kr", "Arknights KR", "kr", YOSTAR_KR_API_URL, "Arknights_KR"),
     bluepoch_region("re1999-jp", "Reverse: 1999 JP", "jp", ("70001", 300, "6002")),
     GameProfile {
         extra_mirrors: &[],
@@ -1590,6 +2109,8 @@ pub static PROFILES: [GameProfile; 38] = [
         server_regions: &["asia", "jp", "kr"],
         ..regional(GF2, "gf2-haoplay", "Girls' Frontline 2: Exilium Haoplay", "haoplay", &[Endpoint::Gf2ConfigUrl])
     },
+    yostar_region(STELLASORA, "stellasora-jp", "Stella Sora JP", "jp", YOSTAR_JP_API_URL, "StellaSora_JP"),
+    yostar_region(STELLASORA, "stellasora-kr", "Stella Sora KR", "kr", YOSTAR_KR_API_URL, "StellaSora_KR"),
 ];
 
 // ------------ Profile Lookups ------------
@@ -1681,6 +2202,8 @@ pub enum InstallMode {
     Dna,
     Yostar,
     SilverPalace,
+    Zipped,
+    Wwm,
 }
 
 impl InstallMode {
@@ -1697,6 +2220,8 @@ impl InstallMode {
             Install::Dna(_) => Self::Dna,
             Install::Yostar(_) => Self::Yostar,
             Install::SilverPalace(_) => Self::SilverPalace,
+            Install::Zipped(_) => Self::Zipped,
+            Install::Wwm(_) => Self::Wwm,
         }
     }
 
@@ -1713,6 +2238,8 @@ impl InstallMode {
             Self::Dna => Some("dna"),
             Self::Yostar => Some("yostar"),
             Self::SilverPalace => Some("silverpalace"),
+            Self::Zipped => Some("zipped"),
+            Self::Wwm => Some("wwm"),
         }
     }
 }
@@ -1838,9 +2365,9 @@ pub fn offers_quality(profile: &GameProfile, quality: &str) -> bool {
     profile.resource_quality.is_some_and(|choices| choices.args_of(quality).is_some())
 }
 
-// Returns the path parts of the file that marks a game's install root, if it has one.
-pub fn install_root_marker(profile: &GameProfile) -> Option<&'static [&'static str]> {
-    Some(profile.install_root_marker).filter(|parts| !parts.is_empty())
+// Returns the path parts of each file that can mark a game's install root, if it has any.
+pub fn install_root_markers(profile: &GameProfile) -> Option<&'static [&'static [&'static str]]> {
+    Some(profile.install_root_marker).filter(|markers| !markers.is_empty())
 }
 
 // Returns the helper processes that should close together with the game.
@@ -1906,6 +2433,11 @@ pub fn mod_force_dx11_args(profile: &GameProfile) -> Vec<String> {
 // Returns the game's GameBanana id, if it has one.
 pub fn mod_gamebanana_id(profile: &GameProfile) -> Option<u64> {
     mod_config(profile)?.game_banana_id
+}
+
+// Returns the GameBanana category whose own categories are the game's characters, if it has one.
+pub fn mod_gamebanana_characters(profile: &GameProfile) -> Option<u64> {
+    mod_config(profile)?.game_banana_characters
 }
 
 // Returns the GameBanana page of the game's RabbitFX, a helper many of its mods call, if it has one.
@@ -2029,28 +2561,17 @@ pub fn find_game_install_root(game_path: &Path, executable_name: &str, max_depth
     walk(game_path, executable_name, 1, max_depth, &mut budget)
 }
 
-// Finds the install root by its marker file, looking up through the parents and then down.
-pub fn find_install_root_by_marker(game_path: &Path, marker_parts: &[&str], max_depth: u32) -> Option<PathBuf> {
-    if marker_parts.is_empty() {
-        return None;
-    }
-
-    let marker_exists = |root: &Path| {
-        let mut p = root.to_path_buf();
-        for part in marker_parts {
-            p.push(part);
-        }
-        p.exists()
+// Finds the install root by its marker files, looking up through the parents for each in turn and then down.
+pub fn find_install_root_by_marker(game_path: &Path, markers: &[&[&str]], max_depth: u32) -> Option<PathBuf> {
+    let holds = |root: &Path, marker: &[&str]| {
+        !marker.is_empty() && marker.iter().fold(root.to_path_buf(), |path, part| path.join(part)).exists()
     };
+    let marker_exists = |root: &Path| markers.iter().any(|marker| holds(root, marker));
 
-    let mut dir = resolve(game_path);
-    for _ in 0..5 {
-        if marker_exists(&dir) {
-            return Some(dir);
-        }
-        match dir.parent() {
-            Some(parent) if parent != dir => dir = parent.to_path_buf(),
-            _ => break,
+    let start = resolve(game_path);
+    for marker in markers {
+        if let Some(root) = start.ancestors().take(5).find(|dir| holds(dir, marker)) {
+            return Some(root.to_path_buf());
         }
     }
 
@@ -2148,8 +2669,8 @@ pub fn validate_game_path_for_profile(game_path: &str, profile: &GameProfile) ->
     }
     let picked = Path::new(game_path);
 
-    if let Some(marker) = install_root_marker(profile) {
-        let Some(install_root) = find_install_root_by_marker(picked, marker, 4) else {
+    if let Some(markers) = install_root_markers(profile) {
+        let Some(install_root) = find_install_root_by_marker(picked, markers, 4) else {
             return Validation::invalid(if is_volume_root(picked) {
                 WHOLE_DRIVE.to_string()
             } else {
@@ -2287,7 +2808,7 @@ pub(crate) fn is_unfinished_fresh_install(dir: &Path, resolved: &Path) -> bool {
 // The other regions of a game, each its own library entry built from its base game's profile with the region's own
 // values on top. A region is offered once every endpoint it needs is known.
 
-pub const REGIONAL_IDS: [&str; 20] = [
+pub const REGIONAL_IDS: [&str; 22] = [
     "genshin-cn",
     "hsr-cn",
     "zzz-cn",
@@ -2308,6 +2829,8 @@ pub const REGIONAL_IDS: [&str; 20] = [
     "re1999-kr",
     "gf2-cn",
     "gf2-haoplay",
+    "stellasora-jp",
+    "stellasora-kr",
 ];
 
 // Returns the game a regional entry was made from, or the game's own id when it is not a regional entry.
@@ -2433,7 +2956,7 @@ mod tests {
                     }
                 }
                 Install::Yostar(ys) => {
-                    for value in [ys.api_url, ys.game_tag, ys.launcher_version, ys.sign_key, ys.news_url, ys.news_api] {
+                    for value in [ys.api_url, ys.game_tag, ys.launcher_version, ys.sign_key, ys.news_url] {
                         text(id, "Yostar setting", value);
                     }
                 }
@@ -2442,6 +2965,21 @@ mod tests {
                     for value in [sp.site_url, sp.app_id, sp.platform] {
                         text(id, "Silver Palace setting", value);
                     }
+                }
+                Install::Zipped(zip) => {
+                    text(id, "zipFeedUrl", zip.feed_url);
+                    match zip.maker {
+                        ZipMaker::Yongshi { news_api, article_url } => {
+                            text(id, "news list", news_api);
+                            text(id, "article address", article_url);
+                        }
+                        ZipMaker::Netmarble { channel } => text(id, "launcher channel", channel),
+                    }
+                }
+                Install::Wwm(wwm) => {
+                    text(id, "wwmFeedUrl", wwm.feed_url);
+                    text(id, "wwmFilesUrl", wwm.files_url);
+                    text(id, "wwmSetupUrl", wwm.setup_url);
                 }
             }
             if let Some(NewsSource::Nexon(forum)) = profile.news_source {
@@ -2504,9 +3042,10 @@ mod tests {
         assert_eq!(exit_companions(profile("re1999")), ["ZFGameBrowser.exe", "UnityCrashHandler64.exe"]);
         let Some(NewsSource::Nexon(forum)) = profile("bluearchive").news_source else { panic!("a Nexon forum") };
         assert_eq!((forum.notice_boards, forum.news_boards), (&["3028", "3219"][..], &["3217", "3218"][..]));
-        let marker = install_root_marker(profile("silverpalace")).and_then(|parts| parts.last()).copied();
+        let markers = install_root_markers(profile("silverpalace")).unwrap_or_default();
+        let marker = markers.first().and_then(|parts| parts.last()).copied();
         assert_eq!(marker, Some("SilverPalaceClient-Win64-Shipping.exe"));
-        assert_eq!(install_root_marker(wuwa), None);
+        assert_eq!(install_root_markers(wuwa), None);
     }
 
     #[test]
@@ -2515,6 +3054,7 @@ mod tests {
             let profile = profile(id);
             let marked = profile.steam_app_id.is_some() && !profile.steam_app_id_files.is_empty() && profile.managed;
             assert!(!profile.steam_takeover || marked, "{id}");
+            assert!(!profile.steam_start || profile.steam_takeover, "{id}");
         }
         let wuwa = profile("wuwa");
         let steam = endpoint(wuwa, Endpoint::SteamGameConfigUrl).unwrap();
@@ -2605,6 +3145,14 @@ mod tests {
         assert_eq!(launch_parent(profile("endfield-cn")), Some("Games.exe"));
         let korea = endpoint(profile("arknights-kr"), Endpoint::YsApiUrl);
         assert_eq!(korea.as_deref(), Some("https://api-launcher-kr.yo-star.com"));
+        let yostar = |id| match profile(id).install {
+            Install::Yostar(api) => (api.api_url, api.game_tag, api.news_api.is_empty()),
+            other => panic!("{id} is not a Yostar game: {other:?}"),
+        };
+        assert_eq!(yostar("arknights-jp"), ("https://api-launcher-jp.yo-star.com", "Arknights_JP", false));
+        assert_eq!(yostar("stellasora"), ("https://api-launcher-en.yo-star.com", "StellaSora_EN", true));
+        assert_eq!(yostar("stellasora-jp"), ("https://api-launcher-jp.yo-star.com", "StellaSora_JP", true));
+        assert_eq!(yostar("stellasora-kr"), ("https://api-launcher-kr.yo-star.com", "StellaSora_KR", true));
         let Install::Bluepoch(bp) = profile("re1999-kr").install else { panic!("Reverse: 1999 is a Bluepoch game") };
         assert_eq!(bp.channel_id, 202);
         assert!(profile("re1999-kr").extra_mirrors.is_empty());
@@ -2725,6 +3273,24 @@ mod game_profiles_tests {
     }
 
     #[test]
+    fn nte_is_found_from_its_folder_an_editions_folder_or_a_folder_above() {
+        for home in ["", "fhd/", "hd/"] {
+            let dir = crate::backend::system::fs_util::TempDir::new("nte-root");
+            let exe = NTE_GAME_EXE.join("/");
+            dir.write(&format!("NTE/{home}{exe}"), b"x");
+            dir.write("NTE/NTEGlobal/NTEGlobalGame.exe", b"x");
+            let root = resolve(&dir.path().join("NTE"));
+            for picked in ["NTE".to_string(), format!("NTE/{home}Client"), String::new()] {
+                let picked = dir.path().join(&picked);
+                let found = validate_game_path_for_profile(&picked.to_string_lossy(), profile("nte"));
+                assert!(found.is_valid, "{home:?} from {picked:?}");
+                let resolved = found.resolved_path.map(PathBuf::from).unwrap_or_else(|| resolve(&picked));
+                assert_eq!(resolved, root, "{home:?} from {picked:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_pak_dir_that_climbs_out_is_refused() {
         let paks = |pak_dir| GameProfile {
             mods: Some(ModDefinition { kind: ModKind::Pak, variant: "x", pak_dir, ..ModDefinition::BLANK }),
@@ -2751,6 +3317,10 @@ mod game_profiles_tests {
             ("dna", Some("dna")),
             ("arknights", Some("yostar")),
             ("silverpalace", Some("silverpalace")),
+            ("stellasora-kr", Some("yostar")),
+            ("aethergazer", Some("zipped")),
+            ("grandcross", Some("zipped")),
+            ("wwm", Some("wwm")),
         ];
         for (id, mode) in expected {
             assert_eq!(named(id), mode, "{id}");

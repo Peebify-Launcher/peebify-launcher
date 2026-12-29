@@ -197,7 +197,7 @@ mod channels {
     use crate::backend::system::host::{self, App};
     use crate::backend::{
         err_response,
-        games::{hypergryph, silverpalace, yostar},
+        games::{hypergryph, silverpalace, yostar, zipped},
         ok_with, resolve_profile,
         system::http,
     };
@@ -322,10 +322,12 @@ mod channels {
             (InstallMode::Dna, _) => ("Duet Night Abyss", crate::backend::games::dna::get_news(profile).await),
             (InstallMode::Yostar, _) => ("Yostar", yostar::get_news(profile).await),
             (InstallMode::SilverPalace, _) => ("Silver Palace", silverpalace::get_news(profile).await),
+            (InstallMode::Zipped, _) if zipped::has_news(profile) => ("Yongshi", zipped::get_news(profile).await),
             (_, Some(NewsSource::Nexon(_))) => ("Nexon forum", super::get_news(profile).await),
             (_, Some(NewsSource::Pgr)) => ("PGR", super::get_pgr_news().await),
             (_, Some(NewsSource::Steam)) => ("Steam", super::get_steam_news(profile).await),
             (InstallMode::Netease, _) => ("NTE", super::get_nte_news().await),
+            (InstallMode::Wwm, _) => ("Where Winds Meet", super::get_wwm_news().await),
             _ => return None,
         };
         Some(pair)
@@ -1067,6 +1069,47 @@ pub async fn get_nte_news() -> Result<Value, String> {
     ))
 }
 
+// ------------ Where Winds Meet News ------------
+// Reads the news page of the game's website, which gives each post's title, date and picture.
+
+const WWM_NEWS_URL: &str = "https://www.wherewindsmeetgame.com/news/";
+
+// Returns the pattern that reads one post's link, picture, title, month and day, and year.
+fn wwm_post_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r#"<a href="(https://[^"]+)" class="news"[^>]*>\s*<div class="img">\s*<img src="(https://[^"]+)"[^>]*>"#,
+            r#"[\s\S]*?<p class="news_tit">([\s\S]*?)</p>[\s\S]*?<p class="date_day">([\d.]+)</p>"#,
+            r#"\s*<p class="date_year">(\d+)</p>"#,
+        ))
+        .expect("static regex")
+    })
+}
+
+// Shapes the news page's posts, in the site's order, into notices, news and slides.
+fn wwm_to_peebify_news(html: &str) -> Value {
+    let (mut notices, mut news, mut slides) = (Vec::new(), Vec::new(), Vec::new());
+    for post in wwm_post_re().captures_iter(html).take(MAX_ITEMS) {
+        let (url, title) = (&post[1], clean_text(&post[3]));
+        let list = if is_notice(&title) { &mut notices } else { &mut news };
+        list.push(article(&title, url, short_date(&format!("{}.{}", &post[5], &post[4]))));
+        if slides.len() < MAX_SLIDES {
+            slides.push(slide(&post[2], url));
+        }
+    }
+    envelope(notices, news, slides)
+}
+
+// Fetches the website's news page and shapes it for the home screen.
+pub async fn get_wwm_news() -> Result<Value, String> {
+    let html = http::get_text(WWM_NEWS_URL).await?;
+    if !wwm_post_re().is_match(&html) {
+        return Err("the Where Winds Meet news page lists no posts".to_string());
+    }
+    Ok(wwm_to_peebify_news(&html))
+}
+
 // ------------ Punishing: Gray Raven News ------------
 // Reads Kuro's public news JSON for PGR and splits it into notices, news and banner slides.
 
@@ -1598,6 +1641,29 @@ mod tests {
         assert_eq!(decode_html_entities("&#39;&#x27;&#X27;"), "'''");
         assert_eq!(decode_html_entities("Tom &amp; Jerry &lt;3"), "Tom & Jerry <3");
         assert_eq!(decode_html_entities("&#12a; &bogus;"), "&#12a; &bogus;");
+    }
+
+    // ------------ Where Winds Meet News Tests ------------
+
+    #[test]
+    fn a_where_winds_meet_post_becomes_an_article_and_a_slide() {
+        let post = |file: &str, title: &str, day: &str| {
+            format!(
+                "<li>\n<a href=\"https://site/{file}.html\" class=\"news\" title=\"x\" target=\"_blank\">\n\
+                 <div class=\"img\">\n<img src=\"https://pic/{file}.jpg\" alt=\"img\">\n</div>\n<div class=\"mess\">\n\
+                 <p class=\"news_tit\">{title}</p>\n<p class=\"news_text\">text</p>\n</div>\n<div class=\"date\">\n\
+                 <p class=\"date_day\">{day}</p>\n<p class=\"date_year\">2026</p>\n</div>\n</a>\n</li>"
+            )
+        };
+        let page = [post("a", "Songs &amp; Swords", "12.25"), post("b", "Maintenance Plan", "05.19")].concat();
+        let shown = |file| slide(&format!("https://pic/{file}.jpg"), &format!("https://site/{file}.html"));
+        let wanted = envelope(
+            vec![article("Maintenance Plan", "https://site/b.html", "05-19")],
+            vec![article("Songs & Swords", "https://site/a.html", "12-25")],
+            vec![shown("a"), shown("b")],
+        );
+        assert_eq!(wwm_to_peebify_news(&page), wanted);
+        assert_eq!(wwm_to_peebify_news("<html>maintenance</html>"), envelope(Vec::new(), Vec::new(), Vec::new()));
     }
 
     // ------------ Reverse: 1999 News Tests ------------

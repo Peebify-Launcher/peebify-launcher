@@ -16,6 +16,10 @@ use peebify_transfer::part::{discard_part, part_path_for};
 use peebify_transfer::Sealed;
 use serde_json::{json, Value};
 
+use super::quality::{
+    count_present, forget_quality_switch, installed_quality, launch_quality, note_quality_switch, selected_quality,
+    steam_quality, QualityBytes, QualityFiles,
+};
 use crate::backend::downloads::engine::{JobCore, JobKind};
 use crate::backend::downloads::extract::Extracted;
 use crate::backend::downloads::install::{combine_url, file_url, resource_list_preview, Preview};
@@ -28,6 +32,7 @@ use crate::backend::downloads::validator::{
     self, write_game_config, SavedEntry, SavedIndex, GAME_CONFIG_FILE, LOCAL_INDEX_FILE,
 };
 use crate::backend::library::game_profiles::{self, Endpoint, GameProfile};
+use crate::backend::library::launch::split_launch_args;
 use crate::backend::system::fs_util::{json_version, manifest_key, md5_hex, safe_join};
 use crate::backend::system::host::{self, App};
 use crate::backend::system::http;
@@ -38,6 +43,8 @@ const PREDOWNLOAD_CHANNEL: &str = "predownload";
 pub(super) const PACK_RECORD_DIR: &str = "launcherDownloadConfig";
 const RESOURCE_DIR: &str = "Client/Saved/Resources";
 const ORIGIN_INDEX_FILE: &str = "OriginResource.json";
+const PACKAGE_STATE: &str = "Client/Saved/LauncherBridge/PackageState.json";
+const PACKAGE_ARG: &str = "-krpkg=";
 
 static CONFIG_CACHE: http::TtlCache<Arc<Value>> = http::TtlCache::new(Duration::from_secs(120), 4);
 const INDEX_KEPT: Duration = Duration::from_secs(120);
@@ -139,6 +146,9 @@ impl Publisher for Kuro {
         Box::pin(async move {
             let bundle = self.bundle.lock().clone();
             write_config(sealed, dir, &manifest.version, app_id(job.profile()).as_deref(), bundle.as_ref())?;
+            if let Some(Err(e)) = bundle.map(|bundle| record_full_package(dir, &bundle.name)) {
+                log::warn!("Could not record the full package: {e}");
+            }
             Ok(true)
         })
     }
@@ -163,6 +173,29 @@ impl Publisher for Kuro {
     // Returns the selected resource quality as the install's variant.
     fn variant(&self, app: &App, profile: &GameProfile) -> Option<String> {
         selected_quality(app, profile)
+    }
+
+    // Returns the qualities the install's record and folders name.
+    fn qualities_on_disk(&self, profile: &GameProfile, root: &Path) -> Vec<String> {
+        qualities_on_disk(profile, root)
+    }
+
+    // Returns the sizes of each quality the game config offers.
+    fn quality_sizes<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+    ) -> BoxFuture<'a, Result<HashMap<String, QualityBytes>, String>> {
+        Box::pin(quality_sizes(profile))
+    }
+
+    // Counts the files in place that only one quality uses.
+    fn quality_files<'a>(
+        &'a self,
+        profile: &'a GameProfile,
+        root: &'a Path,
+        asked: &'a [String],
+    ) -> BoxFuture<'a, Result<HashMap<String, QualityFiles>, String>> {
+        Box::pin(quality_files(profile, root, asked))
     }
 
     // Reads the latest version from the live channel, else from the first quality pack.
@@ -195,9 +228,6 @@ impl Publisher for Kuro {
 
     // Returns the launch arguments for the quality on disk that is closest to the selected one.
     fn launch_args(&self, app: &App, profile: &GameProfile, root: &Path) -> Vec<String> {
-        let Some(by_quality) = profile.resource_quality else {
-            return Vec::new();
-        };
         let Some(selected) = selected_quality(app, profile) else {
             return Vec::new();
         };
@@ -207,7 +237,12 @@ impl Publisher for Kuro {
             game_profiles::profile_id(profile),
             qualities_on_disk(profile, root)
         );
-        by_quality.args_of(&choice).map(|args| args.iter().map(|a| a.to_string()).collect()).unwrap_or_default()
+        let args = quality_args(profile, root, &choice);
+        let key = format!("games.{}.launchArgs", game_profiles::profile_id(profile));
+        match app.backend().config.get(&key) {
+            Value::String(custom) => yield_package(args, &split_launch_args(&custom)),
+            _ => args,
+        }
     }
 
     // Clears the pending quality switch note.
@@ -363,7 +398,7 @@ async fn resolve_bundle(name: &str, game_config: &Value, bundle: &str) -> Result
             None => base_rel = Some(pack_base),
             Some(base) if base != pack_base => {
                 return Err(format!(
-                    "{name}: the {bundle} packs download from different folders, which Peebify can't handle yet."
+                    "Peebify can't download the {bundle} packs for {name} yet because they come from different folders"
                 ));
             }
             Some(_) => {}
@@ -753,44 +788,6 @@ pub(super) fn bundle_bytes(game_config: &Value, bundle: &str) -> Option<(u64, u6
     Some((download, install))
 }
 
-// Returns the quality whose launch arguments Steam's own launch arguments always include.
-fn steam_pinned_quality(profile: &GameProfile) -> Option<String> {
-    let fixed = profile.steam_launch_args;
-    profile.resource_quality?.args.iter().find_map(|(quality, args)| {
-        let pinned = !fixed.is_empty() && !args.is_empty() && args.iter().all(|arg| fixed.contains(arg));
-        pinned.then(|| quality.to_string())
-    })
-}
-
-// Returns the quality Steam forces when the game launches through a detected Steam copy.
-pub(super) fn steam_quality(app: &App, profile: &GameProfile) -> Option<String> {
-    let pinned = steam_pinned_quality(profile)?;
-    let config = &app.backend().config;
-    let profile_id = game_profiles::profile_id(profile);
-    if config.get(&format!("games.{profile_id}.launchViaSteam")) == Value::Bool(false) {
-        return None;
-    }
-    let game_path = config.get(&format!("games.{profile_id}.gamePath"));
-    let root = Path::new(game_path.as_str().filter(|p| !p.is_empty())?);
-    crate::backend::library::steam::detect(root, profile)?;
-    crate::backend::library::steam::steam_exe()?;
-    Some(pinned)
-}
-
-// Returns the quality Steam forces, else the user's choice when valid, else the default.
-pub(super) fn selected_quality(app: &App, profile: &GameProfile) -> Option<String> {
-    let default = game_profiles::resource_quality_default(profile)?;
-    if let Some(quality) = steam_quality(app, profile) {
-        return Some(quality);
-    }
-    let key = format!("games.{}.resourceQuality", game_profiles::profile_id(profile));
-    let chosen = app.backend().config.get(&key);
-    Some(match chosen.as_str() {
-        Some(q) if game_profiles::offers_quality(profile, q) => q.to_string(),
-        _ => default.to_string(),
-    })
-}
-
 // Returns the qualities the game config records as installed, in lower case.
 fn recorded_qualities(install_path: &Path) -> Vec<String> {
     std::fs::read_to_string(install_path.join(GAME_CONFIG_FILE))
@@ -845,7 +842,7 @@ fn qualities_in_folders(profile: &GameProfile, install_path: &Path) -> Vec<Strin
 }
 
 // Returns the qualities on disk, assuming the default for an install with no recorded quality.
-pub(super) fn qualities_on_disk(profile: &GameProfile, install_path: &Path) -> Vec<String> {
+fn qualities_on_disk(profile: &GameProfile, install_path: &Path) -> Vec<String> {
     let Some(default) = game_profiles::resource_quality_default(profile) else {
         return Vec::new();
     };
@@ -873,31 +870,47 @@ pub(super) fn qualities_on_disk(profile: &GameProfile, install_path: &Path) -> V
     recorded
 }
 
-// Returns the selected quality when it is on disk, else another quality that is.
-pub(super) fn launch_quality(profile: &GameProfile, install_path: &Path, selected: &str) -> String {
-    installed_quality(profile, install_path, Some(selected)).unwrap_or_else(|| selected.to_string())
+// Reads the record of each quality's package, basic or full, that the game and the official launcher share.
+fn package_state(install_path: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(install_path.join(PACKAGE_STATE)).ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
 }
 
-// Returns the settings key that notes a pending quality switch.
-pub(super) fn quality_switch_key(profile_id: &str) -> String {
-    format!("games.{profile_id}.qualitySwitch")
+// Tells whether the record names the basic package for a quality.
+fn is_basic_package(state: &Value, bundle: &str) -> bool {
+    state["tiers"][bundle]["packageType"] == "min"
 }
 
-// Clears a pending quality switch note, doing nothing when there is none.
-pub(super) fn forget_quality_switch(app: &App, profile_id: &str) {
-    let state = app.backend();
-    let key = quality_switch_key(profile_id);
-    if state.config.get(&key).is_null() {
-        return;
+// Corrects a record that names the basic package, since an install here is always the full one.
+fn record_full_package(install_path: &Path, bundle: &str) -> Result<(), String> {
+    let Some(mut state) = package_state(install_path).filter(|state| is_basic_package(state, bundle)) else {
+        return Ok(());
+    };
+    state["tiers"][bundle]["packageType"] = json!("max");
+    crate::backend::system::fs_util::write_atomic(&install_path.join(PACKAGE_STATE), state.to_string().as_bytes())
+}
+
+// Returns the launch arguments of a quality with its package, which the game's own resource cleanup goes by.
+fn quality_args(profile: &GameProfile, install_path: &Path, quality: &str) -> Vec<String> {
+    let Some(args) = profile.resource_quality.and_then(|choices| choices.args_of(quality)) else {
+        return Vec::new();
+    };
+    let basic = package_state(install_path).is_some_and(|state| is_basic_package(&state, &bundle_name(quality)));
+    let package = format!("{PACKAGE_ARG}{}", if basic { "min" } else { "max" });
+    args.iter().map(|arg| arg.to_string()).chain([package]).collect()
+}
+
+// Tells whether a launch argument names the package.
+fn names_package(arg: &str) -> bool {
+    arg.get(..PACKAGE_ARG.len()).is_some_and(|start| start.eq_ignore_ascii_case(PACKAGE_ARG))
+}
+
+// Drops the package argument when the player's own launch options name one.
+fn yield_package(mut args: Vec<String>, custom: &[String]) -> Vec<String> {
+    if custom.iter().any(|arg| names_package(arg)) {
+        args.retain(|arg| !names_package(arg));
     }
-    crate::backend::system::config::set_config_value(app, &key, Value::Null);
-    state.config.flush();
-}
-
-// Returns the preferred quality if it is on disk, else the first one on disk, or None.
-pub(super) fn installed_quality(profile: &GameProfile, install_path: &Path, preferred: Option<&str>) -> Option<String> {
-    let on_disk = qualities_on_disk(profile, install_path);
-    preferred.filter(|p| on_disk.iter().any(|q| q == p)).map(str::to_string).or_else(|| on_disk.into_iter().next())
+    args
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -923,25 +936,6 @@ fn other_quality_indexes(game_config: &Value, packs: &[String]) -> Vec<String> {
         }
     }
     out
-}
-
-// Notes a pending switch when the selected quality is not among the ones on disk.
-pub(super) fn note_quality_switch(app: &App, profile: &GameProfile, install_path: &Path) {
-    let Some(quality) = selected_quality(app, profile) else {
-        return;
-    };
-    let on_disk = qualities_on_disk(profile, install_path);
-    if on_disk.is_empty() || on_disk.contains(&quality) {
-        return;
-    }
-    let profile_id = game_profiles::profile_id(profile);
-    log::info!(
-        "{profile_id} is switching to {} quality ({} on disk).",
-        bundle_name(&quality),
-        on_disk.iter().map(|q| bundle_name(q)).collect::<Vec<_>>().join(" + ")
-    );
-    crate::backend::system::config::set_config_value(app, &quality_switch_key(profile_id), json!(quality));
-    app.backend().config.flush();
 }
 
 // Names files only other qualities list, leaving a list that cannot be fetched alone.
@@ -1048,7 +1042,7 @@ fn from_other_channel(install_path: &Path, app_id: Option<&str>) -> bool {
 }
 
 // ------------ Install Preview ------------
-// The download and install size of the selected quality, and which qualities are on disk.
+// The download and install size of the selected quality.
 
 // Returns the preview from the config's sizes, falling back to the full file list.
 pub(super) async fn preview(profile: &GameProfile, quality: Option<&str>) -> Result<Preview, String> {
@@ -1065,84 +1059,61 @@ pub(super) async fn preview(profile: &GameProfile, quality: Option<&str>) -> Res
     Ok(resource_list_preview(resolve(profile, quality).await?.0))
 }
 
-// Returns which qualities are on disk, the one Steam forces and, when asked, each quality's sizes.
-pub(crate) async fn get_resource_quality(
-    app: &App,
-    game_id: &str,
-    with_sizes: bool,
-) -> Result<ResourceQualities, String> {
-    let game_id = known_or_active(app, game_id)?;
-    let profile = game_profiles::profile(&game_id);
-    let Some(qualities) = profile.resource_quality else {
-        return Ok(ResourceQualities::default());
-    };
-    let key = format!("games.{}.gamePath", game_profiles::profile_id(profile));
-    let game_path = app.backend().config.get(&key);
-    let installed = match game_path.as_str().filter(|p| !p.is_empty()) {
-        Some(path) => qualities_on_disk(profile, std::path::Path::new(path)),
-        None => Vec::new(),
-    };
-    let steam = steam_quality(app, profile);
+// ------------ Quality Files ------------
+// The sizes of each quality and how many of the files only it uses are in place.
 
-    if !with_sizes {
-        return Ok(ResourceQualities { installed, sizes: HashMap::new(), steam_quality: steam });
+// Returns the download and install size of each quality the game config offers.
+async fn quality_sizes(profile: &GameProfile) -> Result<HashMap<String, QualityBytes>, String> {
+    let config = game_config(profile, false).await?;
+    if !is_bundle_config(&config) {
+        return Ok(HashMap::new());
     }
+    let qualities = profile.resource_quality.into_iter().flat_map(|choices| choices.args);
+    Ok(qualities
+        .filter_map(|(quality, _)| {
+            let (download, install) = bundle_bytes(&config, &bundle_name(quality))?;
+            let bytes = QualityBytes { download_bytes: download as f64, install_bytes: install as f64 };
+            Some((quality.to_string(), bytes))
+        })
+        .collect())
+}
 
-    let mut sizes = HashMap::new();
-    match game_config(profile, false).await {
-        Ok(config) if is_bundle_config(&config) => {
-            for (quality, _) in qualities.args {
-                let bundle = bundle_name(quality);
-                if let Some((download, install)) = bundle_bytes(&config, &bundle) {
-                    let bytes = QualityBytes { download_bytes: download as f64, install_bytes: install as f64 };
-                    sizes.insert(quality.to_string(), bytes);
-                }
-            }
+// Counts the files in place that only one quality uses, for the asked qualities and any with files in their folder.
+async fn quality_files(
+    profile: &GameProfile,
+    root: &Path,
+    asked: &[String],
+) -> Result<HashMap<String, QualityFiles>, String> {
+    let name = game_profiles::display_name(profile);
+    let game_config = game_config(profile, false).await?;
+    if !is_bundle_config(&game_config) {
+        return Err(format!("{name}'s server offers no resource qualities."));
+    }
+    let cdns = cdn_urls(&game_config);
+    let mut files = HashMap::new();
+    for (quality, _) in profile.resource_quality.into_iter().flat_map(|choices| choices.args) {
+        let there = asked.iter().any(|asked| asked == quality)
+            || quality_dir(profile, root, quality).is_some_and(|dir| folder_has_files(&dir));
+        if !there {
+            continue;
         }
-        Ok(_) => {}
-        Err(e) => log::debug!("Resource quality sizes unavailable for {game_id}: {e}"),
+        let Ok(packs) = exclusive_packs(&game_config, &bundle_name(quality)) else {
+            continue;
+        };
+        let mut entries = Vec::new();
+        for pack in &packs {
+            let index_file = game_config["resourcePacks"][pack.as_str()]["indexFile"].as_str().unwrap_or("").trim();
+            if index_file.is_empty() {
+                continue;
+            }
+            entries.extend(index_entries(&*fetch_index(name, &cdns, index_file).await?.1, ""));
+        }
+        let dir = root.to_path_buf();
+        let counted = host::spawn_blocking(move || count_present(&dir, &entries)).await;
+        files.insert(quality.to_string(), counted.unwrap_or(QualityFiles { present: 0.0, total: 0.0 }));
     }
-    Ok(ResourceQualities { installed, sizes, steam_quality: steam })
+    Ok(files)
 }
-
-// Refuses a game id that names no known game and returns the named game, or the active one for an empty id.
-fn known_or_active(app: &App, game_id: &str) -> Result<String, String> {
-    if let Some(refusal) = crate::backend::unknown_game_refusal(Some(game_id)) {
-        return Err(crate::backend::refusal_text(&refusal));
-    }
-    Ok(if game_id.is_empty() { app.backend().config.active_game_id() } else { game_id.to_string() })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct QualityBytes {
-    pub download_bytes: f64,
-    pub install_bytes: f64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ResourceQualities {
-    pub installed: Vec<String>,
-    pub sizes: HashMap<String, QualityBytes>,
-    pub steam_quality: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct QualityFiles {
-    pub present: f64,
-    pub total: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct QualityCheck {
-    pub selected: String,
-    pub launch_with: String,
-    pub on_disk: Vec<String>,
-    pub files: HashMap<String, QualityFiles>,
-}
-
-// ------------ Quality Check ------------
-// Compares what is selected with what is on disk and with what a launch would pass the game, counting each quality's
-// own files against its file list. It changes nothing: the answer decides whether Apply or a repair is what is needed.
 
 // Returns the packs of a quality that no other quality uses.
 fn exclusive_packs(game_config: &Value, bundle: &str) -> Result<Vec<String>, String> {
@@ -1155,77 +1126,6 @@ fn exclusive_packs(game_config: &Value, bundle: &str) -> Result<Vec<String>, Str
         .flat_map(|(_, other)| other["resourcePacks"].as_array().into_iter().flatten().filter_map(Value::as_str))
         .collect();
     Ok(packs.into_iter().filter(|pack| !others.contains(pack.as_str())).collect())
-}
-
-// Counts the entries present on disk at their listed size, and the total.
-fn count_present(install_path: &Path, entries: &[Entry]) -> (usize, usize) {
-    let present = entries
-        .iter()
-        .filter(|entry| {
-            crate::backend::system::fs_util::safe_join(install_path, &entry.path)
-                .ok()
-                .and_then(|path| std::fs::metadata(path).ok())
-                .is_some_and(|meta| meta.is_file() && meta.len() == entry.size)
-        })
-        .count();
-    (present, entries.len())
-}
-
-// Reports the selected, on-disk and launch quality with each quality's file counts, changing nothing.
-pub(crate) async fn check_resource_quality(app: &App, game_id: &str) -> Result<QualityCheck, String> {
-    let game_id = known_or_active(app, game_id)?;
-    let profile = game_profiles::profile(&game_id);
-    let profile_id = game_profiles::profile_id(profile);
-    let name = game_profiles::display_name(profile);
-    let (Some(qualities), Some(selected)) =
-        (profile.resource_quality, selected_quality(app, profile))
-    else {
-        return Err(format!("{name} has no resource quality to check."));
-    };
-    let game_path = app.backend().config.get(&format!("games.{profile_id}.gamePath"));
-    let Some(path) = game_path.as_str().filter(|p| !p.is_empty()).map(PathBuf::from).filter(|p| p.is_dir()) else {
-        return Err(format!("{name} isn't installed."));
-    };
-    let game_config = match game_config(profile, false).await {
-        Ok(config) if is_bundle_config(&config) => config,
-        Ok(_) => return Err(format!("{name}'s server offers no resource qualities.")),
-        Err(e) => return Err(e),
-    };
-    let cdns = cdn_urls(&game_config);
-    let on_disk = qualities_on_disk(profile, &path);
-
-    let mut files = HashMap::new();
-    for quality in qualities.args.iter().map(|(quality, _)| quality.to_string()) {
-        let there = on_disk.contains(&quality)
-            || quality == selected
-            || quality_dir(profile, &path, &quality).is_some_and(|dir| folder_has_files(&dir));
-        if !there {
-            continue;
-        }
-        let Ok(packs) = exclusive_packs(&game_config, &bundle_name(&quality)) else {
-            continue;
-        };
-        let mut entries = Vec::new();
-        for pack in &packs {
-            let index_file = game_config["resourcePacks"][pack.as_str()]["indexFile"].as_str().unwrap_or("").trim();
-            if index_file.is_empty() {
-                continue;
-            }
-            match fetch_index(name, &cdns, index_file).await {
-                Ok((_, index)) => entries.extend(index_entries(&index, "")),
-                Err(e) => return Err(e),
-            }
-        }
-        let dir = path.clone();
-        let (present, total) = host::spawn_blocking(move || count_present(&dir, &entries)).await.unwrap_or((0, 0));
-        files.insert(quality, QualityFiles { present: present as f64, total: total as f64 });
-    }
-
-    let launch_with = launch_quality(profile, &path, &selected);
-    log::info!(
-        "{name}: quality check: selected {selected}, on disk {on_disk:?}, launches at {launch_with}, files {files:?}"
-    );
-    Ok(QualityCheck { selected, launch_with, on_disk, files })
 }
 
 // ------------ Kuro Local Settings ------------
@@ -1770,7 +1670,7 @@ mod kuro_tests {
     use crate::backend::downloads::engine::{required_free_bytes, HEADROOM_INSTALL};
     use crate::backend::downloads::manifest::{Base, Hash, Patch, PatchFile};
     use crate::backend::downloads::validator::update_game_config_file;
-    use crate::backend::library::game_profiles::{Choices, Install, KuroFeed};
+    use crate::backend::library::game_profiles::{Install, KuroFeed};
     use crate::backend::system::fs_util::TempDir;
 
     use super::{arrange, offer, pack_version, same_version, Offer, *};
@@ -2028,18 +1928,33 @@ mod kuro_tests {
     }
 
     #[test]
-    fn steam_pins_the_quality_its_launch_entry_passes() {
-        assert_eq!(steam_pinned_quality(game_profiles::profile("wuwa")), None);
-        let steam = |steam_launch_args| GameProfile {
-            steam_launch_args,
-            resource_quality: Some(Choices { args: &[("hd", &["-krqlv=hd"])], default: "hd" }),
-            ..GameProfile::BLANK
-        };
-        let pinned = steam(&["-krqlv=hd"]);
-        assert_eq!(steam_pinned_quality(&pinned).as_deref(), Some("hd"));
-        assert_eq!(steam_pinned_quality(game_profiles::profile("pgr")), None);
-        let unpinned = steam(&["-dx12"]);
-        assert_eq!(steam_pinned_quality(&unpinned), None);
+    fn a_launch_names_the_basic_package_only_when_the_game_recorded_it() {
+        let wuwa = game_profiles::profile("wuwa");
+        let dir = TempDir::new("package-type");
+        assert_eq!(quality_args(wuwa, dir.path(), "hd"), ["-krqlv=hd", "-krpkg=max"]);
+        let state = "\u{feff}{\"schemaVersion\":1,\"tiers\":{\"SD\":{\"packageType\":\"min\",\"updatedAtUtc\":\"x\"}}}";
+        dir.write(PACKAGE_STATE, state.as_bytes());
+        assert_eq!(quality_args(wuwa, dir.path(), "sd"), ["-krqlv=sd", "-krpkg=min"]);
+        assert_eq!(quality_args(wuwa, dir.path(), "hd"), ["-krqlv=hd", "-krpkg=max"], "each quality has its own");
+        assert!(quality_args(game_profiles::profile("pgr"), dir.path(), "hd").is_empty());
+
+        record_full_package(dir.path(), "HD").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join(PACKAGE_STATE)).unwrap(), state, "nothing to correct");
+        record_full_package(dir.path(), "SD").unwrap();
+        assert_eq!(quality_args(wuwa, dir.path(), "sd"), ["-krqlv=sd", "-krpkg=max"], "a finished install is whole");
+        assert_eq!(package_state(dir.path()).unwrap()["schemaVersion"], json!(1));
+        dir.write(PACKAGE_STATE, b"not json");
+        record_full_package(dir.path(), "SD").unwrap();
+        assert_eq!(quality_args(wuwa, dir.path(), "sd"), ["-krqlv=sd", "-krpkg=max"]);
+    }
+
+    #[test]
+    fn a_package_in_the_players_launch_options_replaces_ours() {
+        let ours = || vec!["-krqlv=sd".to_string(), "-krpkg=max".to_string()];
+        assert_eq!(yield_package(ours(), &split_launch_args("-dx11 -krpkg=min")), ["-krqlv=sd"]);
+        assert_eq!(yield_package(ours(), &split_launch_args("-KrPkg=min")), ["-krqlv=sd"]);
+        assert_eq!(yield_package(ours(), &split_launch_args("-dx11 -krpkg")), ours(), "it names no package");
+        assert_eq!(yield_package(ours(), &[]), ours());
     }
 
     fn quality_folder(root: &Path, quality: &str, files: &[&str]) {
@@ -2127,7 +2042,7 @@ mod kuro_tests {
         );
         assert_eq!(
             count_present(dir.path(), &entries),
-            (1, 3),
+            QualityFiles { present: 1.0, total: 3.0 },
             "a file of the wrong size or a missing one is not in place"
         );
     }

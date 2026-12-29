@@ -936,12 +936,17 @@ fn date_in(locale: &Locale, ts: f64, parts: DateParts) -> String {
     if picture.is_empty() {
         return String::new();
     }
-    let picture = wide(&picture);
-    let shown = filled(|buffer| unsafe {
-        let at = Some(std::ptr::from_ref(&time));
-        GetDateFormatEx(locale.name(), ENUM_DATE_FORMATS_FLAGS(0), at, PCWSTR(picture.as_ptr()), buffer, PCWSTR::null())
-    });
+    let shown = draw_date(locale, &time, &picture);
     shown.unwrap_or_else(|| format!("{}-{:02}-{:02}", time.wYear, time.wMonth, time.wDay))
+}
+
+// Writes a date the way a Windows date picture asks for.
+fn draw_date(locale: &Locale, time: &SYSTEMTIME, picture: &str) -> Option<String> {
+    let picture = wide(picture);
+    filled(|buffer| unsafe {
+        let at = Some(std::ptr::from_ref(time));
+        GetDateFormatEx(locale.name(), ENUM_DATE_FORMATS_FLAGS(0), at, PCWSTR(picture.as_ptr()), buffer, PCWSTR::null())
+    })
 }
 
 // Tells whether the given locale shows 12 hour time, unless the setting forces a form.
@@ -2567,10 +2572,10 @@ mod i18n_tests {
     #[test]
     fn the_usage_scan_reads_literals_prefixes_and_asked_keys() {
         let mut uses = Uses::default();
-        uses.scan(r#"let a = t("common.close"); format!("mods.tabs.{tab}"); "Open {game}""#, RUST_QUOTES);
+        uses.scan(r#"let a = t("common.close"); format!("shaders.views.{view}"); "Open {game}""#, RUST_QUOTES);
         uses.scan(r#"x = t("home.play"); y = format!("app.jobDone.title.{kind}"); z = "ui.tip""#, RUST_QUOTES);
         assert!(uses.has("common.close") && uses.has("home.play") && uses.has("ui.tip"));
-        assert!(uses.has("mods.tabs.browse") && uses.has("app.jobDone.title.install"));
+        assert!(uses.has("shaders.views.queue") && uses.has("app.jobDone.title.install"));
         assert!(uses.has("games.genshin.name") && !uses.has("common.open"));
         uses.scan(r#""files""#, RUST_QUOTES);
         assert!(uses.has("files_one") && uses.has("files_other"));

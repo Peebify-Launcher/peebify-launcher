@@ -160,7 +160,7 @@ pub struct BackendState {
 impl BackendState {
     // Builds the backend state and its managers from a loaded config, without any startup work.
     pub(crate) fn assemble(app: &App, user_data: PathBuf, config: Arc<LauncherConfig>) -> Self {
-        let logs_dir = user_data.join("logs");
+        let logs_dir = system::host::prepared_logs_dir().map_or_else(|| user_data.join("logs"), PathBuf::from);
         let api_config = ApiConfig::new(&user_data);
         let wallpaper = WallpaperCache::new(app.clone(), &user_data);
         let game = GameManager::new(app.clone());
@@ -187,10 +187,8 @@ impl BackendState {
 
     // Sets up logging and the config, starts the background cleanups and builds the backend state.
     pub fn init(app: &App, user_data: PathBuf) -> Self {
-        let logs_dir = user_data.join("logs");
         let _ = std::fs::create_dir_all(&user_data);
-        let _ = std::fs::create_dir_all(&logs_dir);
-
+        let logs_dir = system::host::prepared_logs_dir().map_or_else(|| user_data.join("logs"), PathBuf::from);
         system::logger::init(&logs_dir, Some(system::platform::is_boot_launch()));
 
         let config = LauncherConfig::load(&user_data);
@@ -212,6 +210,7 @@ impl BackendState {
         });
         let state = Self::assemble(app, user_data, config);
         system::remote_config::drop_old_overrides(&state.user_data);
+        let _ = std::fs::remove_dir_all(state.user_data.join("crash-reports"));
         let content_on = state.config.get("behavior.peebifyContent") != serde_json::Value::Bool(false);
         system::remote_config::load_endpoints(&state.user_data, content_on);
         downloads::queue::load_saved(app, &state.user_data);

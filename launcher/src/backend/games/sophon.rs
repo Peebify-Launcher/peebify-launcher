@@ -15,8 +15,8 @@ use winreg::{RegKey, RegValue};
 use crate::backend::downloads::engine::JobKind;
 use crate::backend::downloads::install::{merge_parts, Preview};
 use crate::backend::downloads::manifest::{
-    json_u64, md5_from_hex, Base, Before, Chunk, Cx, Delta, Entry, Hash, Leftovers, Manifest, OfficialLauncher, Patch,
-    Policy, Publisher, Source, Store, MAX_CHUNK_BYTES,
+    json_u64, Base, Before, Chunk, Cx, Delta, Entry, Hash, Leftovers, Manifest, OfficialLauncher, Patch, Policy,
+    Publisher, Source, Store, MAX_CHUNK_BYTES,
 };
 use crate::backend::downloads::validator::{Record, Triage};
 use crate::backend::downloads::{engine, extract};
@@ -144,7 +144,7 @@ fn parse_chunk(buf: &[u8]) -> Result<Chunk, String> {
         let key = r.varint()?;
         match (key >> 3, key & 7) {
             (1, 2) => c.name = r.string()?.into(),
-            (2, 2) => c.md5 = md5_from_hex(&r.string()?).ok_or("chunk md5 is not 32 hex characters")?,
+            (2, 2) => c.hash = Hash::md5(&r.string()?).ok_or("chunk md5 is not 32 hex characters")?,
             (3, 0) => c.offset = r.varint()?,
             (4, 0) => c.compressed_size = r.varint()?,
             (5, 0) => c.size = r.varint()?,
@@ -1654,7 +1654,7 @@ mod sophon_tests {
         assert!(parse_chunk(&bad).unwrap_err().contains("md5"));
         let mut good = vec![0x0a, 1, b'a', 0x12, 32];
         good.extend_from_slice(md5_hex(b"a").as_bytes());
-        assert_eq!(hex::encode(parse_chunk(&good).unwrap().md5), md5_hex(b"a"));
+        assert_eq!(parse_chunk(&good).unwrap().hash.expected(), md5_hex(b"a"));
     }
 
     #[test]

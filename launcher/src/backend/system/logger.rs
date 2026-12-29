@@ -1,16 +1,17 @@
 // ------------ Launcher Logger ------------
-// Writes the launch log and the crash log in the logs folder. Old logs are pruned, the Windows user folder is
-// hidden in paths, and a note is added when the last session did not exit cleanly.
+// Writes the launch log and the crash log in the logs folder, which is the player's, so no link there is followed.
+// Old logs are pruned, user folders are hidden in paths, and a session that did not exit cleanly is noted.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
+use peebify_helpers::common::process::{create_log_file, open_unlinked, rename_unlinked};
 use serde_json::Value;
 
 const KEEP_PREVIOUS_LAUNCH_LOGS: usize = 4;
@@ -186,10 +187,11 @@ pub fn init(logs_dir: &Path, boot_launch: Option<bool>) {
         let current = launch_name.clone();
         let _ = std::thread::Builder::new()
             .name("log-prune".to_string())
-            .spawn(move || prune_old_launch_logs(&dir, &current));
+            .spawn(move || super::platform::as_desktop_user(|| prune_old_launch_logs(&dir, &current)));
     }
     let session_marker = logs_dir.join(SESSION_MARKER);
-    let unclean_previous = std::fs::read_to_string(&session_marker).ok();
+    let unclean_previous =
+        super::platform::as_desktop_user(|| std::fs::read_to_string(&session_marker)).and_then(Result::ok);
     let sink = Sink {
         launch_file: logs_dir.join(&launch_name),
         crash_file: logs_dir.join("crashes.log"),
@@ -202,7 +204,7 @@ pub fn init(logs_dir: &Path, boot_launch: Option<bool>) {
     let Some(sink) = SINK.get() else {
         return;
     };
-    let _ = std::fs::write(&sink.session_marker, &launch_name);
+    let _ = create_log_file(&sink.session_marker).and_then(|mut marker| marker.write_all(launch_name.as_bytes()));
 
     let mut opening = vec![format_line("info", &session_header(boot_launch))];
     if let Some(previous) = unclean_previous {
@@ -299,7 +301,7 @@ pub fn end_session(reason: &str) {
     };
     if !SESSION_ENDED.swap(true, Ordering::SeqCst) {
         write_line(false, "info", &format!("session end ({reason})"));
-        let _ = std::fs::remove_file(&sink.session_marker);
+        let _ = super::platform::as_desktop_user(|| std::fs::remove_file(&sink.session_marker));
     }
     flush();
 }
@@ -375,9 +377,9 @@ pub fn append(level: &str, message: &str) {
     write_line(false, &level, message);
 }
 
-// Returns where the crash log goes before the logger is set up, which is nowhere until the data folder is prepared.
+// Returns where the crash log goes before the logger is set up, which is nowhere until the logs folder is picked.
 fn fallback_crash_file() -> Option<PathBuf> {
-    super::host::prepared_data_dir().map(|dir| dir.join(super::host::LOGS_NAME).join("crashes.log"))
+    super::host::prepared_logs_dir().map(|dir| dir.join("crashes.log"))
 }
 
 // Writes a crash line, rotating the crash log first when it has grown past its limit.
@@ -389,21 +391,23 @@ fn crash(message: &str) {
     if let Some(crash_file) = crash_file {
         if let Ok(meta) = std::fs::metadata(&crash_file) {
             if meta.len() > MAX_CRASH_LOG_BYTES {
-                let rotated = PathBuf::from(format!("{}.1", crash_file.display()));
-                let _ = std::fs::rename(&crash_file, rotated);
+                let _ = rename_unlinked(&crash_file, "crashes.log.1".as_ref());
             }
         }
     }
     write_line(true, "crash", message);
 }
 
+// Opens a log to write at its end, making it when missing and refusing a link in its place.
+fn open_log(path: &Path) -> std::io::Result<File> {
+    let mut file = open_unlinked(path)?;
+    file.seek(SeekFrom::End(0))?;
+    Ok(file)
+}
+
 // Appends text to the crash log, printing to the console when that fails.
 fn append_crash_file(path: &Path, text: &str) {
-    let result = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.flush()));
+    let result = open_log(path).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.flush()));
     if let Err(e) = result {
         eprintln!("[logger] failed to write crash log: {e}");
     }
@@ -488,7 +492,7 @@ fn append_launch(sink: &Sink, state: &mut LaunchWriter, line: &str) {
         rotate_launch(sink, state);
     }
     if state.writer.is_none() {
-        match std::fs::OpenOptions::new().create(true).append(true).open(&sink.launch_file) {
+        match open_log(&sink.launch_file) {
             Ok(file) => {
                 state.written = file.metadata().map(|m| m.len()).unwrap_or(0);
                 state.writer = Some(BufWriter::new(file));
@@ -522,7 +526,7 @@ fn flush_launch(state: &mut LaunchWriter) {
 fn rotate_launch(sink: &Sink, state: &mut LaunchWriter) {
     state.writer = None;
     let rotated = sink.launch_file.with_extension("1.log");
-    let _ = std::fs::rename(&sink.launch_file, rotated);
+    let _ = rename_unlinked(&sink.launch_file, rotated.file_name().unwrap_or_default());
     state.written = 0;
 }
 
@@ -614,6 +618,20 @@ mod tests {
     use super::*;
 
     // ------------ Launcher Logger Tests ------------
+
+    #[test]
+    fn a_log_grows_at_its_end_and_never_writes_through_a_link() {
+        let dir = super::super::fs_util::TempDir::new("log-open");
+        let log = dir.write("crashes.log", b"one\n");
+        append_crash_file(&log, "two\n");
+        append_crash_file(&dir.path().join("new.log"), "first\n");
+        assert_eq!(std::fs::read(&log).unwrap(), b"one\ntwo\n");
+        assert_eq!(std::fs::read(dir.path().join("new.log")).unwrap(), b"first\n");
+        let kept = dir.write("other/kept.ini", b"kept");
+        std::fs::hard_link(&kept, dir.path().join("linked.log")).unwrap();
+        append_crash_file(&dir.path().join("linked.log"), "lost\n");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+    }
 
     #[test]
     fn reply_error_reads_only_real_failures() {

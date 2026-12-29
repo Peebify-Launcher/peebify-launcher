@@ -13,7 +13,7 @@ use md5::{Digest, Md5};
 use parking_lot::Mutex;
 use peebify_transfer::control::{Control, FileEvent, FileEvent as Event, FileHooks, FileHooks as Hooks, RunGate};
 use peebify_transfer::files::SharedFile;
-use peebify_transfer::fsx::TransferError;
+use peebify_transfer::fsx::{ContentHasher, TransferError};
 use peebify_transfer::part::with_suffix;
 use peebify_transfer::{ChunkError, ChunkSink, FileSpec, Sealed};
 #[cfg(test)]
@@ -22,13 +22,17 @@ use serde_json::Value;
 
 use crate::backend::downloads::engine::{note_write, BeforeWrite, JobCore, JobKind};
 use crate::backend::downloads::extract::Extracted;
-use crate::backend::downloads::install::{file_url, Preview};
+use crate::backend::downloads::install::{file_url, ContentPacks, Preview};
 use crate::backend::downloads::validator::{update_game_config_file, FileCheck, Record, Triage};
-use crate::backend::games::{bd2, bluepoch, dna, gf2, hypergryph, kuro, nte, silverpalace, sophon, yostar};
+use crate::backend::games::quality::{QualityBytes, QualityFiles};
+use crate::backend::games::{
+    bd2, bluepoch, dna, gf2, hypergryph, kuro, nte, silverpalace, sophon, wwm, yostar, zipped,
+};
 use crate::backend::library::game_profiles::{GameProfile, InstallMode};
 use crate::backend::library::launch::local_game_version_at;
 use crate::backend::system::fs_util::{
-    json_version, md5_hex, safe_join, tmp_sibling, write_all_at, write_unsynced, CRC32_PREFIX, CRC64_PREFIX,
+    checksum_matches, json_version, safe_join, tmp_sibling, write_all_at, write_unsynced, CRC32_PREFIX, CRC64_PREFIX,
+    MURMUR_PREFIX,
 };
 use crate::backend::system::host::App;
 
@@ -69,12 +73,14 @@ pub(crate) struct Entry {
     pub(in crate::backend) live: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, std::hash::Hash)]
 pub(crate) enum Hash {
+    #[default]
     None,
     Md5([u8; 16]),
     Crc32(u32),
     Crc64(u64),
+    Murmur(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +89,7 @@ pub(crate) enum Source {
     Range { url: Box<str>, offset: u64 },
     Segments { object: Box<str>, parts: Arc<[Segment]> },
     Zip { url: Box<str>, size: u64, hash: Hash },
+    Solid { stream: Arc<Solid>, at: u64, share: u64 },
     Chunks { store: Arc<Store>, chunks: Arc<[Chunk]> },
     Member { packs: Arc<[Pack]>, at: Option<MemberLoc> },
 }
@@ -91,6 +98,17 @@ pub(crate) enum Source {
 pub(crate) struct Pack {
     pub(in crate::backend) url: Box<str>,
     pub(in crate::backend) size: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Solid {
+    pub(in crate::backend) url: Box<str>,
+    pub(in crate::backend) offset: u64,
+    pub(in crate::backend) size: u64,
+    pub(in crate::backend) hash: Hash,
+    pub(in crate::backend) props: u8,
+    pub(in crate::backend) dict: u32,
+    pub(in crate::backend) unpacked: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -119,10 +137,17 @@ pub(crate) struct Store {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Chunk {
     pub(in crate::backend) name: Box<str>,
-    pub(in crate::backend) md5: [u8; 16],
+    pub(in crate::backend) hash: Hash,
     pub(in crate::backend) offset: u64,
     pub(in crate::backend) compressed_size: u64,
     pub(in crate::backend) size: u64,
+    pub(in crate::backend) cut: Option<Cut>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cut {
+    pub(in crate::backend) at: u64,
+    pub(in crate::backend) of: u64,
 }
 
 impl Store {
@@ -165,7 +190,7 @@ pub(in crate::backend) fn md5_from_hex(text: &str) -> Option<[u8; 16]> {
 }
 
 impl Hash {
-    // Reads a checksum from text as crc64, crc32 or md5, giving no checksum when it is none of them.
+    // Reads a checksum from text as crc64, crc32, MurmurHash3 or md5, giving no checksum when it is none of them.
     pub(in crate::backend) fn parse(text: &str) -> Self {
         let text = text.trim();
         if let Some(value) = text.strip_prefix(CRC64_PREFIX) {
@@ -173,6 +198,9 @@ impl Hash {
         }
         if let Some(value) = text.strip_prefix(CRC32_PREFIX) {
             return value.parse().map_or(Self::None, Self::Crc32);
+        }
+        if let Some(value) = text.strip_prefix(MURMUR_PREFIX) {
+            return value.parse().map_or(Self::None, Self::Murmur);
         }
         Self::md5(text).unwrap_or(Self::None)
     }
@@ -189,7 +217,20 @@ impl Hash {
             Self::Md5(md5) => hex::encode(md5),
             Self::Crc32(value) => format!("{CRC32_PREFIX}{value}"),
             Self::Crc64(value) => format!("{CRC64_PREFIX}{value}"),
+            Self::Murmur(value) => format!("{MURMUR_PREFIX}{value}"),
         }
+    }
+
+    // Checks bytes against the checksum, failing with what they gave and passing any when there is no checksum.
+    fn check(&self, bytes: &[u8]) -> Result<(), String> {
+        let expected = self.expected();
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let mut hasher = ContentHasher::for_expected(&expected);
+        hasher.update(bytes);
+        let got = hasher.finish();
+        checksum_matches(&expected, &got).then_some(()).ok_or(format!("got {got}, expected {expected}"))
     }
 }
 
@@ -209,6 +250,7 @@ impl Entry {
     pub(in crate::backend) fn url(&self) -> &str {
         match &self.source {
             Source::Url(url) | Source::Range { url, .. } | Source::Zip { url, .. } => url,
+            Source::Solid { stream, .. } => &stream.url,
             Source::Segments { object, .. } => object,
             Source::Chunks { .. } | Source::Member { .. } => "",
         }
@@ -229,18 +271,19 @@ impl Entry {
         match &self.source {
             Source::Url(_) | Source::Range { .. } => self.size,
             Source::Zip { size, .. } => *size,
+            Source::Solid { share, .. } => *share,
             Source::Segments { parts, .. } => parts.iter().map(|p| p.size).sum(),
             Source::Chunks { chunks, .. } => chunks.iter().map(|c| c.compressed_size).sum(),
             Source::Member { at, .. } => at.map_or(self.size, |at| at.csize),
         }
     }
 
-    // Returns a size and URL worth timing a mirror with, or nothing for zips and archive members.
+    // Returns a size and URL worth timing a mirror with, or nothing for zips, solid streams and archive members.
     pub(super) fn sample(&self) -> Option<(u64, String)> {
         match &self.source {
             Source::Url(url) | Source::Range { url, .. } => Some((self.size, url.to_string())),
             Source::Segments { object, .. } => Some((self.fetch_size(), object.to_string())),
-            Source::Zip { .. } | Source::Member { .. } => None,
+            Source::Zip { .. } | Source::Solid { .. } | Source::Member { .. } => None,
             Source::Chunks { store, chunks } => {
                 chunks.iter().max_by_key(|c| c.compressed_size).map(|c| (c.compressed_size, store.url(c)))
             }
@@ -461,18 +504,24 @@ impl Patched {
 }
 
 // ------------ File Executor ------------
-// Entries from a URL, pieces of a shared object and zips go to the transfer core as files. Pieces are written straight
-// into their file, which carries a marker until every piece is in; a zip is fetched beside its file, then unpacked.
+// URLs, pieces of a shared object, zips and solid streams go to the transfer core as files. Pieces are written straight
+// into their file, marked until every piece is in; a zip or a stream is fetched beside its files, then unpacked once.
 
 pub(super) struct Specs {
     files: Vec<FileSpec>,
     zips: Vec<(PathBuf, Box<str>)>,
+    solids: Vec<(PathBuf, Arc<Solid>, Vec<Entry>)>,
     empty: Vec<(Box<str>, u64)>,
 }
 
-// Turns URL, range, piece and zip entries into transfer specs, setting aside files with no pieces.
+enum Packed {
+    Zip(Box<str>),
+    Solid(Arc<Solid>, Vec<Entry>),
+}
+
+// Turns URL, range, piece, zip and solid stream entries into transfer specs, setting aside files with no pieces.
 pub(super) fn file_specs(dir: &Path, files: &[Entry], before_write: &BeforeWrite) -> Result<Specs, String> {
-    let mut specs = Specs { files: Vec::new(), zips: Vec::new(), empty: Vec::new() };
+    let mut specs = Specs { files: Vec::new(), zips: Vec::new(), solids: Vec::new(), empty: Vec::new() };
     for entry in files {
         let (id, path) = (entry.path.to_string(), safe_join(dir, &entry.path)?);
         let spec = FileSpec { id: id.clone(), path: path.clone(), size: entry.size, ..Default::default() };
@@ -495,6 +544,23 @@ pub(super) fn file_specs(dir: &Path, files: &[Entry], before_write: &BeforeWrite
                     ..spec
                 });
                 specs.zips.push((zip, entry.path.clone()));
+            }
+            Source::Solid { stream, .. } => {
+                if let Some((_, _, sharing)) = specs.solids.iter_mut().find(|(_, listed, _)| listed == stream) {
+                    sharing.push(entry.clone());
+                    continue;
+                }
+                let packed = with_suffix(&path, ".peebify-zip");
+                specs.files.push(FileSpec {
+                    path: packed.clone(),
+                    size: stream.size,
+                    md5: stream.hash.expected(),
+                    url: stream.url.to_string(),
+                    source_offset: stream.offset,
+                    slice: true,
+                    ..spec
+                });
+                specs.solids.push((packed, Arc::clone(stream), vec![entry.clone()]));
             }
             Source::Segments { object, parts } => {
                 let parts: Vec<&Segment> = parts.iter().filter(|p| p.size > 0).collect();
@@ -555,7 +621,7 @@ pub(super) async fn fetch_entries(
     Ok(sealed)
 }
 
-// Downloads file entries, creates the empty ones, unpacks fetched zips and seals what was written.
+// Downloads file entries, creates the empty ones, unpacks fetched zips and solid streams, and seals what was written.
 async fn fetch_files(
     dir: &Path,
     files: &[Entry],
@@ -582,14 +648,21 @@ async fn fetch_files(
         report.splits,
         report.read_back as f64 / f64::from(1u32 << 30)
     );
-    for (zip, name) in specs.zips {
+    let zips = specs.zips.into_iter().map(|(zip, name)| (zip, Packed::Zip(name)));
+    let solids = specs.solids.into_iter().map(|(packed, stream, files)| (packed, Packed::Solid(stream, files)));
+    for (packed, held) in zips.chain(solids) {
         if job.gate().is_cancelled() {
             return Err(TransferError::cancelled(peebify_transfer::files::CANCELLED));
         }
         let (dir, ledger, job) = (dir.to_path_buf(), Arc::clone(&ledger), Arc::clone(&job));
         crate::backend::system::host::spawn_blocking(move || {
-            let unpacked = super::members::extract_member(&zip, &name, &dir, job.gate(), &ledger);
-            let _ = std::fs::remove_file(&zip);
+            let unpacked = match &held {
+                Packed::Zip(name) => super::members::extract_member(&packed, name, &dir, job.gate(), &ledger),
+                Packed::Solid(stream, files) => {
+                    super::members::extract_solid(&packed, stream, files, &dir, job.gate(), &ledger)
+                }
+            };
+            let _ = std::fs::remove_file(&packed);
             unpacked
         })
         .await
@@ -676,7 +749,7 @@ pub(super) fn scan_segments(
 }
 
 // ------------ Chunk Executor ------------
-// Chunked entries are checked chunk by chunk, so only failing chunks come again, and a shared chunk is fetched once.
+// Only chunks that fail their check come again. A shared chunk, or an object several are cut from, is fetched once.
 // A store may name a folder of pre-downloaded chunks, read before the network; a pre-download fills such a folder.
 
 // Returns where a chunk is kept in a staging folder, or nothing when its name is not a plain file name.
@@ -726,7 +799,7 @@ pub(in crate::backend::downloads) fn scan_chunks(
         }
         let want = usize::try_from(chunk.size).unwrap_or(usize::MAX);
         let ok = file.seek(SeekFrom::Start(chunk.offset)).and_then(|_| file.read_exact(&mut scratch[..want])).is_ok()
-            && md5_hex(&scratch[..want]) == hex::encode(chunk.md5);
+            && chunk.hash.check(&scratch[..want]).is_ok();
         if !ok {
             missing.push(chunk.clone());
         }
@@ -809,12 +882,15 @@ struct JobTarget {
     target_idx: usize,
     offset: u64,
     compressed_size: u64,
+    at: usize,
+    size: usize,
+    hash: Hash,
 }
 
 struct ChunkJob {
     name: Arc<str>,
     compressed: bool,
-    md5: [u8; 16],
+    hash: Hash,
     size: u64,
     compressed_size: u64,
     targets: Vec<JobTarget>,
@@ -826,7 +902,7 @@ fn build_chunk_jobs(files: &[Entry]) -> (Vec<Target>, Vec<ChunkJob>, Vec<peebify
     let mut targets: Vec<Target> = Vec::new();
     let mut jobs: Vec<ChunkJob> = Vec::new();
     let mut specs: Vec<peebify_transfer::ChunkSpec> = Vec::new();
-    let mut by_content: HashMap<([u8; 16], u64), usize> = HashMap::new();
+    let mut by_content: HashMap<(Hash, u64, Option<&str>), usize> = HashMap::new();
 
     for file in files {
         let Source::Chunks { store, chunks } = &file.source else {
@@ -834,8 +910,19 @@ fn build_chunk_jobs(files: &[Entry]) -> (Vec<Target>, Vec<ChunkJob>, Vec<peebify
         };
         let target_idx = targets.len();
         for chunk in chunks.iter() {
-            let target = JobTarget { target_idx, offset: chunk.offset, compressed_size: chunk.compressed_size };
-            match by_content.entry((chunk.md5, chunk.size)) {
+            let target = JobTarget {
+                target_idx,
+                offset: chunk.offset,
+                compressed_size: chunk.compressed_size,
+                at: chunk.cut.map_or(0, |cut| cut.at as usize),
+                size: chunk.size as usize,
+                hash: chunk.cut.map_or(Hash::None, |_| chunk.hash),
+            };
+            let (hash, size, body) = match chunk.cut {
+                Some(cut) => (Hash::None, cut.of, cut.of),
+                None => (chunk.hash, chunk.size, chunk.compressed_size),
+            };
+            match by_content.entry((hash, size, chunk.cut.map(|_| &*chunk.name))) {
                 std::collections::hash_map::Entry::Occupied(slot) => {
                     jobs[*slot.get()].targets.push(target);
                 }
@@ -845,15 +932,15 @@ fn build_chunk_jobs(files: &[Entry]) -> (Vec<Target>, Vec<ChunkJob>, Vec<peebify
                     specs.push(peebify_transfer::ChunkSpec {
                         id: Arc::clone(&name),
                         url: store.url(chunk),
-                        size_hint: chunk.compressed_size,
+                        size_hint: body,
                     });
                     jobs.push(ChunkJob {
                         local: staged_in(&store.local, &name),
                         name,
                         compressed: store.compressed,
-                        md5: chunk.md5,
-                        size: chunk.size,
-                        compressed_size: chunk.compressed_size,
+                        hash,
+                        size,
+                        compressed_size: body,
                         targets: vec![target],
                     });
                 }
@@ -864,7 +951,7 @@ fn build_chunk_jobs(files: &[Entry]) -> (Vec<Target>, Vec<ChunkJob>, Vec<peebify
     (targets, jobs, specs)
 }
 
-// Decompresses a fetched chunk when needed and checks its size and md5, failing on a damaged copy.
+// Decompresses a fetched chunk when needed and checks its size and checksums, failing on a damaged copy.
 fn decode_chunk<'a>(job: &ChunkJob, raw: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     let bytes: std::borrow::Cow<[u8]> = if job.compressed {
         let capacity = usize::try_from(job.size)
@@ -878,9 +965,11 @@ fn decode_chunk<'a>(job: &ChunkJob, raw: &'a [u8]) -> Result<std::borrow::Cow<'a
     if bytes.len() as u64 != job.size {
         return Err(format!("chunk {} decompressed to {} bytes, expected {}", job.name, bytes.len(), job.size));
     }
-    let got = md5_hex(&bytes);
-    if got != hex::encode(job.md5) {
-        return Err(format!("chunk {} failed verification (got {got}, expected {})", job.name, hex::encode(job.md5)));
+    job.hash.check(&bytes).map_err(|e| format!("chunk {} failed verification ({e})", job.name))?;
+    for target in &job.targets {
+        let piece = bytes.get(target.at..target.at.saturating_add(target.size));
+        let piece = piece.ok_or_else(|| format!("chunk {} ends before the piece at {}", job.name, target.at))?;
+        target.hash.check(piece).map_err(|e| format!("chunk {} failed verification ({e})", job.name))?;
     }
     Ok(bytes)
 }
@@ -923,11 +1012,12 @@ impl ChunkSink for ChunkWriter {
                 continue;
             };
             let open = self.files.acquire(&self.install_dir, target, t.target_idx).map_err(ChunkError::Fatal)?;
-            write_all_at(&open.file, &bytes, t.offset)
+            let piece = &bytes[t.at..t.at + t.size];
+            write_all_at(&open.file, piece, t.offset)
                 .map_err(|e| ChunkError::Fatal(crate::backend::system::fs_util::fmt_io("Write error", &e)))?;
-            self.ledger.note_written(bytes.len() as u64);
+            self.ledger.note_written(piece.len() as u64);
             let previous = open.remaining.fetch_sub(1, Ordering::SeqCst);
-            self.hooks.event(Event::Written { delta: bytes.len() as u64 });
+            self.hooks.event(Event::Written { delta: piece.len() as u64 });
             self.hooks.event(Event::Bytes { path: &target.path, delta: t.compressed_size });
             if previous <= 1 {
                 if let Some(done) = self.files.release(t.target_idx) {
@@ -1256,6 +1346,11 @@ pub(in crate::backend) trait Publisher: Send + Sync {
         false
     }
 
+    // Tells whether an update may lack a patch and fetch most of the game again, by default yes.
+    fn may_lack_patch(&self) -> bool {
+        true
+    }
+
     // Returns how the game repairs and checks its files, by default with every option off.
     fn policy(&self, _dir: &Path) -> Policy {
         Policy::default()
@@ -1328,11 +1423,43 @@ pub(in crate::backend) trait Publisher: Send + Sync {
     }
 
     // Readies the game's own files just before a launch, by default doing nothing.
-    fn before_launch(&self, _profile: &GameProfile, _root: &Path) {}
+    fn before_launch(&self, _app: &App, _profile: &GameProfile, _root: &Path) {}
 
     // Names the publisher's own launcher, which may write the game's files while it runs, by default none.
     fn official_launcher(&self) -> Option<OfficialLauncher> {
         None
+    }
+
+    // Names the resource qualities whose files are on disk, by default none.
+    fn qualities_on_disk(&self, _profile: &GameProfile, _root: &Path) -> Vec<String> {
+        Vec::new()
+    }
+
+    // Lists the parts of the game a player can leave out, by default telling that it has none.
+    fn content_packs<'a>(
+        &'a self,
+        _app: &'a App,
+        _profile: &'a GameProfile,
+    ) -> BoxFuture<'a, Result<ContentPacks, String>> {
+        Box::pin(async { Ok(ContentPacks::default()) })
+    }
+
+    // Returns the download and install size of each resource quality, by default none.
+    fn quality_sizes<'a>(
+        &'a self,
+        _profile: &'a GameProfile,
+    ) -> BoxFuture<'a, Result<HashMap<String, QualityBytes>, String>> {
+        Box::pin(async { Ok(HashMap::new()) })
+    }
+
+    // Counts the files in place of each asked resource quality, by default none.
+    fn quality_files<'a>(
+        &'a self,
+        _profile: &'a GameProfile,
+        _root: &'a Path,
+        _asked: &'a [String],
+    ) -> BoxFuture<'a, Result<HashMap<String, QualityFiles>, String>> {
+        Box::pin(async { Ok(HashMap::new()) })
     }
 
     // Forgets any pending work only this game tracks, by default nothing.
@@ -1363,10 +1490,12 @@ pub(in crate::backend) fn publisher(profile: &GameProfile) -> Arc<dyn Publisher>
         InstallMode::Bluepoch => Arc::new(bluepoch::Bluepoch),
         InstallMode::Hypergryph => Arc::new(hypergryph::Hypergryph),
         InstallMode::Sophon => Arc::new(sophon::Sophon),
-        InstallMode::Netease => Arc::new(nte::Nte),
+        InstallMode::Netease => Arc::new(nte::Nte::default()),
         InstallMode::Bd2 => Arc::new(bd2::Bd2::default()),
         InstallMode::Dna => Arc::new(dna::Dna),
         InstallMode::SilverPalace => Arc::new(silverpalace::SilverPalace),
+        InstallMode::Zipped => Arc::new(zipped::Zipped),
+        InstallMode::Wwm => Arc::new(wwm::Wwm::default()),
     }
 }
 
@@ -1391,6 +1520,8 @@ mod tests {
         assert_eq!(Hash::Crc64(0).expected(), "crc64:0");
         assert_eq!(Hash::parse("crc32:3421780262"), Hash::Crc32(3421780262));
         assert_eq!(Hash::Crc32(7).expected(), "crc32:7");
+        assert_eq!(Hash::parse("mm3:18446744073709551615"), Hash::Murmur(u64::MAX));
+        assert_eq!(Hash::Murmur(7).expected(), "mm3:7");
         for other in ["", "abc", "crc64:x", "crc32:-1", "crc32:4294967296", "zz41402abc4b2a76b9719d911017c592"] {
             assert_eq!(Hash::parse(other), Hash::None, "{other}");
         }
@@ -1411,7 +1542,7 @@ mod tests {
         assert_eq!(policy(&|d| yostar::Yostar.policy(d)), (false, false, true, false));
         assert_eq!(policy(&|d| gf2::Gf2.policy(d)), (false, true, true, false), "an install nothing recorded");
         assert_eq!(policy(&|d| bluepoch::Bluepoch.policy(d)), (false, false, false, true));
-        assert_eq!(policy(&|d| nte::Nte.policy(d)), (true, false, true, false));
+        assert_eq!(policy(&|d| nte::Nte::default().policy(d)), (true, false, true, false));
         assert_eq!(policy(&|d| sophon::Sophon.policy(d)), (true, true, true, true));
         assert_eq!(
             policy(&|d| hypergryph::Hypergryph.policy(d)),
@@ -1425,6 +1556,8 @@ mod tests {
         );
         assert_eq!(policy(&|d| dna::Dna.policy(d)), (false, true, true, false));
         assert_eq!(policy(&|d| silverpalace::SilverPalace.policy(d)), (false, true, true, false));
+        assert_eq!(policy(&|d| zipped::Zipped.policy(d)), (true, true, true, true), "an install nothing recorded");
+        assert_eq!(policy(&|d| wwm::Wwm::default().policy(d)), (true, true, true, false));
     }
 
     #[test]
@@ -1435,11 +1568,13 @@ mod tests {
         assert_eq!(kept_index(&gf2::Gf2), Some(kept), "a GF2 repair writes the index its install writes");
         assert_eq!(kept_index(&bluepoch::Bluepoch), Some(kept));
         assert!(sophon::Sophon.local_indexes().is_empty());
-        assert!(nte::Nte.local_indexes().is_empty());
+        assert!(nte::Nte::default().local_indexes().is_empty());
         assert!(hypergryph::Hypergryph.local_indexes().is_empty());
         assert!(bd2::Bd2::default().local_indexes().is_empty());
         assert!(dna::Dna.local_indexes().is_empty());
         assert!(silverpalace::SilverPalace.local_indexes().is_empty());
+        assert!(zipped::Zipped.local_indexes().is_empty());
+        assert!(wwm::Wwm::default().local_indexes().is_empty());
     }
 
     #[test]
@@ -1450,7 +1585,7 @@ mod tests {
         );
         assert_eq!(yostar::Yostar.latest_version(&json!({ "version": 7 })).as_deref(), Some("7"));
         assert_eq!(sophon::Sophon.latest_version(&json!({ "version": null })), None);
-        assert_eq!(nte::Nte.latest_version(&json!({})), None);
+        assert_eq!(nte::Nte::default().latest_version(&json!({})), None);
     }
 
     #[test]
@@ -1515,10 +1650,11 @@ mod tests {
             .map(|bytes| {
                 let chunk = Chunk {
                     name: hex::encode(md5_of(bytes)).into(),
-                    md5: md5_of(bytes),
+                    hash: Hash::Md5(md5_of(bytes)),
                     offset,
                     compressed_size: bytes.len() as u64,
                     size: bytes.len() as u64,
+                    cut: None,
                 };
                 offset += bytes.len() as u64;
                 chunk
@@ -1576,6 +1712,55 @@ mod tests {
         assert!(scan(&mut scratch).is_none());
     }
 
+    fn cut_from(path: &str, pack: &str, body: &[u8], cuts: &[(u64, u64)]) -> Entry {
+        let mut offset = 0;
+        let chunks: Vec<Chunk> = cuts
+            .iter()
+            .map(|(at, size)| {
+                let bytes = &body[*at as usize..(*at + *size) as usize];
+                offset += size;
+                Chunk {
+                    name: pack.into(),
+                    hash: Hash::Murmur(peebify_transfer::fsx::Murmur::of(bytes)),
+                    offset: offset - size,
+                    compressed_size: *size,
+                    size: *size,
+                    cut: Some(Cut { at: *at, of: body.len() as u64 }),
+                }
+            })
+            .collect();
+        let store = Arc::new(Store { prefix: "https://cdn.example".into(), compressed: false, local: Vec::new() });
+        let source = Source::Chunks { store, chunks: chunks.into() };
+        Entry { path: path.into(), size: offset, hash: Hash::Murmur(1), source, live: false }
+    }
+
+    #[tokio::test]
+    async fn pieces_cut_from_one_pack_come_from_a_single_fetch_of_it() {
+        let dir = TempDir::new("chunk-cuts");
+        let pack = b"--first--second--";
+        let (both, one) = ([(2, 5), (9, 6)], [(9, 6)]);
+        let files = [cut_from("a.mpk", "v1/pak7.txt", pack, &both), cut_from("b.bin", "v1/pak7.txt", pack, &one)];
+        assert_eq!(files[0].fetch_size(), 11, "only the wanted bytes count");
+        let (_, jobs, specs) = build_chunk_jobs(&files);
+        assert_eq!((jobs.len(), specs.len()), (1, 1));
+        assert_eq!((specs[0].url.as_str(), specs[0].size_hint), ("https://cdn.example/v1/pak7.txt", 17));
+
+        let (writer, ledger) = writer_for(&dir, &files);
+        for damaged in [&b"--first--sec0nd--"[..], b"--first--sec", b""] {
+            let refused = writer.accept(0, bytes::Bytes::copy_from_slice(damaged));
+            assert!(matches!(refused, Err(ChunkError::Corrupt(_))), "{} byte(s)", damaged.len());
+        }
+        assert!(!dir.0.join("a.mpk").exists(), "a damaged pack writes nothing");
+        writer.accept(0, bytes::Bytes::from_static(pack)).unwrap();
+        ledger.seal().await.unwrap();
+        assert_eq!(std::fs::read(dir.0.join("a.mpk")).unwrap(), b"firstsecond");
+        assert_eq!(std::fs::read(dir.0.join("b.bin")).unwrap(), b"second");
+
+        dir.write("a.mpk", b"firstSECOND");
+        let scan = scan_chunks(&dir.0.join("a.mpk"), &files[0], &mut Vec::new(), &AtomicBool::new(false), |_| {});
+        assert_eq!(chunk_offsets(&scan.unwrap().unwrap().0), [5]);
+    }
+
     fn segmented(path: &str, parts: &[(&[u8], u64)]) -> Entry {
         let whole = parts.iter().flat_map(|(bytes, _)| bytes.iter().copied()).collect::<Vec<u8>>();
         let mut dst = 0;
@@ -1620,6 +1805,32 @@ mod tests {
         assert_eq!(specs.zips[0].1.as_ref(), "NTEGlobal/a.dll");
         assert_eq!(files[0].fetch_size(), 8);
         assert!(!files[2].in_place() && files[2].sample().is_none());
+    }
+
+    #[test]
+    fn files_of_one_solid_stream_share_its_download() {
+        let dir = Path::new(if cfg!(windows) { r"C:\game" } else { "/game" });
+        let stream = Arc::new(Solid {
+            url: "https://cdn.example/setup.exe".into(),
+            offset: 32,
+            size: 90,
+            hash: Hash::Md5([2; 16]),
+            props: 0x5d,
+            dict: 1 << 16,
+            unpacked: 500,
+        });
+        let packed = |path: &str, at, share| Entry {
+            source: Source::Solid { stream: Arc::clone(&stream), at, share },
+            ..Entry::new(path, 5, Hash::None, "")
+        };
+        let files = [packed("Resources.mpk", 100, 90), packed("Resources.mpkinfo", 105, 0)];
+        let specs = file_specs(dir, &files, &None).unwrap();
+        let fetched: Vec<_> = specs.files.iter().map(|s| (s.id.as_str(), s.size, s.source_offset, s.slice)).collect();
+        assert_eq!(fetched, [("Resources.mpk", 90, 32, true)]);
+        assert_eq!(specs.files[0].path, dir.join("Resources.mpk.peebify-zip"));
+        assert_eq!((specs.solids.len(), specs.solids[0].2.len()), (1, 2));
+        assert_eq!(files.iter().map(Entry::fetch_size).sum::<u64>(), 90);
+        assert!(!files[0].in_place() && files[0].sample().is_none());
     }
 
     #[test]
@@ -1676,6 +1887,43 @@ mod tests {
             ledger: Arc::clone(&ledger),
         };
         (writer, ledger)
+    }
+
+    #[tokio::test]
+    #[ignore = "fetches about 900 MB from the game's own server"]
+    async fn a_small_part_of_where_winds_meet_arrives_whole() {
+        use crate::backend::downloads::engine::{FileProgress, TransferJob};
+        use crate::backend::library::game_profiles;
+        use crate::backend::system::fs_util::checksum_file;
+        let profile = game_profiles::profile("wwm");
+        game_profiles::set_content_tags("wwm", Some(Vec::new()));
+        let (dir, app) = (TempDir::new("wwm-live"), App::new());
+        let core = JobCore::new(app.clone(), JobKind::Install, profile);
+        let job = TransferJob::new(&core, dir.path(), None).shared();
+        let cx = Cx { app: &app, profile, dir: dir.path(), purpose: JobKind::Install, job, record: None };
+        let game = publisher(profile);
+        println!("latest {}", game.latest(profile, true).await.unwrap());
+        let preview = game.preview(profile, None).await.unwrap();
+        println!("{} to download, {} installed, {:?}", preview.download_bytes, preview.install_bytes, preview.parts);
+        let manifest = game.manifest(&cx).await.unwrap();
+        assert_eq!(manifest.groups, ["pkg", "pkg_en", "pkg_English"]);
+        let small = |entry: &&Entry| entry.path.starts_with("Resources") || entry.size < 200_000_000;
+        let packs = manifest.entries.iter().filter(|entry| entry.path.contains("Patch/Patch") && small(entry)).take(3);
+        let loose = manifest.entries.iter().filter(|entry| !entry.path.contains("Patch/Patch") && small(entry));
+        let wanted: Vec<Entry> = packs.chain(loose.step_by(3)).cloned().collect();
+        let (bytes, count) = (wanted.iter().map(Entry::fetch_size).sum::<u64>(), wanted.len());
+        println!("{} entries, fetching {count} of them, {bytes} bytes", manifest.entries.len());
+        let hooks = Arc::new(FileProgress::transfer(&core));
+        fetch_entries(dir.path(), &wanted, Arc::clone(&cx.job), hooks, None).await.unwrap();
+        for entry in &wanted {
+            let path = dir.path().join(&*entry.path);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), entry.size, "{}", entry.path);
+            if !matches!(entry.source, Source::Chunks { .. }) || !entry.path.contains("Patch/Patch") {
+                let sum = checksum_file(&path, &entry.hash.expected(), &mut || false, &mut |_| {});
+                assert_eq!(sum.unwrap(), entry.hash.expected(), "{}", entry.path);
+            }
+        }
+        game_profiles::set_content_tags("wwm", None);
     }
 
     #[tokio::test]
@@ -1937,7 +2185,7 @@ mod tests {
         assert_eq!(writer.jobs.len(), 3, "the shared chunk is fetched once");
 
         for (index, job) in writer.jobs.iter().enumerate() {
-            let body = [&b"hello "[..], b"world", b"!!"].into_iter().find(|b| md5_of(b) == job.md5).unwrap();
+            let body = [&b"hello "[..], b"world", b"!!"].into_iter().find(|b| job.hash.check(b).is_ok()).unwrap();
             writer.accept(index, bytes::Bytes::copy_from_slice(body)).unwrap();
         }
         let waiting = ledger.has_pending();

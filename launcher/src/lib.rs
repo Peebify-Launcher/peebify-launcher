@@ -115,7 +115,7 @@ fn fail_to_start(detail: &str) -> ! {
     std::process::exit(1);
 }
 
-// Logs and saves each panic with its place and backtrace, and shows the failure box when it is fatal at startup.
+// Logs each panic with its place and backtrace, and shows the failure box when it is fatal at startup.
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -139,7 +139,6 @@ fn install_panic_hook() {
             "crash",
             &format!("panic in thread '{thread_name}' at {location}: {message}\n{backtrace}"),
         );
-        backend::system::remote_config::record_crash(&thread_name, &location, &message, &backtrace);
 
         let fatal = cfg!(panic = "abort") || thread_name == "main";
         if fatal {
@@ -158,7 +157,7 @@ fn install_panic_hook() {
 
 // Boots the launcher, waits on the main thread until something asks it to end, and then runs the exit.
 pub fn run() {
-    if let Some(code) = backend::library::steam::overlay_start() {
+    if let Some(code) = backend::library::steam::overlay_start().or_else(backend::library::steam::steam_start) {
         std::process::exit(code as i32);
     }
     backend::system::logger::mark_boot();
@@ -249,6 +248,8 @@ fn start_background_jobs(host: &App, state: &BackendState) {
         backend::system::remote_config::start_endpoints(host);
         backend::system::http::start_monitoring(host);
         backend::system::updater::start(host);
+        backend::library::codes::watch(host);
+        backend::library::stamina::watch(host);
         watch_update_trial(host);
         backend::system::window::start_cover_watch(host);
         backend::system::window::start_display_watch(host);
@@ -412,7 +413,7 @@ fn copy_recover_stub(dir: &std::path::Path) -> std::io::Result<std::path::PathBu
     let name = format!("{RECOVER_RUN_PREFIX}-{}-{nanos}", std::process::id());
     let run_dir = if backend::system::platform::is_elevated() {
         let run_dir = backend::system::host::windows_dir().join("Temp").join(name);
-        create_locked(&run_dir, &Lock::admins()).map_err(std::io::Error::other)?;
+        create_locked(&run_dir, &Lock::admins())?;
         run_dir
     } else {
         let run_dir = std::env::temp_dir().join(name);
@@ -553,7 +554,7 @@ mod tests {
     #[test]
     fn startup_failure_text_adds_the_detail_only_when_there_is_one() {
         let plain = startup_failure_text("");
-        assert_eq!(plain, "Peebify couldn't start. If this keeps happening, run the Peebify installer again.");
+        assert_eq!(plain, "Peebify couldn't start, try running the installer again if this keeps happening");
         assert_eq!(startup_failure_text("  "), plain);
 
         let data = startup_failure_text("could not resolve data dir");

@@ -43,7 +43,8 @@ pub fn toggles(profile: &GameProfile) -> Vec<Toggle> {
             Toggle {
                 key: WOUNDED_FX_KEY,
                 label: "Turn off the wounded effect",
-                description: "The textures of most mods break after a few hits while the wounded effect is on. Leave this off if you use a mod that removes the effect.",
+                description: "With the wounded effect on, most mod textures break after a few hits. Leave this off if \
+                              one of your mods removes the effect",
             },
         ],
         _ => Vec::new(),
@@ -413,7 +414,8 @@ mod zzz {
         let encoded = encode(game_json(&settings).as_bytes());
         let check: Value = serde_json::from_slice(&decode(&encoded)?).map_err(unreadable)?;
         if check != settings {
-            return Err("Peebify could not write Zenless Zone Zero's settings safely, so it left them alone.".into());
+            return Err("Peebify couldn't safely update your Zenless Zone Zero settings, so it left them \
+                        unchanged".into());
         }
         let backup = path.with_file_name("GENERAL_DATA.bin.bak");
         if !backup.exists() {

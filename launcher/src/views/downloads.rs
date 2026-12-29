@@ -17,8 +17,8 @@ use peebify_ui::text::{LineHeight, TextLook};
 use peebify_ui::{window, Color, Curve};
 
 use crate::views::actions::{
-    can_cancel_job, can_pause_job, can_retry_kind, current_job, is_active_job, is_patching, overall_percent,
-    phase_label, request_cancel_job, retry_job, start_now_pauses, with_kind,
+    can_cancel_job, can_pause_job, can_retry_kind, current_job, is_active_job, is_idle_job, is_patching,
+    overall_percent, phase_label, request_cancel_job, retry_job, start_now_pauses, with_kind,
 };
 use crate::views::app::Cx;
 use crate::views::assets::{
@@ -126,7 +126,7 @@ fn queue_words(running: &[QueueJob], queued: usize) -> QueueWords {
 // Builds a running card's numbers line of sizes, speed, time left and resume notes, joined by dots.
 fn card_stats(job: &QueueJob) -> String {
     let (patching, eta) = (is_patching(job), fmt_eta(job.eta_secs));
-    let waiting = job.paused || job.waiting_network || job.held_for_game;
+    let waiting = is_idle_job(job);
     let idle = waiting || patching;
     let sizes = [("done", Arg::Text(fmt_bytes(job.downloaded))), ("total", Arg::Text(fmt_bytes(job.total)))];
     let network_idle = job.network_speed < NETWORK_IDLE_BYTES;

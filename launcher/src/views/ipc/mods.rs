@@ -36,6 +36,11 @@ pub fn read_mods_status(
     ask(cx, "mods-status", task, move |cx, screens, status| then(cx, screens, status.ok()));
 }
 
+// Keeps the notice that a game's custom launcher isn't told about DX11 from showing for that game again.
+pub fn hide_dx11_notice(cx: &mut Cx<'_>, game_id: &str) {
+    set_config_value(cx, &backend_mods::dx11_notice_key(game_id), json!(true), |_, _, _| {});
+}
+
 // Reads whether mods are switched on for the launcher as a whole.
 pub fn get_mods_master_enabled(cx: &mut Cx<'_>, then: impl FnOnce(&mut Cx<'_>, &mut Screens, bool) + 'static) {
     get_config_value(cx, "behavior.modsEnabled", move |cx, screens, value| {
@@ -97,8 +102,18 @@ pub fn list_mods(
     id: GameId,
     then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<Vec<ModEntry>>) + 'static,
 ) {
-    let task = move |app: App| async move { backend_mods::list_mods(&app, game_arg(id)).await };
+    let task = move |app: App| async move {
+        let mods = backend_mods::list_mods(&app, game_arg(id)).await;
+        backend_mods::arrivals::find_pages(&app, id.as_str());
+        mods
+    };
     ask(cx, "list-mods", task, move |cx, screens, mods| then(cx, screens, mods.ok()));
+}
+
+// Notes that the player was asked which profiles the mods go in, so they aren't asked about again.
+pub fn settle_new_mods(cx: &mut Cx<'_>, id: GameId, mod_ids: Vec<String>) {
+    let task = move |app: App| async move { backend_mods::arrivals::settle_new_mods(&app, game_arg(id), mod_ids).await };
+    ask(cx, "settle-new-mods", task, |_, _, _| {});
 }
 
 // Imports mod archives for the game, asking the player to pick them when no paths are given.
@@ -335,8 +350,8 @@ pub fn mods_status_changed(p: &Value) -> Option<String> {
 // A page of the feed with its paging, the categories, a mod's own page, and what a failed feed tells the user.
 
 pub use crate::backend::mods::gamebanana::{
-    FeedPage, FeedQuery, GameBananaCategory, GameBananaFile, GameBananaImage, GameBananaMod, GameBananaProfile,
-    GameBananaSort, ModUpdate,
+    FeedPage, FeedQuery, GameBananaCategories, GameBananaCategory, GameBananaFile, GameBananaImage, GameBananaMod,
+    GameBananaProfile, GameBananaSort, ModUpdate,
 };
 
 // Asks the backend for one page of a game's GameBanana mod feed.
@@ -378,11 +393,11 @@ pub fn feed_error_text(error: &str) -> FeedError {
     FeedError { title: t("ipc.gamebanana.loadFailed"), text: error.to_string() }
 }
 
-// Asks the backend for a game's GameBanana mod categories, an empty list when the read failed.
+// Asks the backend for a game's GameBanana mod categories and characters, none when the read failed.
 pub fn game_banana_categories(
     cx: &mut Cx<'_>,
     game: GameId,
-    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Vec<GameBananaCategory>) + 'static,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, GameBananaCategories) + 'static,
 ) {
     let game_id = game.as_str().to_string();
     let task = move |app: App| async move { gamebanana::categories(&app, game_id).await };
@@ -502,7 +517,7 @@ pub(super) fn install_args(game: GameId, request: &InstallRequest) -> gamebanana
     }
 }
 
-// Installs a mod file from GameBanana for a game and reports how it went.
+// Installs a mod file from GameBanana for a game, switched off, and reports how it went.
 pub fn install_game_banana_mod(
     cx: &mut Cx<'_>,
     game: GameId,

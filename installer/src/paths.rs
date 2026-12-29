@@ -20,20 +20,17 @@ impl Refusal {
     pub fn message(&self) -> &'static str {
         match self {
             Refusal::NotSpecific => {
-                "Choose a folder inside a drive, not the drive itself. \
-                 Setup needs a folder of its own so uninstalling can clean up after it."
+                "Choose a folder on the drive so Peebify has a folder of its own to remove when you uninstall it"
             }
             Refusal::SystemOwned => {
-                "That folder belongs to Windows. Pick somewhere else, such as \
-                 a folder on another drive."
+                "Windows uses this folder, so choose another one to install Peebify"
             }
             Refusal::UserContent => {
-                "That is one of your own folders, and uninstalling Peebify would try \
-                 to remove it. Pick a new folder. Adding \"Peebify Launcher\" to the \
-                 end is enough."
+                "Uninstalling Peebify could delete this personal folder, so create a folder called \"Peebify \
+                 Launcher\" inside it and install there"
             }
-            Refusal::NotLocal => "Peebify Launcher needs a folder on one of this PC's own drives.",
-            Refusal::InsideInstall => "That folder is inside the Peebify Launcher you have now. Pick one outside it.",
+            Refusal::NotLocal => "Choose a folder on a local drive to install Peebify Launcher",
+            Refusal::InsideInstall => "Choose a folder outside your current Peebify installation",
         }
     }
 }
@@ -145,7 +142,7 @@ fn user_content_dirs() -> Vec<PathBuf> {
             dirs.push(dir);
         }
     }
-    let data = [consts::user_data_dir(), consts::old_data_dir(), consts::old_cache_dir()];
+    let data = [consts::user_data_dir(), consts::own_dir(), consts::old_data_dir(), consts::old_cache_dir()];
     dirs.extend(data.into_iter().flatten());
     dirs
 }

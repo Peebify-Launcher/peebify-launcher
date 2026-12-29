@@ -2,12 +2,14 @@
 // Installed mods for the games that support them: the mods folder and its library file, mod progress, and the commands
 // behind the Mods page and the mod loader. Scanning is below; importing and toggling are in files.rs.
 
+pub(crate) mod arrivals;
 pub(crate) mod files;
 pub(crate) mod fps_unlock;
 pub(crate) mod game_settings;
 pub(crate) mod gamebanana;
 pub(crate) mod paks;
 pub(crate) mod profiles;
+mod shader_fixes;
 pub(crate) mod upscalers;
 pub(crate) mod xxmi;
 pub(crate) mod xxmi_tools;
@@ -82,11 +84,13 @@ pub(crate) fn finish_progress(app: &App, game_id: &str, failed: bool) {
     publish_progress(app, game_id, "", if failed { -1.0 } else { 100.0 });
 }
 
-// Tells the Mods page that a game's mod list changed, and brings a pak game's own mods folder in line with it.
+// Tells the Mods page that a game's mod list changed, and brings the files mods keep outside their folder in line.
 pub(super) fn notify_mods_changed(app: &App, game_id: &str) {
     let _ = app.emit("mods-status-changed", json!({ "gameId": game_id }));
-    if game_profiles::known_profile(game_id).is_some_and(takes_paks) {
-        refresh_pak_mods(app, vec![game_id.to_string()]);
+    match game_profiles::known_profile(game_id) {
+        Some(profile) if takes_paks(profile) => refresh_pak_mods(app, vec![game_id.to_string()]),
+        Some(_) => shader_fixes::refresh(app, game_id),
+        None => {}
     }
 }
 
@@ -131,10 +135,15 @@ pub(crate) fn toolchain_root(app: &App) -> PathBuf {
 
 static LOCKED_TOOLS: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
 
+// Returns the player the mods folders are locked for, or nothing when the launcher does not run as administrator.
+fn locked_for() -> Option<&'static str> {
+    use crate::backend::system::platform;
+    platform::session_sid().filter(|_| platform::is_elevated())
+}
+
 // Gives a chosen mod tools folder the mods folder's lock once per run, since the loader in it runs as administrator.
 pub(crate) fn lock_tools_folder(root: &Path) {
-    use crate::backend::system::platform;
-    let Some(sid) = platform::session_sid().filter(|_| platform::is_elevated()) else {
+    let Some(sid) = locked_for() else {
         return;
     };
     let mut locked = LOCKED_TOOLS.lock();
@@ -148,6 +157,182 @@ pub(crate) fn lock_tools_folder(root: &Path) {
     }
     locked.push(root.to_path_buf());
 }
+
+// ------------ The Player's Mods Folders ------------
+// Mods live in the player's own folder, with a link in the locked mod tools. Tools in a chosen folder keep their Mods,
+// which the player may change; a locked folder inside means it is never empty, so it can't become a link elsewhere.
+
+const KEEPER: &str = ".peebify";
+
+const NEW_LINK: &str = ".peebify-link";
+
+const NOT_LENT: &str = "Windows blocked the change to your mods folder, restart Peebify and try again";
+
+static HANDING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+// Tells whether a Mods folder lies outside the locked mod tools, so it only changes with the player's own rights.
+pub(super) fn is_players(mods_dir: &Path) -> bool {
+    let in_data = host::user_data_dir().is_some_and(|data| mods_dir.starts_with(data));
+    let in_tools = || LOCKED_TOOLS.lock().iter().any(|root| mods_dir.starts_with(root));
+    fs_util::is_link(mods_dir) || !(in_data || in_tools())
+}
+
+// Runs a change in a Mods folder with the player's rights when it is theirs, else with the launcher's own.
+pub(super) fn as_player<T, E: From<String>>(mods_dir: &Path, job: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    if !is_players(mods_dir) {
+        return job();
+    }
+    crate::backend::system::platform::as_desktop_user(job).unwrap_or_else(|| Err(E::from(NOT_LENT.to_string())))
+}
+
+// Makes sure a game's Mods folder exists and is the player's to change, moving it to their own folder when it can.
+pub(super) fn ready_mods_dir(root: &Path, variant: &str) -> Result<PathBuf, String> {
+    let _one = HANDING.lock();
+    if let Err(e) = move_mods_out(root, variant) {
+        log::warn!("mods: the {variant} mods stay with the mod tools for now: {e}");
+    }
+    let mods_dir = xxmi::mods_dir(root, variant);
+    as_player(&mods_dir, || std::fs::create_dir_all(&mods_dir).map_err(|e| e.to_string()))
+        .map_err(|e| format!("Could not create the Mods folder: {e}"))?;
+    if !is_players(&mods_dir) && !mods_dir.join(KEEPER).is_dir() {
+        hand_over(&mods_dir, true);
+    }
+    Ok(mods_dir)
+}
+
+// Lets the player change a Mods folder kept with the mod tools and every mod in it that is still locked.
+pub(super) fn give_mods(mods_dir: &Path) {
+    let _one = HANDING.lock();
+    if !is_players(mods_dir) {
+        hand_over(mods_dir, true);
+    }
+}
+
+// Lets the player change a folder of theirs that Peebify filled, once it has nothing left to write in it.
+pub(super) fn give_mod(folder: &Path) {
+    let _one = HANDING.lock();
+    hand_over(folder, false);
+}
+
+// Returns where a loader's mods live in the player's own folder, or nothing when its tools are in a chosen folder.
+fn own_mods_dir(root: &Path, variant: &str) -> Option<PathBuf> {
+    let own = host::own_dir()?;
+    let has_variant = |id: &&&str| game_profiles::mod_variant(game_profiles::profile(id)) == Some(variant);
+    let game = game_profiles::GAME_IDS.iter().find(has_variant)?;
+    let folder = crate::backend::overlay::capture::game_folder(game);
+    (root == xxmi::default_root(&host::user_data_dir()?)).then(|| own.join(folder).join(xxmi::MODS_FOLDER))
+}
+
+// Moves a game's mods out of the locked mod tools to the player's own folder, unless they are there already.
+fn move_mods_out(root: &Path, variant: &str) -> Result<(), String> {
+    let (Some(home), Some(sid)) = (own_mods_dir(root, variant), locked_for()) else {
+        return Ok(());
+    };
+    let tools = xxmi::variant_dir(root, variant);
+    let inside = tools.join(xxmi::MODS_FOLDER);
+    if fs_util::is_link(&inside) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&tools).map_err(|e| e.to_string())?;
+    let change = fs_util::Handover::new(&fs_util::Lock::runnable_by(sid), &fs_util::Lock::changeable_by(sid))?;
+    if inside.is_dir() {
+        let _ = std::fs::remove_dir(inside.join(KEEPER));
+        change.give_root(&inside)?;
+        give_own_mods(&inside, fs_util::Lock::runnable_by(sid), fs_util::Lock::changeable_by(sid))?;
+    }
+    swap_for_link(&inside, &home, |home, link| std::os::windows::fs::symlink_dir(home, link))?;
+    log::info!("mods: the {variant} mods now live in {}", home.display());
+    move_kept_copies(&tools, home.parent().unwrap_or(&home), &change);
+    Ok(())
+}
+
+// Moves a Mods folder to its new place and puts a link to it where it was, changing nothing when either can't be done.
+fn swap_for_link(
+    inside: &Path,
+    home: &Path,
+    make_link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let link = inside.with_file_name(NEW_LINK);
+    let _ = std::fs::remove_dir(&link);
+    make_link(home, &link).map_err(|e| format!("the link to {} could not be made: {e}", home.display()))?;
+    let _library = LIBRARY_LOCK.lock();
+    let moved = if inside.is_dir() {
+        host::move_to_player(inside, home)
+    } else {
+        as_player(home, || std::fs::create_dir_all(home).map_err(|e| e.to_string()))
+    };
+    let linked = moved.and_then(|()| std::fs::rename(&link, inside).map_err(|e| e.to_string()));
+    if linked.is_err() {
+        let _ = std::fs::remove_dir(&link);
+    }
+    linked
+}
+
+// Moves the copies recent mod updates kept to where the mods went, leaving one that can't move for the weekly sweep.
+fn move_kept_copies(tools: &Path, holder: &Path, change: &fs_util::Handover) {
+    for entry in std::fs::read_dir(tools).into_iter().flatten().flatten() {
+        let (path, name) = (entry.path(), entry.file_name());
+        if !name.to_string_lossy().starts_with(KEPT_PREFIX) {
+            continue;
+        }
+        let moved = change.give(&path).and_then(|_| host::move_to_player(&path, &holder.join(name)));
+        if let Err(e) = moved {
+            log::warn!("mods: a copy an update kept stays with the mod tools: {e}");
+        }
+    }
+}
+
+// Hands a whole Mods folder or one mod in it to the player when the launcher runs as administrator, logging the result.
+fn hand_over(dir: &Path, whole: bool) {
+    let Some(sid) = locked_for() else {
+        return;
+    };
+    let (keeper, from, to) =
+        (fs_util::Lock::readable_by(sid), fs_util::Lock::runnable_by(sid), fs_util::Lock::changeable_by(sid));
+    let given = if whole {
+        give_mods_dir(dir, &keeper, &from, &to).and_then(|given| Ok(given + give_own_mods(dir, from, to)?))
+    } else {
+        fs_util::Handover::new(&from, &to).and_then(|change| change.give(dir))
+    };
+    match given {
+        Ok(0) => {}
+        Ok(count) => log::info!("mods: the player can now change {} ({count} files and folders)", dir.display()),
+        Err(e) => log::warn!("mods: the player can't change all of {} yet: {e}", dir.display()),
+    }
+}
+
+// Hands over the mods the player moved in by hand and still owns, as the player, who could change them midway.
+fn give_own_mods(mods_dir: &Path, from: fs_util::Lock, to: fs_util::Lock) -> Result<usize, String> {
+    let give = || fs_util::Handover::new(&from.unowned(), &to.unowned())?.give_inside(mods_dir);
+    crate::backend::system::platform::as_desktop_user(give).unwrap_or(Ok(0))
+}
+
+// Puts the locked keeper in a real Mods folder, then changes the lock of the folder and all in it that is still locked.
+fn give_mods_dir(
+    mods_dir: &Path,
+    keeper: &fs_util::Lock,
+    from: &fs_util::Lock,
+    to: &fs_util::Lock,
+) -> Result<usize, String> {
+    if fs_util::is_link(mods_dir) {
+        return Ok(0);
+    }
+    let kept = mods_dir.join(KEEPER);
+    fs_util::lock_dir(&kept, keeper)?;
+    crate::backend::overlay::capture::hide_dir(&kept);
+    fs_util::Handover::new(from, to)?.give_root(mods_dir)
+}
+
+// Makes a new mod folder, locked while Peebify fills it with its own rights so nothing can lead its files elsewhere.
+fn create_mod_folder(dir: &Path) -> std::io::Result<()> {
+    match locked_for().filter(|_| !dir.parent().is_some_and(is_players)) {
+        Some(sid) => fs_util::create_locked(dir, &fs_util::Lock::runnable_by(sid)),
+        None => std::fs::create_dir(dir),
+    }
+}
+
+// ------------ Mod Switches ------------
+// Whether mods are on for the launcher and a game, and what a game's mods need.
 
 // Tells whether the master mod support switch is on.
 pub fn master_enabled(app: &App) -> bool {
@@ -168,6 +353,11 @@ pub fn active_for(app: &App, profile_id: &str, profile: &GameProfile) -> bool {
     let per_game = app.backend().config.get(&format!("games.{profile_id}.modsEnabled")) == Value::Bool(true);
     let tools = kind == game_profiles::ModKind::Pak || xxmi::variant_installed(&toolchain_root(app), variant);
     active_decision(kind, master_enabled(app), per_game, tools)
+}
+
+// Returns the config key that keeps a game's DX11 notice off for good once the player asked for that.
+pub(crate) fn dx11_notice_key(game_id: &str) -> String {
+    format!("games.{game_id}.dx11NoticeOff")
 }
 
 // Tells whether a game's mods are on: both switches on, and XXMI's tools installed unless it takes pak mods.
@@ -398,7 +588,7 @@ fn claim_folder(mods_dir: &Path, desired: &str) -> Result<String, String> {
         if taken(&candidate) {
             continue;
         }
-        match std::fs::create_dir(mods_dir.join(&candidate)) {
+        match create_mod_folder(&mods_dir.join(&candidate)) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Could not create the folder for {candidate}: {e}")),
@@ -431,7 +621,7 @@ pub(crate) fn load_library(app: &App) -> Result<Value, String> {
 }
 
 // Reads the mod library, giving an empty one and a log line when it cannot be read.
-fn read_library(app: &App) -> Value {
+pub(crate) fn read_library(app: &App) -> Value {
     load_library(app).unwrap_or_else(|e| {
         log::warn!("mods: {e}, so the mod library reads as empty");
         json!({})
@@ -587,7 +777,13 @@ pub(super) fn mods_missing_thumbnails(app: &App, game_id: &str) -> Vec<(String, 
     missing_thumbnails_in(&read_library(app), game_id, jiff::Timestamp::now().as_second())
 }
 
-// Finds GameBanana mods without a preview that were not checked within the last week.
+const NEW_KEY: &str = "isNew";
+
+const INSTALLED_KEY: &str = "installedAt";
+
+const ADDED_KEY: &str = "addedAt";
+
+// Finds GameBanana mods without a preview that weren't checked within the last week.
 fn missing_thumbnails_in(library: &Value, game_id: &str, now: i64) -> Vec<(String, u64)> {
     let Some(map) = library[game_id].as_object() else {
         return Vec::new();
@@ -694,6 +890,9 @@ pub struct ModEntry {
     pub folder_name: String,
     pub name: String,
     pub enabled: bool,
+    pub is_new: bool,
+    pub added_at: i64,
+    pub updated_at: i64,
     pub size_bytes: Option<f64>,
     pub source: ModSource,
     pub version: Option<String>,
@@ -721,9 +920,11 @@ fn source_of(source: Option<&Value>) -> ModSource {
     }
 }
 
-// Builds what the Mods page shows for one mod, filling gaps with the folder name and manual source.
-fn mod_entry_of(game_id: &str, folder: &str, meta: Option<&Value>, mods_dir: &Path) -> ModEntry {
+// Builds what the Mods page shows for one mod, filling gaps with the folder's name and time and a manual source.
+fn mod_entry_of(game_id: &str, folder: &str, meta: Option<&Value>, mods_dir: &Path, stamp: i64) -> ModEntry {
     let text = |key: &str| meta.and_then(|m| m.get(key)).and_then(Value::as_str).map(str::to_string);
+    let time = |key: &str| Some(text(key)?.parse::<jiff::Timestamp>().ok()?.as_millisecond());
+    let installed_at = time(INSTALLED_KEY);
     let keys = meta.and_then(|m| m.get(KEYS_KEY)).and_then(Value::as_array).into_iter().flatten();
     let found = |key: &str| meta?.get(RABBITFX)?.get(key)?.as_bool();
     ModEntry {
@@ -731,6 +932,9 @@ fn mod_entry_of(game_id: &str, folder: &str, meta: Option<&Value>, mods_dir: &Pa
         folder_name: folder.to_string(),
         name: text("name").unwrap_or_else(|| display_name_of(folder).to_string()),
         enabled: !is_disabled_folder(folder),
+        is_new: meta.is_some_and(|m| m[NEW_KEY] == true) && size_of_meta(meta).is_some_and(|size| size > 0),
+        added_at: time(ADDED_KEY).or(installed_at).unwrap_or(stamp),
+        updated_at: installed_at.map_or(stamp, |at| at.max(stamp)),
         size_bytes: size_of_meta(meta).map(|size| size as f64),
         source: source_of(meta.and_then(|m| m.get("source"))),
         version: text("version"),
@@ -768,6 +972,7 @@ pub struct ModsStatus {
     pub kind: String,
     pub toolchain_installed: bool,
     pub toolchain_path: String,
+    pub mods_path: String,
     pub is_default: bool,
     pub versions: HashMap<String, String>,
     pub tools_installing: bool,
@@ -795,6 +1000,7 @@ impl Default for ModsStatus {
             kind: String::new(),
             toolchain_installed: false,
             toolchain_path: String::new(),
+            mods_path: String::new(),
             is_default: true,
             versions: HashMap::new(),
             tools_installing: false,
@@ -869,6 +1075,8 @@ pub(crate) async fn mods_status(app: &App, game_id: Option<String>) -> Result<Mo
     let installed = takes_paks(profile) || variant.is_some_and(|v| xxmi::variant_installed(&root, v));
     let default_root = xxmi::default_root(&app.backend().user_data);
     let loose = variant.is_some_and(|v| has_loose_rabbitfx(&xxmi::mods_dir(&root, v)));
+    let is_default = fs_util::same_path(&root.to_string_lossy(), &default_root.to_string_lossy());
+    let shown = variant.filter(|_| is_default).map_or_else(|| root.clone(), |v| xxmi::mods_dir(&root, v));
 
     Ok(ModsStatus {
         master_enabled: master_enabled(app),
@@ -883,7 +1091,8 @@ pub(crate) async fn mods_status(app: &App, game_id: Option<String>) -> Result<Mo
         kind: kind_word(profile),
         toolchain_installed: installed,
         toolchain_path: root.to_string_lossy().into_owned(),
-        is_default: fs_util::same_path(&root.to_string_lossy(), &default_root.to_string_lossy()),
+        mods_path: shown.to_string_lossy().into_owned(),
+        is_default,
         versions: versions.into_iter().collect(),
         previous_version: variant.and_then(|v| xxmi_tools::previous_version(&root, v)),
         rabbitfx_page: game_profiles::mod_rabbitfx_page(profile).filter(|_| !loose).map(|id| id as i64),
@@ -965,7 +1174,7 @@ pub enum Imported {
     Cancelled,
 }
 
-// Imports mod archives into a game switched off and in no profile, asking for files when none were given.
+// Imports mod archives into a game switched off and in no profile, asking for files when none were dropped on it.
 pub(crate) async fn import_mod_archive(
     app: &App,
     game_id: Option<String>,
@@ -996,7 +1205,8 @@ pub(crate) async fn import_mod_archive(
     let mut installed = Vec::new();
     let mut failures = Vec::new();
     let count = paths.len();
-    let kept = [toolchain_root(app), mods_root(app)];
+    let root = toolchain_root(app);
+    let kept = [xxmi::mods_dir(&root, &variant), root, mods_root(app)];
     for (index, path) in paths.iter().enumerate() {
         let archive = PathBuf::from(path);
         let label = archive.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
@@ -1016,12 +1226,13 @@ pub(crate) async fn import_mod_archive(
         let from = index as f64 * 100.0 / count as f64;
         let to = (index + 1) as f64 * 100.0 / count as f64;
         publish_progress(app, &profile_id, &message, from.clamp(1.0, 99.0));
+        let source = arrivals::archive_source(&archive, &label).await;
         match install_archive(
             app,
             &profile_id,
             &variant,
             &archive,
-            json!({ "kind": "archive" }),
+            source,
             ArchiveOptions { label: None, progress: Some((&message, from, to)), disabled: true, in_parts: None },
         )
         .await
@@ -1039,6 +1250,9 @@ pub(crate) async fn import_mod_archive(
         return Err(failures.join("; "));
     }
     finish_progress(app, &profile_id, false);
+    if from_renderer {
+        arrivals::mark_new(app, &profile_id, &installed);
+    }
     notify_mods_changed(app, &profile_id);
     Ok(Imported::Done { installed, failed: failures })
 }
@@ -1171,14 +1385,13 @@ pub(super) fn modified_ms(meta: &std::fs::Metadata) -> i64 {
         .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
 }
 
-// Tells whether a library entry holds only an id, a manual source and what the folder scan found.
+// Tells whether a library entry holds only an id, a manual source and what Peebify noted or found by itself.
 fn is_placeholder_entry(entry: &Value) -> bool {
+    const FOUND: [&str; 7] =
+        [HASHES_KEY, KEYS_KEY, PREVIEW_KEY, RABBITFX, SCANNED_KEY, NEW_KEY, arrivals::LOOKED_KEY];
     entry.as_object().is_some_and(|map| {
         map.keys().all(|k| {
-            matches!(
-                k.as_str(),
-                "modId" | "source" | "sizeBytes" | HASHES_KEY | KEYS_KEY | PREVIEW_KEY | RABBITFX | SCANNED_KEY
-            )
+            matches!(k.as_str(), "modId" | "source" | "sizeBytes" | INSTALLED_KEY) || FOUND.contains(&k.as_str())
         })
     }) && entry["source"]["kind"].as_str().unwrap_or("manual") == "manual"
 }
@@ -1283,7 +1496,7 @@ fn assign_unique_ids(
     changed
 }
 
-// Matches the Mods folder with the library, fixing ids and pruning gone folders, and lists the mods.
+// Matches the Mods folder with the library, fixing ids, marking new folders and pruning gone ones, and lists the mods.
 pub(super) fn scan_and_reconcile(game_id: &str, root: &str, mods_dir: &Path, library: &mut Value) -> Scan {
     let (folders, listed, unreadable, stamps) = list_mod_folders(mods_dir);
 
@@ -1291,7 +1504,8 @@ pub(super) fn scan_and_reconcile(game_id: &str, root: &str, mods_dir: &Path, lib
     let mut unmeasured = Vec::new();
     let mut mods = Vec::with_capacity(folders.len());
 
-    if !folders.is_empty() && !library[game_id].is_object() {
+    let listed_before = library[game_id].is_object();
+    if (listed || !folders.is_empty()) && !listed_before {
         library[game_id] = json!({});
         changed = true;
     }
@@ -1299,14 +1513,21 @@ pub(super) fn scan_and_reconcile(game_id: &str, root: &str, mods_dir: &Path, lib
         if listed && rekey_renamed(map, &folders) {
             changed = true;
         }
+        let unknown: Vec<&String> = folders.iter().filter(|folder| !map.contains_key(*folder)).collect();
         changed |= assign_unique_ids(game_id, map, &folders, listed);
+        for folder in unknown.into_iter().filter(|_| listed_before) {
+            if let Some(entry) = map.get_mut(folder).and_then(Value::as_object_mut) {
+                entry.insert(NEW_KEY.to_string(), json!(true));
+                entry.insert(INSTALLED_KEY.to_string(), json!(jiff::Timestamp::now().to_string()));
+            }
+        }
         for folder in &folders {
             let meta = map.get(folder);
             let stamp = stamps.get(folder).copied().unwrap_or(0);
             if needs_scan(meta, stamp) {
                 unmeasured.push((folder.clone(), stamp));
             }
-            mods.push(mod_entry_of(game_id, folder, meta, mods_dir));
+            mods.push(mod_entry_of(game_id, folder, meta, mods_dir, stamp));
         }
         let before = map.len();
         if listed {
@@ -1551,6 +1772,7 @@ pub(super) fn fill_sizes_in_background(app: &App, game_id: &str, mods_dir: PathB
         }
         if saved {
             let _ = app.emit("mods-status-changed", json!({ "gameId": game_id }));
+            arrivals::find_pages(&app, &game_id);
         }
     });
 }
@@ -1711,6 +1933,24 @@ mod tests {
         assert_eq!(display_name_of("DISABLED - Keqing"), "Keqing");
         assert_eq!(display_name_of("DISABLEDKeqing"), "Keqing");
         assert_eq!(display_name_of("Keqing"), "Keqing");
+    }
+
+    #[test]
+    fn a_mods_folder_becomes_the_players_and_keeps_its_locked_keeper() {
+        use crate::backend::system::fs_util::{create_locked, lock_dir, Lock};
+        let dir = scratch("give-mods");
+        let [keeper, from, to] = ["FR", "0x1200a9", "0x1301bf"].map(Lock::of_this_test);
+        let mods = dir.join("Mods");
+        assert_eq!(lock_dir(&mods, &from), Ok(true));
+        std::fs::create_dir_all(mods.join("Verina")).unwrap();
+        assert_eq!(give_mods_dir(&mods, &keeper, &from, &to), Ok(1));
+        assert_eq!(lock_dir(&mods, &to), Ok(false), "the folder itself is the player's");
+        assert_eq!(lock_dir(&mods.join(KEEPER), &keeper), Ok(false), "the keeper stays locked");
+        assert_eq!(list_mod_folders(&mods).0, ["Verina"], "the keeper is not a mod");
+        create_locked(&mods.join("Carlotta"), &from).unwrap();
+        assert_eq!(give_mods_dir(&mods, &keeper, &from, &to), Ok(1), "a mod still locked is handed over next time");
+        assert_eq!(give_mods_dir(&mods, &keeper, &from, &to), Ok(0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1926,6 +2166,55 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_put_in_by_hand_is_new_but_the_ones_found_first_or_only_renamed_are_not() {
+        let (dir, root, mods) = mods_dir_with("new-by-hand", &["Keqing"]);
+        let mut library = json!({ "_roots": { "genshin": root } });
+        scan_and_reconcile("genshin", &root, &mods, &mut library);
+        assert!(library["genshin"]["Keqing"].get(NEW_KEY).is_none(), "the first look at a folder finds nothing new");
+
+        std::fs::create_dir_all(mods.join("Ellen")).unwrap();
+        std::fs::rename(mods.join("Keqing"), mods.join("DISABLED Keqing")).unwrap();
+        let scan = scan_and_reconcile("genshin", &root, &mods, &mut library);
+        assert!(scan.changed);
+        assert_eq!(library["genshin"]["Ellen"][NEW_KEY], true);
+        assert!(library["genshin"]["DISABLED Keqing"].get(NEW_KEY).is_none(), "switched by hand, not new");
+        assert!(scan.mods.iter().all(|entry| !entry.is_new), "nothing is asked about a mod before it is measured");
+
+        library["genshin"]["Ellen"]["sizeBytes"] = json!(0);
+        assert!(scan_and_reconcile("genshin", &root, &mods, &mut library).mods.iter().all(|entry| !entry.is_new));
+        library["genshin"]["Ellen"]["sizeBytes"] = json!(5);
+        let scan = scan_and_reconcile("genshin", &root, &mods, &mut library);
+        let new: Vec<&str> = scan.mods.iter().filter(|entry| entry.is_new).map(|entry| entry.name.as_str()).collect();
+        assert_eq!(new, ["Ellen"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_mods_folder_counts_as_looked_at_so_the_first_mod_put_in_is_new() {
+        let (dir, root, mods) = mods_dir_with("new-in-empty", &[]);
+        std::fs::create_dir_all(&mods).unwrap();
+        let mut library = json!({ "_roots": { "genshin": root } });
+        assert!(scan_and_reconcile("genshin", &root, &mods, &mut library).changed);
+        std::fs::create_dir_all(mods.join("Ellen")).unwrap();
+        scan_and_reconcile("genshin", &root, &mods, &mut library);
+        assert_eq!(library["genshin"]["Ellen"][NEW_KEY], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mod_was_added_when_it_first_came_and_updated_when_its_files_last_changed() {
+        let time = |meta: Value, stamp: i64| {
+            let entry = mod_entry_of("genshin", "Ellen", Some(&meta), Path::new("C:\\Mods"), stamp);
+            (entry.added_at, entry.updated_at)
+        };
+        assert_eq!(time(json!({}), 7), (7, 7));
+        assert_eq!(time(json!({ "installedAt": "1970-01-01T00:00:01Z" }), 7), (1000, 1000));
+        assert_eq!(time(json!({ "installedAt": "1970-01-01T00:00:01Z" }), 5000), (1000, 5000));
+        let updated = json!({ "installedAt": "1970-01-01T00:00:03Z", "addedAt": "1970-01-01T00:00:01Z" });
+        assert_eq!(time(updated, 7), (1000, 3000));
+    }
+
+    #[test]
     fn a_shared_stored_id_is_split_once() {
         let (dir, root, mods) =
             mods_dir_with("split-ids", &["Keqing", "DISABLED Keqing", "Raiden", "DISABLED Raiden", "Ellen"]);
@@ -2021,7 +2310,7 @@ mod tests {
     #[test]
     fn what_a_scan_found_about_rabbitfx_reaches_the_mod_list() {
         let listed = |entry: &serde_json::Map<String, Value>| {
-            mod_entry_of("endfield", "Laevatain", Some(&Value::Object(entry.clone())), Path::new("")).rabbitfx
+            mod_entry_of("endfield", "Laevatain", Some(&Value::Object(entry.clone())), Path::new(""), 0).rabbitfx
         };
         let mut entry = serde_json::Map::new();
         assert_eq!(listed(&entry), None);
@@ -2061,6 +2350,52 @@ mod tests {
         assert_eq!(scan.preview.as_deref(), Some("Preview.png"));
         assert!(scan.size > 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn junction(target: &Path, link: &Path) -> std::io::Result<()> {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output()?;
+        made.status.success().then_some(()).ok_or_else(|| std::io::Error::other("mklink failed"))
+    }
+
+    #[test]
+    fn mods_moved_to_the_player_stay_where_the_loader_looks() {
+        let dir = fs_util::TempDir::new("mods-out");
+        let (root, home) = (dir.path().join("xxmi"), dir.path().join("own").join("Wuthering Waves").join("Mods"));
+        dir.write("xxmi/wwmi/Mods/Rover/mod.ini", b"x");
+        let inside = xxmi::mods_dir(&root, "wwmi");
+        assert_eq!(inside, root.join("wwmi").join("Mods"), "until they move, the mods are with the tools");
+
+        swap_for_link(&inside, &home, junction).unwrap();
+        assert!(home.join("Rover").join("mod.ini").is_file());
+        assert!(fs_util::is_link(&inside) && inside.join("Rover").join("mod.ini").is_file());
+        assert_eq!(xxmi::mods_dir(&root, "wwmi"), home);
+        assert!(is_players(&inside) && is_players(&home));
+        assert!(std::fs::symlink_metadata(inside.with_file_name(NEW_LINK)).is_err());
+    }
+
+    #[test]
+    fn a_game_without_mods_gets_its_folder_and_the_link_to_it() {
+        let dir = fs_util::TempDir::new("mods-out-new");
+        let (inside, home) = (dir.path().join("zzmi").join("Mods"), dir.path().join("own").join("Mods"));
+        std::fs::create_dir_all(dir.path().join("zzmi")).unwrap();
+        swap_for_link(&inside, &home, junction).unwrap();
+        std::fs::write(home.join("a.ini"), "x").unwrap();
+        assert!(inside.join("a.ini").is_file());
+    }
+
+    #[test]
+    fn mods_that_cannot_move_stay_whole_where_they_were() {
+        let dir = fs_util::TempDir::new("mods-out-busy");
+        let (inside, home) = (dir.path().join("wwmi").join("Mods"), dir.path().join("own").join("Mods"));
+        let file = dir.write("wwmi/Mods/Rover/mod.ini", b"x");
+        assert!(swap_for_link(&inside, &home, |_, _| Err(std::io::Error::other("no link"))).is_err());
+        assert!(file.is_file() && !home.exists());
+
+        let held = std::fs::File::open(&file).unwrap();
+        assert!(swap_for_link(&inside, &home, junction).is_err());
+        drop(held);
+        assert!(file.is_file() && !fs_util::is_link(&inside) && !home.exists());
+        assert!(std::fs::symlink_metadata(inside.with_file_name(NEW_LINK)).is_err());
     }
 
     #[test]

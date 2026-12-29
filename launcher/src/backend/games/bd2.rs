@@ -306,7 +306,8 @@ fn open_outer_stream(package: &Path) -> Result<(Box<dyn Read>, String), String> 
     let flags = le_u16(&header, 6);
     if flags & 0x0008 != 0 {
         return Err(
-            "The Brown Dust II package stores its size in a trailing data descriptor, which Peebify cannot stream. Report this: Neowiz changed their packer."
+            "Peebify can't unpack this Brown Dust II update because the package uses a trailing data descriptor. \
+             Please include the installation log when reporting this"
                 .to_string(),
         );
     }
@@ -314,7 +315,8 @@ fn open_outer_stream(package: &Path) -> Result<(Box<dyn Read>, String), String> 
     let compressed = le_u32(&header, 18);
     if compressed == ZIP64_MARKER {
         return Err(
-            "The Brown Dust II package uses ZIP64 sizes, which Peebify does not read yet. Report this: Neowiz changed their packer."
+            "Peebify can't unpack this Brown Dust II update because the package uses ZIP64 sizes. Please include the \
+             installation log when reporting this"
                 .to_string(),
         );
     }
@@ -335,7 +337,8 @@ fn open_outer_stream(package: &Path) -> Result<(Box<dyn Read>, String), String> 
         8 => Box::new(flate2::read::DeflateDecoder::new(limited)),
         other => {
             return Err(format!(
-                "The Brown Dust II package uses compression method {other}, which Peebify does not read. Report this: Neowiz changed their packer."
+                "Peebify can't unpack this Brown Dust II update because it uses an unsupported compression method \
+                 ({other}). Please include the installation log when reporting this"
             ))
         }
     };
@@ -405,13 +408,15 @@ pub fn extract_package(
 
         if flags & 0x0008 != 0 {
             return Err(
-                "A file inside the Brown Dust II package uses a trailing data descriptor, which Peebify cannot stream. Report this: Neowiz changed their packer."
+                "Peebify can't unpack this Brown Dust II update because a file inside it uses a trailing data \
+                 descriptor. Please include the installation log when reporting this"
                     .to_string(),
             );
         }
         if compressed == ZIP64_MARKER || uncompressed == ZIP64_MARKER {
             return Err(
-                "A file inside the Brown Dust II package uses ZIP64 sizes, which Peebify does not read yet. Report this: Neowiz changed their packer."
+                "Peebify can't unpack this Brown Dust II update because a file inside it uses ZIP64 sizes. Please \
+                 include the installation log when reporting this"
                     .to_string(),
             );
         }
@@ -441,7 +446,8 @@ pub fn extract_package(
             8 => Box::new(flate2::read::DeflateDecoder::new(&mut limited)),
             other => {
                 return Err(format!(
-                    "{name} inside the Brown Dust II package uses compression method {other}, which Peebify does not read. Report this: Neowiz changed their packer."
+                    "Peebify can't unpack {name} in this Brown Dust II update because it uses an unsupported \
+                     compression method ({other}). Please include the installation log when reporting this"
                 ))
             }
         };

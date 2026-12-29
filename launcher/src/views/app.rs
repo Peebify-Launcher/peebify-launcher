@@ -818,7 +818,7 @@ struct Turn {
     busy: bool,
 }
 
-// Runs the main window's reactions to the turn's changes: download sampling, live playtime and rest.
+// Runs the main window's reactions to the turn's changes: download sampling, live playtime, rest and the ending note.
 fn react(cx: &mut Cx, screens: &mut Screens) {
     let changed = cx.stores.changed;
     if changed.meets(Changed::QUEUE) {
@@ -831,6 +831,9 @@ fn react(cx: &mut Cx, screens: &mut Screens) {
         if let Some(shell) = screens.shell.as_mut() {
             shell.rest(cx);
         }
+    }
+    if changed.meets(Changed::UI | Changed::SETTINGS | Changed::LIBRARY | Changed::MODAL) {
+        store::tell_ending(cx.stores);
     }
 }
 

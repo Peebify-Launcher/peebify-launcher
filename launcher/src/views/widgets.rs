@@ -41,7 +41,8 @@ use crate::views::assets::{
 use crate::views::data::{base_of, GameId};
 use crate::views::dialogs::{InstallModalBody, InstallProps, WhatsNewBody, WhatsNewProps};
 use crate::views::ipc::open_external;
-use crate::views::store::{self, Changed, Confirm, ConfirmExtra, Modal as StoreModal};
+use crate::views::game_window::GameWindowBody;
+use crate::views::store::{self, Changed, Confirm, ConfirmExtra, GameTab, Modal as StoreModal};
 use crate::views::text::{formatted, t, tv, Arg, Formatted, Span};
 use crate::views::{
     black, hairline, pill, text, white, InputLook, Recipe, BACKDROP, DANGER_SOFT, RADIUS_KEY, RADIUS_SMALL,
@@ -419,6 +420,15 @@ fn skin(variant: Variant, size: Size, disabled: bool) -> Skin {
         }
         (true, false) => Skin { opacity: 0.4, ..skin },
     }
+}
+
+// Returns the box of a neutral button and its hover states, for a control that sits among buttons.
+pub fn button_box() -> (BoxLook, States) {
+    let skin = skin(Variant::Neutral, Size::Sm, false);
+    let rest = plate(skin.fill, Some((skin.border, false)), RADIUS_UI);
+    let hover = plate(skin.hover_fill, Some((skin.hover_border, false)), RADIUS_UI);
+    let states = lit(&rest, hover, Some(PRESS));
+    (rest, states)
 }
 
 pub struct ActionButton {
@@ -1645,6 +1655,7 @@ const SLIVER: f32 = 1.5;
 const WIDTH_MS: u32 = 150;
 const COMPACT_RADIUS: f32 = 3.0;
 const MEASURE: f32 = 56.0;
+const BARE_MEASURE: f32 = 78.0;
 
 // ------------ Progress Bar ------------
 // The plain progress bar: once started it always shows a sliver, and its fill grows over 150 ms.
@@ -1861,6 +1872,7 @@ pub struct CardProps {
     pub danger: bool,
     pub nested: bool,
     pub compact: bool,
+    pub bare: bool,
 }
 
 pub struct SettingCard {
@@ -1877,8 +1889,9 @@ pub struct SettingCard {
 }
 
 // Returns a setting row's padding, indented to line up under the text when nested.
-fn card_padding(nested: bool, compact: bool) -> Edges<f32> {
-    match (compact, nested) {
+fn card_padding(props: &CardProps) -> Edges<f32> {
+    match (props.compact, props.nested) {
+        _ if props.bare => pad(0.0, 16.0),
         (true, _) => Edges { top: 13.0, right: 16.0, bottom: 13.0, left: 16.0 },
         (false, true) => Edges { top: 16.0, right: 20.0, bottom: 16.0, left: 68.0 },
         (false, false) => Edges { top: 16.0, right: 20.0, bottom: 16.0, left: 20.0 },
@@ -1960,7 +1973,7 @@ impl SettingCard {
             align: Align::Center,
             justify: Align::Between,
             gap: (16.0, 0.0),
-            padding: card_padding(props.nested, props.compact),
+            padding: card_padding(&props),
             ..flow()
         };
         let access = Access { hidden: props.disabled, ..Access::new(Role::Group, "") };
@@ -1993,7 +2006,7 @@ impl SettingCard {
                 let node = at.unwrap_or_else(|| scene.insert(self.column, 1, plain_text()));
                 let (size, leading, gap) =
                     if props.compact { (11.5, LineHeight::Times(1.45), 3.0) } else { (12.5, super::LEADING_SNUG, 4.0) };
-                let room = MEASURE * measure;
+                let room = if props.bare { BARE_MEASURE } else { MEASURE } * measure;
                 let mut look = label(text, super::sans(size, 400), white(0.55));
                 (look.line_height, look.wrap, look.break_anywhere) = (leading, Some(room), !props.compact);
                 let margin = Edges { top: Dim::Px(gap), ..Edges::all(Dim::Px(0.0)) };
@@ -2914,6 +2927,7 @@ enum Shown {
     Confirm { body: ConfirmBody, run: store::Run, extra: Option<ConfirmExtra> },
     Install(Box<InstallModalBody>),
     WhatsNew(WhatsNewBody),
+    Game(Box<GameWindowBody>),
 }
 
 impl Shown {
@@ -2923,6 +2937,7 @@ impl Shown {
             Shown::Confirm { body, .. } => body.remove(cx),
             Shown::Install(body) => body.remove(cx),
             Shown::WhatsNew(body) => body.remove(cx),
+            Shown::Game(body) => body.remove(cx),
         }
     }
 }
@@ -2930,10 +2945,19 @@ impl Shown {
 const CONFIRM_WIDTH: f32 = 420.0;
 const INSTALL_WIDTH: f32 = 780.0;
 const WHATS_NEW_WIDTH: f32 = 540.0;
+const GAME_WINDOW_WIDTH: f32 = 720.0;
+const GAME_ACCOUNTS_WIDTH: f32 = 580.0;
 
 // Returns the store changes the dialog root redraws for.
 pub fn reads() -> Changed {
-    Changed::MODAL | Changed::LANGUAGE | Changed::CUSTOMIZATION | Changed::GAMES | Changed::SETTINGS | Changed::NOW
+    Changed::MODAL
+        | Changed::LANGUAGE
+        | Changed::CUSTOMIZATION
+        | Changed::GAMES
+        | Changed::SETTINGS
+        | Changed::GAME_WINDOW
+        | Changed::STAMINA
+        | Changed::NOW
 }
 
 // Tells whether the wanted dialog is the one already shown, for the same thing.
@@ -2942,6 +2966,7 @@ fn same(wanted: &StoreModal, shown: &Shown) -> bool {
         (StoreModal::Confirm(confirm), Shown::Confirm { run, .. }) => Rc::ptr_eq(&confirm.on_confirm, run),
         (StoreModal::Install(id), Shown::Install(body)) => base_of(body.game()) == base_of(*id),
         (StoreModal::WhatsNew { .. }, Shown::WhatsNew(_)) => true,
+        (StoreModal::Game(_), Shown::Game(_)) => true,
         _ => false,
     }
 }
@@ -2951,6 +2976,7 @@ fn frame_of(wanted: &StoreModal) -> ModalProps {
     let width = match wanted {
         StoreModal::Install(_) => INSTALL_WIDTH,
         StoreModal::WhatsNew { .. } => WHATS_NEW_WIDTH,
+        StoreModal::Game(_) => GAME_WINDOW_WIDTH,
         StoreModal::Confirm(_) => CONFIRM_WIDTH,
     };
     let dismiss_on_backdrop = true;
@@ -3028,6 +3054,7 @@ impl ModalRoot {
             }
             Shown::Install(body) => closing || body.event(cx, event).is_some(),
             Shown::WhatsNew(body) => closing || body.event(cx, event).is_some(),
+            Shown::Game(body) => closing || body.event(cx, event).is_some(),
         };
         if closed {
             store::close(cx.stores);
@@ -3044,25 +3071,32 @@ impl ModalRoot {
         }
     }
 
-    // Draws the shown install dialog's body again from the store's props, labelling and focusing a swapped body.
+    // Draws the shown dialog's body again from the store's current props, labelling and focusing a swapped body.
     fn refresh(&mut self, cx: &mut Cx, wanted: Option<StoreModal>) {
         let (Some((modal, shown)), Some(wanted)) = (self.open.as_mut(), wanted) else {
             return;
         };
         let props = frame_of(&wanted);
-        if let (Shown::Install(body), StoreModal::Install(id)) = (shown, wanted) {
-            let swapped = body.game() != id;
-            body.set(cx, InstallProps { id });
-            if swapped {
-                modal.set(cx, ModalProps { labelled_by: Some(body.title), ..props });
-                modal.trap(cx, body.region());
+        match (shown, wanted) {
+            (Shown::Install(body), StoreModal::Install(id)) => {
+                let swapped = body.game() != id;
+                body.set(cx, InstallProps { id });
+                if swapped {
+                    modal.set(cx, ModalProps { labelled_by: Some(body.title), ..props });
+                    modal.trap(cx, body.region());
+                }
             }
+            (Shown::Game(body), StoreModal::Game(_)) => body.update(cx),
+            _ => {}
         }
     }
 
     // Opens a dialog for the store's wanted modal, plants its body and traps the focus.
     fn show(&mut self, cx: &mut Cx, wanted: StoreModal) {
-        let props = frame_of(&wanted);
+        let mut props = frame_of(&wanted);
+        if matches!(wanted, StoreModal::Game(_)) && cx.stores.game_window.tab == GameTab::Accounts {
+            props.width = GAME_ACCOUNTS_WIDTH;
+        }
         let Some(mut modal) = Modal::open(cx, props.clone()) else {
             return;
         };
@@ -3080,6 +3114,10 @@ impl ModalRoot {
             StoreModal::WhatsNew { version, notes } => {
                 let body = WhatsNewBody::plant(cx, modal.body, WhatsNewProps { version, notes });
                 (body.title, body.first(), Shown::WhatsNew(body))
+            }
+            StoreModal::Game(id) => {
+                let body = GameWindowBody::plant(cx, modal.body, id);
+                (body.title, None, Shown::Game(Box::new(body)))
             }
         };
         modal.set(cx, ModalProps { labelled_by: Some(title), ..props });
@@ -3809,6 +3847,14 @@ mod tests {
     }
 
     #[test]
+    fn a_control_among_buttons_has_their_box() {
+        let (rest, states) = button_box();
+        assert_eq!(rest, plate(white(0.05), Some((white(0.15), false)), RADIUS_UI));
+        let hover = plate(white(0.12), Some((white(0.25), false)), RADIUS_UI);
+        assert_eq!((states.hover, states.press_scale), (Some(Content::Box(hover)), Some(PRESS)));
+    }
+
+    #[test]
     fn button_skins_follow_controls_tsx() {
         let neutral = skin(Variant::Neutral, Size::Md, false);
         assert_eq!((neutral.fill, neutral.border), (white(0.05), white(0.15)));
@@ -3984,9 +4030,12 @@ mod tests {
 
     #[test]
     fn cards_pad_as_their_kind_and_nested_rows_line_up_under_the_text() {
-        assert_eq!(card_padding(false, false), Edges { top: 16.0, right: 20.0, bottom: 16.0, left: 20.0 });
-        assert_eq!(card_padding(true, false).left, 20.0 + 36.0 + 12.0);
-        assert_eq!(card_padding(true, true), Edges { top: 13.0, right: 16.0, bottom: 13.0, left: 16.0 });
+        let props = |nested, compact, bare| CardProps { nested, compact, bare, ..CardProps::default() };
+        let padding = |nested, compact, bare| card_padding(&props(nested, compact, bare));
+        assert_eq!(padding(false, false, false), Edges { top: 16.0, right: 20.0, bottom: 16.0, left: 20.0 });
+        assert_eq!(padding(true, false, false).left, 20.0 + 36.0 + 12.0);
+        assert_eq!(padding(true, true, false), Edges { top: 13.0, right: 16.0, bottom: 13.0, left: 16.0 });
+        assert_eq!(padding(false, false, true), pad(0.0, 16.0));
     }
 
     #[test]
@@ -4087,6 +4136,7 @@ mod tests {
         assert_eq!(frame(StoreModal::Install(GameId::Wuwa)), (780.0, true));
         let notes = StoreModal::WhatsNew { version: "5.4.5".into(), notes: "- Faster".into() };
         assert_eq!(frame(notes), (540.0, true));
+        assert_eq!(frame(StoreModal::Game(GameId::Wuwa)), (720.0, true));
         assert!(reads().meets(Changed::MODAL) && reads().meets(Changed::NOW));
     }
 

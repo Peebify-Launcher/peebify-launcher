@@ -549,7 +549,7 @@ fn rescue_clip(partial: &Path, path: &Path, thumb: &Path, game_id: &str) -> Resu
         log::warn!("recorder: could not mark {} as finished: {e}", partial.display());
     }
     Err(format!(
-        "The clip was recorded, but Peebify could not give it its final name. It is saved as {}.",
+        "Your clip was saved as {} because Peebify couldn't give it its final name",
         partial.display()
     ))
 }

@@ -60,12 +60,13 @@ pub(super) const READ_BACK_SHARE: f64 = 30.0;
 pub(super) fn user_facing_error(error: &str) -> Option<String> {
     if let Some(code) = http::http_status(error) {
         return Some(format!(
-            "The download server answered with HTTP {code}. Press Retry, or try again later if it keeps happening."
+            "The download server returned HTTP {code}, select Retry or try again later if it keeps happening"
         ));
     }
     use crate::backend::system::fs_util::{classify_text, FailureKind};
     (classify_text(error) == FailureKind::Network).then(|| {
-        "Lost the connection to the download server. Check your internet connection and press Retry.".to_string()
+        "Peebify lost its connection to the download server, check your internet connection and select \
+         Retry".to_string()
     })
 }
 
@@ -140,7 +141,8 @@ pub(in crate::backend) fn ensure_disk_space(
     if free < required {
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         return Err(format!(
-            "Not enough disk space in {}. This needs about {:.1} GB free but only {:.1} GB is available. Free up space and try again.",
+            "There isn't enough space in {} for this download. It needs about {:.1} GB and only {:.1} GB is free, so \
+             free up some space and try again",
             install_path.display(),
             gib(required),
             gib(free)
@@ -1454,6 +1456,9 @@ pub(in crate::backend) async fn patch_gap(app: &App, profile: &'static GameProfi
         return known;
     }
     let publisher = manifest::publisher(profile);
+    if !publisher.may_lack_patch() {
+        return Value::Null;
+    }
     let core = JobCore::new(app.clone(), JobKind::Install, profile);
     let job = TransferJob::new(&core, dir, None).shared();
     let cx = Cx { app, profile, dir, purpose: JobKind::Install, job, record: None };
@@ -1520,7 +1525,7 @@ mod tests {
         assert!(short.contains("HTTP 404"), "{short}");
         assert!(!short.contains("https://x/y"), "{short}");
         let network = user_facing_error("Stream error: error decoding response body").unwrap();
-        assert!(network.contains("press Retry"), "{network}");
+        assert!(network.contains("select Retry"), "{network}");
         assert_eq!(
             user_facing_error(
                 "a.pak is in use and could not be replaced. Close PGR and press Update again. (Finalize error for a.pak: Could not replace a.pak. Is the game running? [os:32])"

@@ -19,6 +19,7 @@ use crate::backend::library::playtime::{PlaytimeTracker, ProcessIdentity};
 use crate::backend::library::game_profiles::GameProfile;
 use crate::backend::library::{game_profiles, steam};
 use crate::backend::mods::{self, fps_unlock, xxmi};
+use crate::backend::overlay::windows::{game_windows, GameWindows};
 use crate::backend::system::host::{self, App};
 use crate::backend::system::{config, fs_util, platform, process};
 use crate::backend::{err_response, ok_with};
@@ -35,9 +36,11 @@ const LAUNCH_FAILED_GRACE: Duration = Duration::from_secs(3);
 const LAUNCH_HANDOFF_MAX_WAIT: Duration = Duration::from_secs(10 * 60);
 const LAUNCH_NEVER_STARTED: &str = "The game never started. It may have been cancelled at the Windows permission prompt or blocked by security software.";
 const STEAM_LAUNCH_NEVER_STARTED: &str = "Steam never started the game. Check Steam for an update or a prompt.";
-const STEAM_LAUNCH_STILL_WAITING: &str = "Steam hasn't started the game yet. Check Steam for an update or a prompt. Peebify still tracks the game once Steam starts it.";
+const STEAM_LAUNCH_STILL_WAITING: &str = "Steam hasn't started the game yet, check for updates or a prompt in Steam. \
+    Peebify will start tracking your session when the game opens";
 pub(super) const UPDATE_CACHE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MISSING_GRACE: Duration = Duration::from_secs(10);
+const STUCK_GRACE: Duration = Duration::from_secs(45);
 
 struct GameSession {
     proc_name: String,
@@ -52,6 +55,8 @@ struct GameSession {
     missing_since: Option<Instant>,
     next_probe: Instant,
     end_watch: Option<ProcessWait>,
+    shown_by: Option<u32>,
+    stuck_since: Option<Instant>,
 }
 
 impl GameSession {
@@ -70,7 +75,23 @@ impl GameSession {
             missing_since: None,
             next_probe: Instant::now(),
             end_watch: None,
+            shown_by: None,
+            stuck_since: None,
         }
+    }
+
+    // Follows a running game's windows, telling when it closed them long ago but its process hangs instead of ending.
+    fn stuck_on_exit(&mut self, windows: GameWindows, now: Instant) -> bool {
+        match windows {
+            GameWindows::Gone if self.shown_by.is_some() => {
+                let since = *self.stuck_since.get_or_insert(now);
+                return now.saturating_duration_since(since) >= STUCK_GRACE;
+            }
+            GameWindows::Shown(thread) => self.shown_by = Some(thread),
+            GameWindows::Answering | GameWindows::Gone => {}
+        }
+        self.stuck_since = None;
+        false
     }
 
     // Tells whether the game's process has been seen running in this session.
@@ -108,7 +129,7 @@ impl GameSession {
             self.end_watch = ProcessWait::start(pid);
         }
         match &self.end_watch {
-            Some(watch) if watch.ended_ms().is_none() => PID_RECONFIRM_INTERVAL,
+            Some(watch) if watch.ended_ms().is_none() && self.stuck_since.is_none() => PID_RECONFIRM_INTERVAL,
             _ => PROCESS_MONITOR_INTERVAL,
         }
     }
@@ -341,8 +362,8 @@ impl GameManager {
 
         let game_path_for_walk = game_path_str.clone();
         let install_root = host::spawn_blocking(move || {
-            if let Some(marker) = game_profiles::install_root_marker(profile) {
-                game_profiles::find_install_root_by_marker(Path::new(&game_path_for_walk), marker, 4)
+            if let Some(markers) = game_profiles::install_root_markers(profile) {
+                game_profiles::find_install_root_by_marker(Path::new(&game_path_for_walk), markers, 4)
             } else {
                 game_profiles::find_game_install_root(
                     Path::new(&game_path_for_walk),
@@ -663,7 +684,8 @@ impl GameManager {
                 self.handle_game_started(&profile_id).await;
                 if mods::wanted_for(&self.app, &profile_id, profile) {
                     let message = format!(
-                        "{display_name} was already running, so mods were not loaded. Close it and start it from Peebify to play with mods."
+                        "{display_name} was already running, so mods didn't load. Close the game and launch it from \
+                         Peebify to play with mods"
                     );
                     log::warn!("mods: {message}");
                     self.emit_game_event(
@@ -683,6 +705,8 @@ impl GameManager {
         let tools_missing = tools_missing.filter(|_| self.lacks_mod_tools(&profile_id, profile));
 
         let publisher = manifest::publisher(profile);
+        let (readied, app, root) = (Arc::clone(&publisher), self.app.clone(), install_root.clone());
+        let _ = host::spawn_blocking(move || readied.before_launch(&app, profile, &root)).await;
         let (executable_path, mut launch_args) = game_profiles::resolve_launch(&install_root, profile);
         launch_args.extend(self.graphics_api_args(&profile_id, profile));
         launch_args.extend(publisher.launch_args(&self.app, profile, &install_root));
@@ -709,8 +733,6 @@ impl GameManager {
         if let Some(refusal) = publisher.launch_refusal(&self.app, profile, &install_root, via_steam.is_some()) {
             return err_response(refusal);
         }
-        let (readied, root) = (Arc::clone(&publisher), install_root.clone());
-        let _ = host::spawn_blocking(move || readied.before_launch(profile, &root)).await;
         if fps_unlock::raises_setting(&self.app, &profile_id, profile) {
             let (publisher, root) = (Arc::clone(&publisher), install_root.clone());
             let raised = host::spawn_blocking(move || publisher.set_frame_rate(profile, &root))
@@ -721,9 +743,10 @@ impl GameManager {
             }
         }
         let steam_launch = via_steam.is_some();
+        let steam_starts = profile.steam_start && with_overlay.is_some();
         let loader_wait = if custom_launcher.is_some() {
             CUSTOM_LAUNCH_CONFIRM_TIMEOUT
-        } else if via_steam.is_some() {
+        } else if via_steam.is_some() || steam_starts {
             STEAM_LAUNCH_CONFIRM_TIMEOUT
         } else {
             LAUNCH_CONFIRM_TIMEOUT
@@ -756,6 +779,7 @@ impl GameManager {
                 (None, Some(_), _, _) => Vec::new(),
                 (None, None, Some(parent), _) => vec![executable_path.as_path(), parent.as_path()],
                 (None, None, None, Some(plan)) => vec![plan.launcher.as_path()],
+                (None, None, None, None) if steam_starts => Vec::new(),
                 (None, None, None, None) => vec![executable_path.as_path()],
             };
             from_outside && platform::is_elevated() && !process::beyond_user(&programs)
@@ -772,6 +796,18 @@ impl GameManager {
         if let Some((steam_exe, _)) = &with_overlay {
             steam::wake(steam_exe).await;
         }
+        let steam_run = match &with_overlay {
+            Some((steam_exe, app_id)) if steam_starts => {
+                match steam::ready_to_start(&self.app, profile, steam_exe).await {
+                    Ok(run_id) => Some((steam_exe.clone(), app_id.clone(), run_id)),
+                    Err(e) => {
+                        log::error!("{profile_id} could not be readied for a start by Steam: {e}");
+                        return err_response(e);
+                    }
+                }
+            }
+            _ => None,
+        };
 
         let mut mods_armed = false;
         if game_profiles::mod_pak_dir(profile).is_some() {
@@ -809,7 +845,9 @@ impl GameManager {
 
             if custom_launcher.is_some() && !game_profiles::mod_force_dx11_args(profile).is_empty() {
                 log::warn!("mods: {profile_id} needs DX11 for mods, which its custom launcher isn't told");
-                self.emit_game_event("mods-notice", json!({ "gameId": profile_id, "kind": "customLauncher" })).await;
+                if state.config.get(&mods::dx11_notice_key(&profile_id)) != Value::Bool(true) {
+                    self.emit_game_event("mods-notice", json!({ "gameId": profile_id, "kind": "customLauncher" })).await;
+                }
             }
 
             match xxmi::prepare_and_spawn(&self.app, &root, &install_root, profile, loader_wait).await {
@@ -873,13 +911,20 @@ impl GameManager {
                         .await
                         .map_err(|message| process::SpawnError { declined: false, message })
                 }
-                None => match (unlock, parent_launch, front_end_launch) {
-                    (Some(unlock), _, _) => {
+                None => match (steam_run, unlock, parent_launch, front_end_launch) {
+                    (Some((steam_exe, app_id, run_id)), ..) => {
+                        log::info!("Having Steam start the game: {}{args_suffix}", executable_path.display());
+                        let steam = (steam_exe.as_path(), app_id.as_str());
+                        steam::start_from_steam(&self.app, profile, steam, run_id, &executable_path, &launch_args)
+                            .await
+                            .map(|()| None)
+                    }
+                    (None, Some(unlock), _, _) => {
                         log::info!("Launching game with the FPS unlocker: {}{args_suffix}", executable_path.display());
                         let (game, args) = (executable_path.clone(), launch_args.clone());
                         off_thread(move || fps_unlock::launch(unlock, &game, &args).map(|()| None)).await
                     }
-                    (None, Some(parent), _) => {
+                    (None, None, Some(parent), _) => {
                         log::info!(
                             "Launching game under its publisher's launcher: {}{args_suffix}",
                             executable_path.display()
@@ -887,14 +932,14 @@ impl GameManager {
                         let (game, args, env) = (executable_path.clone(), launch_args.clone(), record_env.clone());
                         off_thread(move || start_under_stand_in(&parent, &game, &args, &env).map(|()| None)).await
                     }
-                    (None, None, Some(plan)) => {
+                    (None, None, None, Some(plan)) => {
                         log::info!(
                             "Launching game through its official launcher, kept out of sight: {}{args_suffix}",
                             executable_path.display()
                         );
                         start_front_end(plan, record_env.clone()).await.map(|()| None)
                     }
-                    (None, None, None) => {
+                    (None, None, None, None) => {
                         log::info!("Launching game from: {}{args_suffix}", executable_path.display());
                         let (game, args) = (executable_path.clone(), launch_args.clone());
                         off_thread(move || {
@@ -1341,6 +1386,7 @@ impl GameManager {
             missing: bool,
         }
 
+        let mut stuck: Vec<(String, u32)> = Vec::new();
         let probes: Vec<Probe> = {
             let mut monitor = self.monitor.lock();
             if monitor.sessions.is_empty() {
@@ -1356,22 +1402,36 @@ impl GameManager {
                         return None;
                     }
                     let ended = session.end_watch.as_ref().and_then(ProcessWait::ended_ms);
-                    if let Some(ended) = ended {
+                    if let Some(ended) = ended.filter(|_| session.stuck_since.is_none()) {
                         session.last_seen_ms = session.last_seen_ms.max(ended);
                     }
                     let pid_alive =
                         session.is_running() && ended.is_none() && session.pid.is_some_and(process::is_pid_alive);
+                    if let Some(pid) = session.pid.filter(|_| pid_alive) {
+                        if session.stuck_on_exit(game_windows(pid, session.shown_by), now) {
+                            session.stuck_since = Some(now);
+                            stuck.push((game_id.clone(), pid));
+                        }
+                    }
                     let reconfirm_due = session.last_pid_reconfirm.elapsed() >= PID_RECONFIRM_INTERVAL;
                     Some(Probe {
                         game_id: game_id.clone(),
                         proc_name: session.proc_name.clone(),
                         by_name: !pid_alive || reconfirm_due,
                         via_steam: session.via_steam,
-                        missing: session.missing_since.is_some(),
+                        missing: session.missing_since.is_some() || session.stuck_since.is_some(),
                     })
                 })
                 .collect()
         };
+        for (game_id, pid) in stuck {
+            let seconds = STUCK_GRACE.as_secs();
+            if process::terminate_pid(pid) {
+                log::warn!("{game_id} closed its window but hung for {seconds}s on exit, so pid {pid} was ended");
+            } else {
+                log::warn!("{game_id} closed its window but hangs on its way out, and Windows won't end pid {pid}");
+            }
+        }
         let held: Vec<String> =
             probes.iter().filter(|probe| probe.missing).map(|probe| probe.game_id.clone()).collect();
         self.playtime.tick_holding(&held);
@@ -1762,6 +1822,9 @@ fn fold_probe(
 ) -> Transition {
     if by_name {
         session.last_pid_reconfirm = now;
+        if pid.is_some() && pid != session.pid {
+            (session.shown_by, session.stuck_since) = (None, None);
+        }
         session.pid = pid;
     }
     match (session.started_at, seen) {
@@ -1774,7 +1837,9 @@ fn fold_probe(
             if session.missing_since.take().is_some() {
                 log::info!("{} is back, keeping its session", session.proc_name);
             }
-            session.last_seen_ms = now_ms;
+            if session.stuck_since.is_none() {
+                session.last_seen_ms = now_ms;
+            }
             Transition::None
         }
         (Some(start), false) => {
@@ -1953,6 +2018,29 @@ mod tests {
             fold_probe(&mut game, false, None, true, 71_000, gone + MISSING_GRACE),
             Transition::Stopped { duration_ms: 59_000, ended_ms: 60_000 }
         ));
+    }
+
+    #[test]
+    fn a_game_that_hangs_after_closing_its_window_is_given_up_on() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut game = session(false, None);
+        fold_probe(&mut game, true, Some(7), true, 1_000, start);
+        assert!(!game.stuck_on_exit(GameWindows::Gone, start), "it has not shown a window yet");
+        assert!(!game.stuck_on_exit(GameWindows::Gone, at(300)), "a slow start is never given up on");
+        assert!(!game.stuck_on_exit(GameWindows::Shown(4), at(301)));
+        assert!(!game.stuck_on_exit(GameWindows::Answering, at(900)), "a game hidden in the tray still answers");
+        fold_probe(&mut game, true, None, false, 900_000, at(900));
+        assert!(!game.stuck_on_exit(GameWindows::Gone, at(901)));
+        assert_eq!(game.next_check(), PROCESS_MONITOR_INTERVAL);
+        fold_probe(&mut game, true, None, false, 940_000, at(940));
+        assert_eq!(game.last_seen_ms, 900_000, "playtime stops when the window closed");
+        assert!(!game.stuck_on_exit(GameWindows::Gone, at(945)));
+        assert!(game.stuck_on_exit(GameWindows::Gone, at(946)));
+        assert!(!game.stuck_on_exit(GameWindows::Shown(4), at(947)), "a window that comes back clears it");
+        assert!(!game.stuck_on_exit(GameWindows::Gone, at(948)));
+        fold_probe(&mut game, true, Some(8), true, 950_000, at(950));
+        assert!(!game.stuck_on_exit(GameWindows::Gone, at(1_200)), "a game that restarted itself starts afresh");
     }
 
     #[test]

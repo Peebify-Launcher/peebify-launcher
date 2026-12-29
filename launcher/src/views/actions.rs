@@ -23,13 +23,13 @@ use crate::views::data::{
 use crate::views::dialogs::pictures;
 use crate::views::gallery::tile_picture;
 use crate::views::ipc::{
-    self, check_game_update, check_resource_quality, clean_game_files, download_cancel, download_enqueue,
-    get_content_packs, get_default_install_path, get_disk_space, get_install_preview, get_mods_status,
+    self, check_game_update, check_resource_quality, clean_game_files, default_quality, download_cancel,
+    download_enqueue, get_content_packs, get_default_install_path, get_disk_space, get_install_preview, get_mods_status,
     get_resource_quality, get_shader_overview, get_steam_install, last_repair_mode, list_mods, locate_game_install,
     move_game, predownload_enqueue, preview_cleanup, repair_game, resource_quality, resume_install, steam_install,
     uninstall_game, whole_download_enqueue, ContentPack, DailyMap, DefaultInstallPath, DiskSpace, InstallPathHealth,
     InstallPreview, QualityCheck, QualitySize, QueueJob, RepairMode, ResourceQualities, ResourceQualityInfo,
-    SessionEntry, SteamCopy, SteamInstall, DEFAULT_RESOURCE_QUALITY, ENDED_PHASES, RESOURCE_QUALITY_OPTIONS,
+    SessionEntry, SteamCopy, SteamInstall, ENDED_PHASES, RESOURCE_QUALITY_OPTIONS,
 };
 use crate::views::menus::SelectProps;
 use crate::views::settings::{self, artwork_pictures};
@@ -139,7 +139,7 @@ pub fn describe_quality_check(check: &QualityCheck, game_name: &str) -> QualityN
 }
 
 // ------------ Resource Quality ------------
-// The quality a game downloads is the chosen one, HD unless set, unless its Steam copy locks it.
+// The quality a game downloads is the chosen one, its default unless set, unless its Steam copy locks it.
 // The answer is kept per game and size flag, and a screen's own answer leads until a fresh one arrives.
 
 #[derive(Default)]
@@ -191,7 +191,7 @@ pub fn quality_state(
     with_sizes: bool,
     initial: Option<&ResourceQualityInfo>,
 ) -> QualityState {
-    let chosen = cx.stores.customization.resource_quality.get(&id).copied().unwrap_or(DEFAULT_RESOURCE_QUALITY);
+    let chosen = cx.stores.customization.resource_quality.get(&id).copied().unwrap_or_else(|| default_quality(id));
     let read = reads::resource_quality(id, with_sizes);
     let recalled = recall_typed::<ResourceQualities>(cx.ui, &read).map(|raw| resource_quality(Some(raw)));
     let info = if cx.ui.slot::<Answered>().0.contains(&(id, with_sizes)) {
@@ -269,8 +269,7 @@ pub fn mods_force_dx11(ui: &mut Ui, id: GameId) -> bool {
 
 // Reads the game's mods status again so its DirectX 11 rule stays current.
 pub fn load_mods_force_dx11(cx: &mut Cx<'_>, id: GameId) {
-    let read = reads::mods_status(id);
-    fetch_typed::<ipc::ModsStatus>(cx, &read, |cx, _, _| cx.stores.changed.insert(Changed::MODS));
+    fetch_typed::<ipc::ModsStatus>(cx, &reads::mods_status(id), |cx, _, _| cx.stores.changed.insert(Changed::MODS));
 }
 
 // ------------ Steam Install ------------
@@ -303,7 +302,7 @@ pub fn load_steam(cx: &mut Cx<'_>, id: GameId) {
 
 // ------------ Linked Installs ------------
 // After an existing install is linked, a managed game gets a repair check (quick when it can), except the games whose
-// files cannot be checked that way.
+// files cannot be checked that way and the Steam copy only Steam looks after.
 
 const SKIP_LINKED_CHECK: [GameId; 2] = [GameId::Bd2, GameId::Re1999];
 
@@ -319,7 +318,8 @@ pub fn linked_unchecked_text() -> String {
 
 // Starts a repair check on a just-linked install and tells whether one started.
 pub fn check_linked_install(cx: &mut Cx<'_>, id: GameId) -> bool {
-    if SKIP_LINKED_CHECK.contains(&id) {
+    let kept_by_steam = id == GameId::WhereWindsMeet && steam_of(cx.ui, id).is_some_and(|steam| steam.in_library);
+    if SKIP_LINKED_CHECK.contains(&id) || kept_by_steam {
         return false;
     }
     repair_game(cx, id, supports_quick_repair(id), |_, _, _| {});
@@ -668,6 +668,11 @@ pub fn is_active_job(job: &QueueJob) -> bool {
     !ENDED_PHASES.contains(&job.phase.as_str())
 }
 
+// Tells whether a job under way stands still, being paused, waiting for the network or held for a running game.
+pub fn is_idle_job(job: &QueueJob) -> bool {
+    job.paused || job.waiting_network || job.held_for_game
+}
+
 // Returns the string key for a job's working phase, or nothing for a phase without one.
 fn phase_key(phase: &str) -> Option<&'static str> {
     match phase {
@@ -956,7 +961,6 @@ pub fn request_cancel_job(cx: &mut Cx<'_>, job: &QueueJob) {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fetch {
-    GameConfig(GameId),
     SteamInstall(GameId),
     InstallPathHealth(GameId),
     AppliedVoicePacks(GameId),
@@ -966,6 +970,7 @@ pub enum Fetch {
     Upscalers(GameId, bool),
     ModsStatus(GameId),
     SharedLoaderSettings,
+    GameConfig(GameId),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1042,9 +1047,6 @@ fn keep<T: Any + PartialEq>(answer: Option<T>) -> Option<Answer> {
 // Fetches what a remembered read names and hands back its answer, or none when the read failed.
 fn fetch_answer(cx: &mut Cx<'_>, fetch: Fetch, then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<Answer>) + 'static) {
     match fetch {
-        Fetch::GameConfig(id) => {
-            ipc::read_game_config(cx, id, move |cx, screens, config| then(cx, screens, keep(config)));
-        }
         Fetch::SteamInstall(id) => ipc::read_steam_copy(cx, id, move |cx, screens, copy| then(cx, screens, keep(copy))),
         Fetch::InstallPathHealth(id) => {
             ipc::read_install_path_health(cx, id, move |cx, screens, health| then(cx, screens, keep(health)));
@@ -1067,6 +1069,9 @@ fn fetch_answer(cx: &mut Cx<'_>, fetch: Fetch, then: impl FnOnce(&mut Cx<'_>, &m
         }
         Fetch::SharedLoaderSettings => {
             ipc::read_loader_settings(cx, None, move |cx, screens, settings| then(cx, screens, keep(settings)));
+        }
+        Fetch::GameConfig(id) => {
+            ipc::read_game_config(cx, id, move |cx, screens, config| then(cx, screens, keep(config)));
         }
     }
 }
@@ -1595,6 +1600,7 @@ fn rewarm_due(warmed_at: Option<f64>, now: f64) -> bool {
 
 // Starts the warm-up a short while after the first show, and rewarms later shows when it is due.
 pub fn shown(cx: &mut Cx<'_>) {
+    store::set_window_shown(cx.stores);
     let preload = cx.ui.slot::<Preload>();
     if !std::mem::replace(&mut preload.shown, true) {
         cx.after(SETTLE, |cx, _| {
@@ -1928,7 +1934,7 @@ fn build(cx: &mut Cx<'_>, id: GameId) {
             parts.preview = usable;
             parts.preview_error = result.error;
         }
-        if !game(id).content_pack_choice {
+        if game(id).packs.is_none() {
             part_done(cx, id, &remote);
             return;
         }
@@ -2417,8 +2423,8 @@ mod tests {
             WUWA,
         );
         assert_eq!(said.title, "Wuthering Waves isn't on UHD");
-        assert!(said.text.contains("HD is what is on disk"), "{}", said.text);
-        assert!(said.text.contains("Apply downloads"), "{}", said.text);
+        assert!(said.text.contains("only HD is installed"), "{}", said.text);
+        assert!(said.text.contains("Select Apply to download"), "{}", said.text);
     }
 
     #[test]
@@ -2430,7 +2436,7 @@ mod tests {
             }),
             WUWA,
         );
-        assert_eq!(said.text, "UHD is selected, but none of its files are on disk. Apply downloads them.");
+        assert_eq!(said.text, "You haven't installed any UHD files yet, select Apply to download them");
     }
 
     #[test]
@@ -2474,7 +2480,7 @@ mod tests {
         assert_eq!(busy.uninstall_blocker, Some(job_active_blocker()));
         stores.games.running.push(GameId::Wuwa);
         let running = GameActions::read(&stores, GameId::Wuwa, None);
-        assert_eq!(running.uninstall_blocker.as_deref(), Some("Close Wuthering Waves first."));
+        assert_eq!(running.uninstall_blocker.as_deref(), Some("Close Wuthering Waves first"));
         stores.queue.jobs[0].phase = "done".into();
         assert!(!GameActions::read(&stores, GameId::Wuwa, None).job_active);
     }
@@ -2504,11 +2510,11 @@ mod tests {
     #[test]
     fn the_uninstall_message_tells_a_steam_copy_and_the_mods_that_go_with_it() {
         assert_eq!(uninstall_message(WUWA, false, 0), t("actions.game.uninstall.files"));
-        assert!(uninstall_message(WUWA, false, 1).contains("along with the mod you installed"));
+        assert!(uninstall_message(WUWA, false, 1).contains("and the mod you installed"));
         assert!(uninstall_message(WUWA, false, 3).contains("the 3 mods"));
         assert!(uninstall_message(WUWA, true, 0).starts_with("Steam will ask you"));
         assert!(uninstall_message(WUWA, true, 0).contains(WUWA));
-        assert!(uninstall_message(WUWA, true, 2).contains("The 2 mods"));
+        assert!(uninstall_message(WUWA, true, 2).contains("deletes its 2 installed mods"));
     }
 
     #[test]
@@ -2784,7 +2790,6 @@ mod tests {
             }
         );
         assert_eq!(all[all.len() - 1].fetch, Fetch::SharedLoaderSettings);
-        assert_eq!(all[all.len() - 2].fetch, Fetch::ModsStatus(GameId::Zzz));
         assert_eq!(reads::upscalers(GameId::Zzz, true).key, reads::upscalers(GameId::Zzz, false).key);
     }
 

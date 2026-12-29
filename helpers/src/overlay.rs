@@ -422,19 +422,18 @@ pub mod telemetry {
             return false;
         }
         let rotated = path.with_extension("old.log");
-        let _ = std::fs::remove_file(&rotated);
-        std::fs::rename(path, rotated).is_ok()
+        crate::common::process::rename_unlinked(path, rotated.file_name().unwrap_or_default()).is_ok()
     }
 
     // Writes a time-stamped line to the helper log and stderr, silently skipping on failure.
     pub fn log_line(message: &str) {
         eprintln!("[overlay-helper] {message}");
         let Some(path) = log_path() else { return };
-        let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        let Ok(mut file) = crate::common::process::open_unlinked(&path) else {
             return;
         };
-        use std::io::Write;
-        let _ = writeln!(file, "[{}] {message}", stamp());
+        use std::io::{Seek, SeekFrom, Write};
+        let _ = file.seek(SeekFrom::End(0)).and_then(|_| writeln!(file, "[{}] {message}", stamp()));
     }
 
     // Returns the helper log path in the launcher's logs folder, or nothing when the launcher named no folder.

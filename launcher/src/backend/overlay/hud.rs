@@ -1461,13 +1461,13 @@ mod hud_rules_tests {
     const WEB_STRINGS: [(&str, &str, &[&str]); 10] = [
         ("hud.savedFile", "Saved {name}", &["name"]),
         ("hud.screenshotSaved", "Screenshot saved", &[]),
-        ("hud.screenshotFailed", "The screenshot failed.", &[]),
+        ("hud.screenshotFailed", "Couldn't take a screenshot", &[]),
         ("hud.recordingStarted", "Recording started", &[]),
         ("hud.recordingStartedWarnings", "Recording started. {warnings}", &["warnings"]),
         ("hud.clipSaved", "Saved {name} · {length}", &["name", "length"]),
         ("hud.recordingSaved", "Recording saved · {length}", &["length"]),
         ("hud.withReason", "{reason} {saved}", &["reason", "saved"]),
-        ("hud.recordingFailed", "Recording failed.", &[]),
+        ("hud.recordingFailed", "Couldn't record the clip", &[]),
         ("hud.rec", "REC {time}", &["time"]),
     ];
 
@@ -1615,8 +1615,8 @@ mod hud_rules_tests {
 
     #[test]
     fn a_failed_capture_with_no_error_uses_the_translated_text() {
-        assert_eq!(text_of_toast(shot_failed(None)), "The screenshot failed.");
-        assert_eq!(text_of_toast(record_failed(None)), "Recording failed.");
+        assert_eq!(text_of_toast(shot_failed(None)), "Couldn't take a screenshot");
+        assert_eq!(text_of_toast(record_failed(None)), "Couldn't record the clip");
     }
 
     #[test]

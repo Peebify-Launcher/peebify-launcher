@@ -13,6 +13,7 @@ pub mod downloads;
 pub mod events;
 pub mod flyout;
 pub mod gallery;
+pub mod game_window;
 pub mod home;
 pub mod ipc;
 pub mod layout;

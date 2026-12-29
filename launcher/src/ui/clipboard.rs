@@ -71,6 +71,11 @@ pub(crate) fn set(hwnd: isize, text: &str) -> bool {
     placed
 }
 
+// Puts text on the clipboard for a button in the given window and tells whether it worked.
+pub fn copy_text(ui: &mut Ui, window: WindowId, text: &str) -> bool {
+    window::hwnd(ui, window).is_some_and(|hwnd| set(hwnd, text))
+}
+
 // Copies text into a new memory block and hands it to the clipboard, freeing it on failure.
 fn place(units: &[u16]) -> bool {
     let Ok(global) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) }) else {

@@ -80,6 +80,11 @@ pub fn user_data_dir() -> Option<std::path::PathBuf> {
     user_root().map(|root| root.join(DATA_NAME))
 }
 
+// Gives the folder in the desktop user's local AppData that holds what they may change: the logs and their mods.
+pub fn own_dir() -> Option<std::path::PathBuf> {
+    crate::win::user_local_app_data().map(|dir| dir.join(DATA_DIR_NAME))
+}
+
 // Gives the data folder older versions kept in the desktop user's roaming AppData.
 pub fn old_data_dir() -> Option<std::path::PathBuf> {
     crate::win::user_roaming_app_data().map(|dir| dir.join(DATA_DIR_NAME))

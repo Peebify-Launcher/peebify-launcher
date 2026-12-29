@@ -10,12 +10,15 @@ opt-level = "z"
 strip = true
 
 # Debug builds keep file and line numbers for Peebify's own code and no debug info for dependencies, so target/
-# stays small (full debug info made each build copy several GB).
+# stays small (full debug info made each build copy several GB). Unoptimized, the software-drawn UI lags, so
+# Peebify's own code gets light optimization and dependencies full optimization.
 [profile.dev]
 debug = "line-tables-only"
+opt-level = 1
 
 [profile.dev.package."*"]
 debug = false
+opt-level = 3
 
 # The ASCII-only host adapter asserts in debug builds on a host mixing capitals and other letters; release refuses it.
 [profile.dev.package.idna_adapter]

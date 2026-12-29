@@ -1,7 +1,8 @@
 // ------------ Yostar Launcher API ------------
-// Yostar's PC launcher service for Arknights: signed requests, the latest build, its CDNs and CRC-64 file list.
-// News comes from the arknights.global site when it answers, else from the launcher's own feed.
+// Yostar's PC launcher service for Arknights and Stella Sora: signed requests, the latest build, its CDNs and CRC-64
+// file list. News comes from the game's site when it has a news API that answers, else from the launcher's own feed.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use futures_util::future::BoxFuture;
@@ -12,7 +13,7 @@ use crate::backend::downloads::manifest::{json_u64, Cx, Entry, Hash, Manifest, P
 use crate::backend::downloads::validator::LOCAL_INDEX_FILE;
 use crate::backend::library::game_profiles::{self, required_endpoint, Endpoint, GameProfile, Install, YostarApi};
 use crate::backend::library::news::{article, envelope, local_month_day, slide, MAX_ITEMS, MAX_SLIDES};
-use crate::backend::system::fs_util::md5_hex;
+use crate::backend::system::fs_util::{manifest_key, md5_hex};
 use crate::backend::system::http;
 
 const OK_CODE: i64 = 200;
@@ -143,9 +144,10 @@ async fn fetch_manifest(profile: &GameProfile, release: &Release) -> Result<Valu
     http::with_retry(|| http::get_json(url), 3, 1000, "Yostar file list").await
 }
 
-// Turns the file list into download entries checked with CRC-64, skipping unsafe paths.
+// Turns the file list into download entries checked with CRC-64, skipping unsafe paths and files it names again.
 pub fn manifest_entries(manifest: &Value, base: &str) -> Vec<Entry> {
     let empty = Vec::new();
+    let mut seen = HashSet::new();
     manifest
         .get("file")
         .and_then(Value::as_array)
@@ -160,6 +162,7 @@ pub fn manifest_entries(manifest: &Value, base: &str) -> Vec<Entry> {
             let hash = json_u64(entry.get("hash"))?;
             Some(Entry::new(dest, size, Hash::Crc64(hash), file_url(base, dest)))
         })
+        .filter(|entry| seen.insert(manifest_key(&entry.path)))
         .collect()
 }
 
@@ -189,21 +192,21 @@ async fn resolve(profile: &GameProfile) -> Result<Manifest, String> {
 }
 
 // ------------ Publisher ------------
-// Arknights' file list. A full repair records the build it repaired against.
+// The build's file list. A full repair records the build it repaired against.
 pub(in crate::backend) struct Yostar;
 
 impl Publisher for Yostar {
-    // Resolves Arknights' current file list for the download engine.
+    // Resolves the current file list for the download engine.
     fn manifest<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Manifest, String>> {
         Box::pin(resolve(cx.profile))
     }
 
-    // Returns the latest Arknights version the launcher API offers.
+    // Returns the latest version the launcher API offers.
     fn latest<'a>(&'a self, profile: &'a GameProfile, _fresh: bool) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move { Ok(json!({ "version": fetch_release(profile).await?.version })) })
     }
 
-    // Sizes the Arknights download and install for the preview.
+    // Sizes the download and install for the preview.
     fn preview<'a>(
         &'a self,
         profile: &'a GameProfile,
@@ -248,9 +251,11 @@ fn collect_rows(groups: &[Value], latest: bool) -> Vec<Value> {
     rows.into_iter().map(|(_, row)| row).take(MAX_ITEMS).collect()
 }
 
-// Reads the older notice list shape into news rows.
+// Reads the older notice list shape into news rows, newest first and without the posts a later group repeats.
 fn collect_notices(list: &[Value]) -> Vec<Value> {
-    list.iter()
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    let mut rows: Vec<(&str, Value)> = list
+        .iter()
         .flat_map(|group| group.get("notice_detail_list").and_then(Value::as_array).into_iter().flatten())
         .filter_map(|item| {
             let title = item.get("notice_title").and_then(Value::as_str)?.trim();
@@ -258,11 +263,16 @@ fn collect_notices(list: &[Value]) -> Vec<Value> {
                 return None;
             }
             let link = item.get("jump_url").and_then(Value::as_str).unwrap_or("");
+            if seen.contains(&(title, link)) {
+                return None;
+            }
+            seen.push((title, link));
             let time = item.get("notice_time").and_then(Value::as_str).unwrap_or("");
-            Some(article(title, link, crate::backend::library::news::short_date(time)))
+            Some((time, article(title, link, crate::backend::library::news::short_date(time))))
         })
-        .take(MAX_ITEMS)
-        .collect()
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
+    rows.into_iter().map(|(_, row)| row).take(MAX_ITEMS).collect()
 }
 
 // Builds the news envelope from the launcher feed, falling back to its older notice list.
@@ -425,7 +435,7 @@ async fn get_site_groups(api: &str, site: &str) -> Result<Vec<Value>, String> {
     Ok(groups)
 }
 
-// Returns Arknights news from the website when it answers, else from the launcher feed.
+// Returns the game's news from its website when that answers, else from the launcher feed.
 pub async fn get_news(profile: &GameProfile) -> Result<Value, String> {
     let settings = launcher_api(profile)?;
     let (site, api) = (settings.news_url, settings.news_api);
@@ -534,6 +544,22 @@ mod tests {
         assert_eq!(entries[1].url(), "https://cdn.example/game/Arknights_Data/Plugins/x86_64/TQM64/dump/space.txt");
         assert!(!entries[0].live);
         assert_eq!(manifest_source(&manifest), "/Arknights_EN-041.2.0-game");
+    }
+
+    #[test]
+    fn a_file_the_list_names_twice_is_downloaded_once() {
+        let manifest = json!({
+            "file": [
+                { "path": "/UnityPlayer.dll", "hash": "7", "size": "30049256" },
+                { "path": "//UnityPlayer.dll", "hash": "7", "size": "30049256" },
+                { "path": "//Arknights_Data/resources.assets", "hash": "8", "size": "35935952" },
+                { "path": "/Arknights_Data/resources.assets", "hash": "8", "size": "35935952" },
+            ],
+        });
+        let entries = manifest_entries(&manifest, "https://cdn.example/game");
+        let paths: Vec<&str> = entries.iter().map(|entry| &*entry.path).collect();
+        assert_eq!(paths, ["UnityPlayer.dll", "Arknights_Data/resources.assets"]);
+        assert_eq!(entries[1].url(), "https://cdn.example/game/Arknights_Data/resources.assets");
     }
 
     #[test]
@@ -657,11 +683,18 @@ mod tests {
             "notice_list": [{
                 "notice_type": "update",
                 "notice_detail_list": [
+                    { "notice_title": "Event", "jump_url": "https://y.example", "notice_time": "2026-09-29" },
                     { "notice_title": "Maintenance", "jump_url": "https://x.example", "notice_time": "2026-09-30" },
+                ],
+            }, {
+                "notice_type": "event",
+                "notice_detail_list": [
+                    { "notice_title": "Event", "jump_url": "https://y.example", "notice_time": "2026-09-29" },
                 ],
             }],
         });
         let news = news_from(&data, "");
+        assert_eq!(news["guidance"]["notice"]["contents"].as_array().map(Vec::len), Some(2), "a repeated post is one");
         assert_eq!(news["guidance"]["notice"]["contents"][0]["content"], "Maintenance");
         assert_eq!(news["guidance"]["notice"]["contents"][0]["time"], "09-30");
     }

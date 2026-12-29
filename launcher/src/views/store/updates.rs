@@ -20,6 +20,7 @@ pub struct LauncherUpdateStore {
     pub offer: Option<Offer>,
     pub ready_version: Option<String>,
     pub error: String,
+    pub checked_at: Option<f64>,
     pub installing: bool,
     pub checking: bool,
     pub auto_restart_version: Option<String>,
@@ -156,6 +157,7 @@ pub fn hydrated(stores: &mut Stores, seq: u64, snapshot: Option<UpdateSnapshot>)
         update.ready_card_version = None;
     }
     update.offer = offer;
+    update.checked_at = s.checked_at.map(|at| at as f64);
     update.error = match (&s.state, s.error.clone()) {
         (UpdatePhase::Error, error) => error.unwrap_or_else(|| update.error.clone()),
         _ if held => update.error.clone(),

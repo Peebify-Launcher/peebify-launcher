@@ -25,7 +25,7 @@ const ERROR_NOT_SAME_DEVICE: i32 = 17;
 const ERROR_SHARING_VIOLATION: i32 = 32;
 const MOVE_NESTED: &str = "Pick a folder outside the current install.";
 pub(in crate::backend) const LAUNCHER_PAYLOAD: &str =
-    "That folder is part of Peebify's own install. Pick a folder outside it, or use its games folder.";
+    "Choose Peebify's games folder or a folder outside the Peebify installation";
 const REMOVE_RETRY_BUDGET_MS: u64 = 5_000;
 const REMOVE_RETRY_DELAY_MS: u64 = 100;
 const REMOVE_RETRIES_PER_FILE: u32 = 3;
@@ -128,7 +128,7 @@ pub async fn open_leftover_folder(target_game_id: Option<&str>) -> Value {
             .filter(|root| !Path::new(root).is_dir())
         {
             return err_response(format!(
-                "The drive that holds the leftover folder ({root}) isn't connected. Reconnect it and try again."
+                "Reconnect the drive with the leftover files ({root}) and try again"
             ));
         }
         return err_response("The leftover folder is gone.");
@@ -340,7 +340,8 @@ fn record_pending_move(app: &App, id: &str, from: &Path, to: &Path) -> Result<()
         if normalized(game["gamePath"].as_str().unwrap_or("")) != normalized(&from.to_string_lossy())
             || !game["pendingMove"].is_null()
         {
-            return Err("The installation changed or a previous move is unfinished. Restart and try again.".into());
+            return Err("The installation changed or a previous move didn't finish, restart Peebify and try \
+                        again".into());
         }
         game["pendingMove"] = json!({
             "from": from, "to": to, "stage": "copying", "startedAt": jiff::Timestamp::now().to_string(),
@@ -550,13 +551,14 @@ async fn finish_old_copy_cleanup(app: &App) {
         let warning = match &failures {
             Some(failures) if failures.is_empty() => None,
             Some(failures) => Some(format!(
-                "Peebify closed before it finished removing the old copy of {name}. {} item{} in {} could not be removed. Delete them manually if needed.",
+                "Peebify closed before it finished removing the old copy of {name}, leaving {} item{} in {} that you \
+                 can delete manually",
                 failures.len(),
                 if failures.len() == 1 { "" } else { "s" },
                 from.display()
             )),
             None => Some(format!(
-                "Peebify closed before it finished removing the old copy of {name}. The old files are still in {}.",
+                "Peebify closed before it finished removing the old copy of {name}, so the old files are still in {}",
                 from.display()
             )),
         };
@@ -590,7 +592,7 @@ pub async fn pick_move_destination(
     old_path: &str,
 ) -> Result<Result<PathBuf, Value>, String> {
     let picked = crate::backend::system::fs_util::dialog::pick_folder(Pick {
-        title: format!("Select New {} Location", game_profiles::display_name(profile)),
+        title: format!("Select a new location for {}", game_profiles::display_name(profile)),
         ..Pick::default()
     })
     .await?;
@@ -1027,7 +1029,7 @@ pub async fn run_move(
     }
     if is_shared_folder(app, &profile_id, &old_path.to_string_lossy()) {
         return fail(format!(
-            "{} is not used by this game alone, so Peebify will not move it. Locate the game's own folder first.",
+            "Peebify can't move {} because other games or apps use it too, select the game's own folder first",
             old_path.display()
         ));
     }
@@ -1122,7 +1124,8 @@ pub async fn run_move(
             format!("{} and {}", old_path.display(), new_path.display())
         };
         return fail(format!(
-            "The new location could not be saved. Files at {kept} were kept. Restart Peebify before retrying. {e}"
+            "Peebify couldn't save the new location, but your files are safe at {kept}. Restart Peebify before trying \
+             again ({e})"
         ));
     }
 
@@ -1449,7 +1452,8 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
         send_progress(Phase::Downloading.into(), json!({ "percentage": 0 }));
         if let Some(root) = offline_root {
             let message = format!(
-                "The drive that holds {name} ({root}) isn't connected, so its files weren't deleted. {name} was removed from your library; delete {game_path} yourself after reconnecting the drive."
+                "Peebify removed {name} from your library but couldn't delete its files because the drive ({root}) is \
+                 disconnected. Once you reconnect it, you can delete {game_path} manually"
             );
             log::warn!("Uninstall ({profile_id}): {root} is not connected; cleared the record only ({game_path}).");
             remember_leftovers(&profile_id, Path::new(&game_path));
@@ -1480,7 +1484,8 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
         let name = game_profiles::display_name(profile);
         let Some(steam_exe) = super::steam::steam_exe() else {
             let message = format!(
-                "{name} is installed through Steam, and Steam could not be found on this PC. Uninstall it from your Steam library. Nothing was deleted."
+                "Peebify couldn't find Steam on this PC, so nothing was deleted. Open your Steam library to uninstall \
+                 {name}"
             );
             log::warn!("Uninstall ({profile_id}): Steam copy (app {app_id}) but no steam.exe; deleted nothing.");
             send_progress(
@@ -1531,7 +1536,8 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
     let real_path = resolved(Path::new(&game_path));
     if is_shared_folder(app, &profile_id, &game_path) {
         let message = format!(
-            "Peebify removed {} from the launcher but did not delete {game_path}, because that folder is not used by this game alone. Delete the game files there yourself if needed.",
+            "Peebify removed {} from your library but kept {game_path} because other files share this folder. You can \
+             delete the game's files manually if needed",
             game_profiles::display_name(profile)
         );
         log::warn!("Uninstall ({profile_id}): refused to delete {game_path} ({real_path}).");
@@ -1558,7 +1564,7 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
         let name = game_profiles::display_name(profile);
         log::warn!("Uninstall ({profile_id}): {game_path} refuses writes, so nothing was deleted.");
         return err_response(format!(
-            "Windows protects {game_path}, so Peebify can't delete it. Uninstall {name} with its official launcher."
+            "Windows protects {game_path}, so use the official launcher to uninstall {name}"
         ));
     }
 

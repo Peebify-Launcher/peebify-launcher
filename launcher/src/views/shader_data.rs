@@ -1601,7 +1601,7 @@ mod tests {
             assert!(!t(key).split(|c: char| !c.is_alphanumeric()).any(|word| word == "Record"), "{key}");
         }
         let unsupported = tv("app.shaderUnsupported.needsRecording", &[("game", Arg::Text("BD2".into()))]);
-        assert!(unsupported.contains("shared on peebify.net"));
+        assert!(unsupported.contains("shared recordings from peebify.net"));
     }
 
     #[test]
@@ -2546,7 +2546,7 @@ mod cache_tests {
     #[test]
     fn counts_only_the_shared_shaders_this_pc_has_when_offline() {
         let offline = CloudStatus { have: 3.0, ..retry(CloudState::Offline, Some(NOW + 5.0 * MIN)) };
-        assert!(said(&offline).contains("Using the 3 shared shaders"));
+        assert!(said(&offline).contains("use the 3 shared shaders"));
     }
 
     #[test]
@@ -2577,7 +2577,7 @@ mod cache_tests {
         assert_eq!(cloud_line(&offline, NOW).tone, ShaderTone::Idle);
         assert_eq!(
             said(&offline),
-            "peebify.net is offline right now. Using the 12 shared shaders you already have; checking again in about 5 min."
+            "peebify.net is offline, so we'll use the 12 shared shaders on this PC and check again in about 5 min"
         );
         assert!(said(&retry(CloudState::Offline, Some(NOW + 90.0 * MIN))).contains("in about 1 h 30 min"));
         assert!(said(&retry(CloudState::Offline, Some(NOW - MIN))).contains("in about 1 min"));
@@ -2597,7 +2597,7 @@ mod cache_tests {
     fn stays_calm_while_peebify_net_asks_for_a_wait_with_when_it_checks_again() {
         let waiting = retry(CloudState::Waiting, Some(NOW + 45.0 * MIN));
         assert_eq!(cloud_line(&waiting, NOW).tone, ShaderTone::Idle);
-        assert_eq!(said(&waiting), "peebify.net asked Peebify to wait. Checking again in about 45 min.");
+        assert_eq!(said(&waiting), "peebify.net asked us to wait, so we'll check again in about 45 min");
         assert!(said(&retry(CloudState::Waiting, Some(NOW + 12.0 * 60.0 * MIN))).contains("in about 12 h"));
         assert!(said(&retry(CloudState::Waiting, None)).contains("in about 1 min"));
     }
@@ -2605,7 +2605,7 @@ mod cache_tests {
     #[test]
     fn gives_the_error_without_a_doubled_full_stop_or_a_plain_line_without_one() {
         let error = |text: &str| CloudStatus { error: Some(text.into()), ..cloud(CloudState::Error) };
-        assert_eq!(said(&error("bad gateway.")), "Couldn't check peebify.net: bad gateway. Trying again soon.");
+        assert_eq!(said(&error("bad gateway.")), "Couldn't reach peebify.net (bad gateway), trying again soon");
         assert_eq!(cloud_line(&error("  "), NOW), CloudLine::plain(ShaderTone::Warn, "shaders.cloud.errorUnknown"));
     }
 

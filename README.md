@@ -20,7 +20,7 @@ Install, update, repair, mod and pre-compile shaders, without ever opening an of
 </div>
 
 > [!IMPORTANT]
-> 5.6.2 is the last version of Lite. Its wallpapers, shaders and online services stay up to date until the end of January 2027. After that, switch to [Peebify Launcher](https://peebify.net/) this may return in the future but at the current moment I do not see a purpose of maintaining Lite Edition.
+> 5.6.2 is the last version of Lite. Its wallpapers, shaders and online services stay up to date until the end of January 2027. After that, switch to [Peebify Launcher](https://peebify.net/), where an account is optional.
 
 ## What it is
 

@@ -301,52 +301,59 @@ fn from_record(record: &Record, latest: Option<(String, Vec<Entry>)>) -> Manifes
     }
 }
 
+// Builds the manifest from the record, the packs' index, or the whole packs when the index cannot be read.
+pub(super) async fn packs_manifest(
+    cx: &Cx<'_>,
+    latest: Result<(String, Vec<Entry>), String>,
+) -> Result<Manifest, String> {
+    let name = game_profiles::display_name(cx.profile);
+    let record = cx.install_record().await;
+    if cx.purpose != JobKind::Install && !record.is_empty() {
+        return Ok(from_record(&record, latest.ok()));
+    }
+    let (version, parts) = latest.map_err(|e| match cx.purpose {
+        JobKind::Install => e,
+        _ => {
+            log::warn!("Could not fetch the latest {name} packages: {e}");
+            format!("Peebify couldn't find the install manifest for {name} or download the latest packages to check \
+                     your files. Check your connection and try again")
+        }
+    })?;
+    log::info!(
+        "{name} package {version} resolved with {} part(s), {:.2} GB.",
+        parts.len(),
+        parts.iter().map(|p| p.size).sum::<u64>() as f64 / 1_073_741_824.0
+    );
+    let (packs, mirrors, expiring) = (archive_of(&parts), origin_of(&parts), links_expire(&parts));
+    if cx.purpose != JobKind::Install {
+        let entries = members::listing(&packs, &cx.job).await?;
+        return Ok(Manifest { version, entries, mirrors, expiring, ..Default::default() });
+    }
+    if !crate::backend::downloads::extract::needs_unpack(cx.dir, &version) {
+        return Ok(Manifest { version, mirrors, ..Default::default() });
+    }
+    let updating = !record.is_empty() && !same_version(&record.version, &version);
+    let listed = match (members::listing(&packs, &cx.job).await, updating) {
+        (Ok(entries), true) => {
+            return Ok(Manifest { version, entries, mirrors, expiring, ..Default::default() });
+        }
+        (Ok(entries), false) => entries,
+        (Err(e), true) if !members::is_structural_failure(&e) => return Err(e),
+        (Err(e), _) => {
+            log::warn!("{name}: the packs cannot be read file by file ({e}), so they are downloaded whole.");
+            Vec::new()
+        }
+    };
+    let containers = vec![Container { parts, ..Default::default() }];
+    Ok(Manifest { version, containers, mirrors, listed, expiring, ..Default::default() })
+}
+
 pub(in crate::backend) struct Hypergryph;
 
 impl Publisher for Hypergryph {
     // Builds the manifest from the record, the packs' index, or the whole packs when the index cannot be read.
     fn manifest<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Manifest, String>> {
-        Box::pin(async move {
-            let name = game_profiles::display_name(cx.profile);
-            let record = cx.install_record().await;
-            if cx.purpose != JobKind::Install && !record.is_empty() {
-                return Ok(from_record(&record, latest_packs(cx.profile).await.ok()));
-            }
-            let (version, parts) = latest_packs(cx.profile).await.map_err(|e| match cx.purpose {
-                JobKind::Install => e,
-                _ => {
-                    log::warn!("Could not fetch the latest {name} packages: {e}");
-                    format!("No install manifest found for {name}, and the latest packages could not be fetched to check this install. Check your connection and try again.")
-                }
-            })?;
-            log::info!(
-                "{name} package {version} resolved with {} part(s), {:.2} GB.",
-                parts.len(),
-                parts.iter().map(|p| p.size).sum::<u64>() as f64 / 1_073_741_824.0
-            );
-            let (packs, mirrors, expiring) = (archive_of(&parts), origin_of(&parts), links_expire(&parts));
-            if cx.purpose != JobKind::Install {
-                let entries = members::listing(&packs, &cx.job).await?;
-                return Ok(Manifest { version, entries, mirrors, expiring, ..Default::default() });
-            }
-            if !crate::backend::downloads::extract::needs_unpack(cx.dir, &version) {
-                return Ok(Manifest { version, mirrors, ..Default::default() });
-            }
-            let updating = !record.is_empty() && !same_version(&record.version, &version);
-            let listed = match (members::listing(&packs, &cx.job).await, updating) {
-                (Ok(entries), true) => {
-                    return Ok(Manifest { version, entries, mirrors, expiring, ..Default::default() });
-                }
-                (Ok(entries), false) => entries,
-                (Err(e), true) if !members::is_structural_failure(&e) => return Err(e),
-                (Err(e), _) => {
-                    log::warn!("{name}: the packs cannot be read file by file ({e}), so they are downloaded whole.");
-                    Vec::new()
-                }
-            };
-            let containers = vec![Container { parts, ..Default::default() }];
-            Ok(Manifest { version, containers, mirrors, listed, expiring, ..Default::default() })
-        })
+        Box::pin(async move { packs_manifest(cx, latest_packs(cx.profile).await).await })
     }
 
     // Trusts the files the install record vouches for.
@@ -387,41 +394,42 @@ impl Publisher for Hypergryph {
 
     // Names recorded files the whole downloaded packs no longer hold, or nothing if their index fails.
     fn leftovers<'a>(&'a self, cx: &'a Cx<'a>, manifest: &'a Manifest, before: &'a Before) -> BoxFuture<'a, Leftovers> {
-        Box::pin(async move {
-            let whole = !manifest.containers.is_empty() && manifest.entries.is_empty() && manifest.listed.is_empty();
-            if !whole || before.record.is_empty() {
-                return Leftovers::default();
-            }
-            let mut parts: Vec<Entry> = manifest.containers.iter().flat_map(|c| c.parts.iter().cloned()).collect();
-            parts.sort_by(|a, b| a.url().cmp(b.url()));
-            let (dir, recorded) = (cx.dir.to_path_buf(), before.record.files().to_vec());
-            let name = game_profiles::display_name(cx.profile);
-            let named = host::spawn_blocking(move || -> Result<Vec<Leftover>, String> {
-                let listed = local_pack_names(&dir, &parts)?;
-                Ok(dropped_from_record(&dir, &recorded, &listed))
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|named| named);
-            match named {
-                Ok(files) => {
-                    log::info!("{name}: the new packs no longer hold {} recorded file(s).", files.len());
-                    Leftovers { files, ..Leftovers::default() }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "{name}: could not read the downloaded packs' index ({e}), so no dropped file is removed."
-                    );
-                    Leftovers::default()
-                }
-            }
-        })
+        Box::pin(packs_leftovers(cx, manifest, before))
     }
 }
 
 // ------------ Whole-Pack Clean-up ------------
 // The packs downloaded whole are still on disk when the clean-up runs, so their own index is read as one zip across the
 // split files. Recorded files the index no longer holds, still at their recorded size and time, are named as left over.
+
+// Names recorded files the whole downloaded packs no longer hold, or nothing if their index fails.
+pub(super) async fn packs_leftovers(cx: &Cx<'_>, manifest: &Manifest, before: &Before) -> Leftovers {
+    let whole = !manifest.containers.is_empty() && manifest.entries.is_empty() && manifest.listed.is_empty();
+    if !whole || before.record.is_empty() {
+        return Leftovers::default();
+    }
+    let mut parts: Vec<Entry> = manifest.containers.iter().flat_map(|c| c.parts.iter().cloned()).collect();
+    parts.sort_by(|a, b| a.url().cmp(b.url()));
+    let (dir, recorded) = (cx.dir.to_path_buf(), before.record.files().to_vec());
+    let name = game_profiles::display_name(cx.profile);
+    let named = host::spawn_blocking(move || -> Result<Vec<Leftover>, String> {
+        let listed = local_pack_names(&dir, &parts)?;
+        Ok(dropped_from_record(&dir, &recorded, &listed))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|named| named);
+    match named {
+        Ok(files) => {
+            log::info!("{name}: the new packs no longer hold {} recorded file(s).", files.len());
+            Leftovers { files, ..Leftovers::default() }
+        }
+        Err(e) => {
+            log::warn!("{name}: could not read the downloaded packs' index ({e}), so no dropped file is removed.");
+            Leftovers::default()
+        }
+    }
+}
 
 // Reads the file names in the downloaded packs as one split zip.
 fn local_pack_names(dir: &Path, parts: &[Entry]) -> Result<Vec<String>, String> {
@@ -448,22 +456,26 @@ fn dropped_from_record(dir: &Path, recorded: &[RecordEntry], listed: &[String]) 
 
 // Returns the download size and, when the index reads, the unpacked size.
 pub(super) async fn preview(profile: &GameProfile) -> Result<Preview, String> {
-    let (version, parts) = latest_packs(profile).await?;
+    Ok(packs_preview(latest_packs(profile).await?).await)
+}
+
+// Sizes the packs to download and, when their index reads, what they unpack to.
+pub(super) async fn packs_preview((version, parts): (String, Vec<Entry>)) -> Preview {
     let (install_bytes, approximate) = match members::listing(&archive_of(&parts), &members::Detached::job()).await {
         Ok(files) if files.iter().any(|f| f.size > 0) => (files.iter().map(|f| f.size).sum(), false),
         Ok(_) => (0, true),
         Err(e) => {
-            log::warn!("Endfield preview: could not read the package index: {e}");
+            log::warn!("Install preview: could not read the package index: {e}");
             (0, true)
         }
     };
-    Ok(Preview {
+    Preview {
         version,
         download_bytes: parts.iter().map(|r| r.size).sum(),
         install_bytes,
         approximate,
         parts: Vec::new(),
-    })
+    }
 }
 
 // ------------ Launch Parent ------------

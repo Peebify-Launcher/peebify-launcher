@@ -1,6 +1,6 @@
 // ------------ SQLite ------------
-// Windows' own SQLite, winsqlite3.dll, loaded at run time by its full path in the system folder, for the D3DSCache fold
-// and the Wuthering Waves settings. Without a usable copy only those fail, and the log says why once.
+// Windows' own SQLite, winsqlite3.dll, loaded at run time by its full path in the system folder, for the D3DSCache
+// fold, the Wuthering Waves settings and Where Winds Meet's index. Without a usable copy only those fail, logged once.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
@@ -59,6 +59,7 @@ type ProgressHandler =
 type PrepareV2 =
     unsafe extern "system" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
 type Step = unsafe extern "system" fn(*mut c_void) -> c_int;
+type Reset = unsafe extern "system" fn(*mut c_void) -> c_int;
 type Finalize = unsafe extern "system" fn(*mut c_void) -> c_int;
 type BindParameterCount = unsafe extern "system" fn(*mut c_void) -> c_int;
 type BindNull = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
@@ -88,6 +89,7 @@ struct Api {
     progress_handler: ProgressHandler,
     prepare_v2: PrepareV2,
     step: Step,
+    reset: Reset,
     finalize: Finalize,
     bind_parameter_count: BindParameterCount,
     bind_null: BindNull,
@@ -159,6 +161,7 @@ unsafe fn load() -> std::result::Result<Api, String> {
         progress_handler: find!(module, "sqlite3_progress_handler", ProgressHandler),
         prepare_v2: find!(module, "sqlite3_prepare_v2", PrepareV2),
         step: find!(module, "sqlite3_step", Step),
+        reset: find!(module, "sqlite3_reset", Reset),
         finalize: find!(module, "sqlite3_finalize", Finalize),
         bind_parameter_count: find!(module, "sqlite3_bind_parameter_count", BindParameterCount),
         bind_null: find!(module, "sqlite3_bind_null", BindNull),
@@ -189,7 +192,7 @@ fn api() -> Result<&'static Api> {
         match &loaded {
             Ok(api) => log::info!("sqlite: using Windows' {LIBRARY}, SQLite {}", version_text(api.version)),
             Err(why) => {
-                log::warn!("sqlite: {why}, so the D3DSCache fold and Wuthering Waves' settings db are unavailable")
+                log::warn!("sqlite: {why}, so the shader cache fold and the games that keep SQLite files are limited")
             }
         }
         loaded
@@ -504,6 +507,27 @@ impl Connection {
         }
     }
 
+    // Runs one statement that returns no rows once for each set of whole numbers, preparing it a single time.
+    pub(crate) fn execute_each<const N: usize>(
+        &self,
+        sql: &str,
+        sets: impl IntoIterator<Item = [i64; N]>,
+    ) -> Result<()> {
+        let mut prepared = None;
+        for set in sets {
+            let params = set.each_ref().map(|value| value as &dyn Param);
+            let statement = match prepared.take() {
+                Some(statement) => statement,
+                None => self.prepare_one(sql, &params)?,
+            };
+            statement.bind(&params)?;
+            statement.step()?;
+            self.check(unsafe { (self.api.reset)(statement.stmt) })?;
+            prepared = Some(statement);
+        }
+        Ok(())
+    }
+
     // Runs one statement and reads its first row, an error when it returns none.
     pub(crate) fn query_row<T>(
         &self,
@@ -697,6 +721,19 @@ mod tests {
     fn windows_own_copy_loads_and_is_new_enough() {
         let api = api().unwrap();
         assert!(new_enough(api.version), "{}", version_text(api.version));
+    }
+
+    #[test]
+    fn one_statement_runs_once_for_each_set_of_numbers() {
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute_batch("CREATE TABLE t(a INT PRIMARY KEY, b INT NOT NULL)").unwrap();
+        conn.execute_each("INSERT INTO t VALUES (?1, ?2)", (0..500).map(|n| [n, -n])).unwrap();
+        conn.execute_each("DELETE FROM t WHERE a = ?1", [[3], [4]]).unwrap();
+        conn.execute_each::<1>("DELETE FROM t WHERE a = ?1", []).unwrap();
+        let sums = conn.query_row("SELECT count(*), sum(b) FROM t", &[], |row| Ok((row.get(0)?, row.get(1)?)));
+        assert_eq!(sums, Ok((498i64, -124_743i64)));
+        let twice = conn.execute_each("INSERT INTO t VALUES (?1, ?2)", [[900, 1], [900, 2]]).unwrap_err();
+        assert!(twice.to_string().contains("UNIQUE"), "{twice}");
     }
 
     #[test]

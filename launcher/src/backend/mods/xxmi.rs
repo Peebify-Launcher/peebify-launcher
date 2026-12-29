@@ -20,7 +20,7 @@ use crate::backend::mods::xxmi_tools::{
     DEFAULT_RELOAD_KEY, DEFAULT_TOGGLE_INPUT, HUNTING_KEYBINDS_ONLY, UPDATE_LOCK,
 };
 use crate::backend::system::host::{self, App};
-use crate::backend::system::{fs_util, http, process};
+use crate::backend::system::{fs_util, http, platform, process};
 
 pub const LOADER_DLL: &str = "3dmloader.dll";
 pub const CORE_KEY: &str = "xxmi";
@@ -30,7 +30,8 @@ pub const OWN_SUBFOLDER: &str = "Peebify XXMI";
 pub(super) const CORE_LIBS: [&str; 2] = ["d3d11.dll", "d3dcompiler_47.dll"];
 pub(super) const CORE_FILES: [&str; 3] = [LOADER_DLL, "d3d11.dll", "d3dcompiler_47.dll"];
 
-pub(super) const PRESERVE_ON_UPDATE: [&str; 3] = ["Mods", "ShaderCache", "d3dx_user.ini"];
+pub(super) const MODS_FOLDER: &str = "Mods";
+pub(super) const PRESERVE_ON_UPDATE: [&str; 3] = [MODS_FOLDER, "ShaderCache", "d3dx_user.ini"];
 pub(super) const XCMD_FILE: [&str; 2] = ["Core", "auto_update.xcmd"];
 pub(super) const XCMD_ROOTS: [&str; 2] = ["Core", "ShaderFixes"];
 const ORPHAN_GRACE: Duration = Duration::from_secs(3);
@@ -97,9 +98,10 @@ pub fn package_dir(root: &Path, package: &str) -> PathBuf {
     }
 }
 
-// Returns the Mods folder of a per-game loader package.
+// Returns the Mods folder of a per-game loader package: where its link leads, or the one in the package itself.
 pub fn mods_dir(root: &Path, variant: &str) -> PathBuf {
-    variant_dir(root, variant).join("Mods")
+    let inside = variant_dir(root, variant).join(MODS_FOLDER);
+    std::fs::read_link(&inside).unwrap_or(inside)
 }
 
 // Reads the installed package versions, giving an empty map when the record is missing.
@@ -156,11 +158,10 @@ pub fn variant_installed(root: &Path, variant: &str) -> bool {
     core_installed(root) && variant_dir(root, variant).join("d3dx.ini").exists()
 }
 
-// Clears leftover replaced mod copies, sets up the loader's stop event and starts background updates.
+// Settles the mods folders, sets up the loader's stop event and starts background updates.
 pub fn boot(app: &App) {
-    let state = app.backend();
-    let root = root(&state.config, &state.user_data);
-    host::spawn_blocking(move || super::files::sweep_replaced_copies(&root));
+    super::files::settle_mods(app);
+    super::arrivals::watch(app);
     if stop_all_event().is_none() {
         log::warn!("xxmi: could not create the mod loader's shared stop event");
     }
@@ -255,7 +256,8 @@ pub const SETTINGS: &[IniSetting] = &[
         key: "clear_unknown_settings",
         label: "Forget settings of removed mods",
         description:
-            "Lets the mod loader drop the saved toggles of mods you removed, on the second reload after they are gone, so d3dx_user.ini stops growing.",
+            "Clear saved toggles for removed mods on the second reload after removal to keep d3dx_user.ini from \
+             growing",
         kind: Kind::Bool,
         shipped: "1",
     },
@@ -265,7 +267,8 @@ pub const SETTINGS: &[IniSetting] = &[
         key: "log_level",
         label: "Mod loader log",
         description:
-            "How much the mod loader writes to its own log in the mod tools folder. Leave it off unless you are tracking down a problem.",
+            "Choose how much detail the mod loader saves in its log in the mod tools folder, or leave logging off \
+             unless you're troubleshooting",
         kind: Kind::Choice(&[("disabled", "Off"), ("warning", "Warnings"), ("info", "Info"), ("debug", "Debug")]),
         shipped: "disabled",
     },
@@ -620,7 +623,7 @@ fn loader_log_path(app: &App) -> PathBuf {
 
 // Returns the last lines of the loader log joined on one line, or nothing when it is unreadable.
 fn loader_log_tail(log_path: &Path, limit: usize) -> String {
-    let Ok(text) = std::fs::read_to_string(log_path) else {
+    let Some(Ok(text)) = platform::as_desktop_user(|| std::fs::read_to_string(log_path)) else {
         return String::new();
     };
     let lines: Vec<&str> = text.lines().rev().take(limit).collect();
@@ -642,7 +645,7 @@ fn capitalized(text: &str) -> String {
 fn loader_failure_message(display: &str, code: i32, game_running: bool) -> String {
     let reason = capitalized(&describe_exit(code));
     if code == peebify_helpers::mods::EXIT_TARGET_EXITED && game_running {
-        format!("{display} restarted itself before mods loaded. Close it and launch it again from Peebify.")
+        format!("{display} restarted before mods loaded, close it and launch it again from Peebify")
     } else if game_running {
         format!("{display} is running without mods. {reason}")
     } else {
@@ -743,7 +746,8 @@ fn tidy_since_last(
         .and_then(|stored| serde_json::from_value(stored).ok())
         .unwrap_or_default();
     let record = records.entry(variant.to_string()).or_default();
-    let report = super::game_settings::tidy_changed(mods, rules, record);
+    let report =
+        platform::as_desktop_user(|| super::game_settings::tidy_changed(mods, rules, record)).unwrap_or_default();
     let saved = serde_json::to_vec(&records).map_err(|e| e.to_string()).and_then(|body| {
         record_file.parent().map_or(Ok(()), |dir| std::fs::create_dir_all(dir).map_err(|e| e.to_string()))?;
         fs_util::write_atomic(record_file, &body)
@@ -867,9 +871,10 @@ pub async fn prepare_and_spawn(
         log::info!("xxmi: {message}");
         let _ = app.emit("mods-notice", json!({ "gameId": profile_id, "kind": "tidied", "message": message }));
     }
+    super::shader_fixes::sync_logged(mods_dir(root, &variant), dir.clone()).await;
 
     let host = fs_util::resource(EXE_NAME).ok_or_else(|| {
-        "The mod loader is missing from this Peebify install. Reinstall Peebify to restore it.".to_string()
+        "Reinstall Peebify to restore the missing mod loader".to_string()
     })?;
     let mode = Mode::parse(game_profiles::mod_loader_mode(profile)).unwrap_or(Mode::Hook);
 

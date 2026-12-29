@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use peebify_helpers::common::section::Signal;
 use regex_lite::Regex;
 use serde_json::{json, Value};
 
@@ -254,10 +255,8 @@ pub fn start_with_overlay(steam_exe: &Path, app_id: &str, game: &Path, args: &[S
     let failed = |message: String| SpawnError { declined: false, message };
     let own = std::env::current_exe().map_err(|e| failed(format!("Could not find the launcher's own file ({e}).")))?;
     let cwd = game.parent().unwrap_or(game);
-    let text = |path: &Path| path.to_string_lossy().into_owned();
-    let overlay = text(&steam_exe.with_file_name(OVERLAY_DLL));
-    let mut passed = vec![OVERLAY_START_FLAG.to_string(), app_id.to_string(), overlay, text(game)];
-    passed.extend_from_slice(args);
+    let mut passed = vec![OVERLAY_START_FLAG.to_string()];
+    passed.extend(start_request(steam_exe, app_id, game, args));
     let ended = |starter: ProcessHandle| starter.wait(OVERLAY_START_WAIT);
     let mut code = process::start_program(&own, &passed, cwd, &[], false).map(ended)?;
     if code == Some(process::ERROR_ELEVATION_REQUIRED) {
@@ -274,28 +273,42 @@ pub fn start_with_overlay(steam_exe: &Path, app_id: &str, game: &Path, args: &[S
     Ok(())
 }
 
+// Lists what a short-lived copy needs to start the game: its Steam app id, Steam's overlay, the game and its arguments.
+fn start_request(steam_exe: &Path, app_id: &str, game: &Path, args: &[String]) -> Vec<String> {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let mut request = vec![app_id.to_string(), text(&steam_exe.with_file_name(OVERLAY_DLL)), text(game)];
+    request.extend_from_slice(args);
+    request
+}
+
 // Does the short-lived copy's work when this process was started as one, giving its exit code, or nothing otherwise.
 pub(crate) fn overlay_start() -> Option<u32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [flag, app_id, overlay, game, passed @ ..] = args.as_slice() else {
-        return None;
-    };
+    let (flag, request) = args.split_first()?;
     if flag != OVERLAY_START_FLAG {
         return None;
     }
+    Some(match start_hooked(request)? {
+        Ok((child, hooked)) => {
+            child.wait(OVERLAY_HAND_OVER);
+            if hooked { 0 } else { STARTED_WITHOUT_OVERLAY }
+        }
+        Err(code) => code,
+    })
+}
+
+// Starts the game a request names with the overlay loaded, telling whether it was, or nothing for a short request.
+fn start_hooked(request: &[String]) -> Option<Result<(ProcessHandle, bool), u32>> {
+    let [app_id, overlay, game, passed @ ..] = request else {
+        return None;
+    };
     for name in ["SteamAppId", "SteamGameId", "SteamOverlayGameId"] {
         std::env::set_var(name, app_id);
     }
     let hooked = load_overlay(Path::new(overlay));
     let game = Path::new(game);
     let started = process::start_child(game, passed, game.parent().unwrap_or(game), &[], 0);
-    Some(match started {
-        Ok(child) => {
-            child.wait(OVERLAY_HAND_OVER);
-            if hooked { 0 } else { STARTED_WITHOUT_OVERLAY }
-        }
-        Err(code) => code,
-    })
+    Some(started.map(|child| (child, hooked)))
 }
 
 // Loads Steam's overlay into this process, held open from the check of Valve's signature so it can't be swapped.
@@ -310,6 +323,161 @@ fn load_overlay(overlay: &Path) -> bool {
     }
     let path = process::wide_path(overlay);
     !unsafe { LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_null()
+}
+
+// ------------ Steam Start ------------
+// For a Steam edition that only runs when Steam started it: Steam runs Peebify's entry for the game, and that copy asks
+// Windows for the game's rights, starts the game and stays until it ends, so Steam really is what started it.
+
+const START_REQUEST_FILE: &str = "steam-start.json";
+const STARTER_WAIT: Duration = Duration::from_secs(90);
+const STARTER_GONE_WAIT: Duration = Duration::from_secs(15);
+const STARTER_FAILED: u32 = 1;
+const SHORTCUT_RUN_KIND: u64 = 0x0200_0000;
+
+// Names the event that is there while Peebify waits for Steam to start the game.
+fn start_event(id: &str) -> String {
+    format!(r"Local\{}-steam-start-{id}", host::IDENTIFIER)
+}
+
+// Gives the id Steam runs Peebify's entry for the game by, adding the entry first when Steam has none.
+pub async fn ready_to_start(app: &App, profile: &'static GameProfile, steam_exe: &Path) -> Result<u64, String> {
+    let game = game_profiles::display_name(profile);
+    let signed_out = || format!("{game} only starts through Steam, so sign in to Steam first.");
+    let own = target(app, profile).await?;
+    let entry = || {
+        let user = steam_number("ActiveProcess", "ActiveUser").to_string();
+        let folder = steam_exe.with_file_name("userdata").join(user);
+        let contents = std::fs::read(SHORTCUTS_FILE.iter().fold(folder, |path, part| path.join(part))).ok()?;
+        run_id(&contents, &own)
+    };
+    if !signed_in() {
+        return Err(signed_out());
+    }
+    if let Some(run_id) = entry() {
+        return Ok(run_id);
+    }
+    log::info!("[steam] restarting Steam once to add {game}, which only starts through it");
+    let added = match close_steam(steam_exe).await {
+        Ok(()) => add_entry(app, profile).await,
+        Err(reply) if reply["code"] == STEAM_BUSY => {
+            return Err(format!("{}, so {game} can't start through it yet.", refusal_text(&reply)));
+        }
+        Err(reply) => Err(refusal_text(&reply)),
+    };
+    reopen(steam_exe).await;
+    added?;
+    if !until(STEAM_READY_WAIT, signed_in).await {
+        return Err(signed_out());
+    }
+    entry().ok_or_else(|| format!("{game} could not be added to Steam, which has to start it."))
+}
+
+// Has Steam start the game through Peebify's entry, waiting until it did or saying why it did not.
+pub async fn start_from_steam(
+    app: &App,
+    profile: &GameProfile,
+    (steam_exe, app_id): (&Path, &str),
+    run_id: u64,
+    game: &Path,
+    args: &[String],
+) -> Result<(), SpawnError> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+
+    let failed = |message: String| SpawnError { declined: false, message };
+    let own = std::env::current_exe().map_err(|e| failed(format!("Could not find the launcher's own file ({e}).")))?;
+    let own = own.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let starting = || {
+        let processes = process::snapshot_with_parents();
+        let mut copies = processes.iter().filter(|(name, pid, _)| *name == own && *pid != std::process::id());
+        copies.any(|(_, pid, _)| under_steam(&processes, *pid))
+    };
+    until(STARTER_GONE_WAIT, || !starting()).await;
+
+    let file = app.backend().user_data.join(START_REQUEST_FILE);
+    write_atomic(&file, json!(start_request(steam_exe, app_id, game, args)).to_string().as_bytes()).map_err(failed)?;
+    let _waiting = Signal::manual(&start_event(game_profiles::profile_id(profile)))
+        .map_err(|code| failed(format!("Windows gave no signal for Steam's start (error {code}).")))?;
+    // Windows opens its prompt behind other windows when what asks for it may not take the foreground.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    let mut result = match spawn(steam_exe, vec![format!("steam://rungameid/{run_id}")]).await {
+        Ok(_) if until(STARTER_WAIT, || starting() || !file.exists()).await => Ok(()),
+        Ok(_) => Err(failed("Steam did not start it.".to_string())),
+        Err(e) => Err(failed(e)),
+    };
+    while result.is_ok() && file.exists() {
+        if !starting() && file.exists() {
+            let code = std::fs::read(&file).ok().and_then(|held| serde_json::from_slice::<u32>(&held).ok());
+            result = Err(match code {
+                Some(code) => process::start_failed(game, code),
+                None => SpawnError { declined: true, message: "The permission prompt was declined.".to_string() },
+            });
+            break;
+        }
+        tokio::time::sleep(STEAM_POLL).await;
+    }
+    let _ = std::fs::remove_file(&file);
+    result
+}
+
+// Does the work of the copy Steam started while Peebify waits for it, giving its exit code, or nothing otherwise.
+pub(crate) fn steam_start() -> Option<u32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [flag, id, ..] = args.as_slice() else {
+        return None;
+    };
+    if flag != LAUNCH_FLAG || !process::named_event_exists(&start_event(id)) {
+        return None;
+    }
+    if platform::is_elevated() {
+        return Some(start_requested().unwrap_or(STARTER_FAILED));
+    }
+    if !under_steam(&process::snapshot_with_parents(), std::process::id()) {
+        return None;
+    }
+    let own = std::env::current_exe().ok()?;
+    let starter = process::elevation_required(&own, &args, own.parent().unwrap_or(&own), &[]);
+    Some(starter.ok().and_then(|starter| starter.wait(Duration::MAX)).unwrap_or(STARTER_FAILED))
+}
+
+// Starts the game Peebify left a request for and stays until it ends, leaving Windows' error when it did not start.
+fn start_requested() -> Option<u32> {
+    let file = host::user_data_dir()?.join(START_REQUEST_FILE);
+    let request: Vec<String> = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
+    match start_hooked(&request)? {
+        Ok((game, _)) => {
+            let _ = std::fs::remove_file(&file);
+            game.wait(Duration::MAX)
+        }
+        Err(code) => {
+            let _ = write_atomic(&file, code.to_string().as_bytes());
+            Some(code)
+        }
+    }
+}
+
+// Tells whether Steam is among the programs a process was started by, however far up.
+fn under_steam(processes: &[(String, u32, u32)], pid: u32) -> bool {
+    let entry = |pid: u32| processes.iter().find(|(_, other, _)| *other == pid);
+    let above = std::iter::successors(entry(pid), |(_, _, parent)| entry(*parent));
+    above.skip(1).take(processes.len()).any(|(name, _, _)| name == STEAM_PROCESS)
+}
+
+// Gives the id Steam runs the game's entry by, or nothing when a shortcuts file has no such entry.
+fn run_id(contents: &[u8], target: &Target) -> Option<u64> {
+    let top = parse(contents).ok()?;
+    let (_, Node::Map(list)) = top.iter().find(|(name, _)| name.eq_ignore_ascii_case("shortcuts"))? else {
+        return None;
+    };
+    let wanted = steam_entry(target);
+    let entry = list.iter().find_map(|(_, node)| match node {
+        Node::Map(entry) if same_start(entry, &wanted) => Some(entry),
+        _ => None,
+    })?;
+    entry.iter().find_map(|(name, node)| match node {
+        Node::Int(id) if name.eq_ignore_ascii_case("appid") => Some(u64::from(*id as u32) << 32 | SHORTCUT_RUN_KIND),
+        _ => None,
+    })
 }
 
 // ------------ Takeover ------------
@@ -426,26 +594,48 @@ async fn leave_library(
     manifest: PathBuf,
 ) -> Value {
     let open = steam_exe().filter(|_| !steam_closed());
-    if let Some(steam) = &open {
-        if let Some(reason) = host::spawn_blocking(steam_busy).await.unwrap_or(Some(STEAM_UNCHECKED)) {
-            return json!({ "success": false, "error": reason, "code": STEAM_BUSY });
+    let closed = match &open {
+        Some(steam) => {
+            log::info!("[steam] closing Steam to take {} out of its library", game_profiles::profile_id(profile));
+            close_steam(steam).await
         }
-        log::info!("[steam] closing Steam to take {} out of its library", game_profiles::profile_id(profile));
-        if let Err(e) = spawn(steam, vec!["-shutdown".to_string()]).await {
-            return err_response(format!("Steam could not be asked to close: {e}"));
-        }
-        until(STEAM_CLOSE_WAIT, steam_closed).await;
-    }
-    let reply = match steam_closed() {
-        true => move_out(&app, profile, root, new_root, &manifest).await,
-        false => err_response("Steam did not close."),
+        None => Ok(()),
     };
-    if let Some(steam) = open {
-        if let Err(e) = spawn(&steam, vec![STEAM_SILENT.to_string()]).await {
-            log::warn!("[steam] Steam could not be opened again: {e}");
+    let reply = match closed {
+        Ok(()) => move_out(&app, profile, root, new_root, &manifest).await,
+        Err(reply) if reply["code"] == STEAM_BUSY => return reply,
+        Err(reply) => reply,
+    };
+    if profile.steam_start && reply["success"] == Value::Bool(true) {
+        if let Err(e) = add_entry(&app, profile).await {
+            log::warn!("[steam] {} gets its Steam entry at its first start: {e}", game_profiles::profile_id(profile));
         }
+    }
+    if let Some(steam) = open {
+        reopen(&steam).await;
     }
     reply
+}
+
+// Asks Steam to close and waits until it has, or gives the refusal when it is busy or stays open.
+async fn close_steam(steam: &Path) -> Result<(), Value> {
+    if let Some(reason) = host::spawn_blocking(steam_busy).await.unwrap_or(Some(STEAM_UNCHECKED)) {
+        return Err(json!({ "success": false, "error": reason, "code": STEAM_BUSY }));
+    }
+    if let Err(e) = spawn(steam, vec!["-shutdown".to_string()]).await {
+        return Err(err_response(format!("Steam could not be asked to close: {e}")));
+    }
+    match until(STEAM_CLOSE_WAIT, steam_closed).await {
+        true => Ok(()),
+        false => Err(err_response("Steam did not close.")),
+    }
+}
+
+// Opens Steam again out of sight.
+async fn reopen(steam: &Path) {
+    if let Err(e) = spawn(steam, vec![STEAM_SILENT.to_string()]).await {
+        log::warn!("[steam] Steam could not be opened again: {e}");
+    }
 }
 
 // Drops Steam's record of the game and moves its folder, putting the record back when the folder stayed.
@@ -624,6 +814,11 @@ fn steam_entry(target: &Target) -> Vec<(String, Node)> {
     ]
 }
 
+// Tells whether two entries start the same program with the same arguments.
+fn same_start(one: &[(String, Node)], other: &[(String, Node)]) -> bool {
+    ["exe", "LaunchOptions"].iter().all(|key| text(one, key) == text(other, key))
+}
+
 // Adds the entry to a shortcuts file's contents, or gives nothing when the same game is already there.
 fn with_entry(contents: Option<&[u8]>, entry: Vec<(String, Node)>) -> Result<Option<Vec<u8>>, String> {
     let mut top = match contents {
@@ -637,9 +832,7 @@ fn with_entry(contents: Option<&[u8]>, entry: Vec<(String, Node)>) -> Result<Opt
     else {
         return Err("Steam's shortcuts file has no shortcut list.".to_string());
     };
-    let same =
-        |other: &[(String, Node)]| ["exe", "LaunchOptions"].iter().all(|key| text(other, key) == text(&entry, key));
-    if list.iter().any(|(_, node)| matches!(node, Node::Map(other) if same(other))) {
+    if list.iter().any(|(_, node)| matches!(node, Node::Map(other) if same_start(other, &entry))) {
         return Ok(None);
     }
     let next = list.iter().filter_map(|(name, _)| name.parse::<usize>().ok()).max().map_or(0, |last| last + 1);
@@ -665,22 +858,24 @@ fn add_to_libraries(steam_root: &Path, target: &Target) -> Result<usize, String>
     Ok(added)
 }
 
+// Adds the game to every Steam user's library while Steam is closed, telling how many libraries got it.
+async fn add_entry(app: &App, profile: &'static GameProfile) -> Result<usize, String> {
+    let steam_root = steam_exe().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let steam_root = steam_root.ok_or("Steam isn't installed on this PC.")?;
+    let target = target(app, profile).await?;
+    host::spawn_blocking(move || add_to_libraries(&steam_root, &target)).await.map_err(|e| e.to_string())?
+}
+
 // Handles the Add to Steam command, refusing while Steam runs since it would overwrite the change.
 pub(crate) async fn add_to_steam(app: &App, game_id: &str) -> Result<usize, String> {
     let profile = known_profile_or_error(app, Some(game_id)).map_err(|refusal| refusal_text(&refusal))?;
-    let Some(steam_root) = steam_exe().and_then(|exe| exe.parent().map(Path::to_path_buf)) else {
-        return Err("Steam isn't installed on this PC.".to_string());
-    };
     if process::is_process_running("steam.exe").await {
         return Err(
             "Close Steam first, then add the game again. Steam rewrites its library when it closes.".to_string(),
         );
     }
-    let target = target(app, profile).await?;
-    let name = target.name.clone();
-    let added =
-        host::spawn_blocking(move || add_to_libraries(&steam_root, &target)).await.map_err(|e| e.to_string())?;
-    match added {
+    let name = game_profiles::display_name(profile);
+    match add_entry(app, profile).await {
         Ok(count) => {
             log::info!("[shortcuts] added {name} to {count} Steam librar{}", if count == 1 { "y" } else { "ies" });
             Ok(count)
@@ -1032,6 +1227,53 @@ mod tests {
         assert_eq!(in_library(&root, &profile()), Some("3513350".to_string()));
         assert!(!left_behind(&root, &profile()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ------------ Steam Start Tests ------------
+    // Steam found however far up a process's parents, and the id Steam runs an entry by.
+
+    #[test]
+    fn steam_counts_as_what_started_a_process_however_far_up_it_is() {
+        let row = |name: &str, pid: u32, parent: u32| (name.to_string(), pid, parent);
+        let processes = [
+            row("explorer.exe", 1, 900),
+            row("steam.exe", 2, 1),
+            row("peebify launcher.exe", 3, 2),
+            row("peebify launcher.exe", 4, 3),
+            row("game.exe", 5, 4),
+            row("peebify launcher.exe", 6, 1),
+            row("a.exe", 7, 8),
+            row("b.exe", 8, 7),
+            row("idle", 0, 0),
+        ];
+        for started in [3, 4, 5] {
+            assert!(under_steam(&processes, started), "{started}");
+        }
+        for not in [0, 1, 2, 6, 7, 999] {
+            assert!(!under_steam(&processes, not), "{not}");
+        }
+    }
+
+    #[test]
+    fn an_entry_runs_by_its_app_id_and_only_when_it_starts_this_game_here() {
+        let file = with_entry(None, steam_entry(&target())).unwrap().unwrap();
+        let app_id = crc32(b"\"C:\\Peebify\\Peebify Launcher.exe\"Honkai: Star Rail") | 0x8000_0000;
+        assert_eq!(run_id(&file, &target()), Some(u64::from(app_id) << 32 | 0x0200_0000));
+        assert_eq!(run_id(&file, &Target { id: "zzz".to_string(), ..target() }), None);
+        assert_eq!(run_id(&file, &target_with(&old_path())), None);
+        assert_eq!(run_id(&[], &target()), None);
+    }
+
+    #[test]
+    fn a_start_request_names_the_app_the_overlay_and_the_game_before_its_arguments() {
+        let steam = Path::new(r"C:\Steam\steam.exe");
+        let request = start_request(steam, "4162040", Path::new(r"D:\Zenless\Game.exe"), &["-use-d3d12".to_string()]);
+        let overlay = r"C:\Steam\GameOverlayRenderer64.dll";
+        assert_eq!(request, ["4162040", overlay, r"D:\Zenless\Game.exe", "-use-d3d12"]);
+        let written = json!(request).to_string();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&written).unwrap(), request);
+        assert!(serde_json::from_str::<u32>(&written).is_err(), "a waiting request is not an error code");
+        assert!(start_hooked(&request[..2]).is_none());
     }
 
     // ------------ Takeover Tests ------------

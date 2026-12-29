@@ -1714,8 +1714,8 @@ mod tests {
         assert_eq!(countdown_detail(0, true, true), t("layout.autoRestart.restartingDetail"));
         assert_eq!(countdown_detail(4, true, false), t("layout.autoRestart.pausedHovered"));
         assert_eq!(countdown_detail(4, false, true), t("layout.autoRestart.paused"));
-        assert_eq!(countdown_detail(1, false, false), "Restarting to install in 1 second.");
-        assert_eq!(countdown_detail(7, false, false), "Restarting to install in 7 seconds.");
+        assert_eq!(countdown_detail(1, false, false), "Restarting to install in 1 second");
+        assert_eq!(countdown_detail(7, false, false), "Restarting to install in 7 seconds");
     }
 
     // ------------ Wallpaper Layer Tests ------------

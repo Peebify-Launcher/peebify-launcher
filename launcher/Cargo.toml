@@ -1,6 +1,6 @@
 [package]
 name = "peebify-launcher"
-version = "5.5.2"
+version = "5.6.2"
 description = "Peebify Launcher (native Windows UI, Rust backend)"
 authors = ["Peebify"]
 license = "GPL-3.0-only"
@@ -52,10 +52,12 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
 bytes = "1"
+crc32fast = "1"
 # Pinned so one miniz_oxide is built: lift it once png moves to miniz_oxide 0.9 like flate2 1.1.10 did.
 flate2 = "=1.1.9"
 deflate64 = "0.1"
 zstd = { version = "0.14", default-features = false }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std"] }
 regex-lite = "0.1"
 uuid = { version = "1", features = ["v4"] }
 md5 = { package = "md-5", version = "0.11" }
@@ -144,5 +146,4 @@ windows = { version = "0.62", features = [
 winreg = "0.56"
 
 [dev-dependencies]
-crc32fast = "1"
 dirs = "7"

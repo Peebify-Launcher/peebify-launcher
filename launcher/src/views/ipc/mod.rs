@@ -969,7 +969,7 @@ mod ipc_tests {
 
     #[test]
     fn resource_quality_drops_unknown_qualities_and_half_sizes() {
-        use crate::backend::games::kuro::QualityBytes;
+        use crate::backend::games::quality::QualityBytes;
         let bytes = |download_bytes, install_bytes| QualityBytes { download_bytes, install_bytes };
         let raw = ResourceQualities {
             installed: vec!["hd".to_string(), "8k".to_string()],
@@ -989,7 +989,7 @@ mod ipc_tests {
 
     #[test]
     fn a_quality_check_needs_both_qualities_and_keeps_counted_files() {
-        use crate::backend::games::kuro::QualityFiles as Counted;
+        use crate::backend::games::quality::QualityFiles as Counted;
         let good = QualityCheckReply {
             selected: "hd".to_string(),
             launch_with: "sd".to_string(),
@@ -1083,9 +1083,13 @@ mod ipc_tests {
     #[test]
     fn word_lists_name_every_choice_and_vocabularies_read_unknowns_as_their_default() {
         let qualities: Vec<ResourceQuality> = RESOURCE_QUALITY_OPTIONS.iter().map(|choice| choice.value).collect();
-        assert_eq!(qualities, ResourceQuality::ALL);
+        assert_eq!(qualities, ResourceQuality::ALL.to_vec());
         assert_eq!(RESOURCE_QUALITY_OPTIONS[2].label(), t("ipc.quality.uhd"));
-        assert_eq!(DEFAULT_RESOURCE_QUALITY, ResourceQuality::Hd);
+        let offered = |id| quality_options(id).map(|choice| choice.value).collect::<Vec<_>>();
+        assert_eq!((offered(GameId::Wuwa), default_quality(GameId::Wuwa)), (qualities, ResourceQuality::Hd));
+        let editions = vec![ResourceQuality::Hd, ResourceQuality::Uhd];
+        assert_eq!((offered(GameId::Nte), default_quality(GameId::Nte)), (editions, ResourceQuality::Uhd));
+        assert!(offered(GameId::NteCn).is_empty());
         let voices: Vec<VoicePackLanguage> = VOICE_PACK_OPTIONS.iter().map(|choice| choice.value).collect();
         assert_eq!(voices, VoicePackLanguage::ALL);
         assert_eq!(VOICE_PACK_OPTIONS[0].label(), t("ipc.voicePack.en"));

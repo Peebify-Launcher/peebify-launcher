@@ -89,7 +89,7 @@ impl TargetCheck {
     fn short_of_space(&self) -> Option<String> {
         match self.free {
             Some(free) if free < self.needed => Some(format!(
-                "Needs about {}, only {} free on this drive.",
+                "Setup needs about {}, but this drive only has {} free",
                 human_bytes(self.needed),
                 human_bytes(free)
             )),
@@ -107,7 +107,7 @@ impl TargetCheck {
     }
 }
 
-const COLLIDES: &str = "That folder already has files setup would replace. Move them out first.";
+const COLLIDES: &str = "Setup would replace files in this folder, so move them first or choose another folder";
 
 // Checks whether setup may use the install folder, its free space, files of others in it and whether starts ask.
 fn compute_target_check(dir: &Path, estimated_size_kb: u64) -> TargetCheck {
@@ -132,18 +132,17 @@ fn install_allowed(check: Option<&(std::time::Instant, TargetCheck)>) -> bool {
 const TARGET_RECHECK: Duration = Duration::from_secs(2);
 const CHECKING_FOLDER: &str = "Checking folder…";
 const AUTO_CLOSE: Duration = Duration::from_secs(3);
-const FOREIGN_NOTICE: &str = "That folder already has files in it. Setup adds to it, and uninstalling removes only \
-                              what it put there.";
-const ASKS_NOTE: &str = "Windows asks for permission each time Peebify opens from this folder.";
-const WELCOME_TEXT: &str = "Let's begin the setup and make the official launchers irrelevant, \
-                            feel free to fill out your preferences along the way.";
-const WARNINGS_TEXT: &str = "Nothing here stops the launcher from running, so feel free to ignore and \
-                             gamble away.";
-const CANCEL_TOO_LATE: &str = "Too late to cancel now, setup is finishing up.";
+const FOREIGN_NOTICE: &str = "This folder already has files in it, but uninstalling Peebify will only remove the \
+                              files setup adds";
+const ASKS_NOTE: &str = "Windows will ask for permission each time you open Peebify from this folder";
+const WELCOME_TEXT: &str = "Choose Install to get started, or Customize to change the install folder and desktop \
+                            shortcut";
+const WARNINGS_TEXT: &str = "Peebify can still run, review the warnings above or open the logs for details";
+const CANCEL_TOO_LATE: &str = "Setup is finishing up, so you can't cancel this step";
 
 // Builds the note that the launcher already installed moves to the folder setup installs into.
 fn moving_notice(old: &Path) -> String {
-    format!("Your {} in {} moves here. Games stay where they are.", consts::PRODUCT_NAME, old.display())
+    format!("Setup will move {} here from {} and leave your games where they are", consts::PRODUCT_NAME, old.display())
 }
 
 // Returns the Welcome page's notices: the install that moves over, then files of others in the folder.
@@ -522,9 +521,9 @@ impl WizardApp {
         let ok = self.install_ready();
         let path = self.target_path();
         let line = card_line(blocker, size);
-        let height = path_card_height(k, c.w, "Goes to", &path, line.as_ref());
+        let height = path_card_height(k, c.w, "Install to", &path, line.as_ref());
         c.space(ui::float_space(c, ui::ACTIONS_RESERVE, 0.5, height));
-        path_card(k, c, ("welcome-path", 0), "Goes to", &path, line);
+        path_card(k, c, ("welcome-path", 0), "Install to", &path, line);
 
         let top = ui::action_top(c);
         let sense = if ok { Sense::Click } else { Sense::Off };
@@ -644,7 +643,7 @@ impl WizardApp {
         ui::page_title(k, c, "All set");
         let launched = self.launched_at.is_some();
         c.space(12.0);
-        let body = if launched { "Opening the launcher." } else { "Ready when you are." };
+        let body = if launched { "Opening Peebify…" } else { "Ready when you are" };
         ui::paragraph(k, c, ("done-text", 0), body, ui::text::BODY, ui::tx(0.68), 380.0);
 
         let countdown = self.auto_close_remaining();
@@ -685,9 +684,9 @@ impl WizardApp {
         }
     }
 
-    // Draws the installed with errors page, listing warnings with Finish, Open folder and Open log.
+    // Draws the installed with warnings page, listing warnings with Finish, Open folder and Open logs.
     fn page_warnings(&mut self, k: &mut Kit, c: &mut Col) {
-        ui::page_title(k, c, "Installed, but with errors");
+        ui::page_title(k, c, "Installed with warnings");
         let warnings = self.warnings.clone();
         c.space(20.0);
         ui::warnings_card(k, c, "install-warnings", &warnings, 200.0);
@@ -695,8 +694,8 @@ impl WizardApp {
         ui::paragraph(k, c, ("warnings-text", 0), WARNINGS_TEXT, ui::text::BODY, ui::tx(0.68), 380.0);
 
         let top = ui::action_top(c);
-        let (_, link_h) = ui::link_size(k, "Open log");
-        let open_log = ui::link(k, ("warnings-log", 0), (c.x, ui::action_center(c, link_h)), "Open log").clicked;
+        let (_, link_h) = ui::link_size(k, "Open logs");
+        let open_log = ui::link(k, ("warnings-log", 0), (c.x, ui::action_center(c, link_h)), "Open logs").clicked;
         let mut right = c.x + c.w;
         let finish_w = ui::pill_width(k, "Finish", ui::secondary());
         let close = ui::pill_button(
@@ -731,7 +730,7 @@ impl WizardApp {
             Ok(()) => self.launched_at = Some(std::time::Instant::now()),
             Err(e) => {
                 self.launch_after = false;
-                self.warnings.push(format!("Peebify Launcher could not be started ({e})."));
+                self.warnings.push(format!("Peebify Launcher couldn't start ({e})"));
             }
         }
     }
@@ -750,7 +749,7 @@ impl WizardApp {
         let err = self.error.clone().unwrap_or_default();
         let note = err
             .contains(crate::install::ROLLBACK_FAILED)
-            .then_some("Setup could not put everything back. Run setup again to repair the install.");
+            .then_some("Setup couldn't undo all its changes, run setup again to repair Peebify");
         match ui::failure_page(k, c, &mut self.copied, &err, "Install failed", note, true) {
             Some(ui::Failure::Retry) => self.retry(),
             Some(ui::Failure::Close) => k.close(),
@@ -871,9 +870,10 @@ mod tests {
         let old = Path::new(r"C:\Users\x\AppData\Local\Programs\Peebify Launcher");
         assert_eq!(
             moving_notice(old),
-            format!("Your Peebify Launcher in {} moves here. Games stay where they are.", old.display())
+            format!("Setup will move Peebify Launcher here from {} and leave your games where they are", old.display())
         );
-        assert_eq!(CANCEL_TOO_LATE, "Too late to cancel now, setup is finishing up.");
+        assert_eq!(WARNINGS_TEXT, "Peebify can still run, review the warnings above or open the logs for details");
+        assert_eq!(CANCEL_TOO_LATE, "Setup is finishing up, so you can't cancel this step");
     }
 
     #[test]
@@ -897,7 +897,7 @@ mod tests {
     fn size_lines_name_what_is_needed_and_free() {
         let check = TargetCheck { free: Some(1 << 30), needed: 2 << 30, ..ok_check() };
         assert!(check.blocks_install());
-        assert!(check.short_of_space().is_some_and(|line| line.starts_with("Needs about ")));
+        assert!(check.short_of_space().is_some_and(|line| line.starts_with("Setup needs about ")));
         assert_eq!(TargetCheck { refusal: Some("no"), ..ok_check() }.size_line(), None);
         assert!(ok_check().size_line().is_some_and(|line| line.ends_with(" free")));
     }

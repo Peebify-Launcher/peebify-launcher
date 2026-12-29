@@ -101,6 +101,13 @@ pub(crate) fn notify(app: &App, toast: Toast) {
     }
 }
 
+// Tells something about a game in the launcher, and in Windows while its window is hidden. Its next word replaces it.
+pub(crate) fn tell_of_game(app: &App, what: &str, game: &str, title: String, text: String) {
+    let key = format!("{what}-{game}");
+    let _ = app.emit("game-alert", serde_json::json!({ "gameId": game, "key": key, "title": title, "text": text }));
+    notify(app, Toast::new(key, title, text).opens(open_link("home", Some(game))));
+}
+
 // Tells whether the player has turned system notifications on.
 fn notifications_on(app: &App) -> bool {
     app.try_backend().is_some_and(|state| matches!(state.config.get("behavior.osNotifications"), Value::Bool(true)))

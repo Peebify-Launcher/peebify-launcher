@@ -3,7 +3,7 @@
 // profile menu, and the Add mods, New profile and Advanced dialogs. Browsing GameBanana is in mod_browser.rs.
 
 use std::cell::{Cell, RefCell};
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -17,7 +17,7 @@ use peebify_ui::look::{
     Align, Border, BoxLook, Clip, Columns, Content, Corners, Dim, Direction, Display, Edges, Fill, Position, Style,
 };
 use peebify_ui::motion::reduced;
-use peebify_ui::runs::Trim;
+use peebify_ui::runs::{Run, Trim};
 use peebify_ui::scene::{NodeId, Property, Scene};
 use peebify_ui::spring::Motion;
 use peebify_ui::stage::Stage;
@@ -85,18 +85,21 @@ pub use library::Library;
 pub(super) use library::{press_row, shelf, ModRows, UpdatesLine};
 mod dialogs;
 #[cfg(test)]
-use dialogs::millis_props;
+use dialogs::{millis_props, place_subtitle, place_views, PickState};
 pub(super) use dialogs::{Dialogs, SheetOut, Which};
 
 // ------------ Sub-views ------------
-// The Library and Browse views under the bar. A view reports what the page must do: open Browse, RabbitFX's page in
-// it or the Add mods dialog, or that it opened the page it was handed or took the event.
+// The Library and Browse views under the bar. A view reports what the page must do: open Browse, RabbitFX's or a mod's
+// page in it or the Add mods dialog, or that it opened the page it was handed or took the event.
+
+type ModPage = (i64, String, Option<String>);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PartOut {
     Took,
     Browse,
     RabbitFx,
+    Page(ModPage),
     Opened,
     AddMod,
 }
@@ -141,8 +144,7 @@ fn part_for(cx: &mut Cx, facts: &Facts, parent: NodeId) -> Part {
     match facts.tab {
         ModsTab::Installed => Part::Library(Box::new(Library::plant(cx, parent, facts))),
         ModsTab::Browse => {
-            let initial_mod = facts.opening.map(|page| (page, "RabbitFX".to_string(), None));
-            let props = BrowseProps { game: facts.shown, initial_mod, compact: false };
+            let props = BrowseProps { game: facts.shown, initial_mod: facts.opening.clone(), compact: false };
             let mut browse = BrowseMods::plant(cx, parent, props);
             if let Some(scroller) = facts.scroller {
                 browse.set_scroller(scroller);
@@ -290,6 +292,12 @@ pub fn row_meta(entry: &ModEntry) -> String {
     }
 }
 
+// Returns the GameBanana page an installed mod came from, as Browse opens it, or nothing for one without a page.
+fn page_of(entry: &ModEntry) -> Option<ModPage> {
+    let source = Some(&entry.source).filter(|source| source.kind == ModSourceKind::Gamebanana)?;
+    Some((source.gb_mod_id? as i64, entry.name.clone(), source.thumbnail_url.clone()))
+}
+
 // Returns how many of a profile's installed mods are on: as switched now for the active one, as saved for the rest.
 pub fn on_count(profile: &ModProfile, mods: &[ModEntry], active: bool) -> usize {
     let member = |entry: &&ModEntry| profile.mod_ids.contains(&entry.mod_id);
@@ -342,7 +350,7 @@ pub(super) struct Facts {
     running: bool,
     gamebanana: bool,
     tab: ModsTab,
-    opening: Option<i64>,
+    opening: Option<ModPage>,
     loader: Vec<LoaderSetting>,
     scroller: Option<NodeId>,
     pub(super) profile: Option<ModProfile>,
@@ -409,6 +417,7 @@ pub(super) enum Ask {
     Open(Which),
     Tab(ModsTab),
     Query(String),
+    Sort(String),
     PickProfile(String),
     DeleteProfile(String),
     Part(PartOut),
@@ -750,7 +759,7 @@ pub struct ModsPage {
     shown: GameId,
     wanted: GameId,
     query: String,
-    opening: Option<i64>,
+    opening: Option<ModPage>,
     watch: ToolsWatch,
     loader_key: Option<(GameId, bool, bool)>,
     swap: Rc<RefCell<Swap>>,
@@ -776,6 +785,7 @@ impl ModsPage {
             | Changed::GAMES
             | Changed::SESSION
             | Changed::CUSTOMIZATION
+            | Changed::MODAL
     }
 
     // Plants the page with its face, starting a game swap unless the game's reads are already in.
@@ -812,6 +822,7 @@ impl ModsPage {
         }
         mods_page.watch.follow(cx, active);
         mods_page.follow(cx);
+        mods_page.ask_about_new(cx);
         Ok(mods_page)
     }
 
@@ -839,6 +850,7 @@ impl ModsPage {
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
         if let Some(out) = self.dialogs.event(cx, event) {
             self.sheet_out(cx, out);
+            self.ask_about_new(cx);
             return true;
         }
         if let Event::Timer(id) = event {
@@ -875,7 +887,7 @@ impl ModsPage {
     fn facts(&self, cx: &mut Cx) -> Option<Facts> {
         let failed = self.watch.failed.contains(&self.shown);
         let facts = Facts::of(cx, self.shown, failed, &self.query, Some(self.page.node))?;
-        Some(Facts { opening: self.opening, ..facts })
+        Some(Facts { opening: self.opening.clone(), ..facts })
     }
 
     // Shows the wanted game, clearing the profile search and closing a dialog that was for the old one.
@@ -991,6 +1003,26 @@ impl ModsPage {
         if let (Some(face), Some(facts)) = (self.face.as_mut(), facts.as_ref()) {
             face.set(cx, facts, changed);
         }
+        self.ask_about_new(cx);
+    }
+
+    // Asks which profiles new mods go in, once the Library shows them and nothing else is open or running.
+    fn ask_about_new(&mut self, cx: &mut Cx) {
+        let id = self.shown;
+        let (mods, profiles) = (&cx.stores.mods, &cx.stores.profiles);
+        let free = !self.dialogs.showing() && cx.stores.modal.modal.is_none() && profiles.applying.is_none();
+        if !free || mods.new_mods().is_empty() || active_install_for(&mods.installing, id.as_str()).is_some() {
+            return;
+        }
+        let settled = self.shown == self.wanted && profiles.loaded_game.as_deref() == Some(id.as_str());
+        let library = self.leaving.is_none() && matches!(self.face, Some(Face::Mods(_)));
+        if !settled || !library || work(cx, id).busy {
+            return;
+        }
+        let shows = |facts: &Facts| facts.current && facts.profile.is_some() && facts.tab == ModsTab::Installed;
+        if let Some(facts) = self.facts(cx).filter(shows) {
+            self.dialogs.open(cx, Which::Place, &facts);
+        }
     }
 
     // Opens a dialog for the shown game, closing any other one first.
@@ -1010,9 +1042,10 @@ impl ModsPage {
                 store::set_mods_tab(cx.stores, ModsTab::Browse);
             }
             SheetOut::Create(name) => create_new(cx, id, name),
+            SheetOut::Place(mods, profiles) => place_new(cx, id, mods, &profiles),
             SheetOut::Folder(reset) => {
                 let status = cx.stores.mods.status.clone().unwrap_or_default();
-                confirm_folder(cx, reset, status.toolchain_path.clone(), version_variant(&status));
+                confirm_folder(cx, reset, &status);
             }
         }
     }
@@ -1039,6 +1072,7 @@ impl ModsPage {
                 store::set_mods_tab(cx.stores, tab);
             }
             Ask::Query(query) => self.query = query,
+            Ask::Sort(sort) => store::set(cx, SORT_SETTING, crate::views::ipc::SettingValue::Text(sort)),
             Ask::PickProfile(profile_id) => pick_profile(cx, id, profile_id),
             Ask::DeleteProfile(profile_id) => delete_profile(cx, id, profile_id),
             Ask::Part(PartOut::Took) => {}
@@ -1048,7 +1082,13 @@ impl ModsPage {
             }
             Ask::Part(PartOut::RabbitFx) => {
                 self.query.clear();
-                self.opening = cx.stores.mods.status.as_ref().and_then(|status| status.rabbitfx_page);
+                let page = cx.stores.mods.status.as_ref().and_then(|status| status.rabbitfx_page);
+                self.opening = page.map(|page| (page, "RabbitFX".to_string(), None));
+                store::set_mods_tab(cx.stores, ModsTab::Browse);
+            }
+            Ask::Part(PartOut::Page(page)) => {
+                self.query.clear();
+                self.opening = Some(page);
                 store::set_mods_tab(cx.stores, ModsTab::Browse);
             }
             Ask::Part(PartOut::Opened) => self.opening = None,
@@ -2008,8 +2048,8 @@ impl FpsRow {
 }
 
 // ------------ The Bar ------------
-// Library with its count and Browse; on the Library, the Profile menu's button on the left and the profile search
-// and Add mod on the right.
+// Library with its count and Browse; on the Library, the Profile menu's button on the left and the sort menu, the
+// profile search and Add mod on the right.
 
 struct Toolbar {
     node: NodeId,
@@ -2018,6 +2058,7 @@ struct Toolbar {
     profile: ActionButton,
     menu: Option<ProfileMenu>,
     right: NodeId,
+    sort: Select,
     search: SearchField,
     add: ActionButton,
 }
@@ -2080,13 +2121,19 @@ fn search_props(query: &str) -> SearchProps {
     SearchProps { value: query.to_string(), placeholder: words.clone(), aria: words, min_width: 250.0 }
 }
 
+// Returns the sort menu's props for the picked order.
+fn sort_props(stores: &Stores) -> SelectProps {
+    let options = SORTS.iter().map(|(sort, words)| (sort.to_string(), t(words))).collect();
+    SelectProps { value: picked_sort(stores).to_string(), options, disabled: false, aria: Some(t("common.sort")) }
+}
+
 // Returns the left and right tool groups' style.
 fn tools_style() -> Style {
     Style { align: Align::Center, gap: (12.0, 0.0), ..flow() }
 }
 
 impl Toolbar {
-    // Plants the bar with its switch, the Profile button, the search and Add mod.
+    // Plants the bar with its switch, the Profile button, the sort menu, the search and Add mod.
     fn plant(cx: &mut Cx, parent: NodeId, facts: &Facts) -> Toolbar {
         let node =
             put(cx, parent, Content::Group, Style { wrap: true, align: Align::Center, gap: (12.0, 12.0), ..flow() });
@@ -2095,9 +2142,11 @@ impl Toolbar {
         let profile = ActionButton::plant(cx, left, profile_button(facts));
         put(cx, node, Content::Group, Style { grow: 1.0, basis: Dim::Px(40.0), ..flow() });
         let right = put(cx, node, Content::Group, tools_style());
+        let props = sort_props(cx.stores);
+        let sort = Select::plant_among_buttons(cx, right, props);
         let search = SearchField::plant(cx, right, search_props(&facts.query));
         let add = ActionButton::plant(cx, right, add_button(facts));
-        let mut bar = Toolbar { node, segments, left, profile, menu: None, right, search, add };
+        let mut bar = Toolbar { node, segments, left, profile, menu: None, right, sort, search, add };
         bar.set(cx, facts);
         bar
     }
@@ -2109,6 +2158,8 @@ impl Toolbar {
         show_node(cx, self.left, tools_style(), library);
         show_node(cx, self.right, tools_style(), library);
         self.profile.set(cx, profile_button(facts));
+        let sort = sort_props(cx.stores);
+        self.sort.set(cx, sort);
         self.search.set(cx, search_props(&facts.query));
         self.add.set(cx, add_button(facts));
         if let Some(menu) = self.menu.as_mut() {
@@ -2122,7 +2173,7 @@ impl Toolbar {
         }
     }
 
-    // Collects tab picks, the search, Add mod and the Profile menu's choices.
+    // Collects tab picks, the sort, the search, Add mod and the Profile menu's choices.
     fn event(&mut self, cx: &mut Cx, event: &Event, asks: &mut Vec<Ask>) -> bool {
         if let Some(menu) = self.menu.as_mut() {
             match menu.event(cx, event) {
@@ -2142,6 +2193,10 @@ impl Toolbar {
         }
         if let Some(value) = self.segments.event(cx, event) {
             asks.push(Ask::Tab(if value == "browse" { ModsTab::Browse } else { ModsTab::Installed }));
+            return true;
+        }
+        if let Some(sort) = self.sort.event(cx, event) {
+            asks.push(Ask::Sort(sort));
             return true;
         }
         match self.search.event(cx, event) {
@@ -2171,6 +2226,7 @@ impl Toolbar {
         if let Some(menu) = self.menu {
             menu.remove(cx);
         }
+        self.sort.remove(cx);
         self.search.remove(cx);
         cx.drop_node(self.node);
     }
@@ -2521,7 +2577,8 @@ impl ProfileMenu {
 // Changing or resetting the mod tools folder asks first; once it is done the toast says whether the tools are in it.
 
 // Asks before changing or resetting the mod tools folder, then does it and announces the result.
-fn confirm_folder(cx: &mut Cx, reset: bool, folder: String, variant: String) {
+fn confirm_folder(cx: &mut Cx, reset: bool, status: &ModsStatus) {
+    let (folder, variant) = (status.toolchain_path.clone(), version_variant(status));
     let (title, message, confirm) = if reset {
         (
             "mods.page.confirm.resetFolderTitle",
@@ -2531,7 +2588,10 @@ fn confirm_folder(cx: &mut Cx, reset: bool, folder: String, variant: String) {
     } else {
         (
             "mods.page.confirm.changeFolderTitle",
-            "mods.page.confirm.changeFolderMessage",
+            match status.is_default {
+                true => "mods.page.confirm.leaveDefaultMessage",
+                false => "mods.page.confirm.changeFolderMessage",
+            },
             "mods.page.confirm.changeFolderConfirm",
         )
     };
@@ -2688,6 +2748,7 @@ fn run_import(
     }
     edit_work(cx, id, |work| work.busy = true);
     let planted = planted(cx, id);
+    let dropped = paths.is_some();
     import_mod_archive(cx, id, paths, move |cx, _, result| {
         cx.stores.mods.end_install(&key);
         edit_work_from(cx, id, planted, |work| work.busy = false);
@@ -2698,7 +2759,7 @@ fn run_import(
                 if !failed.is_empty() {
                     push(cx, NotifType::Warning, t("mods.hub.nothingInstalled"), failed.join("; "));
                 }
-                if let Some(first) = names.first() {
+                if let Some(first) = names.first().filter(|_| !dropped) {
                     let vars = [("count", Arg::Number(names.len() as f64)), ("name", Arg::Text(first.clone()))];
                     push(cx, NotifType::Info, tv("mods.notice.imported", &vars), String::new());
                 }
@@ -2839,6 +2900,25 @@ fn remove_member(cx: &mut Cx<'_>, id: GameId, profile: ModProfile, entry: ModEnt
     });
 }
 
+// Puts new mods in the picked profiles, applying the one in use, and notes that the player was asked about them.
+fn place_new(cx: &mut Cx<'_>, id: GameId, mods: Vec<String>, picked: &[String]) {
+    store::settle_new(cx, id, &mods);
+    let active = cx.stores.profiles.active_id.clone();
+    let profiles = cx.stores.profiles.profiles.clone().into_iter();
+    for profile in profiles.filter(|profile| picked.contains(&profile.id)) {
+        if profile.id == active {
+            add_picked(cx, id, profile, mods.clone());
+            continue;
+        }
+        let vars = [("count", Arg::Number(mods.len() as f64)), ("profile", Arg::Text(profile.name))];
+        store::set_profile_members(cx, id, &profile.id, mods.clone(), Vec::new(), move |cx, _, ok| {
+            if ok {
+                push(cx, NotifType::Success, tv("mods.notice.added", &vars), String::new());
+            }
+        });
+    }
+}
+
 // Adds the picked mods to the active profile and applies it, then says how many were added.
 fn add_picked(cx: &mut Cx<'_>, id: GameId, profile: ModProfile, local: Vec<String>) {
     if local.is_empty() {
@@ -2876,7 +2956,7 @@ fn uninstall(cx: &mut Cx<'_>, id: GameId, entry: ModEntry) {
 }
 
 // ------------ Mod Row Parts ------------
-// What the mod rows share: the sort by name, a mod's thumbnail and the profile helpers.
+// What the mod rows share: the order they are listed in, a mod's thumbnail and the profile helpers.
 
 // Returns input that lets the pointer pass through to what lies below.
 pub fn inert() -> Input {
@@ -2904,6 +2984,40 @@ pub fn name_order_of(list: &[ModEntry]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..list.len()).collect();
     order.sort_by(|&a, &b| name_order((&list[a].name, &wide[a]), (&list[b].name, &wide[b])));
     order
+}
+
+const SORT_SETTING: &str = "modsSort";
+
+const SORTS: [(&str, &str); 5] = [
+    ("name", "mods.sort.name"),
+    ("updated", "mods.sort.updated"),
+    ("added", "mods.sort.added"),
+    ("size", "mods.sort.size"),
+    ("on", "mods.sort.on"),
+];
+
+// Returns the order the player picked for their mods, by name when none or an unknown one is saved.
+fn picked_sort(stores: &Stores) -> &'static str {
+    let saved = stores.settings.value(SORT_SETTING);
+    SORTS.iter().map(|(sort, _)| *sort).find(|sort| *sort == saved).unwrap_or(SORTS[0].0)
+}
+
+// Puts mods already in name order into the given order, keeping names in order where it finds no difference.
+fn sort_mods(mods: &mut [&ModEntry], sort: &str) {
+    match sort {
+        "updated" => mods.sort_by_key(|entry| Reverse(entry.updated_at)),
+        "added" => mods.sort_by_key(|entry| Reverse(entry.added_at)),
+        "size" => mods.sort_by_key(|entry| Reverse(entry.size_bytes.unwrap_or_default() as u64)),
+        "on" => mods.sort_by_key(|entry| !entry.enabled),
+        _ => {}
+    }
+}
+
+// Returns the installed mods in the order the player picked.
+fn listed_mods(stores: &Stores) -> Vec<&ModEntry> {
+    let mut mods = stores.mods.by_name();
+    sort_mods(&mut mods, picked_sort(stores));
+    mods
 }
 
 // ------------ Thumbnails ------------
@@ -3038,7 +3152,7 @@ impl Thumb {
 }
 
 // ------------ Profile Helpers ------------
-// The installed mods a profile holds, by name, and those the search still shows.
+// The installed mods a profile holds, in the order they are given, and those the search still shows.
 
 pub struct Members {
     pub members: Vec<ModEntry>,
@@ -3050,7 +3164,7 @@ pub fn matches(entry: &ModEntry, query: &str) -> bool {
     query.is_empty() || entry.name.to_lowercase().contains(query)
 }
 
-// Returns the installed mods in the profile from mods already in name order, and those the search still shows.
+// Returns the installed mods in the profile from mods already in order, and those the search still shows.
 pub fn profile_members<'a>(
     sorted: impl IntoIterator<Item = &'a ModEntry>,
     profile: Option<&ModProfile>,
@@ -3369,6 +3483,16 @@ mod tests {
     }
 
     #[test]
+    fn only_a_mod_from_gamebanana_has_a_page_to_open() {
+        let mut found = entry("a", "Keqing", true);
+        assert_eq!(page_of(&found), None);
+        found.source = ModSource { kind: ModSourceKind::Gamebanana, gb_mod_id: Some(7.0), ..ModSource::default() };
+        assert_eq!(page_of(&found), Some((7, "Keqing".to_string(), None)));
+        found.source.gb_mod_id = None;
+        assert_eq!(page_of(&found), None);
+    }
+
+    #[test]
     fn the_active_profile_counts_live_switches_and_the_others_their_saved_ones() {
         let mods = vec![entry("a", "Hat", true), entry("b", "Bow", false), entry("c", "Cap", true)];
         let mut raid = profile("p", "Raid", &["a", "b", "x"]);
@@ -3484,6 +3608,51 @@ mod tests {
         let sorted = by_name(&[entry("1", "beta", true), entry("2", "Alpha", true), entry("3", "alpha", true)]);
         let names: Vec<&str> = sorted.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["alpha", "Alpha", "beta"]);
+    }
+
+    #[test]
+    fn mods_list_in_the_picked_order_and_by_name_where_it_finds_no_difference() {
+        let mut stores = Stores::default();
+        let made = |id: &str, enabled: bool, (added_at, updated_at): (i64, i64), size: f64| ModEntry {
+            added_at,
+            updated_at,
+            size_bytes: Some(size),
+            ..entry(id, id, enabled)
+        };
+        let mods = vec![
+            made("cap", true, (1, 9), 5.0),
+            made("bow", false, (3, 3), 9.0),
+            made("arc", false, (2, 9), 5.0),
+            entry("dot", "dot", true),
+        ];
+        stores.mods.apply_fetched("wuwa", ModsStatus::default(), Some(mods));
+        let mut listed = |sort: &str| {
+            stores.settings.values.insert(SORT_SETTING.to_string(), sort.to_string());
+            listed_mods(&stores).iter().map(|m| m.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(listed("name"), ["arc", "bow", "cap", "dot"]);
+        assert_eq!(listed("updated"), ["arc", "cap", "bow", "dot"]);
+        assert_eq!(listed("added"), ["bow", "arc", "cap", "dot"]);
+        assert_eq!(listed("size"), ["bow", "arc", "cap", "dot"]);
+        assert_eq!(listed("on"), ["cap", "dot", "arc", "bow"]);
+        assert_eq!(listed("something newer"), ["arc", "bow", "cap", "dot"]);
+        let props = sort_props(&stores);
+        assert_eq!((props.value.as_str(), props.options.len()), ("name", SORTS.len()));
+    }
+
+    #[test]
+    fn the_question_where_new_mods_go_names_one_and_counts_more_and_ticks_the_picked_profiles() {
+        let (one, two) = (entry("a", "Keqing", true), entry("b", "Bow", true));
+        assert_eq!(place_subtitle(&[&one]), "Keqing");
+        assert_eq!(place_subtitle(&[&one, &two]), "2 new mods");
+        let mut stores = Stores::default();
+        stores.profiles.profiles = vec![profile("p", "Main", &["a"]), profile("q", "Co-op", &["a", "b"])];
+        stores.profiles.active_id = "p".to_string();
+        let rows = place_views(&stores, &HashSet::from(["p".to_string()]));
+        let shown: Vec<_> = rows.iter().map(|row| (row.name.as_str(), row.meta.as_str())).collect();
+        assert_eq!(shown, [("Main", "1 mod · in use"), ("Co-op", "2 mods")]);
+        let states: Vec<_> = rows.iter().map(|row| row.state).collect();
+        assert_eq!(states, [PickState::Free(true), PickState::Free(false)]);
     }
 
     #[test]

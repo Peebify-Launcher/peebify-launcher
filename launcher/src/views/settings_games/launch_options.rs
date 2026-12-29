@@ -372,7 +372,7 @@ fn quality_description(facts: &Facts, quality: &QualityState, custom: bool) -> S
         let locked = [("game", Arg::Text(name.to_string())), ("quality", Arg::Text(label.clone()))];
         let mut text = tv("maintenance.resourceQuality.steamLocked", &locked);
         if quality.pending {
-            text.push(' ');
+            text.push_str(" · ");
             text.push_str(&tv("maintenance.resourceQuality.steamMissing", &[("quality", Arg::Text(label))]));
         }
         return text;
@@ -505,8 +505,7 @@ impl LaunchOptions {
                     tip: Some(t("maintenance.resourceQuality.checkTip")),
                 });
             }
-            let options = RESOURCE_QUALITY_OPTIONS
-                .iter()
+            let options = ipc::quality_options(facts.actions.id)
                 .map(|option| (option.value.as_str().to_string(), option.label()))
                 .collect();
             let segments = SegmentProps {

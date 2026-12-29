@@ -271,13 +271,13 @@ fn refuse_beside_download(app: &App, game_id: &str, op_type: &str) -> Option<Val
     if pools.queue.download_in_flight(game_id) {
         log::info!("Refusing {op_type} for {game_id} because its download is still in progress.");
         return Some(err_response(format!(
-            "{name} has a download in progress. Let it finish or cancel it on the Downloads page, then try again."
+            "{name} is downloading, so wait for it to finish or cancel it in Downloads before trying again"
         )));
     }
     if pools.queue.has_job_for(game_id) {
         log::info!("Refusing {op_type} for {game_id} because another operation for it is running or queued.");
         return Some(err_response(format!(
-            "{name} already has an operation in progress. Let it finish or cancel it on the Downloads page, then try again."
+            "A task is already running for {name}, wait for it to finish or cancel it in Downloads and try again"
         )));
     }
     None
@@ -361,7 +361,7 @@ fn drive_offline_error(name: &str, game_path: &str) -> Option<String> {
     if Path::new(&root).is_dir() {
         return None;
     }
-    Some(format!("The drive that holds {name} ({root}) is not connected. Reconnect it and try again."))
+    Some(format!("Reconnect the drive where {name} is installed ({root}) and try again"))
 }
 
 // Tells why the game cannot be worked on, using the given text when no folder is set.
@@ -449,7 +449,8 @@ pub(in crate::backend) async fn download(app: &App, request: Download) -> Result
 
     if !game_profiles::is_managed(profile) {
         return Ok(err_response(format!(
-            "{} install/update isn't managed by Peebify Launcher yet. Install it with the official launcher, then use \"Locate existing install\".",
+            "Peebify can't install or update {} yet, so install it with the official launcher and select \"Locate \
+             existing install\"",
             game_profiles::display_name(profile)
         )));
     }
@@ -508,7 +509,7 @@ pub(in crate::backend) async fn download(app: &App, request: Download) -> Result
 
     if selected_path.is_empty() {
         let picked = pick_folder(Pick {
-            title: "Select Installation Folder".into(),
+            title: "Select installation folder".into(),
             default_path: crate::backend::system::config::browse_start_dir(app, profile),
             ..Pick::default()
         })
@@ -1188,7 +1189,8 @@ pub(crate) async fn move_game_location(app: &App, game_id: &str) -> Result<JobOu
     if let Some(app_id) = steam_copy_at(&old_path, profile).await {
         log::info!("Refusing to move {profile_id} because it is the Steam copy (app {app_id}).");
         return Err(format!(
-            "{} is installed through Steam. Move it from Steam under Properties, Installed Files, then use Locate to point Peebify at the new folder.",
+            "Move {} in Steam under Properties › Installed Files, then select Locate in Peebify and choose the new \
+             folder",
             game_profiles::display_name(profile)
         ));
     }
@@ -1217,7 +1219,7 @@ pub(crate) async fn open_leftover_folder(game_id: &str) -> Result<(), String> {
 
 // Shows a folder picker for a custom install folder and returns the pick, or none when it was cancelled.
 pub(crate) async fn select_install_directory() -> Result<Option<String>, String> {
-    pick_folder(Pick { title: "Select Custom Installation Folder".into(), ..Pick::default() }).await
+    pick_folder(Pick { title: "Select custom installation folder".into(), ..Pick::default() }).await
 }
 
 // ------------ Typed Job Replies ------------
@@ -1716,7 +1718,7 @@ pub(crate) async fn get_default_install_path(app: &App, game_id: &str) -> Result
 
     let message = match &last_error {
         Some(e) if e.to_lowercase().contains("denied") || e.to_lowercase().contains("access") => {
-            "Could not create the default install folder. Pick a folder you have write access to.".to_string()
+            "Peebify couldn't create the default installation folder, choose a folder you can save files to".to_string()
         }
         Some(e) => e.clone(),
         None => "Could not resolve a writable default install path.".to_string(),
@@ -1799,7 +1801,7 @@ mod tests {
         let message = missing_install_error("Wuthering Waves", &path).unwrap();
         assert_eq!(
             message,
-            format!("The drive that holds Wuthering Waves ({letter}:\\) is not connected. Reconnect it and try again.")
+            format!("Reconnect the drive where Wuthering Waves is installed ({letter}:\\) and try again")
         );
         assert_eq!(drive_offline_error("Wuthering Waves", &path), Some(message));
     }

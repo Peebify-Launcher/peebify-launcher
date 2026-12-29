@@ -38,6 +38,10 @@ pub enum GameId {
     Dna,
     Taimanin,
     SilverPalace,
+    StellaSora,
+    AetherGazer,
+    GrandCross,
+    WhereWindsMeet,
     GenshinCn,
     HsrCn,
     ZzzCn,
@@ -58,10 +62,12 @@ pub enum GameId {
     Re1999Kr,
     Gf2Cn,
     Gf2Haoplay,
+    StellaSoraJp,
+    StellaSoraKr,
 }
 
 impl GameId {
-    pub const BASE: [GameId; 18] = [
+    pub const BASE: [GameId; 22] = [
         GameId::Wuwa,
         GameId::Zzz,
         GameId::Hsr,
@@ -80,9 +86,13 @@ impl GameId {
         GameId::Dna,
         GameId::Taimanin,
         GameId::SilverPalace,
+        GameId::StellaSora,
+        GameId::AetherGazer,
+        GameId::GrandCross,
+        GameId::WhereWindsMeet,
     ];
 
-    pub const ALL: [GameId; 38] = [
+    pub const ALL: [GameId; 44] = [
         GameId::Wuwa,
         GameId::Zzz,
         GameId::Hsr,
@@ -101,6 +111,10 @@ impl GameId {
         GameId::Dna,
         GameId::Taimanin,
         GameId::SilverPalace,
+        GameId::StellaSora,
+        GameId::AetherGazer,
+        GameId::GrandCross,
+        GameId::WhereWindsMeet,
         GameId::GenshinCn,
         GameId::HsrCn,
         GameId::ZzzCn,
@@ -121,6 +135,8 @@ impl GameId {
         GameId::Re1999Kr,
         GameId::Gf2Cn,
         GameId::Gf2Haoplay,
+        GameId::StellaSoraJp,
+        GameId::StellaSoraKr,
     ];
 
     // Returns the game's wire id, as the backend and saved settings spell it.
@@ -202,6 +218,22 @@ pub struct Fallback {
     pub to: Color,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackKind {
+    Voices,
+    Extras,
+}
+
+impl PackKind {
+    // Returns what the game's list of packs is called.
+    pub fn title(self) -> String {
+        t(match self {
+            PackKind::Voices => "common.voicePacks",
+            PackKind::Extras => "common.extraPacks",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Game {
     pub id: &'static str,
@@ -218,7 +250,7 @@ pub struct Game {
     pub graphics_api_default: GraphicsApi,
     pub resource_quality_choice: bool,
     pub voice_pack_choice: bool,
-    pub content_pack_choice: bool,
+    pub packs: Option<PackKind>,
     pub supports_quick_repair: bool,
     pub fps_unlock: bool,
 }
@@ -269,7 +301,7 @@ const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
 // Every main game, in the order of GameId: its name, icon, wallpaper fallback, chart color, and which extras it
 // supports (graphics API choice, voice packs, quality, FPS unlock and so on).
 
-const MAIN: [Game; 18] = [
+const MAIN: [Game; 22] = [
     Game {
         id: "wuwa",
         short: "WW",
@@ -290,7 +322,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx12,
         resource_quality_choice: true,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: true,
     },
@@ -314,7 +346,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: true,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -338,7 +370,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: true,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: true,
     },
@@ -360,9 +392,9 @@ const MAIN: [Game; 18] = [
         note: None,
         graphics_api_choice: false,
         graphics_api_default: GraphicsApi::Dx11,
-        resource_quality_choice: false,
+        resource_quality_choice: true,
         voice_pack_choice: false,
-        content_pack_choice: true,
+        packs: Some(PackKind::Voices),
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -386,7 +418,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: false,
         fps_unlock: false,
     },
@@ -410,7 +442,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: true,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: true,
     },
@@ -434,7 +466,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: true,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -458,7 +490,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: true,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -482,7 +514,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -506,7 +538,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -530,7 +562,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -554,7 +586,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: false,
         fps_unlock: false,
     },
@@ -578,7 +610,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: false,
         fps_unlock: false,
     },
@@ -602,7 +634,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -626,7 +658,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -650,7 +682,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx12,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: false,
         fps_unlock: false,
     },
@@ -674,7 +706,7 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx11,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -698,7 +730,103 @@ const MAIN: [Game; 18] = [
         graphics_api_default: GraphicsApi::Dx12,
         resource_quality_choice: false,
         voice_pack_choice: false,
-        content_pack_choice: false,
+        packs: None,
+        supports_quick_repair: true,
+        fps_unlock: false,
+    },
+    Game {
+        id: "stellasora",
+        short: "SS",
+        name: "Stella Sora",
+        icon: "/icons/stellasora.webp",
+        wallpaper_static: "/icons/wallpaper_stellasora_noneanimated.webp",
+        wallpaper_fallback: Fallback {
+            light: rgba(96, 165, 250, 0.36),
+            light_y: 0.1,
+            from: hex(0x12263f),
+            to: hex(0x090e16),
+        },
+        color: hex(0x93c5fd),
+        install_help_url: None,
+        managed: true,
+        note: None,
+        graphics_api_choice: false,
+        graphics_api_default: GraphicsApi::Dx11,
+        resource_quality_choice: false,
+        voice_pack_choice: false,
+        packs: None,
+        supports_quick_repair: true,
+        fps_unlock: false,
+    },
+    Game {
+        id: "aethergazer",
+        short: "AG",
+        name: "Aether Gazer",
+        icon: "/icons/aethergazer.webp",
+        wallpaper_static: "/icons/wallpaper_aethergazer_noneanimated.webp",
+        wallpaper_fallback: Fallback {
+            light: rgba(129, 140, 248, 0.36),
+            light_y: 0.1,
+            from: hex(0x171b3a),
+            to: hex(0x0a0b14),
+        },
+        color: hex(0x818cf8),
+        install_help_url: None,
+        managed: true,
+        note: None,
+        graphics_api_choice: false,
+        graphics_api_default: GraphicsApi::Dx11,
+        resource_quality_choice: false,
+        voice_pack_choice: false,
+        packs: None,
+        supports_quick_repair: false,
+        fps_unlock: false,
+    },
+    Game {
+        id: "grandcross",
+        short: "GC",
+        name: "The Seven Deadly Sins: Grand Cross",
+        icon: "/icons/grandcross.webp",
+        wallpaper_static: "/icons/wallpaper_grandcross_noneanimated.webp",
+        wallpaper_fallback: Fallback {
+            light: rgba(132, 204, 22, 0.32),
+            light_y: 0.1,
+            from: hex(0x16240f),
+            to: hex(0x0a0f09),
+        },
+        color: hex(0x84cc16),
+        install_help_url: None,
+        managed: true,
+        note: None,
+        graphics_api_choice: false,
+        graphics_api_default: GraphicsApi::Dx11,
+        resource_quality_choice: false,
+        voice_pack_choice: false,
+        packs: None,
+        supports_quick_repair: false,
+        fps_unlock: false,
+    },
+    Game {
+        id: "wwm",
+        short: "WWM",
+        name: "Where Winds Meet",
+        icon: "/icons/wherewindsmeet.webp",
+        wallpaper_static: "/icons/wallpaper_wherewindsmeet_noneanimated.webp",
+        wallpaper_fallback: Fallback {
+            light: rgba(16, 185, 129, 0.32),
+            light_y: 0.1,
+            from: hex(0x0c241c),
+            to: hex(0x080f0c),
+        },
+        color: hex(0x10b981),
+        install_help_url: None,
+        managed: true,
+        note: None,
+        graphics_api_choice: false,
+        graphics_api_default: GraphicsApi::Dx11,
+        resource_quality_choice: false,
+        voice_pack_choice: false,
+        packs: Some(PackKind::Extras),
         supports_quick_repair: true,
         fps_unlock: false,
     },
@@ -718,6 +846,7 @@ pub struct Region {
     pub label: &'static str,
     pub servers: &'static [(&'static str, &'static str)],
     pub downloads_as: GameId,
+    pub one_quality: bool,
 }
 
 // Builds a regional entry from its ids, name, sidebar tag and the key of its region's name.
@@ -730,12 +859,17 @@ const fn region_of(id: GameId, base: GameId, wire: &'static str, name: &'static 
         b"Haoplay" => "games.regions.haoplay",
         _ => "games.regions.tw",
     };
-    Region { id, base, wire, name, tag, label, servers: &[], downloads_as: base }
+    Region { id, base, wire, name, tag, label, servers: &[], downloads_as: base, one_quality: false }
 }
 
 // Gives a regional entry another game's downloader, whose repair choices it then offers.
 const fn downloaded_as(region: Region, game: GameId) -> Region {
     Region { downloads_as: game, ..region }
+}
+
+// Gives a regional entry a single resource quality where its main game offers a choice.
+const fn one_quality(region: Region) -> Region {
+    Region { one_quality: true, ..region }
 }
 
 // Gives a regional entry the servers it can download from, each with the key of its name, the default first.
@@ -749,9 +883,9 @@ const HAOPLAY_SERVERS: [(&str, &str); 3] = [
     ("kr", "maintenance.serverRegion.kr"),
 ];
 
-pub static REGIONS: [Region; 20] = REGION_LIST;
+pub static REGIONS: [Region; 22] = REGION_LIST;
 
-const REGION_LIST: [Region; 20] = [
+const REGION_LIST: [Region; 22] = [
     region_of(GameId::GenshinCn, GameId::Genshin, "genshin-cn", "Genshin Impact CN", "CN"),
     region_of(GameId::HsrCn, GameId::Hsr, "hsr-cn", "Honkai: Star Rail CN", "CN"),
     region_of(GameId::ZzzCn, GameId::Zzz, "zzz-cn", "Zenless Zone Zero CN", "CN"),
@@ -763,7 +897,7 @@ const REGION_LIST: [Region; 20] = [
     region_of(GameId::PetitPlanetCn, GameId::PetitPlanet, "petitplanet-cn", "Petit Planet CN", "CN"),
     region_of(GameId::WuwaCn, GameId::Wuwa, "wuwa-cn", "Wuthering Waves CN", "CN"),
     region_of(GameId::PgrCn, GameId::Pgr, "pgr-cn", "Punishing: Gray Raven CN", "CN"),
-    region_of(GameId::NteCn, GameId::Nte, "nte-cn", "Neverness to Everness CN", "CN"),
+    one_quality(region_of(GameId::NteCn, GameId::Nte, "nte-cn", "Neverness to Everness CN", "CN")),
     region_of(GameId::EndfieldCn, GameId::Endfield, "endfield-cn", "Arknights: Endfield CN", "CN"),
     downloaded_as(
         region_of(GameId::ArknightsCn, GameId::Arknights, "arknights-cn", "Arknights CN", "CN"),
@@ -778,11 +912,13 @@ const REGION_LIST: [Region; 20] = [
         region_of(GameId::Gf2Haoplay, GameId::Gf2, "gf2-haoplay", "Girls' Frontline 2: Exilium Haoplay", "Haoplay"),
         &HAOPLAY_SERVERS,
     ),
+    region_of(GameId::StellaSoraJp, GameId::StellaSora, "stellasora-jp", "Stella Sora JP", "JP"),
+    region_of(GameId::StellaSoraKr, GameId::StellaSora, "stellasora-kr", "Stella Sora KR", "KR"),
 ];
 
 // Builds the whole table: the main games, then each regional entry as its base game with its own id and name.
-const fn with_regions() -> [Game; 38] {
-    let mut all = [MAIN[0]; 38];
+const fn with_regions() -> [Game; 44] {
+    let mut all = [MAIN[0]; 44];
     let mut at = 0;
     while at < MAIN.len() {
         all[at] = MAIN[at];
@@ -793,13 +929,15 @@ const fn with_regions() -> [Game; 38] {
         let region = REGION_LIST[next];
         let supports_quick_repair = MAIN[region.downloads_as as usize].supports_quick_repair;
         let base = MAIN[region.base as usize];
-        all[MAIN.len() + next] = Game { id: region.wire, name: region.name, supports_quick_repair, ..base };
+        let resource_quality_choice = base.resource_quality_choice && !region.one_quality;
+        all[MAIN.len() + next] =
+            Game { id: region.wire, name: region.name, supports_quick_repair, resource_quality_choice, ..base };
         next += 1;
     }
     all
 }
 
-pub static GAMES: [Game; 38] = with_regions();
+pub static GAMES: [Game; 44] = with_regions();
 
 // Returns the regional entry an id names, or nothing for a main game.
 pub fn region(id: GameId) -> Option<&'static Region> {
@@ -947,7 +1085,7 @@ pub enum Kind {
     Toggle { invert: bool },
     Select { options: Choices, unit: Option<&'static str> },
     Number { min: u32, max: u32, unit: &'static str },
-    Action { button: SettingText },
+    Action { button: SettingText, second: Option<(&'static str, SettingText)> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -993,7 +1131,8 @@ pub struct SettingsSection {
 }
 
 pub const UPDATES_GROUP: &str = "settings.groups.launcherUpdates";
-const PRIVACY_GROUP: &str = "settings.groups.privacy";
+pub const PRIVACY_GROUP: &str = "settings.groups.privacy";
+pub const TROUBLESHOOTING_GROUP: &str = "settings.groups.troubleshooting";
 const STARTUP_GROUP: &str = "settings.groups.languageAndStartup";
 const WINDOW_GROUP: &str = "settings.groups.windowBehavior";
 const NOTICES_GROUP: &str = "settings.groups.notificationsAndDiscord";
@@ -1032,7 +1171,7 @@ const fn segmented(options: &'static [SettingOption]) -> Kind {
 
 // Returns an action row whose button shows the translated label.
 const fn action(button: &'static str) -> Kind {
-    Kind::Action { button: Key(button) }
+    Kind::Action { button: Key(button), second: None }
 }
 
 const TRI_STATE: [SettingOption; 3] = [
@@ -1474,12 +1613,11 @@ const OVERLAY: [Setting; 9] = [
 ];
 
 // ------------ Launcher ------------
-// Launcher updates, privacy, troubleshooting and the danger zone.
+// Launcher updates, privacy and troubleshooting. About draws these without icons.
 
-const LAUNCHER: [Setting; 8] = [
+const LAUNCHER: [Setting; 7] = [
     Setting {
         id: "checkForUpdates",
-        icon: "refresh-cw",
         group: Some(UPDATES_GROUP),
         title: Key("settings.items.checkForUpdates.title"),
         description: "settings.items.checkForUpdates.description",
@@ -1488,7 +1626,6 @@ const LAUNCHER: [Setting; 8] = [
     },
     Setting {
         id: "updateBehavior",
-        icon: "arrow-down-to-line",
         group: Some(UPDATES_GROUP),
         title: Key("settings.items.updateBehavior.title"),
         description: "settings.items.updateBehavior.description",
@@ -1500,7 +1637,6 @@ const LAUNCHER: [Setting; 8] = [
     },
     Setting {
         id: "allowRollback",
-        icon: "history",
         group: Some(UPDATES_GROUP),
         title: Key("settings.items.allowRollback.title"),
         description: "settings.items.allowRollback.description",
@@ -1509,7 +1645,6 @@ const LAUNCHER: [Setting; 8] = [
     },
     Setting {
         id: "peebifyContent",
-        icon: "newspaper",
         group: Some(PRIVACY_GROUP),
         title: Key("settings.items.peebifyContent.title"),
         description: "settings.items.peebifyContent.description",
@@ -1518,7 +1653,6 @@ const LAUNCHER: [Setting; 8] = [
     },
     Setting {
         id: "usageCheckIn",
-        icon: "line-chart",
         group: Some(PRIVACY_GROUP),
         title: Key("settings.items.usageCheckIn.title"),
         description: "settings.items.usageCheckIn.description",
@@ -1527,29 +1661,21 @@ const LAUNCHER: [Setting; 8] = [
     },
     Setting {
         id: "openLogs",
-        icon: "scroll-text",
-        group: Some("settings.groups.troubleshooting"),
+        group: Some(TROUBLESHOOTING_GROUP),
         title: Key("settings.items.openLogs.title"),
         description: "settings.items.openLogs.description",
-        kind: action("settings.items.openLogs.button"),
-        ..ROW
-    },
-    Setting {
-        id: "saveDiagnostics",
-        icon: "archive",
-        group: Some("settings.groups.troubleshooting"),
-        title: Key("settings.items.saveDiagnostics.title"),
-        description: "settings.items.saveDiagnostics.description",
-        kind: action("settings.items.saveDiagnostics.button"),
+        kind: Kind::Action {
+            button: Key("settings.items.openLogs.button"),
+            second: Some(("saveDiagnostics", Key("settings.items.openLogs.diagnostics"))),
+        },
         ..ROW
     },
     Setting {
         id: "clearData",
-        icon: "trash-2",
-        group: Some("settings.groups.dangerZone"),
+        group: Some(TROUBLESHOOTING_GROUP),
         title: Key("settings.items.clearData.title"),
         description: "settings.items.clearData.description",
-        kind: Kind::Action { button: Key("settings.items.clearData.button") },
+        kind: action("settings.items.clearData.button"),
         ..ROW
     },
 ];
@@ -1770,6 +1896,7 @@ mod tests {
         }
         assert_eq!(regions_of(GameId::Hi3).count(), 5);
         assert_eq!(regions_of(GameId::Arknights).count(), 3);
+        assert_eq!(regions_of(GameId::StellaSora).count(), 2);
         assert_eq!(regions_of(GameId::Bd2).count(), 0);
         assert_eq!(base_of(GameId::Nte), GameId::Nte);
         assert!(!game(GameId::ArknightsCn).supports_quick_repair, "it downloads the way Endfield does");
@@ -1814,12 +1941,13 @@ mod tests {
     #[test]
     fn only_some_games_offer_quick_repair_and_steam_games_are_not_managed() {
         let no_quick: Vec<GameId> = GameId::BASE.into_iter().filter(|id| !supports_quick_repair(*id)).collect();
-        assert_eq!(no_quick, [GameId::Endfield, GameId::Re1999, GameId::Bd2, GameId::Dna]);
+        let (split, zipped) = ([GameId::Endfield, GameId::Re1999], [GameId::AetherGazer, GameId::GrandCross]);
+        assert_eq!(no_quick, [&split[..], &[GameId::Bd2, GameId::Dna], &zipped].concat());
         let steam: Vec<GameId> = GameId::BASE.into_iter().filter(|id| !is_managed(*id)).collect();
         assert_eq!(steam, [GameId::Gf1, GameId::BlueArchive, GameId::Taimanin]);
         for id in steam {
             assert!(game(id).install_help_url.is_some_and(|url| url.starts_with("https://store.steampowered.com/")));
-            assert_eq!(game(id).note, Some("games.notes.steamOnly"));
+            assert_eq!(game(id).note, Some("games.notes.steamOnly"), "{}", game(id).id);
         }
     }
 
@@ -1875,7 +2003,9 @@ mod tests {
 
     #[test]
     fn every_row_and_tab_icon_is_a_known_lucide_icon() {
-        let rows = all_settings().chain(mods_settings()).map(|s| s.icon);
+        let about = section(SettingsCategory::Launcher).settings;
+        assert!(about.iter().all(|s| s.icon.is_empty()), "About draws its rows without icons");
+        let rows = all_settings().chain(mods_settings()).filter(|s| !about.contains(s)).map(|s| s.icon);
         let tabs = SETTINGS_SECTIONS.iter().filter_map(|s| s.tab.as_ref()).map(|tab| tab.icon);
         for name in rows.chain(tabs) {
             assert!(assets::lucide(name).is_some(), "{name}");
@@ -1909,7 +2039,7 @@ mod tests {
         let mut seen = HashSet::new();
         for setting in all_settings() {
             assert!(seen.insert(setting.id), "{} twice", setting.id);
-            assert!(!setting.id.is_empty() && !setting.icon.is_empty() && !setting.description.is_empty());
+            assert!(!setting.id.is_empty() && !setting.description.is_empty());
             assert!(matches!(setting.title, Key(key) if !key.is_empty()), "{}", setting.id);
             if let Some(parent) = setting.parent {
                 let kind = super::setting(parent).map(|found| found.kind);
@@ -1920,7 +2050,7 @@ mod tests {
                 assert!(super::setting(when.setting).is_some(), "{} rule", setting.id);
             }
         }
-        assert_eq!(seen.len(), 44);
+        assert_eq!(seen.len(), 43);
     }
 
     #[test]

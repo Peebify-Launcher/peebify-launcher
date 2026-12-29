@@ -1,6 +1,6 @@
 // ------------ Games And Launcher Tabs ------------
-// The Games tab in Settings with its banner, options, game list and storage, and the Launcher tab with its
-// update rows and credits.
+// The Games tab in Settings with its banner, options, game list and storage, and the About tab with its
+// update button, settings and credits.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -10,15 +10,15 @@ use peebify_ui::field::{self, FieldLook};
 use peebify_ui::glass::GlassLook;
 use peebify_ui::image::{Fit, ImageLook, Source};
 use peebify_ui::look::{
-    Align, BoxLook, Clip, Columns, Content, Corners, Dim, Direction, Display, Edges, Fill, Position, Shadow, Style,
+    Align, BoxLook, Clip, Content, Corners, Dim, Direction, Display, Edges, Fill, Position, Shadow, Style,
 };
 use peebify_ui::motion::{self, Timed};
 use peebify_ui::path::{PathLook, Shape};
-use peebify_ui::runs::Trim;
+use peebify_ui::runs::{Run, Trim};
 use peebify_ui::scene::{NodeId, Property, Scene};
 use peebify_ui::spring::Motion;
 use peebify_ui::stage::Stage;
-use peebify_ui::text::LineHeight;
+use peebify_ui::text::{Font, LineHeight};
 use peebify_ui::{focus, scroll, Color, Rect};
 use serde_json::{json, Value};
 
@@ -31,35 +31,36 @@ use crate::views::actions::{
 use crate::views::app::{Cx, Screens};
 use crate::views::assets::{
     self, css_curve, icon_fallback, icon_src_for, key_target, preview_order, shift_for, wallpaper_for, Lifting,
-    MediaSrc, Reorder, ALERT_TRIANGLE, APP_WINDOW, ARROW_UP_RIGHT, BRAND_DISCORD, BRAND_GITHUB, CALENDAR_CLOCK, CHECK,
-    CIRCLE_DASHED, CPU, DOWNLOAD, EASE_OUT_SOFT, EASE_STANDARD, EXTERNAL_LINK, EYE_OFF, FOLDER_INPUT, FOLDER_SEARCH,
-    GAMEPAD_2, GLOBE, GRIP_VERTICAL, HARD_DRIVE, HISTORY, HOVER_MS, IMAGES, KEY_HINT, LANGUAGES, LAYERS, LIFT_SCALE,
-    LIST_CHECKS, PACKAGE, PLUS, POWER, REFRESH_CW, ROCKET, ROTATE_CCW, SETTLE_MS, SHIELD_CHECK, SHIFT_MS, SWAP_MS,
-    TERMINAL_SQUARE, TRASH_2, VOLUME_2, WRENCH, X, ZAP,
+    MediaSrc, Reorder, ALERT_TRIANGLE, APP_WINDOW, BRAND_DISCORD, CALENDAR_CLOCK, CHECK, CIRCLE_DASHED, CPU, DOWNLOAD,
+    EASE_OUT_SOFT, EASE_STANDARD, EYE_OFF, FOLDER_INPUT, FOLDER_SEARCH, GAMEPAD_2, GLOBE, GRIP_VERTICAL, HARD_DRIVE,
+    HISTORY, HOVER_MS, IMAGES, KEY_HINT, LANGUAGES, LAYERS, LIFT_SCALE, LIST_CHECKS, LOADER_2, PACKAGE, PLUS, POWER,
+    REFRESH_CW, ROCKET, ROTATE_CCW, SETTLE_MS, SHIELD_CHECK, SHIFT_MS, SWAP_MS, TERMINAL_SQUARE, TRASH_2, VOLUME_2,
+    WRENCH, X, ZAP,
 };
 use crate::views::data::{
-    base_of, game, is_managed, region, supports_quick_repair, GameId, Setting, GRAPHICS_APIS, PEEBIFY_DISCORD_URL,
-    PEEBIFY_SITE_URL, SCSKILLER_URL, UPDATES_GROUP, XXMI_URL,
+    base_of, game, is_managed, region, supports_quick_repair, GameId, PackKind, Setting, GRAPHICS_APIS,
+    PEEBIFY_DISCORD_URL, PEEBIFY_SITE_URL, PRIVACY_GROUP, SCSKILLER_URL, TROUBLESHOOTING_GROUP, UPDATES_GROUP, XXMI_URL,
 };
 use crate::views::ipc::{
-    content_packs, default_graphics_api, download_enqueue, get_game_storage, open_external, open_game_folder,
+    self, content_packs, default_graphics_api, download_enqueue, get_game_storage, open_external, open_game_folder,
     open_screenshot_folder, set_config_value, set_content_packs, set_custom_launcher, ContentPack, ContentPackList,
     ContentPacks, GameConfig, GameStorage as Storage, GameUpdatePrefs, InstallPathHealth, MediaSlice, RemoteMedia,
     SteamInstall, UpdatePhase, UpdateSchedule, DEFAULT_VOICE_PACK, RESOURCE_QUALITY_OPTIONS, VOICE_PACK_OPTIONS,
 };
+use crate::views::dialogs::{chosen_tags, pack_name};
 use crate::views::layout::{announce_moved, PARK_AFTER};
 use crate::views::menus::{Hint, HintProps, Placement, Select, SelectProps};
-use crate::views::settings::{absolute, everyone, ExpanderProps, Groups, SettingsExpander};
+use crate::views::settings::{absolute, everyone, grouped, ExpanderProps, SettingRow, SettingsExpander};
 use crate::views::shaders::{library_mark, set_pulse, ShaderMark};
 use crate::views::store::{
     self, move_to, restart_for_update, seen, set_active_game, set_graphics_api, set_preview, set_settings_game,
     set_view, set_voice_pack, show_shaders_game, Changed, LauncherUpdateStore, Stores, View,
 };
-use crate::views::text::{fmt_bytes, t, tv, Arg};
+use crate::views::text::{fmt_bytes, fmt_date_time, now_ms, t, tv, Arg, TimeFormat};
 use crate::views::widgets::{
-    activated, flow, glyph, ink_to, label, lit, plain_box, plain_text, plant_icon, plate, pressable, ActionButton,
+    activated, flow, glyph, ink_to, label, lit, pad, plain_box, plain_text, plant_icon, plate, pressable, ActionButton,
     BoxProps, ButtonProps, CardProps, CrossfadeMedia, CrossfadeProps, GroupBox, GroupLabel, GroupProps, Icon, Ink,
-    LabelProps, MediaOut, SegmentProps, SegmentedControl, SettingCard, SettingsGroup, Size, Toggle, ToggleProps,
+    LabelProps, MediaOut, SegmentProps, SegmentedControl, SettingCard, SettingsGroup, Toggle, ToggleProps,
 };
 use crate::views::{
     art_mask, black, white, InputLook, Recipe, AMBER_300, EMERALD_300, ON_ACCENT, RADIUS_TILE, RADIUS_UI, RED_300,
@@ -395,270 +396,294 @@ impl GameBanner {
 }
 
 // ------------ Launcher Tab ------------
-// The Launcher tab in Settings: the launcher's banner with its update status, the update rows, the credits and the
-// troubleshooting rows.
+// The About tab in Settings: the launcher's banner with its update status and button, a card of rows for updates,
+// privacy and troubleshooting each, and the credits.
 
-const CREDITS_NARROW: f32 = 760.0;
+const CARD_GAP: f32 = 14.0;
+const TICK: Duration = Duration::from_secs(60);
 
 // ------------ Update Status ------------
-// Up to date (or checks turned off), an update or a rollback downloaded and ready, or the last attempt failed; with
-// the line under the version and the buttons the banner offers for each.
+// Up to date (or checks turned off), an update or a rollback on offer, or the last attempt failed; with the line under
+// the version and the button the banner shows for each. A check keeps the line it started from.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Idle,
-    Off,
     Available,
     Rollback,
     Error,
 }
 
-// Returns the update status the tab shows: an error, a rollback, an update, up to date or checks off.
-pub fn view_status(store: &LauncherUpdateStore, checks_on: bool) -> Status {
+// Tells which update status the banner shows, with a failed attempt taking precedence over any offer.
+pub fn view_status(store: &LauncherUpdateStore) -> Status {
     if store.status == UpdatePhase::Error {
         return Status::Error;
     }
-    match (&store.offer, checks_on) {
-        (Some(offer), _) if offer.is_downgrade => Status::Rollback,
-        (Some(_), _) => Status::Available,
-        (None, true) => Status::Idle,
-        (None, false) => Status::Off,
+    match &store.offer {
+        None => Status::Idle,
+        Some(offer) if !offer.is_downgrade => Status::Available,
+        Some(_) => Status::Rollback,
     }
 }
 
-// Returns the icon, words and tone of the line under the version for the status.
-pub fn status_line(status: Status, version: &str) -> (&'static [&'static str], String, Color) {
-    let v = || [("version", Arg::Text(version.to_string()))];
-    match status {
+// Returns the icon, words and tone of the line under the version, a failure saying why when that is known.
+pub fn status_line(store: &LauncherUpdateStore, checks_on: bool) -> (&'static [&'static str], String, Color) {
+    let version = store.offer.as_ref().map(|offer| offer.info.version.clone()).unwrap_or_default();
+    let v = [("version", Arg::Text(version))];
+    match view_status(store) {
+        Status::Idle if !checks_on && store.checked_at.is_none() => {
+            (REFRESH_CW, t("launcherUpdate.checksOff"), white(0.7))
+        }
         Status::Idle => (SHIELD_CHECK, t("launcherUpdate.upToDate"), white(0.7)),
-        Status::Off => (REFRESH_CW, t("launcherUpdate.checksOff"), white(0.7)),
-        Status::Available => (DOWNLOAD, tv("launcherUpdate.available", &v()), white(1.0)),
-        Status::Rollback => (HISTORY, tv("launcherUpdate.rollback", &v()), white(0.7)),
-        Status::Error => (ALERT_TRIANGLE, t("launcherUpdate.failed"), RED_300),
+        Status::Available => (DOWNLOAD, tv("launcherUpdate.available", &v), white(1.0)),
+        Status::Rollback => (HISTORY, tv("launcherUpdate.rollback", &v), white(0.7)),
+        Status::Error if store.error.is_empty() => (ALERT_TRIANGLE, t("launcherUpdate.failed"), RED_300),
+        Status::Error => (ALERT_TRIANGLE, store.error.clone(), RED_300),
     }
 }
 
-// Returns the main button for the status: restart, roll back, try again or check now.
-fn action_props(status: Status, store: &LauncherUpdateStore) -> ButtonProps {
-    let (label, icon, disabled) = match status {
-        Status::Available => (t("launcherUpdate.restartNow"), ROTATE_CCW, store.installing),
-        Status::Rollback => (t("launcherUpdate.rollBack"), HISTORY, store.installing),
-        Status::Error => (t("launcherUpdate.tryAgain"), ROTATE_CCW, store.checking || store.installing),
-        Status::Idle | Status::Off if store.checking => (t("common.checking"), REFRESH_CW, true),
-        Status::Idle | Status::Off => (t("launcherUpdate.checkNow"), REFRESH_CW, false),
+// Tells how long ago the launcher last looked for an update, or nothing when it never did.
+fn checked_words(at: Option<f64>, now: f64) -> String {
+    let Some(at) = at else {
+        return String::new();
     };
-    let icon = Some(Icon { shape: icon, size: 15.0, spin: false });
-    ButtonProps { label, size: Size::Sm, icon, disabled, ..ButtonProps::default() }
+    match ((now - at) / 60_000.0).round() {
+        ..1.0 => t("launcherUpdate.checkedNow"),
+        minutes @ ..60.0 => tv("launcherUpdate.checkedMinutes", &[("count", Arg::Number(minutes))]),
+        _ => tv("launcherUpdate.checkedAt", &[("time", Arg::Text(fmt_date_time(at, TimeFormat::System)))]),
+    }
 }
 
-// Returns the What's new button when an update or rollback has a release page, else nothing.
-fn notes_props(status: Status, store: &LauncherUpdateStore) -> Option<ButtonProps> {
-    let page = store.offer.as_ref().map(|offer| offer.info.url.as_str()).filter(|url| !url.is_empty());
-    (matches!(status, Status::Available | Status::Rollback) && page.is_some()).then(|| ButtonProps {
-        label: t("launcherUpdate.whatsNew"),
-        size: Size::Sm,
-        icon: Some(Icon { shape: EXTERNAL_LINK, size: 15.0, spin: false }),
-        ..ButtonProps::default()
-    })
+// Returns the update button's words and icon, and whether it is busy and takes no press.
+fn update_face(store: &LauncherUpdateStore) -> (&'static str, &'static [&'static str], bool) {
+    let (key, shape) = match view_status(store) {
+        _ if store.checking => ("launcherUpdate.checking", LOADER_2),
+        Status::Idle => ("launcherUpdate.check", REFRESH_CW),
+        Status::Available => ("launcherUpdate.restartNow", ROTATE_CCW),
+        Status::Rollback => ("launcherUpdate.rollBack", HISTORY),
+        Status::Error => ("launcherUpdate.tryAgain", ROTATE_CCW),
+    };
+    let busy = store.checking || store.installing;
+    (key, if busy { LOADER_2 } else { shape }, busy)
+}
+
+// ------------ Section Cards ------------
+// One card per group of settings: its icon and name on the left, its rows on the right with a hairline between them,
+// or under the name when the page is too narrow for both.
+
+const SECTIONS: [(&str, &[&str]); 3] =
+    [(UPDATES_GROUP, REFRESH_CW), (PRIVACY_GROUP, SHIELD_CHECK), (TROUBLESHOOTING_GROUP, WRENCH)];
+
+struct Section {
+    name: &'static str,
+    heading: NodeId,
+    rows: Vec<SettingRow>,
+}
+
+// Returns a section card's box, a little lighter at the top.
+fn section_look() -> BoxLook {
+    let fill = super::linear(180.0, &[(0.0, white(0.085)), (0.7, white(0.035)), (1.0, white(0.035))]);
+    BoxLook { fill, ..plate(white(0.0), Some((white(0.1), false)), CARD_RADIUS) }
+}
+
+impl Section {
+    // Plants the card with its icon, name and one bare row per setting.
+    fn plant(
+        cx: &mut Cx,
+        parent: NodeId,
+        (name, icon): (&'static str, &'static [&'static str]),
+        settings: &[&'static Setting],
+    ) -> Option<Section> {
+        let scene = cx.scene()?;
+        let node = scene.add(parent, Content::Box(section_look()));
+        scene.set_style(node, Style { wrap: true, gap: (32.0, 0.0), padding: pad(25.0, 9.0), ..flow() });
+        let head = scene.add(node, Content::Group);
+        let style = Style {
+            align: Align::Center,
+            align_self: Some(Align::Start),
+            gap: (11.0, 0.0),
+            padding: Edges { top: 16.0, ..Edges::all(0.0) },
+            grow: 1.0,
+            shrink: 0.0,
+            basis: Dim::Px(180.0),
+            ..flow()
+        };
+        scene.set_style(head, style);
+        plant_icon(scene, head, Icon { shape: icon, size: 18.0, spin: false }, white(0.7));
+        let heading = scene.add(head, plain_text());
+        scene.set_style(heading, flow());
+        let list = scene.add(node, Content::Group);
+        let min = (Dim::Px(0.0), Dim::Auto);
+        let style = Style { direction: Direction::Column, grow: 999.0, basis: Dim::Px(480.0), min, ..flow() };
+        scene.set_style(list, style);
+        let mut rows = Vec::new();
+        for (at, setting) in settings.iter().enumerate() {
+            if let (true, Some(scene)) = (at > 0, cx.scene()) {
+                let line = scene.add(list, Content::Box(plate(white(0.07), None, 0.0)));
+                scene.set_style(line, Style { size: (Dim::Auto, Dim::Px(1.0)), shrink: 0.0, ..flow() });
+            }
+            rows.push(SettingRow::plant(cx, list, setting));
+        }
+        let section = Section { name, heading, rows };
+        section.dress(cx);
+        Some(section)
+    }
+
+    // Writes the section's name in the current language.
+    fn dress(&self, cx: &mut Cx) {
+        if let Some(scene) = cx.scene() {
+            name_section(scene, self.heading, self.name);
+        }
+    }
+}
+
+// Writes a heading of the tab in the current language.
+fn name_section(scene: &mut Scene, node: NodeId, key: &str) {
+    let words = t(key);
+    scene.set_content(node, Content::Text(label(&words, super::display(16.0, 600), white(1.0))));
+    scene.set_access(node, Access::new(Role::Heading(2), &words));
 }
 
 // ------------ The Tab ------------
 
 pub struct LauncherTab {
+    node: NodeId,
     hero: AboutHero,
-    updates: Groups,
+    sections: Vec<Section>,
     credits: Option<AboutCredits>,
-    rest: Groups,
     line: NodeId,
-    icon: Option<(Status, NodeId)>,
+    icon: Option<(&'static [&'static str], NodeId)>,
     text: NodeId,
-    error: NodeId,
-    action: Option<(Status, ActionButton)>,
-    notes: Option<ActionButton>,
+    checked: NodeId,
+    tick: u32,
 }
 
 impl LauncherTab {
-    // Returns the store changes the Launcher tab redraws for.
+    // Returns the stores whose changes redraw the banner's update status.
     pub fn reads() -> Changed {
         Changed::LAUNCHER_UPDATE | Changed::SETTINGS | Changed::UI | Changed::LANGUAGE
     }
 
-    // Plants the banner, update rows, credits and remaining rows into the column.
-    pub fn plant(cx: &mut Cx, column: NodeId, settings: &'static [Setting], width: f32) -> Option<LauncherTab> {
+    // Plants the banner, a card for each group of settings and the credits into the column.
+    pub fn plant(cx: &mut Cx, column: NodeId, settings: &'static [Setting]) -> Option<LauncherTab> {
         store::hydrate_update(cx, |_, _| {});
-        let hero = AboutHero::plant(cx, column)?;
+        let scene = cx.scene()?;
+        let node = scene.add(column, Content::Group);
+        scene.set_style(node, Style { direction: Direction::Column, gap: (0.0, CARD_GAP), ..flow() });
+        let hero = AboutHero::plant(cx, node)?;
         let scene = cx.scene()?;
         let line = scene.add(hero.status, Content::Group);
         let margin = Edges { top: Dim::Px(6.0), ..Edges::all(Dim::Px(0.0)) };
-        scene.set_style(line, Style { align: Align::Center, gap: (7.0, 0.0), margin, ..flow() });
+        scene.set_style(line, Style { wrap: true, align: Align::Center, gap: (7.0, 0.0), margin, ..flow() });
         let text = scene.add(line, plain_text());
-        scene.set_style(text, flow());
-        let error = scene.add(hero.status, plain_text());
-        let updates = Groups::plant(cx, column, settings, |name| name == Some(UPDATES_GROUP), None);
-        let credits = AboutCredits::plant(cx, column, width <= CREDITS_NARROW);
-        let rest = Groups::plant(cx, column, settings, |name| name != Some(UPDATES_GROUP), None);
-        let mut tab =
-            LauncherTab { hero, updates, credits, rest, line, icon: None, text, error, action: None, notes: None };
+        let checked = scene.add(line, plain_text());
+        scene.set_style(text, Style { max: (Dim::Px(STATUS_MEASURE), Dim::Auto), ..flow() });
+        scene.set_style(checked, flow());
+        let groups = grouped(settings);
+        let mut sections = Vec::new();
+        for section in SECTIONS {
+            let rows = groups.iter().find(|(name, _)| *name == Some(section.0)).map(|(_, rows)| rows.as_slice());
+            sections.extend(Section::plant(cx, node, section, rows.unwrap_or_default()));
+        }
+        let credits = AboutCredits::plant(cx, node);
+        let tick = cx.timer(TICK);
+        let mut tab = LauncherTab { node, hero, sections, credits, line, icon: None, text, checked, tick };
         tab.dress(cx);
         Some(tab)
     }
 
-    // Redraws the banner, update status, credits and rows for what the turn changed.
+    // Redraws the banner, headings and credits when their stores change and passes changes to the rows.
     pub fn update(&mut self, cx: &mut Cx, changed: Changed) {
         if changed.meets(Self::reads()) {
             self.hero.update(cx);
             self.dress(cx);
         }
-        if let (true, Some(credits)) = (changed.meets(AboutCredits::reads()), self.credits.as_mut()) {
-            credits.update(cx);
+        if changed.meets(Changed::LANGUAGE) {
+            self.sections.iter().for_each(|section| section.dress(cx));
+            if let Some(credits) = self.credits.as_ref() {
+                credits.dress(cx);
+            }
         }
-        self.updates.update(cx, changed);
-        self.rest.update(cx, changed);
-    }
-
-    // Switches the credits to their narrow layout when the width drops to 760 px or less.
-    pub fn fit(&mut self, cx: &mut Cx, width: f32) {
-        if let Some(credits) = self.credits.as_mut() {
-            credits.fit(cx, width <= CREDITS_NARROW);
+        if changed.meets(SettingRow::reads()) {
+            self.sections.iter_mut().flat_map(|section| section.rows.iter_mut()).for_each(|row| row.update(cx));
         }
     }
 
-    // Runs the update button or opens the release notes, else hands the event to the banner, rows and credits.
+    // Reads the update state again each minute, runs the update button, then offers the event to each part in turn.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        if matches!(event, Event::Timer(id) if *id == self.tick) {
+            self.tick = cx.timer(TICK);
+            store::hydrate_update(cx, |_, _| {});
+            return true;
+        }
         let all = everyone(event);
-        let mut took = false;
-        if let Some((status, button)) = self.action.as_mut() {
-            if button.event(cx, event).is_some() {
-                match status {
-                    Status::Available | Status::Rollback => restart_for_update(cx),
-                    Status::Error => store::retry(cx),
-                    Status::Idle | Status::Off => store::check_now(cx),
-                }
+        if self.hero.pressed(cx, event) {
+            match view_status(&cx.stores.launcher_update) {
+                Status::Idle | Status::Error => store::retry(cx),
+                Status::Available | Status::Rollback => restart_for_update(cx),
+            }
+            return true;
+        }
+        let mut took = self.hero.event(cx, event);
+        for row in self.sections.iter_mut().flat_map(|section| section.rows.iter_mut()) {
+            if took && !all {
                 return true;
             }
+            took |= row.event(cx, event);
         }
-        if self.notes.as_mut().is_some_and(|button| button.event(cx, event).is_some()) {
-            let page = cx.stores.launcher_update.offer.as_ref().map(|offer| offer.info.url.clone());
-            if let Some(page) = page.filter(|page| !page.is_empty()) {
-                open_external(cx, &page);
-            }
-            return true;
+        if !took || all {
+            took |= self.credits.as_ref().is_some_and(|credits| credits.event(cx, event));
         }
-        took |= self.hero.event(cx, event);
-        if took && !all {
-            return true;
-        }
-        took |= self.updates.event(cx, event);
-        if took && !all {
-            return true;
-        }
-        took |= self.credits.as_mut().is_some_and(|credits| credits.event(cx, event));
-        if took && !all {
-            return true;
-        }
-        took | self.rest.event(cx, event)
+        took
     }
 
-    // Removes the tab's buttons, rows and banner from the scene.
+    // Removes the rows and the tab from the scene.
     pub fn remove(self, cx: &mut Cx) {
-        if let Some((_, button)) = self.action {
-            button.remove(cx);
+        for row in self.sections.into_iter().flat_map(|section| section.rows) {
+            row.remove(cx);
         }
-        if let Some(button) = self.notes {
-            button.remove(cx);
-        }
-        self.updates.remove(cx);
-        self.rest.remove(cx);
-        cx.drop_node(self.hero.node);
+        cx.drop_node(self.node);
     }
 
-    // Writes the status line, error text and buttons for the current update state.
+    // Updates the status icon, line, last check and update button to the current update state.
     fn dress(&mut self, cx: &mut Cx) {
         let checks_on = cx.stores.settings.value("checkForUpdates") != "false";
         let store = &cx.stores.launcher_update;
-        let status = view_status(store, checks_on);
-        let version = store.offer.as_ref().map(|offer| offer.info.version.clone()).unwrap_or_default();
-        let (shape, words, tone) = status_line(status, &version);
-        let failure = (status == Status::Error).then(|| store.error.clone()).filter(|error| !error.is_empty());
-        let wanted = action_props(status, store);
-        let notes = notes_props(status, store);
-        match self.action.as_mut() {
-            Some((shown, button)) if *shown == status => button.set(cx, wanted),
-            _ => {
-                if let Some((_, button)) = self.action.take() {
-                    button.remove(cx);
-                }
-                let button = ActionButton::plant(cx, self.hero.actions, wanted);
-                if let Some(scene) = cx.scene() {
-                    scene.reorder(button.node, 0);
-                }
-                self.action = Some((status, button));
-            }
-        }
-        match (notes, self.notes.as_mut()) {
-            (Some(props), Some(button)) => button.set(cx, props),
-            (Some(props), None) => {
-                let button = ActionButton::plant(cx, self.hero.actions, props);
-                if let Some(scene) = cx.scene() {
-                    scene.reorder(button.node, 1);
-                }
-                self.notes = Some(button);
-            }
-            (None, _) => {
-                if let Some(button) = self.notes.take() {
-                    button.remove(cx);
-                }
-            }
-        }
+        let (shape, words, tone) = status_line(store, checks_on);
+        let idle = view_status(store) == Status::Idle;
+        let checked = if idle { checked_words(store.checked_at, now_ms()) } else { String::new() };
+        let face = update_face(store);
         let Some(scene) = cx.scene() else {
             return;
         };
-        if self.icon.is_none_or(|(shown, _)| shown != status) {
+        self.hero.wear(scene, face);
+        if self.icon.is_none_or(|(shown, _)| shown != shape) {
             if let Some((_, old)) = self.icon.take() {
                 scene.remove(old);
             }
             let icon = plant_icon(scene, self.line, Icon { shape, size: 14.0, spin: false }, tone);
             scene.reorder(icon, 0);
-            self.icon = Some((status, icon));
+            self.icon = Some((shape, icon));
         }
-        let mut look = label(&words, super::sans(12.5, 400), tone);
-        look.line_height = super::LEADING_SNUG;
-        scene.set_content(self.text, Content::Text(look));
-        let mut error = label(failure.as_deref().unwrap_or_default(), super::sans(12.0, 400), RED_300);
-        error.wrap = Some(100_000.0);
-        scene.set_content(self.error, Content::Text(error));
-        let display = if failure.is_some() { Display::Flex } else { Display::None };
-        let margin = Edges { top: Dim::Px(4.0), ..Edges::all(Dim::Px(0.0)) };
-        scene.set_style(self.error, Style { display, margin, direction: Direction::Column, ..flow() });
+        let small = |words: &str, tone: Color| {
+            let mut look = label(words, super::sans(12.5, 400), tone);
+            (look.line_height, look.wrap) = (super::LEADING_SNUG, Some(STATUS_MEASURE));
+            Content::Text(look)
+        };
+        scene.set_content(self.text, small(&words, tone));
+        let display = if checked.is_empty() { Display::None } else { Display::Flex };
+        scene.set_content(self.checked, small(&checked, white(0.55)));
+        scene.set_style(self.checked, Style { display, ..flow() });
     }
 }
 
-// ------------ About Credits ------------
-// The top of the Launcher tab: the launcher's name, version, update line and links, then who made Peebify, XXMI and
-// SCSKiller, each with a GitHub avatar and a Profile button.
+// ------------ About Banner And Credits ------------
+// The top of the tab, with the launcher's name, version, update line and buttons, and the credits at its end.
 
 pub const BRAND: &str = "Peebify Launcher";
 const CARD_RADIUS: f32 = 11.0;
 const PRESS: f32 = 0.97;
-const ASIDE_INK: Ink = Ink { rest: white(0.7), hover: white(1.0) };
-
-struct Person {
-    name: &'static str,
-    github: &'static str,
-    avatar: &'static str,
-}
-
-const DEVELOPER: Person = Person { name: "Acheuy", github: "Cheu3172", avatar: "/icons/credits/acheuy.webp" };
-const CONTRIBUTORS: [Person; 2] = [
-    Person { name: "Blackwolf", github: "blackwolf660", avatar: "/icons/credits/blackwolf.webp" },
-    Person { name: "mrflashstudio", github: "mrflashstudio", avatar: "/icons/credits/mrflashstudio.webp" },
-];
-const XXMI_MAKERS: [Person; 2] = [
-    Person { name: "SpectrumQT", github: "SpectrumQT", avatar: "/icons/credits/spectrumqt.webp" },
-    Person { name: "leotorrez", github: "leotorrez", avatar: "/icons/credits/leotorrez.webp" },
-];
-const SCSKILLER_MAKERS: [Person; 1] =
-    [Person { name: "BlueHeisenberg", github: "BlueHeisenberg", avatar: "/icons/credits/blueheisenberg.webp" }];
+const STATUS_MEASURE: f32 = 420.0;
 
 // ------------ Warming ------------
 // The banner art, the launcher's icon and every avatar, decoded ahead at the sizes the tab draws them.
@@ -671,11 +696,10 @@ pub fn warm(cx: &mut Cx<'_>) {
         warm_picture(cx, source, art);
     }
     if let Some(source) = assets::source("/icons/app.png") {
-        warm_picture(cx, source, (60.0, 60.0));
+        warm_picture(cx, source, (66.0, 66.0));
     }
-    let people = [DEVELOPER].into_iter().chain(CONTRIBUTORS).chain(XXMI_MAKERS).chain(SCSKILLER_MAKERS);
-    for source in people.filter_map(|person| assets::source(person.avatar)) {
-        warm_picture(cx, source, (48.0, 48.0));
+    for source in CREDITS.iter().flat_map(|credit| credit.makers).filter_map(|maker| assets::source(maker.avatar)) {
+        warm_picture(cx, source, (FACE - 6.0, FACE - 6.0));
     }
 }
 
@@ -697,11 +721,6 @@ fn sized(scene: &mut Scene, node: NodeId, side: f32) {
     scene.set_style(node, Style { size: (Dim::Px(side), Dim::Px(side)), shrink: 0.0, ..flow() });
 }
 
-// Returns the name's first letter in upper case, or an empty string for an empty name.
-fn initial(name: &str) -> String {
-    name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
-}
-
 // Builds a shadow cast outside a box.
 const fn drop(dx: f32, dy: f32, blur: f32, spread: f32, color: Color) -> Shadow {
     Shadow { dx, dy, blur, spread, color, inset: false }
@@ -720,40 +739,47 @@ pub fn halo(scene: &mut Scene, parent: NodeId, radius: f32, color: Color) -> Nod
     node
 }
 
-// ------------ Link Buttons ------------
-// The accent buttons of the banner: Discord with its mark, the website with a globe. They press in, and on hover a
-// black veil over the whole button dims the gradient, the mark and the label together, as `brightness-95` does.
+// ------------ Banner Buttons ------------
+// The banner's accent buttons: the update button, which keeps its width whatever it says, Discord and the website.
+// They press in, and on hover a black veil dims the gradient, the mark and the label together.
 
 const DIM: Color = black(0.05);
+const UPDATE_WIDTH: f32 = 158.0;
 
-struct LinkButton {
+struct AccentButton {
     node: NodeId,
+    icon: NodeId,
     text: NodeId,
     veil: NodeId,
-    url: &'static str,
     key: &'static str,
 }
 
-impl LinkButton {
-    // Adds an accent banner button with its icon, label and hidden hover veil.
+impl AccentButton {
+    // Adds an accent banner button with its icon, label and hidden hover veil, no narrower than asked.
     fn plant(
         scene: &mut Scene,
         parent: NodeId,
         icon: Content,
         side: f32,
         key: &'static str,
-        url: &'static str,
-    ) -> LinkButton {
+        width: Dim,
+    ) -> AccentButton {
         let rest = BoxLook { fill: super::accent_grad(), radius: Corners::all(RADIUS_UI), ..BoxLook::default() };
         let node = scene.add(parent, Content::Box(rest.clone()));
-        let padding = Edges { top: 0.0, right: 14.0, bottom: 0.0, left: 14.0 };
-        let style =
-            Style { align: Align::Center, gap: (8.0, 0.0), padding, size: (Dim::Auto, Dim::Px(34.0)), ..flow() };
+        let style = Style {
+            align: Align::Center,
+            justify: Align::Center,
+            gap: (8.0, 0.0),
+            padding: pad(14.0, 0.0),
+            size: (Dim::Auto, Dim::Px(34.0)),
+            min: (width, Dim::Auto),
+            ..flow()
+        };
         scene.set_style(node, style);
         scene.set_input(node, pressable(Focus::Stop, false));
         scene.set_states(node, lit(&rest, rest.clone(), Some(PRESS)));
-        let glyph_node = scene.add(node, icon);
-        sized(scene, glyph_node, side);
+        let icon = scene.add(node, icon);
+        sized(scene, icon, side);
         let text = scene.add(node, plain_text());
         scene.set_style(text, flow());
         let veil = scene.add(node, Content::Box(plate(DIM, None, RADIUS_UI)));
@@ -761,7 +787,7 @@ impl LinkButton {
         scene.set_style(veil, Style { position: Position::Absolute, inset: filled, ..Style::default() });
         scene.set_input(veil, Input { hit: Hit::None, ..Input::default() });
         scene.set(veil, Property::Opacity, 0.0);
-        let button = LinkButton { node, text, veil, url, key };
+        let button = AccentButton { node, icon, text, veil, key };
         button.dress(scene);
         button
     }
@@ -781,18 +807,18 @@ impl LinkButton {
 
 // ------------ Hero ------------
 // The launcher's banner, built like the Games tab's: the art mirrored on the right behind the mask, the app icon, the
-// name and version, a slot for the update line, and a row whose first slot is the update action.
+// name and version, a slot for the update line, and a row that starts with the update button.
 
 pub struct AboutHero {
-    pub node: NodeId,
     pub status: NodeId,
-    pub actions: NodeId,
     version: NodeId,
-    links: [LinkButton; 2],
+    update: AccentButton,
+    worn: Option<(&'static str, &'static [&'static str], bool)>,
+    links: [(AccentButton, &'static str); 2],
 }
 
 impl AboutHero {
-    // Builds the launcher's banner with its art, icon, name, version slot, update slot and link buttons.
+    // Builds the launcher's banner with its art, icon, name, version slot, update slot and buttons.
     pub fn plant(cx: &mut Cx, parent: NodeId) -> Option<AboutHero> {
         let scene = cx.scene()?;
         let node = scene.add(parent, banner_look());
@@ -801,8 +827,8 @@ impl AboutHero {
             align: Align::End,
             justify: Align::Between,
             gap: (28.0, 12.0),
-            padding: Edges::all(23.0),
-            min: (Dim::Auto, Dim::Px(176.0)),
+            padding: Edges::all(27.0),
+            min: (Dim::Auto, Dim::Px(220.0)),
             ..flow()
         };
         scene.set_style(node, style);
@@ -835,7 +861,7 @@ impl AboutHero {
         let frame = scene.add(left, Content::Box(look));
         scene.set_style(
             frame,
-            Style { size: (Dim::Px(72.0), Dim::Px(72.0)), padding: Edges::all(6.0), shrink: 0.0, ..flow() },
+            Style { size: (Dim::Px(80.0), Dim::Px(80.0)), padding: Edges::all(7.0), shrink: 0.0, ..flow() },
         );
         halo(scene, frame, 16.0, white(0.12));
         if let Some(source) = assets::source("/icons/app.png") {
@@ -844,7 +870,7 @@ impl AboutHero {
         }
         let words = scene.add(left, Content::Group);
         scene.set_style(words, Style { direction: Direction::Column, min: (Dim::Px(0.0), Dim::Auto), ..flow() });
-        let mut title = label(BRAND, super::display(28.0, 600), white(1.0));
+        let mut title = label(BRAND, super::display(30.0, 600), white(1.0));
         (title.line_height, title.tracking_em) = (peebify_ui::text::LineHeight::Times(1.15), -0.01);
         let name = scene.add(words, Content::Text(title));
         scene.set_style(name, flow());
@@ -853,22 +879,24 @@ impl AboutHero {
         scene.set_style(status, Style { direction: Direction::Column, ..flow() });
         let actions = scene.add(node, Content::Group);
         scene.set_style(actions, Style { wrap: true, gap: (10.0, 10.0), ..flow() });
-        let discord = LinkButton::plant(
-            scene,
-            actions,
-            mark(BRAND_DISCORD, ON_ACCENT),
-            16.0,
-            "settings.about.discord",
-            PEEBIFY_DISCORD_URL,
-        );
-        let globe = Content::Path(glyph(GLOBE, ON_ACCENT));
-        let website = LinkButton::plant(scene, actions, globe, 15.0, "settings.about.website", PEEBIFY_SITE_URL);
-        let mut hero = AboutHero { node, status, actions, version, links: [discord, website] };
+        let icon = |shape| Content::Path(glyph(shape, ON_ACCENT));
+        let (key, width) = ("launcherUpdate.check", Dim::Px(UPDATE_WIDTH));
+        let update = AccentButton::plant(scene, actions, icon(REFRESH_CW), 15.0, key, width);
+        let discord = mark(BRAND_DISCORD, ON_ACCENT);
+        let discord = AccentButton::plant(scene, actions, discord, 16.0, "settings.about.discord", Dim::Auto);
+        let website = AccentButton::plant(scene, actions, icon(GLOBE), 15.0, "settings.about.website", Dim::Auto);
+        let links = [(discord, PEEBIFY_DISCORD_URL), (website, PEEBIFY_SITE_URL)];
+        let mut hero = AboutHero { status, version, update, worn: None, links };
         hero.update(cx);
         Some(hero)
     }
 
-    // Shows the current version line, hidden while the version is unknown, and relabels the links.
+    // Walks every button of the banner.
+    fn buttons(&self) -> impl Iterator<Item = &AccentButton> {
+        std::iter::once(&self.update).chain(self.links.iter().map(|(button, _)| button))
+    }
+
+    // Shows the current version line, hidden while the version is unknown, and relabels the buttons.
     pub fn update(&mut self, cx: &mut Cx) {
         let version = cx.stores.ui.app_version.clone();
         let Some(scene) = cx.scene() else {
@@ -884,19 +912,40 @@ impl AboutHero {
         let display = if version.is_empty() { Display::None } else { Display::Flex };
         let margin = Edges { top: Dim::Px(6.0), ..Edges::all(Dim::Px(0.0)) };
         scene.set_style(self.version, Style { display, margin, ..flow() });
-        for link in &self.links {
-            link.dress(scene);
+        for button in self.buttons() {
+            button.dress(scene);
         }
     }
 
-    // Dims a link button on hover and opens its website when one is pressed.
+    // Gives the update button its words and icon, turning and taking no press while busy.
+    fn wear(&mut self, scene: &mut Scene, face: (&'static str, &'static [&'static str], bool)) {
+        if self.worn == Some(face) {
+            return;
+        }
+        let (key, shape, busy) = face;
+        scene.remove(self.update.icon);
+        let spin = busy && !motion::reduced();
+        let icon = plant_icon(scene, self.update.node, Icon { shape, size: 15.0, spin }, ON_ACCENT);
+        scene.reorder(icon, 0);
+        scene.set_input(self.update.node, Input { inert: busy, ..pressable(Focus::Stop, false) });
+        (self.update.icon, self.update.key, self.worn) = (icon, key, Some(face));
+        self.update.dress(scene);
+    }
+
+    // Tells whether the update button was pressed while it takes presses.
+    fn pressed(&self, cx: &mut Cx, event: &Event) -> bool {
+        let busy = self.worn.is_some_and(|(_, _, busy)| busy);
+        !busy && activated(cx, self.update.node, event)
+    }
+
+    // Dims a button on hover and opens the website of the link that was pressed.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
         if let Event::Hover { node, on } = event {
-            if let (Some(link), Some(scene)) = (self.links.iter().find(|link| link.node == *node), cx.scene()) {
-                link.hover(scene, *on);
+            if let (Some(button), Some(scene)) = (self.buttons().find(|button| button.node == *node), cx.scene()) {
+                button.hover(scene, *on);
             }
         }
-        let Some(url) = self.links.iter().find(|link| activated(cx, link.node, event)).map(|link| link.url) else {
+        let Some((_, url)) = self.links.iter().find(|(link, _)| activated(cx, link.node, event)) else {
             return false;
         };
         open_external(cx, url);
@@ -904,316 +953,207 @@ impl AboutHero {
     }
 }
 
-// ------------ Person Cards ------------
-// A maker's avatar (or initial when it will not load), name and Profile button. The card lifts a pixel and brightens
-// on hover, and its button brightens with it.
-
-// Returns the Profile button's rest and hover looks, brighter while its card is hovered.
-fn profile_looks(card_hovered: bool) -> (BoxLook, BoxLook) {
-    let rest = if card_hovered {
-        plate(white(0.09), Some((white(0.25), false)), RADIUS_UI)
-    } else {
-        plate(white(0.05), Some((white(0.15), false)), RADIUS_UI)
-    };
-    (rest, plate(white(0.12), Some((white(0.3), false)), RADIUS_UI))
-}
-
-struct PersonCard {
-    node: NodeId,
-    avatar: NodeId,
-    ring: Option<NodeId>,
-    face: NodeId,
-    picture: Option<NodeId>,
-    button: NodeId,
-    text: NodeId,
-    person: &'static Person,
-}
-
-impl PersonCard {
-    // Adds a maker's card with avatar, name and Profile button, using the initial when there is no avatar.
-    fn plant(scene: &mut Scene, parent: NodeId, person: &'static Person) -> PersonCard {
-        let rest = plate(white(0.05), Some((white(0.08), false)), CARD_RADIUS);
-        let hover = plate(white(0.08), Some((white(0.18), false)), CARD_RADIUS);
-        let node = scene.add(parent, Content::Box(rest.clone()));
-        let padding = Edges { top: 17.0, right: 19.0, bottom: 17.0, left: 19.0 };
-        scene.set_style(node, Style { align: Align::Center, gap: (14.0, 0.0), padding, ..flow() });
-        scene.set_input(node, Input { hit: Hit::Box, ..Input::default() });
-        scene.set_states(node, lit(&rest, hover, None));
-        let look = BoxLook { radius: Corners::all(24.0), shadows: vec![LIFT], ..BoxLook::default() };
-        let avatar = scene.add(node, Content::Box(look));
-        let middle = Align::Center;
-        scene.set_style(avatar, Style { size: (Dim::Px(48.0), Dim::Px(48.0)), shrink: 0.0, ..flow() });
-        let ring = Some(halo(scene, avatar, 24.0, white(0.14)));
-        let face = scene.add(avatar, Content::Group);
-        let full = (Dim::Pct(100.0), Dim::Pct(100.0));
-        scene.set_style(face, Style { size: full, align: middle, justify: middle, ..flow() });
-        scene.set_clip(face, Clip::Rounded(Corners::all(24.0)));
-        let picture = assets::source(person.avatar).map(|source| {
-            let look = ImageLook { radius: Corners::all(24.0), ..ImageLook::of(source) };
-            let picture = scene.add(face, Content::Image(look));
-            scene.set_style(picture, Style { size: (Dim::Pct(100.0), Dim::Pct(100.0)), ..flow() });
-            picture
-        });
-        let mut name = label(person.name, super::sans(14.5, 600), white(1.0));
-        name.trim = Trim::Ellipsis;
-        let named = scene.add(node, Content::Text(name));
-        scene.set_style(named, Style { grow: 1.0, basis: Dim::Pct(0.0), min: (Dim::Px(0.0), Dim::Auto), ..flow() });
-        let (rest, hover) = profile_looks(false);
-        let button = scene.add(node, Content::Box(rest.clone()));
-        let padding = Edges { top: 0.0, right: 11.0, bottom: 0.0, left: 11.0 };
-        scene.set_style(
-            button,
-            Style {
-                align: Align::Center,
-                gap: (7.0, 0.0),
-                padding,
-                size: (Dim::Auto, Dim::Px(30.0)),
-                shrink: 0.0,
-                ..flow()
-            },
-        );
-        scene.set_input(button, pressable(Focus::Stop, false));
-        scene.set_states(button, lit(&rest, hover, Some(PRESS)));
-        let github = scene.add(button, mark(BRAND_GITHUB, white(1.0)));
-        sized(scene, github, 14.0);
-        let text = scene.add(button, plain_text());
-        scene.set_style(text, flow());
-        let mut card = PersonCard { node, avatar, ring, face, picture, button, text, person };
-        if card.picture.is_none() {
-            card.fall_back(scene);
-        }
-        card.dress(scene);
-        card
-    }
-
-    // Swaps the avatar picture and ring for the maker's initial on a plain disc.
-    fn fall_back(&mut self, scene: &mut Scene) {
-        if let Some(picture) = self.picture.take() {
-            scene.remove(picture);
-        }
-        if let Some(ring) = self.ring.take() {
-            scene.remove(ring);
-        }
-        let letter = scene.add(
-            self.face,
-            Content::Text(label(&initial(self.person.name), super::sans(48.0 * 0.38, 600), white(0.7))),
-        );
-        scene.set_style(letter, flow());
-        scene.set_content(self.avatar, Content::Box(plate(white(0.08), None, 24.0)));
-    }
-
-    // Sets the Profile button's label and its accessible name naming the maker.
-    fn dress(&self, scene: &mut Scene) {
-        scene.set_content(
-            self.text,
-            Content::Text(label(&t("settings.about.profile"), super::sans(12.5, 500), white(1.0))),
-        );
-        let name = tv("settings.about.profileOf", &[("name", Arg::Text(self.person.name.to_string()))]);
-        scene.set_access(self.button, Access::new(Role::Button, &name));
-    }
-
-    // Lifts the card on hover, falls back to the initial when the avatar fails, and opens the GitHub profile.
-    fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        match event {
-            Event::Hover { node, on } if *node == self.node => {
-                if let Some(scene) = cx.scene() {
-                    scene.animate(
-                        self.node,
-                        &[(Property::OffsetY, if *on { -1.0 } else { 0.0 })],
-                        assets::css(HOVER_MS),
-                    );
-                    let (rest, hover) = profile_looks(*on);
-                    scene.set_content(self.button, Content::Box(rest.clone()));
-                    scene.set_states(self.button, lit(&rest, hover, Some(PRESS)));
-                }
-                true
-            }
-            Event::Image { node, ok: false } if self.picture == Some(*node) => {
-                if let Some(scene) = cx.scene() {
-                    self.fall_back(scene);
-                }
-                true
-            }
-            _ if activated(cx, self.button, event) => {
-                open_external(cx, &format!("https://github.com/{}", self.person.github));
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
 // ------------ Credits ------------
-// Developer, contributors, then the makers of XXMI and of SCSKiller, each with its link and a line about it; the
-// pairs sit side by side and stack below 760 px.
+// Who makes Peebify, XXMI and SCSKiller: three tiles side by side, each lit from the top by its makers' own pictures,
+// with their faces, what is credited and a line about it. Every name opens its GitHub page.
 
-pub struct AboutCredits {
-    headings: Vec<(NodeId, &'static str)>,
-    cards: Vec<PersonCard>,
-    grids: Vec<NodeId>,
-    projects: Vec<Project>,
+const FACE: f32 = 56.0;
+const FACE_EDGE: Color = Color { r: 27, g: 28, b: 33, a: 1.0 };
+const GLOW: f32 = 0.55;
+const TILE_MIN: f32 = 250.0;
+
+struct Maker {
+    name: &'static str,
+    url: &'static str,
+    avatar: &'static str,
 }
 
 struct Credit {
-    heading: &'static str,
-    link: &'static str,
-    description: &'static str,
+    name: &'static str,
     url: &'static str,
-    makers: &'static [Person],
+    words: &'static str,
+    makers: &'static [Maker],
 }
 
-const XXMI: Credit = Credit {
-    heading: "settings.about.xxmiMakers",
-    link: "settings.about.xxmiLink",
-    description: "settings.about.xxmiDescription",
-    url: XXMI_URL,
-    makers: &XXMI_MAKERS,
-};
+const CREDITS: [Credit; 3] = [
+    Credit {
+        name: "Acheuy",
+        url: "https://github.com/Cheu3172",
+        words: "settings.about.developer",
+        makers: &[Maker { name: "Acheuy", url: "https://github.com/Cheu3172", avatar: "/icons/credits/acheuy.webp" }],
+    },
+    Credit {
+        name: "XXMI",
+        url: XXMI_URL,
+        words: "settings.about.xxmi",
+        makers: &[
+            Maker {
+                name: "SpectrumQT",
+                url: "https://github.com/SpectrumQT",
+                avatar: "/icons/credits/spectrumqt.webp",
+            },
+            Maker { name: "leotorrez", url: "https://github.com/leotorrez", avatar: "/icons/credits/leotorrez.webp" },
+        ],
+    },
+    Credit {
+        name: "SCSKiller",
+        url: SCSKILLER_URL,
+        words: "settings.about.scsKiller",
+        makers: &[Maker {
+            name: "BlueHeisenberg",
+            url: "https://github.com/BlueHeisenberg",
+            avatar: "/icons/credits/blueheisenberg.webp",
+        }],
+    },
+];
 
-const SCSKILLER: Credit = Credit {
-    heading: "settings.about.scsKillerMaker",
-    link: "settings.about.scsKillerLink",
-    description: "settings.about.scsKillerDescription",
-    url: SCSKILLER_URL,
-    makers: &SCSKILLER_MAKERS,
-};
-
-struct Project {
-    credit: &'static Credit,
-    aside: NodeId,
-    aside_text: NodeId,
-    about: NodeId,
+struct NameLink {
+    node: NodeId,
+    name: &'static str,
+    url: &'static str,
+    font: Font,
 }
 
-// Adds a credits section with its heading row and returns the section, heading row and title nodes.
-fn section(scene: &mut Scene, parent: NodeId) -> (NodeId, NodeId, NodeId) {
-    let node = scene.add(parent, Content::Group);
-    scene.set_style(node, Style { direction: Direction::Column, ..flow() });
-    let head = scene.add(node, Content::Group);
-    let margin = Edges { bottom: Dim::Px(10.0), ..Edges::all(Dim::Px(0.0)) };
-    let padding = Edges { left: 4.0, right: 4.0, ..Edges::all(0.0) };
-    let style = Style {
-        wrap: true,
-        align: Align::Baseline,
-        justify: Align::Between,
-        gap: (16.0, 4.0),
-        margin,
-        padding,
-        ..flow()
-    };
-    scene.set_style(head, style);
-    let title = scene.add(head, plain_text());
-    scene.set_style(title, flow());
-    (node, head, title)
+impl NameLink {
+    // Adds a name that opens its page.
+    fn plant(scene: &mut Scene, parent: NodeId, name: &'static str, url: &'static str, font: Font) -> NameLink {
+        let node = scene.add(parent, plain_text());
+        scene.set_style(node, flow());
+        scene.set_input(node, pressable(Focus::Stop, false));
+        scene.set_access(node, Access::new(Role::Link, name));
+        let link = NameLink { node, name, url, font };
+        link.draw(scene, false);
+        link
+    }
+
+    // Draws the name, underlined under the pointer.
+    fn draw(&self, scene: &mut Scene, underline: bool) {
+        let mut look = label(self.name, self.font, white(1.0));
+        look.runs = vec![Run { range: 0..self.name.len(), underline, ..Run::default() }];
+        scene.set_content(self.node, Content::Text(look));
+    }
 }
 
-// Adds a grid of maker cards, one column when narrow and two otherwise.
-fn grid(scene: &mut Scene, parent: NodeId, narrow: bool) -> NodeId {
-    let node = scene.add(parent, Content::Group);
-    scene.set_style(node, grid_style(narrow));
-    node
+// Splits a credit's line into its plain words and, as a place in the list, the makers named between them.
+fn line_parts(words: &str) -> Vec<Result<String, usize>> {
+    let marks = [("first", Arg::Text("\u{1}".to_string())), ("second", Arg::Text("\u{2}".to_string()))];
+    let line = tv(words, &marks);
+    let mut parts = Vec::new();
+    for piece in line.split_inclusive(['\u{1}', '\u{2}']) {
+        let plain = piece.trim_end_matches(['\u{1}', '\u{2}']).trim();
+        if !plain.is_empty() {
+            parts.push(Ok(plain.to_string()));
+        }
+        parts.extend(piece.strip_suffix('\u{1}').map(|_| Err(0)));
+        parts.extend(piece.strip_suffix('\u{2}').map(|_| Err(1)));
+    }
+    parts
 }
 
-// Returns the card grid's style, one column when narrow and two otherwise.
-fn grid_style(narrow: bool) -> Style {
-    let columns = Columns::Count(if narrow { 1 } else { 2 });
-    Style { display: peebify_ui::look::Display::Grid, columns, gap: (12.0, 12.0), ..flow() }
+pub struct AboutCredits {
+    heading: NodeId,
+    links: Vec<NameLink>,
 }
 
 impl AboutCredits {
-    // Tells the page the credits only need redrawing when the language changes.
-    pub fn reads() -> Changed {
-        Changed::LANGUAGE
-    }
-
-    // Builds the developer, contributors, XXMI and SCSKiller sections with their cards and project links.
-    pub fn plant(cx: &mut Cx, parent: NodeId, narrow: bool) -> Option<AboutCredits> {
+    // Builds the heading and one tile for each thing that is credited.
+    pub fn plant(cx: &mut Cx, parent: NodeId) -> Option<AboutCredits> {
         let scene = cx.scene()?;
-        let mut headings = Vec::new();
-        let mut cards = Vec::new();
-        let (developer, _, title) = section(scene, parent);
-        headings.push((title, "settings.about.developer"));
-        cards.push(PersonCard::plant(scene, developer, &DEVELOPER));
-        let (contributors, _, title) = section(scene, parent);
-        headings.push((title, "settings.about.contributors"));
-        let first = grid(scene, contributors, narrow);
-        cards.extend(CONTRIBUTORS.iter().map(|person| PersonCard::plant(scene, first, person)));
-        let mut grids = vec![first];
-        let mut projects = Vec::new();
-        for credit in [&XXMI, &SCSKILLER] {
-            let (makers, head, title) = section(scene, parent);
-            headings.push((title, credit.heading));
-            let aside = scene.add(head, Content::Group);
-            scene.set_style(aside, Style { align: Align::Center, gap: (5.0, 0.0), ..flow() });
-            scene.set_input(aside, pressable(Focus::Stop, false));
-            let aside_text = scene.add(aside, plain_text());
-            scene.set_style(aside_text, flow());
-            plant_icon(scene, aside, Icon { shape: ARROW_UP_RIGHT, size: 12.0, spin: false }, white(1.0));
-            ink_to(scene, aside, ASIDE_INK, false);
-            let about = scene.add(makers, plain_text());
-            let margin = Edges { bottom: Dim::Px(12.0), left: Dim::Px(4.0), right: Dim::Px(4.0), top: Dim::Px(0.0) };
-            scene.set_style(about, Style { margin, ..flow() });
-            let people = grid(scene, makers, narrow);
-            cards.extend(credit.makers.iter().map(|person| PersonCard::plant(scene, people, person)));
-            grids.push(people);
-            projects.push(Project { credit, aside, aside_text, about });
-        }
-        let credits = AboutCredits { headings, cards, grids, projects };
-        credits.dress(scene);
+        let heading = scene.add(parent, plain_text());
+        let margin = Edges { top: Dim::Px(18.0), left: Dim::Px(4.0), ..Edges::all(Dim::Px(0.0)) };
+        scene.set_style(heading, Style { margin, ..flow() });
+        let row = scene.add(parent, Content::Group);
+        scene.set_style(row, Style { wrap: true, gap: (CARD_GAP, CARD_GAP), ..flow() });
+        let links = CREDITS.iter().flat_map(|credit| Self::plant_tile(scene, row, credit)).collect();
+        let credits = AboutCredits { heading, links };
+        credits.dress(cx);
         Some(credits)
     }
 
-    // Redraws every heading, project line and card in the current language.
-    pub fn update(&mut self, cx: &mut Cx) {
-        if let Some(scene) = cx.scene() {
-            self.dress(scene);
-        }
-    }
-
-    // Switches every card grid between one and two columns for the page width.
-    pub fn fit(&mut self, cx: &mut Cx, narrow: bool) {
-        if let Some(scene) = cx.scene() {
-            for grid in &self.grids {
-                scene.set_style(*grid, grid_style(narrow));
+    // Adds one tile with its glow, faces, name and line, and returns the names that open a page.
+    fn plant_tile(scene: &mut Scene, parent: NodeId, credit: &'static Credit) -> Vec<NameLink> {
+        let tile = scene.add(parent, Content::Box(plate(white(0.05), Some((white(0.1), false)), CARD_RADIUS)));
+        let style = Style {
+            direction: Direction::Column,
+            gap: (0.0, 14.0),
+            padding: Edges { top: 23.0, right: 23.0, bottom: 21.0, left: 23.0 },
+            grow: 1.0,
+            basis: Dim::Px(TILE_MIN),
+            min: (Dim::Px(TILE_MIN), Dim::Auto),
+            ..flow()
+        };
+        scene.set_style(tile, style);
+        scene.set_clip(tile, Clip::Rounded(Corners::all(CARD_RADIUS)));
+        let glow = scene.add(tile, Content::Group);
+        let inset = Edges::all(Dim::Px(1.0));
+        scene.set_style(glow, Style { position: Position::Absolute, inset, ..Style::default() });
+        scene.set_input(glow, Input { hit: Hit::None, ..Input::default() });
+        scene.set_clip(glow, Clip::Mask(super::linear(180.0, &[(0.0, black(1.0)), (0.78, black(0.0))])));
+        scene.set(glow, Property::Opacity, GLOW);
+        let faces = scene.add(tile, Content::Group);
+        let margin = Edges { left: Dim::Px(-3.0), ..Edges::all(Dim::Px(0.0)) };
+        scene.set_style(faces, Style { margin, ..flow() });
+        let blend = super::linear(90.0, &[(0.0, black(0.0)), (1.0, black(1.0))]);
+        for (at, maker) in credit.makers.iter().enumerate() {
+            let Some(source) = assets::source(maker.avatar) else {
+                continue;
+            };
+            let crop = Some((0.0, 0.0, 1.3));
+            let look = ImageLook { blur: 64.0, saturate: 1.4, crop, ..ImageLook::of(source.clone()) };
+            let light = scene.add(glow, Content::Image(look));
+            let inset = Edges { top: Dim::Px(-40.0), ..Edges::all(Dim::Px(0.0)) };
+            scene.set_style(light, Style { position: Position::Absolute, inset, ..Style::default() });
+            if at > 0 {
+                scene.set_clip(light, Clip::Mask(blend.clone()));
             }
+            let edge = scene.add(faces, Content::Box(plate(FACE_EDGE, None, FACE / 2.0)));
+            let margin = Edges { left: Dim::Px(if at > 0 { -16.0 } else { 0.0 }), ..Edges::all(Dim::Px(0.0)) };
+            let size = (Dim::Px(FACE), Dim::Px(FACE));
+            scene.set_style(edge, Style { size, margin, padding: Edges::all(3.0), shrink: 0.0, ..flow() });
+            let look = ImageLook { radius: Corners::all(FACE / 2.0 - 3.0), ..ImageLook::of(source) };
+            let picture = scene.add(edge, Content::Image(look));
+            scene.set_style(picture, Style { grow: 1.0, ..flow() });
         }
-    }
-
-    // Handles hover and clicks on the project links and the maker cards, opening the matching website.
-    pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        for project in &self.projects {
-            if matches!(event, Event::Hover { node, .. } if *node == project.aside) {
-                let on = matches!(event, Event::Hover { on: true, .. });
-                if let Some(scene) = cx.scene() {
-                    ink_to(scene, project.aside, ASIDE_INK, on);
+        let words = scene.add(tile, Content::Group);
+        let style = Style { direction: Direction::Column, align: Align::Start, gap: (0.0, 3.0), ..flow() };
+        scene.set_style(words, style);
+        let mut links = vec![NameLink::plant(scene, words, credit.name, credit.url, super::display(16.0, 600))];
+        let line = scene.add(words, Content::Group);
+        scene.set_style(line, Style { wrap: true, gap: (4.0, 0.0), ..flow() });
+        for part in line_parts(credit.words) {
+            match part {
+                Ok(plain) => {
+                    let mut look = label(&plain, super::sans(12.5, 400), white(0.65));
+                    (look.line_height, look.wrap) = (super::LEADING_SNUG, Some(100_000.0));
+                    let node = scene.add(line, Content::Text(look));
+                    scene.set_style(node, flow());
                 }
-                return true;
-            }
-            if activated(cx, project.aside, event) {
-                open_external(cx, project.credit.url);
-                return true;
+                Err(at) => links.extend(
+                    credit.makers.get(at).map(|m| NameLink::plant(scene, line, m.name, m.url, super::sans(12.5, 500))),
+                ),
             }
         }
-        self.cards.iter_mut().any(|card| card.event(cx, event))
+        links
     }
 
-    // Sets every heading, project link, project description and card label in the current language.
-    fn dress(&self, scene: &mut Scene) {
-        for (node, key) in &self.headings {
-            let mut look = label(&t(key), super::sans(12.0, 600), white(0.55));
-            (look.upper, look.tracking_em) = (true, 0.07);
-            scene.set_content(*node, Content::Text(look));
+    // Underlines a name under the pointer and opens the page of the one that was pressed.
+    fn event(&self, cx: &mut Cx, event: &Event) -> bool {
+        if let Event::Hover { node, on } = event {
+            if let (Some(link), Some(scene)) = (self.links.iter().find(|link| link.node == *node), cx.scene()) {
+                link.draw(scene, *on);
+            }
         }
-        for project in &self.projects {
-            let link = t(project.credit.link);
-            scene.set_content(project.aside_text, Content::Text(label(&link, super::sans(12.5, 500), white(1.0))));
-            scene.set_access(project.aside, Access::new(Role::Link, &link));
-            let mut about = label(&t(project.credit.description), super::sans(12.0, 400), white(0.55));
-            (about.wrap, about.line_height) = (Some(100_000.0), super::LEADING_SNUG);
-            scene.set_content(project.about, Content::Text(about));
-        }
-        for card in &self.cards {
-            card.dress(scene);
+        let Some(link) = self.links.iter().find(|link| activated(cx, link.node, event)) else {
+            return false;
+        };
+        open_external(cx, link.url);
+        true
+    }
+
+    // Writes the heading in the current language.
+    fn dress(&self, cx: &mut Cx) {
+        if let Some(scene) = cx.scene() {
+            name_section(scene, self.heading, "settings.about.credits");
         }
     }
 }
@@ -1290,67 +1230,85 @@ mod tests {
     }
 
     // ------------ Launcher Tab Tests ------------
-    // The status the banner shows for each update state, its line and the buttons it offers.
+    // The status the banner shows for each update state, its line and the button it offers.
 
-    fn offer(url: &str) -> Option<Offer> {
-        let info = UpdateInfo { version: "5.3.3".to_string(), url: url.to_string(), ..UpdateInfo::default() };
-        Some(Offer { info, is_downgrade: false })
+    fn offer(is_downgrade: bool) -> Option<Offer> {
+        let info = UpdateInfo { version: "5.2.0".to_string(), ..UpdateInfo::default() };
+        Some(Offer { info, is_downgrade })
     }
 
     #[test]
     fn the_banner_reads_the_update_state() {
         let mut store = LauncherUpdateStore::default();
-        assert_eq!(view_status(&store, true), Status::Idle);
-        assert_eq!(view_status(&store, false), Status::Off);
-        store.offer = offer("");
-        assert_eq!(view_status(&store, false), Status::Available);
-        store.offer = offer("").map(|offer| Offer { is_downgrade: true, ..offer });
-        assert_eq!(view_status(&store, true), Status::Rollback);
+        assert_eq!(view_status(&store), Status::Idle);
+        assert_eq!(status_line(&store, true).1, "You're up to date");
+        assert_eq!(status_line(&store, false).1, "Update checks are off");
+        store.checked_at = Some(1.0);
+        assert_eq!(status_line(&store, false).1, "You're up to date", "it was checked by hand");
+        store.offer = offer(false);
+        assert_eq!(view_status(&store), Status::Available);
+        let (_, words, tone) = status_line(&store, true);
+        assert_eq!((words.as_str(), tone), ("v5.2.0 is ready, restart Peebify to install it", white(1.0)));
+        store.offer = offer(true);
+        assert_eq!(view_status(&store), Status::Rollback);
         store.status = UpdatePhase::Error;
-        assert_eq!(view_status(&store, true), Status::Error);
+        assert_eq!((view_status(&store), status_line(&store, true).2), (Status::Error, RED_300));
+        store.error = "Locked.".to_string();
+        assert_eq!(status_line(&store, true).1, "Locked.", "why it failed is said once, in the line");
     }
 
     #[test]
-    fn each_status_has_its_line_and_buttons() {
-        let (_, words, tone) = status_line(Status::Available, "5.3.3");
-        assert_eq!((words.contains("5.3.3"), tone), (true, white(1.0)));
-        assert_eq!(status_line(Status::Error, "").2, RED_300);
+    fn the_update_button_follows_the_state_and_takes_no_press_while_busy() {
         let mut store = LauncherUpdateStore::default();
-        assert_eq!(action_props(Status::Idle, &store).label, t("launcherUpdate.checkNow"));
+        assert_eq!(update_face(&store), ("launcherUpdate.check", REFRESH_CW, false));
         store.checking = true;
-        let checking = action_props(Status::Off, &store);
-        assert_eq!((checking.label, checking.disabled), (t("common.checking"), true));
-        let retry = action_props(Status::Error, &store);
-        assert_eq!((retry.label, retry.disabled, retry.size), (t("launcherUpdate.tryAgain"), true, Size::Sm));
-        assert_eq!(notes_props(Status::Available, &store), None, "no page, no What's new");
-        store.offer = offer("https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/tag/v5.3.3");
-        assert_eq!(notes_props(Status::Available, &store).map(|props| props.label), Some(t("launcherUpdate.whatsNew")));
-        assert_eq!(notes_props(Status::Error, &store), None);
-        let back = action_props(Status::Rollback, &store);
-        assert_eq!((back.label, back.disabled), (t("launcherUpdate.rollBack"), false));
+        assert_eq!(update_face(&store), ("launcherUpdate.checking", LOADER_2, true));
+        (store.checking, store.offer) = (false, offer(false));
+        assert_eq!(update_face(&store), ("launcherUpdate.restartNow", ROTATE_CCW, false));
+        store.installing = true;
+        assert_eq!(update_face(&store), ("launcherUpdate.restartNow", LOADER_2, true));
+        (store.installing, store.offer) = (false, offer(true));
+        assert_eq!(update_face(&store).0, "launcherUpdate.rollBack");
+        store.status = UpdatePhase::Error;
+        assert_eq!(update_face(&store).0, "launcherUpdate.tryAgain");
+    }
+
+    #[test]
+    fn the_last_check_is_told_in_minutes_then_as_a_time() {
+        let now = 1_800_000_000_000.0;
+        let told = |minutes: f64| checked_words(Some(now - minutes * 60_000.0), now);
+        assert_eq!(checked_words(None, now), "");
+        assert_eq!((told(0.2), told(-3.0)), ("Checked just now".to_string(), "Checked just now".to_string()));
+        assert_eq!((told(1.0), told(20.0)), ("Checked 1 minute ago".into(), "Checked 20 minutes ago".into()));
+        assert!(told(90.0).starts_with("Checked ") && !told(90.0).contains("ago"));
+    }
+
+    #[test]
+    fn every_row_of_the_tab_sits_in_one_of_its_cards() {
+        let groups = grouped(crate::views::data::section(crate::views::data::SettingsCategory::Launcher).settings);
+        assert_eq!(groups.iter().map(|(name, _)| *name).collect::<Vec<_>>(), SECTIONS.map(|(name, _)| Some(name)));
     }
 
     // ------------ About Credits Tests ------------
-    // The makers listed with their built-in avatars, the profile button brightening with its card, the dimmed accent
-    // and the stacked grid.
+    // The makers with their built-in avatars, the names inside each line, and the dimmed accent.
 
     #[test]
-    fn every_maker_has_a_built_in_avatar_and_a_github_name() {
-        for person in std::iter::once(&DEVELOPER).chain(&CONTRIBUTORS).chain(&XXMI_MAKERS).chain(&SCSKILLER_MAKERS) {
-            assert!(assets::source(person.avatar).is_some(), "{}", person.name);
-            assert!(!person.github.is_empty() && !person.github.contains('/'));
+    fn every_maker_has_a_built_in_avatar_and_is_named_in_the_line() {
+        for credit in &CREDITS {
+            let named = line_parts(credit.words).into_iter().filter_map(Result::err).collect::<Vec<_>>();
+            let whole = (0..credit.makers.len()).collect::<Vec<_>>();
+            assert!(named == whole || credit.makers[0].name == credit.name, "{}", credit.name);
+            for maker in credit.makers {
+                assert!(assets::source(maker.avatar).is_some(), "{}", maker.name);
+                assert!(maker.url.starts_with("https://github.com/"));
+            }
         }
-        assert_eq!((initial("leotorrez"), initial("")), ("L".to_string(), String::new()));
+        let parts = line_parts("settings.about.xxmi");
+        assert_eq!(parts, [Ok("Mod loader by".to_string()), Err(0), Ok("and".to_string()), Err(1)]);
     }
 
     #[test]
-    fn the_profile_button_brightens_with_its_card_and_the_grid_stacks_when_narrow() {
-        let (rest, hover) = profile_looks(false);
-        assert_eq!(rest.border.map(|line| line.color), Some(white(0.15)));
-        assert_eq!(hover.border.map(|line| line.color), Some(white(0.3)));
-        assert_eq!(profile_looks(true).0.fill, Fill::Solid(white(0.09)));
-        assert_eq!(grid_style(true).columns, Columns::Count(1));
-        assert_eq!(grid_style(false).columns, Columns::Count(2));
+    fn the_veil_dims_the_accent_a_little() {
         let dimmed = |c: u8| (f32::from(c) * (1.0 - DIM.a)).round() as u8;
         assert_eq!((DIM.r, dimmed(255), dimmed(212), dimmed(ON_ACCENT.b)), (0, 242, 201, 21));
         assert_eq!(BRAND, "Peebify Launcher");
